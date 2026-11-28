@@ -69,6 +69,10 @@ Notes:
 | `GET /v1/models` | the model and its real context: `context_length`, `max_model_len`, `max_context_length` and `meta.n_ctx` |
 | `POST /v1/tokenize` (also `/tokenize`) | `{"content": text}` counts plain text. `{"messages": [...], "tools": [...]}` counts the whole chat prompt, as the chat endpoint builds it. The answer is `count`, `tokens`, `max_model_len` and `fits` |
 | `POST /v1/detokenize` (also `/detokenize`) | `{"tokens": [...]}` gives the text (`prompt` and `content`) |
+| `GET /sessions?status=&tag=` | summaries of the host-only chat sessions in `state_dir/sessions`, newest first |
+| `POST /sessions` | create a session from `{"title", "messages": [{"role", "content"}], "tags", "status", "protected"}`; returns the full record (`201`) |
+| `GET /sessions/<id>` | the full session record, messages included; `GET /sessions/<id>/export` is raw markdown |
+| `POST /sessions/<id>/status`, `/tags`, `/read` | triage status, add a tag, or clear unread; all return the updated summary |
 | `POST /v1/chat/completions` with `"dry_run": true` | the exact `usage.prompt_tokens` and `fits`, without generation |
 | `POST /v1/responses` | OpenAI Responses API shape over the same chat path, including `stream: true`; stateless, so `previous_response_id`/`store` are refused rather than ignored |
 | `response_format` on `/v1/chat/completions` | `json_object`, `json_schema` and `grammar` (GBNF) constrain the reply while it is written, so it parses by construction. Supported on the dense Qwen3.5/Bonsai and Gemma 4 engines; the other engines, and a request that also sends `tools`, get HTTP 400 naming `response_format`. A recursive grammar is refused unless `KINDI_GBNF_MAX_DEPTH=N` opts into a bounded unroll |
