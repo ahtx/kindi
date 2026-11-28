@@ -828,8 +828,8 @@ def create_app(cfg, log=print):
     adm = []                     # the middleware instance, for /health (Starlette builds it at the first request)
 
     class _Admission(Admission):
-        def __init__(self, inner, **kw):
-            Admission.__init__(self, inner, **kw)
+        def __init__(self, app, **kw):        # starlette 0.19 (the CUDA image's fastapi 0.79.1) builds it as cls(app=app, ...)
+            Admission.__init__(self, app, **kw)
             adm.append(self)
     # PR #63: a cap on waiting requests, on the body size and (optional) on the rate per client
     app.add_middleware(_Admission, queue_max=cfg.get("queue_max", 64), max_body_mb=cfg.get("max_body_mb", 32),

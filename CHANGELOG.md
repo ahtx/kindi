@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1 (2026-11-28)
+
+- Fixes `kindi serve` failing to start in the CUDA image (issue #88).
+
 ## 0.8.0 (2026-11-27)
 
 The speed settings below are on by default. Each one keeps an environment variable to turn it off.
