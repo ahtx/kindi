@@ -102,6 +102,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_BUSY_SHARE` | `0.25` | `kindi/cards.py:173` |
 | `KINDI_CACHE_TIMING` | (unset) | `kindi/cache.py:825` (+1 more) |
 | `KINDI_CARDS` | (unset) | `kindi/spec.py:1857` (+3 more) |
+| `KINDI_CC` | `clang` or `"clang" if os.name == "nt" else "gcc"` or `"gcc" if os.name != "nt" else "clang"` | `kindi/caps.py:279` (+4 more) |
 | `KINDI_CHUNK` | `256` or `"512" if all(f16_prompt(s.card) for s in eng.cards) else "256"` or `512` or `"256" if major >= 5 else "128"` | `kindi/chunk.py:118` (+3 more) |
 | `KINDI_CHUNK_ATT` | `flash` | `kindi/chunk.py:494` |
 | `KINDI_CHUNK_MIN` | `32` | `kindi/chunk.py:556` (+1 more) |
@@ -113,7 +114,8 @@ variables, and are therefore not listed twice here.
 | `KINDI_CKPT_STREAM` | (empty) | `kindi/cache.py:62` |
 | `KINDI_CKPT_VRAM` | `0` | `kindi/spec.py:576` |
 | `KINDI_CONFIG` | (unset) | `kindi/config.py:78` (+1 more) |
-| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:57` (+7 more) |
+| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:220` (+8 more) |
+| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:378` |
 | `KINDI_CUDA_ARCH` | `sm_86` | `kindi/dsv41.py:47` |
 | `KINDI_D1` | `1` or `0` | `kindi/spec.py:720` (+1 more) |
 | `KINDI_DATA` | `/data` | `kindi/container.py:243` |
@@ -246,6 +248,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_K420_SPLIT` | `0.10` | `kindi/inkling2_gpu.py:239` |
 | `KINDI_KEEPALIVE_S` | `10` | `kindi/dsv41_server.py:69` (+1 more) |
 | `KINDI_KEXPF` | (empty) or `0` | `kindi/spec.py:153` (+1 more) |
+| `KINDI_LLVM` | (unset) | `kindi/cpu.py:100` |
 | `KINDI_LOG_RAW` | (unset) | `kindi/lightning_gen.py:332` (+2 more) |
 | `KINDI_LORA_BLOCKS` | `0` | `kindi/engine.py:322` |
 | `KINDI_LORA_KERNEL` | `"1" if nmp == 1 else "2"` | `kindi/engine.py:321` |
