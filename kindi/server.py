@@ -1,4 +1,4 @@
-"""Kindi OpenAI-compatible server.\n\n  GET  /health                 status, live progress of the request being served, GPU memory\n  GET  /v1/models              the model and its real context (context_length, max_model_len, meta.n_ctx)\n  POST /v1/chat/completions    messages (+ tools) -> answer; stream=true for SSE; tool calls as OpenAI tool_calls;\n                               dry_run=true -> the exact prompt_tokens, no generation\n  POST /v1/tokenize            {"content": text} or {"messages": [...], "tools": [...]} -> count, tokens\n  POST /v1/detokenize          {"tokens": [...]} -> text\n  POST /v1/messages            the Anthropic Messages API on the same chat path (tools, thinking, streaming);\n                               /v1/messages/count_tokens counts the prompt (kindi/anthropic.py)\n\nA prompt that does not fit is an HTTP 400 (code context_length_exceeded, OpenAI's wording) before the request waits\nfor the engine. A stream gets an SSE comment ": kindi progress {...}" every KINDI_KEEPALIVE_S (10) seconds while\nnothing else goes out; kindi_keepalive=true gives a non-streaming request spaces before its JSON. After each answer\nthe end-of-turn state is saved to disk in the background (turn_save, see cache.Turns).\n\nOne request at a time (one engine on one GPU); concurrent requests queue. Thinking is off unless the request sets\nchat_template_kwargs.enable_thinking (or top-level enable_thinking); a stream then carries the thinking as\ndelta.reasoning_content. thinking_budget_tokens (or thinking_budget) caps it: at the budget the server closes the\nthinking itself and the model goes on to answer. temperature 0 = greedy (token-exact with llama.cpp in the exact head\nmode)."""
+"""Kindi OpenAI-compatible server.\n\n  GET  /health                 status, live progress of the request being served, GPU memory\n  GET  /v1/models              the model and its real context (context_length, max_model_len, meta.n_ctx)\n  POST /v1/chat/completions    messages (+ tools) -> answer; stream=true for SSE; tool calls as OpenAI tool_calls;\n                               dry_run=true -> the exact prompt_tokens, no generation\n  POST /v1/tokenize            {"content": text} or {"messages": [...], "tools": [...]} -> count, tokens\n  POST /v1/detokenize          {"tokens": [...]} -> text\n  POST /v1/messages            the Anthropic Messages API on the same chat path (tools, thinking, streaming);\n                               /v1/messages/count_tokens counts the prompt (kindi/anthropic.py)\n  POST /v1/responses           the OpenAI Responses API on the same chat path (stateless; streaming supported)\n\nA prompt that does not fit is an HTTP 400 (code context_length_exceeded, OpenAI's wording) before the request waits\nfor the engine. A stream gets an SSE comment ": kindi progress {...}" every KINDI_KEEPALIVE_S (10) seconds while\nnothing else goes out; kindi_keepalive=true gives a non-streaming request spaces before its JSON. After each answer\nthe end-of-turn state is saved to disk in the background (turn_save, see cache.Turns).\n\nOne request at a time (one engine on one GPU); concurrent requests queue. Thinking is off unless the request sets\nchat_template_kwargs.enable_thinking (or top-level enable_thinking); a stream then carries the thinking as\ndelta.reasoning_content. thinking_budget_tokens (or thinking_budget) caps it: at the budget the server closes the\nthinking itself and the model goes on to answer. temperature 0 = greedy (token-exact with llama.cpp in the exact head\nmode)."""
 import asyncio
 import codecs
 import concurrent.futures
@@ -11,6 +11,7 @@ import uuid
 import numpy as np
 
 from . import COMMIT, __version__, apierr, chat
+from .api import responses as responses_api
 from .cache import Cancelled, Runner
 from .engine import EOS
 from .sampling import Sampler
@@ -1295,6 +1296,54 @@ def create_app(cfg, log=print):
     async def _drain(gen):
         async for _ in gen:
             pass
+
+    # ------------------------------------------------------------------ the OpenAI Responses API (PR #62)
+    # Stateless: the request is translated to a chat request and run by completions() above, streamed, so it shares
+    # the slots, the queue, priorities, the prompt cache and tool calls; kindi/api/responses.py maps the chunks back.
+    @app.post("/v1/responses")
+    async def responses(request: Request):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _err(400, "the body is not JSON")
+        try:
+            chat_req = responses_api.to_chat(body)
+        except ValueError as e:
+            return _err(400, str(e))
+        want_stream = bool(chat_req.pop("stream", False))
+        r = await _a_chat(request, dict(chat_req, stream=True, stream_options={"include_usage": True}))
+        if not isinstance(r, StreamingResponse):
+            return r                                 # the chat endpoint's own error body (too long, busy, ...)
+        tr = responses_api.Stream(body.get("model") or model_id, chat_req)
+
+        async def events():
+            it = r.body_iterator
+            try:
+                for e in tr.start():
+                    yield e
+                async for item in it:
+                    for ln in (item.decode() if isinstance(item, bytes) else item).split("\n"):
+                        for e in tr.line(ln):
+                            yield e
+                for e in tr.end():
+                    yield e
+            finally:
+                await it.aclose()                     # a client that went away: the chat relay stops the engine
+        if want_stream:
+            return StreamingResponse(events(), media_type="text/event-stream")
+        gen = events()
+        task = asyncio.ensure_future(_drain(gen))
+        while not task.done():
+            done, _ = await asyncio.wait([task], timeout=1.0)
+            if not done and await request.is_disconnected():
+                task.cancel()
+                await gen.aclose()
+                return _err(400, "request cancelled")
+        if tr.failed:
+            return JSONResponse(tr.failed[1], status_code=tr.failed[0])
+        return tr.object()
 
     return app
 

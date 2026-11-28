@@ -70,6 +70,7 @@ Notes:
 | `POST /v1/tokenize` (also `/tokenize`) | `{"content": text}` counts plain text. `{"messages": [...], "tools": [...]}` counts the whole chat prompt, as the chat endpoint builds it. The answer is `count`, `tokens`, `max_model_len` and `fits` |
 | `POST /v1/detokenize` (also `/detokenize`) | `{"tokens": [...]}` gives the text (`prompt` and `content`) |
 | `POST /v1/chat/completions` with `"dry_run": true` | the exact `usage.prompt_tokens` and `fits`, without generation |
+| `POST /v1/responses` | OpenAI Responses API shape over the same chat path, including `stream: true`; stateless, so `previous_response_id`/`store` are refused rather than ignored |
 
 A prompt that does not fit gets HTTP 400 at once, also while another request uses the engine. The body is
 `{"error": {"code": "context_length_exceeded", "type": "invalid_request_error", "message": "This model's maximum

@@ -17,7 +17,7 @@ import json
 import threading
 import time
 
-GENERATE = ("/v1/chat/completions", "/v1/messages")
+GENERATE = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
 
 
 ANTHROPIC = {"server_busy": (529, "overloaded_error"), "rate_limit_exceeded": (429, "rate_limit_error"),
