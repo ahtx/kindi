@@ -71,6 +71,7 @@ Notes:
 | `POST /v1/detokenize` (also `/detokenize`) | `{"tokens": [...]}` gives the text (`prompt` and `content`) |
 | `POST /v1/chat/completions` with `"dry_run": true` | the exact `usage.prompt_tokens` and `fits`, without generation |
 | `POST /v1/responses` | OpenAI Responses API shape over the same chat path, including `stream: true`; stateless, so `previous_response_id`/`store` are refused rather than ignored |
+| `response_format` on `/v1/chat/completions` | `json_object`, `json_schema` and `grammar` (GBNF) constrain the reply while it is written, so it parses by construction. Supported on the dense Qwen3.5/Bonsai and Gemma 4 engines; the other engines, and a request that also sends `tools`, get HTTP 400 naming `response_format`. A recursive grammar is refused unless `KINDI_GBNF_MAX_DEPTH=N` opts into a bounded unroll |
 
 A prompt that does not fit gets HTTP 400 at once, also while another request uses the engine. The body is
 `{"error": {"code": "context_length_exceeded", "type": "invalid_request_error", "message": "This model's maximum

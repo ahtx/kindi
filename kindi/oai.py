@@ -8,9 +8,11 @@ for, or a clear HTTP 400 that names the field:
 - tool_choice "required", or {"type": "function", "function": {"name": N}}: the reply is a tool call (of N). The
   engines that use the <tool_call><function=...> format (the Bonsai models) start the reply with that opening, so
   the model writes the call; the other engines answer 400 until they can force a call.
-- response_format {"type": "text"}: the default. "json_object" and "json_schema": Kindi does not constrain the
-  output to a schema yet, so the request gets a 400 instead of unchecked text. KINDI_RESPONSE_FORMAT=ignore restores
-  the old behaviour (the field is ignored) for clients that always send it.
+- response_format {"type": "text"}: the default. "json_object", "json_schema" and "grammar" are constrained while the
+  reply is written (kindi/constrained.py, kindi/gbnf.py, kindi/jsongrammar.py) on the engines that carry a token
+  filter; the server validates them (server._validate_response_format) and the other engines answer 400. An unknown
+  type gets a 400 here. KINDI_RESPONSE_FORMAT=ignore restores the old behaviour (the field is ignored) for clients
+  that always send it.
 
 Standard library only. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only."""
 import os

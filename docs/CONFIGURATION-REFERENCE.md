@@ -216,12 +216,12 @@ variables, and are therefore not listed twice here.
 | `KINDI_G4_PAD` | `1` | `kindi/gemma4.py:526` |
 | `KINDI_G4_PARK_MAX` | `4` | `kindi/gemma4_cache.py:35` |
 | `KINDI_G4_PLE_HOST` | `auto` | `kindi/gemma4.py:413` |
-| `KINDI_G4_PREFILL_BATCH` | `512` | `kindi/server.py:279` |
+| `KINDI_G4_PREFILL_BATCH` | `512` | `kindi/server.py:399` |
 | `KINDI_G4_PROMPT_CACHE` | `1` | `kindi/gemma4_cache.py:33` |
 | `KINDI_G4_Q5_DP4A` | `1` | `kindi/gemma4.py:53` |
 | `KINDI_G4_RESERVE_MB` | `1024` | `kindi/gemma4.py:473` |
 | `KINDI_G4_TC` | `1` | `kindi/gemma4.py:61` (+3 more) |
-| `KINDI_G4_TP` | `auto` | `kindi/server.py:56` |
+| `KINDI_G4_TP` | `auto` | `kindi/server.py:149` |
 | `KINDI_G4_WARPS` | `2560` | `kindi/gemma4.py:93` |
 | `KINDI_G5` | (empty) | `kindi/tp.py:358` |
 | `KINDI_G5L` | `"0" if rt.is_hip and os.environ.get("KINDI_TC", "0") != "1" else "1"` | `kindi/tp.py:361` |
@@ -232,6 +232,8 @@ variables, and are therefore not listed twice here.
 | `KINDI_G5_PINS` | (empty) | `kindi/tp.py:110` |
 | `KINDI_G5_TUNE` | `1` | `kindi/tp.py:124` |
 | `KINDI_G5_TUNELOG` | (unset) | `kindi/tp.py:231` |
+| `KINDI_GBNF_MAX_DEPTH` | `str(DEFAULT_MAX_DEPTH)` | `kindi/gbnf.py:61` |
+| `KINDI_GBNF_MAX_STATES` | `str(DEFAULT_MAX_STATES)` | `kindi/gbnf.py:51` |
 | `KINDI_GEMV_BLOCKS` | (unset) | `kindi/engine.py:150` |
 | `KINDI_HIP_LIB` | `libamdhip64.so` | `kindi/gpudrv.py:27` |
 | `KINDI_HOST_RAM_CHECK` | `1` | `kindi/hostram.py:179` |
@@ -438,7 +440,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_QX_ONE` | (unset) | `kindi/qx_cpu.py:90` (+1 more) |
 | `KINDI_QX_VDEC` | (unset) | `kindi/qx_cpu.py:92` (+1 more) |
 | `KINDI_QX_XS_GB` | `0` | `kindi/qx_cpu.py:204` |
-| `KINDI_RESPONSE_FORMAT` | (empty) | `kindi/oai.py:33` |
+| `KINDI_RESPONSE_FORMAT` | (empty) | `kindi/oai.py:35` (+1 more) |
 | `KINDI_ROWS_PREFETCH` | `1` | `kindi/qwen4exp_ref.py:30` |
 | `KINDI_SAMPLER_ORDER` | `llama` | `kindi/sampling.py:19` |
 | `KINDI_SLOTS_DEBUG` | (unset) | `kindi/slots.py:175` |
