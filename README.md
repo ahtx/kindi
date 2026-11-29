@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/kindi-banner.svg?v=0.8.0" alt="Kindi 0.8.0: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini." width="100%"></p>
+<p align="center"><img src="assets/kindi-banner.svg?v=0.8.0" alt="Kindi 0.8.1: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next and Inkling 2 Mini." width="100%"></p>
 
 # Kindi 0.8.1
 
