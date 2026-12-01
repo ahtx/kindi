@@ -152,6 +152,25 @@ def _compile_gpu(ccs):
     lib.ik_gpu_head_argmax.restype = ctypes.c_int
     lib.ik_gpu_head_argmax_val.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.ik_gpu_head_argmax_val.restype = ctypes.c_int
+    lib.ik_gpu_ds_init.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_ds_init.restype = ctypes.c_int
+    lib.ik_gpu_ds_free.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_ds_free.restype = None
+    lib.ik_gpu_ds_tap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_ds_tap.restype = None
+    lib.ik_gpu_ds_inject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_ds_inject.restype = ctypes.c_int
+    lib.ik_gpu_ds_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                    ctypes.c_void_p]
+    lib.ik_gpu_ds_draft.restype = ctypes.c_int
+    lib.ik_gpu_set_graphs.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_set_graphs.restype = None
+    lib.ik_gpu_graph_reset.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_graph_reset.restype = None
+    lib.ik_gpu_launch_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_launch_stats.restype = None
+    lib.ik_gpu_set_npass.argtypes = [ctypes.c_int]
+    lib.ik_gpu_set_npass.restype = None
     lib.ik_gpu_enable_conv_trace.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.ik_gpu_enable_conv_trace.restype = None
     lib.ik_gpu_rollback_conv.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -160,6 +179,12 @@ def _compile_gpu(ccs):
     lib.ik_gpu_save_state.restype = ctypes.c_int
     lib.ik_gpu_load_state.argtypes = [ctypes.c_void_p]
     lib.ik_gpu_load_state.restype = ctypes.c_int
+    lib.ik_gpu_park_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_park_bytes.restype = ctypes.c_size_t
+    lib.ik_gpu_park.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_park.restype = ctypes.c_int
+    lib.ik_gpu_unpark.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_unpark.restype = ctypes.c_int
     lib.ik_gpu_forward_greedy_batch.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),

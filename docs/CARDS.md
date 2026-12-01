@@ -41,6 +41,18 @@ in host memory), 27B 7.6 GB on one card or 3.8 GB on each of two, AH-Nanbeige4.3
 | AMD RDNA 3, 3.5 | gfx1103, gfx1152, gfx1151 | Radeon 780M, 840M, 8060S (graphics in the processor, host memory) | 27B on all three | the `kindi-rocm` images ([AMD.md](AMD.md)) |
 | CPU | x86-64 with AVX2 | | 9B | the CPU engine (`KINDI_DEVICE=cpu`) |
 
+## The 0.9 models by card family
+
+The families on which each model passed its token gate and server test in 0.9.
+
+| Model | NVIDIA families |
+|---|---|
+| Qwen3.6-35B-A3B | Pascal, Turing, Ampere, Ada, Blackwell; AVX2 CPUs (CPU only) |
+| Ornith-1.5-35B-A3B | Pascal, Turing, Ampere, Ada, Blackwell; AVX2 CPUs (CPU only) |
+| Qwen3.8-27B dense (experimental) | Pascal, Ampere, Ada, Blackwell |
+| LFM3-1.7B (experimental) | Pascal, Turing, Ampere, Ada, Blackwell |
+| MiniCPM5-2B (experimental) | Pascal, Turing, Ampere, Ada |
+
 ## Quadro K420, 1 GB (Kepler, sm_30)
 
 | item | value |
@@ -319,6 +331,25 @@ link. We did not test the 8 GB board. Check `nvidia-smi` before you buy one. Mea
   not the memory, limited the products.
 - `kindi verify` passes on one and two cards for the 27B and the 33B. On two cards, the 27B ends one prompt at a
   llama.cpp tie (gap 0.0064 nats).
+
+## Cards that nobody has run yet: Tesla K80, Tesla M10, Quadro P400, P106-100, Tesla T4
+
+Users asked about these five cards. We have no measurements and no user report for them, so this section has no
+speeds. The models in the table are what the installer offers on each card. It decides from the compute capability
+and the memory, with the same rules as for the tested cards of the same family. Nothing here has been run.
+
+| card | chip, compute capability | memory | the installer offers | notes |
+|---|---|---|---|---|
+| Tesla K80 | GK210, sm_37 (Kepler) | 2 GPUs of 12 GB on one board | 27B, Nemotron Lightning 30B, 9B, 4B, 2B on each GPU | Needs the NVIDIA 470 driver. The two GPUs are two cards for Kindi (`kindi cards` lists both). Same class as the tested Quadro K6000 (12 GB). A passively cooled server card: it needs the airflow of a server chassis |
+| Tesla M10 | 4 x GM107, sm_50 (Maxwell) | 4 GPUs of 8 GB on one board | 9B, Nemotron Bolt E4B, 4B, 2B on each GPU | Same class as the tested Quadro K1200 and M5000. The four GPUs are four cards for Kindi. The M10 is a virtual-desktop card with low memory bandwidth per GPU, so expect low write speed |
+| Quadro P400 | GP107, sm_61 (Pascal) | 2 GB | 4B, 2B | Uses the Pascal dp4a paths like the tested GTX 1080. 2 GB is enough for the 4B at a short context only |
+| P106-100 | GP106, sm_61 (Pascal) | 6 GB | 9B, Nemotron Bolt E4B, 4B, 2B | A mining card with no display output. It shows in `nvidia-smi` as `P106-100`. Same chip class as the GTX 1060 |
+| Tesla T4 | TU104, sm_75 (Turing) | 16 GB | 27B, Nemotron Lightning 30B, Nemotron Bolt E4B, 9B, 4B, 2B | Same class as the tested RTX 2060 (sm_75). Without tensor-core speculative decoding (that starts at sm_80). A 70 W card |
+
+The installer prints one "will it work" line for each card before it downloads anything (`kindi cards` prints the
+same line). A card that is not in the tested list is marked "untested". After the install, run `kindi verify`: it
+checks the output against the reference. If you run one of these cards, tell us the numbers of `kindi bench`; we add
+reports with the name of the person and the date, as for the other user reports on this page.
 
 ## GeForce RTX 20, 30, 40 and 50 series
 

@@ -164,3 +164,5 @@ __device__ __forceinline__ void nbq_attn_q8_t(const float* q, const signed char*
     nbq_attn_q8_t<G>(q, kq, kd, vq, vd, pos, ctx, scale, part_o, part_ms, qstride); }
 NBQ_ATTN_Q8(7, nbq_attn_q8)
 NBQ_ATTN_Q8(5, nbq_attn_q8_g5)
+NBQ_ATTN_Q8(8, nbq_attn_q8_g8)
+NBQ_ATTN_Q8(4, nbq_attn_q8_g4)

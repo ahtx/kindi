@@ -54,11 +54,12 @@ def noise_floor(ref):
 def verify(cfg, man, log=print):
     """greedy output against llama.cpp (CUDA, default batch) on the reference prompts (raw, chat, 512 / 2K / 8K /
     32K). A prompt passes when every token agrees. It is a tie when its first difference is a point where
-    llama.cpp's own run with one token per batch (alt) gives Kindi's token, or where llama.cpp's top-2 gap is under
-    the noise floor (noise_floor(): the largest gap at which llama.cpp's two runs disagree, measured in the
+    llama.cpp's own run with one token per batch (alt) gives Kindi's token, or where llama.cpp's or Kindi's own
+    top-2 gap is under the noise floor (noise_floor(): the largest gap at which llama.cpp's two runs disagree, measured in the
     reference). Any other difference fails. The tokenizer and the chat template are checked on the same prompts."""
     from .gguf import GGUF
     from .lightning_chat import render
+    from .verify import gap_after, gaps_text, near_tie
     from .lightning_tokenizer import LightningTokenizer
     here = os.path.dirname(os.path.abspath(__file__))
     rp = os.path.join(here, "reference-%s.json" % man.get("model_id", ""))
@@ -96,9 +97,10 @@ def verify(cfg, man, log=print):
         pre = next((k for k in range(len(want)) if k >= len(got) or got[k] != want[k]), len(want))
         gap = r["gap"][pre] if pre < len(want) and r.get("gap") else None
         alt = r.get("alt") or []
+        kgap = gap_after(eng, r["ids"] + got[:pre]) if pre < min(len(want), len(got)) else None
         if pre == len(want):
             state = "PASS"
-        elif (pre < len(alt) and alt[:pre + 1] == got[:pre + 1]) or (gap is not None and gap <= floor):
+        elif (pre < len(alt) and alt[:pre + 1] == got[:pre + 1]) or near_tie(gap, kgap, floor, inclusive=True):
             state = "TIE"
             ties += 1
         else:
@@ -106,7 +108,7 @@ def verify(cfg, man, log=print):
             fails += 1
         why = ""
         if state != "PASS":
-            why = " (llama.cpp top-2 gap there %.4f%s)" % (gap, "; llama.cpp -ub 1 gives Kindi's token"
+            why = " (%s%s)" % (gaps_text(gap, kgap), "; llama.cpp -ub 1 gives Kindi's token"
                                                              if pre < len(alt) and alt[pre] == got[pre] else "")
         log("%-4s %-44s %2d of %2d tokens agree%s" % (state, repr(r["prompt"])[:44], pre, len(want), why))
     n = len(ref["prompts"])

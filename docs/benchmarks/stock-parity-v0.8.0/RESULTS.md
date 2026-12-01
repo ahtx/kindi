@@ -7,7 +7,7 @@ prefixes.
 
 Packs:
 `~/.kindi/packs/bonsai-2b` and `~/.kindi/packs/bonsai-9b`; their
-`kindi_pack.json` hashes are recorded in the goldens.
+`kindi_pack.json` hashes go into the goldens.
 
 The check is one command:
 
@@ -18,8 +18,8 @@ python tools/stock_parity.py --check
 `--check` verifies that the local `v0.8.0` tag points at the pinned commit,
 extracts a fresh stock tree from it, runs both trees, exits non-zero on the
 first differing token, and refreshes the tracked machine gate
-`parity-report.json`. The captures are regenerated only
-by an explicit `--capture` from the official tag.
+`parity-report.json`. Only an explicit `--capture` from the official tag
+makes new captures.
 
 ## Fixed prompts and settings
 
@@ -72,7 +72,7 @@ python tools/stock_parity.py --capture --force
 ```
 
 `--models 2b` or `--models 9b` and `--positions 100,2000` narrow a run for
-debugging; the default is the full six-cell matrix. A narrowed or otherwise
+a test; the default is the full six-cell matrix. A narrowed or otherwise
 non-default `--check` does not overwrite the tracked report unless `--json`
 names a path. The harness refuses a pack whose `kindi_pack.json` hash differs
 from the one recorded in the goldens.

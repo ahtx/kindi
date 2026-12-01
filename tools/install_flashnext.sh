@@ -1,9 +1,19 @@
 #!/bin/bash
-# Kindi: Qwen3.8-Flash-Next (native install; docs/FLASHNEXT.md). install.sh calls this for --model flashnext or a plan
-# with a flashnext server; it also runs on its own.
+# Kindi: Qwen3.8-Flash-Next and Qwen3.6-35B-A3B (native install; docs/FLASHNEXT.md). install.sh calls this for
+# --model flashnext or --model a3b, or a plan with a server of either model; it also runs on its own.
 #
-#   bash tools/install_flashnext.sh [--dir DIR] [--plan PLAN.json] [--port 8102] [--no-mtp] [--no-service]
-#                                   [--skip-download] [--skip-verify] [--dry-run] [--yes] [--force]
+#   bash tools/install_flashnext.sh [--model flashnext|a3b|ornith] [--dir DIR] [--plan PLAN.json] [--port 8102]
+#                                   [--no-mtp] [--no-service] [--skip-download] [--skip-verify] [--dry-run] [--yes]
+#                                   [--force]
+#
+# --model flashnext (the default) installs Qwen3.8-Flash-Next as described below (dir ~/.kindi/flashnext, port 8102,
+# kindi-flashnext.service). --model a3b installs Qwen3.6-35B-A3B (Qwen's MoE, 35B total, 3B active, Apache-2.0): the
+# one Q4_K_M GGUF of ggml-org (20.5 GB) in place of the shards, its MTP head from Qwen's Apache-2.0 release (19 tensors, 1.7 GB, converted to 0.53 GB), the same engine
+# (the dense layers and the hot experts on the card, the other 18 GB of experts on the CPU from host RAM); 32 GB of
+# RAM or more is recommended; dir ~/.kindi/a3b, port 8103, kindi-a3b.service, kindi plan --model a3b. --model ornith
+# installs Ornith-1.5-35B-A3B (ornith-ai's fine-tune of the same architecture, MIT): ornith-ai's Q4_K_M GGUF (21.7 GB)
+# with its MTP block inside the file (blk.40, no separate head), the same engine and RAM advice; dir ~/.kindi/ornith,
+# port 8104, kindi-ornith.service, kindi plan --model ornith.
 #
 # What it does:
 #   1. checks the host: Linux x86-64 with AVX2, gcc, python3 (3.10 or newer) with venv, the NVIDIA driver, the RAM
@@ -24,11 +34,13 @@
 # --dry-run prints the plan and changes nothing.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-DIR=${KINDI_FN_DIR:-$HOME/.kindi/flashnext}
-PORT=8102 PLAN="" MTP=1 SERVICE=1 DOWNLOAD=1 VERIFY=1 DRY=0 YES=0 FORCE=0 PORT_SET=0
+DIR=${KINDI_FN_DIR:-}
+MODEL_KEY=flashnext
+PORT="" PLAN="" MTP=1 SERVICE=1 DOWNLOAD=1 VERIFY=1 DRY=0 YES=0 FORCE=0 PORT_SET=0
 [ "${KINDI_MTP:-1}" = 0 ] && MTP=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        --model) MODEL_KEY=$2; shift 2;;
         --dir) DIR=$2; shift 2;;
         --plan) PLAN=$2; shift 2;;
         --port) PORT=$2; PORT_SET=1; shift 2;;
@@ -39,17 +51,45 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1; shift;;
         --yes|-y) YES=1; shift;;
         --force) FORCE=1; shift;;
-        -h|--help) sed -n 2,28p "$0"; exit 0;;
+        -h|--help) sed -n 2,36p "$0"; exit 0;;
         *) echo "unknown option: $1" >&2; exit 2;;
     esac
 done
-REPO=https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S
-SHARDS=("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf" "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf")
-SHAS=(4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3 316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113)
-SIZES=(54817524224 28800138432)
-NEED_GB=$((84 + 8))             # the shards, and the MTP head's fetched tensors while they are converted
-say() { echo "kindi-flashnext: $*"; }
-die() { echo "kindi-flashnext: ERROR: $*" >&2; exit 1; }
+case "$MODEL_KEY" in
+    flashnext)
+        TITLE="Qwen3.8-Flash-Next"; SVC_NAME=kindi-flashnext; MODEL_NAME=qwen38-flash-next
+        PORT_DEFAULT=8102; DIR_DEFAULT=$HOME/.kindi/flashnext; MODEL_GB=84
+        REPO=https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S
+        SHARDS=("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf" "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf")
+        SHAS=(4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3 316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113)
+        SIZES=(54817524224 28800138432)
+        NEED_GB=$((84 + 8))             # the shards, and the MTP head's fetched tensors while they are converted
+        ;;
+    a3b)
+        TITLE="Qwen3.6-35B-A3B"; SVC_NAME=kindi-a3b; MODEL_NAME=qwen36-35b-a3b
+        PORT_DEFAULT=8103; DIR_DEFAULT=$HOME/.kindi/a3b; MODEL_GB=21
+        REPO=https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF/resolve/52f9f9b8052fb9c8b69bba4a95eda0f319ac3d2a
+        SHARDS=("Qwen3.6-35B-A3B-Q4_K_M.gguf")
+        SHAS=(f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8)
+        SIZES=(20542732576)
+        NEED_GB=24                      # the one file and some room for the pack and the state
+        ;;
+    ornith)
+        # Ornith-1.5-35B-A3B (ornith-ai, MIT): the qwen35moe architecture with its MTP block in the file (blk.40)
+        TITLE="Ornith-1.5-35B-A3B"; SVC_NAME=kindi-ornith; MODEL_NAME=ornith-1.5-35b-a3b
+        PORT_DEFAULT=8104; DIR_DEFAULT=$HOME/.kindi/ornith; MODEL_GB=22
+        REPO=https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF/resolve/12393612fd4f730ff5aadc23e9b8f9648aa49ceb
+        SHARDS=("Ornith-1.5-35B-Q4_K_M.gguf")
+        SHAS=(42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f)
+        SIZES=(21713463040)
+        NEED_GB=25
+        ;;
+    *) echo "unknown model: $MODEL_KEY (flashnext, a3b or ornith)" >&2; exit 2;;
+esac
+[ -n "$DIR" ] || DIR=$DIR_DEFAULT
+[ -n "$PORT" ] || PORT=$PORT_DEFAULT
+say() { echo "$SVC_NAME: $*"; }
+die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 # ---- 1. host checks
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "Linux x86-64 only"
@@ -64,19 +104,26 @@ CORES=$(nproc)
 mkdir -p "$DIR" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
 say "RAM ${RAM_GB} GB, ${CORES} CPU threads; ${DIR}: ${FREE_GB:-?} GB free"
-if [ "$RAM_GB" -lt 64 ]; then
+if [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ]; then
+    if [ "$RAM_GB" -lt 32 ]; then
+        say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the card (most of the 18 GB) are then read from the"
+        say "         disk at each token, which is much slower than from RAM (32 GB or more is recommended)"
+    fi
+elif [ "$RAM_GB" -lt 64 ]; then
     say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the cards (most of the 50 GB) are then read from the"
     say "         disk at each token, which is much slower than from RAM (64 GB or more is recommended)"
 fi
+# what fits, before the download (kindi.memfit: the same rule the engine uses to lock the embedding tables)
+PYTHONPATH="$HERE" python3 -m kindi.memfit flashnext --ram-gb "$((RAM_GB > 4 ? RAM_GB - 4 : 1))" | sed 's/^/kindi-flashnext: what fits: /' || true
 [ $DOWNLOAD = 0 ] || [ "${FREE_GB:-0}" -ge $NEED_GB ] || die "need about ${NEED_GB} GB free in ${DIR}, have ${FREE_GB:-?} GB"
 # ---- 2. the cards (the plan)
 if [ -z "$PLAN" ]; then
     PLAN=$DIR/plan.json
     if [ $DRY = 1 ]; then
-        PYTHONPATH="$HERE" python3 -m kindi.place --model flashnext || die "kindi plan: no card here runs Flash-Next (see above)"
+        PYTHONPATH="$HERE" python3 -m kindi.place --model "$MODEL_KEY" || die "kindi plan: no card here runs $TITLE (see above)"
     else
-        PYTHONPATH="$HERE" python3 -m kindi.place --model flashnext --name kindi-flashnext --port-base "$PORT" --out "$PLAN" \
-            || die "kindi plan: no card here runs Flash-Next (see above; a card of compute capability 5.0 or later with 8 GB free)"
+        PYTHONPATH="$HERE" python3 -m kindi.place --model "$MODEL_KEY" --name "$SVC_NAME" --port-base "$PORT" --out "$PLAN" \
+            || die "kindi plan: no card here runs $TITLE (see above; a card of compute capability 5.0 or later with $([ "$MODEL_KEY" = flashnext ] && echo 8 || echo 4) GB free)"
     fi
 fi
 PLAN_ENV="CUDA_DEVICE_ORDER=PCI_BUS_ID KINDI_FN_CARDS=0"
@@ -89,11 +136,11 @@ if [ -f "$PLAN" ]; then
     read -r PLAN_ENV PLAN_PORT < <(python3 -c '
 import json, sys
 p = json.load(open(sys.argv[1]))
-s = [x for x in p["servers"] if x["engine"] == "flashnext"]
+s = [x for x in p["servers"] if x["engine"] == "flashnext" and x.get("model", "flashnext") == sys.argv[2]]
 if s:
     print("%s %s" % (" ".join("%s=%s" % kv for kv in sorted(s[0]["env"].items())).replace(" ", "|"), s[0]["port"]))
-' "$PLAN")
-    [ -n "${PLAN_ENV:-}" ] || die "the plan $PLAN has no Flash-Next server"
+' "$PLAN" "$MODEL_KEY")
+    [ -n "${PLAN_ENV:-}" ] || die "the plan $PLAN has no $TITLE server"
     PLAN_ENV=${PLAN_ENV//|/ }
     [ $PORT_SET = 1 ] || PORT=$PLAN_PORT
 fi
@@ -112,6 +159,10 @@ if [ ! -x "$VENV/bin/python" ] || [ $FORCE = 1 ]; then
     CCN=$(echo "${CC:-0}" | awk -F. '{print $1*10+$2}')
     if [ "$CCN" -gt 0 ] && [ "$CCN" -lt 75 ]; then
         TORCH_SPEC="torch==2.9.1"; TORCH_IDX=https://download.pytorch.org/whl/cu126
+    elif [ "$CCN" -ge 100 ]; then
+        # Blackwell (sm_100/sm_120, RTX 50): the cu124/cu126 wheels have no sm_120 kernels and their NVRTC does not know
+        # compute_120 ("no kernel image is available"); the CUDA 12.8 builds have both
+        TORCH_SPEC="torch==2.9.1"; TORCH_IDX=https://download.pytorch.org/whl/cu128
     else
         TORCH_SPEC="torch==2.6.0"; TORCH_IDX=https://download.pytorch.org/whl/cu124
     fi
@@ -133,19 +184,27 @@ fetch() {   # URL FILE SHA256 SIZE
     say "got  $(basename "$2")"
 }
 if [ $DOWNLOAD = 1 ]; then
-    if [ $YES = 0 ] && [ $DRY = 0 ] && [ ! -f "$DIR/model/${SHARDS[1]}.sha256-ok" ]; then
-        read -r -p "Download about 84 GB into ${DIR}/model? [y/N] " ok
+    if [ $YES = 0 ] && [ $DRY = 0 ] && [ ! -f "$DIR/model/${SHARDS[${#SHARDS[@]}-1]}.sha256-ok" ]; then
+        read -r -p "Download about ${MODEL_GB} GB into ${DIR}/model? [y/N] " ok
         [ "$ok" = y ] || [ "$ok" = Y ] || die "stopped"
     fi
-    for i in 0 1; do fetch "$REPO/${SHARDS[$i]}" "$DIR/model/${SHARDS[$i]}" "${SHAS[$i]}" "${SIZES[$i]}"; done
+    for i in "${!SHARDS[@]}"; do fetch "$REPO/${SHARDS[$i]}" "$DIR/model/${SHARDS[$i]}" "${SHAS[$i]}" "${SIZES[$i]}"; done
 fi
 MODEL=$DIR/model/${SHARDS[0]}
 # ---- 5. the MTP head: fetched by byte range from Qwen's release and converted here
-if [ $MTP = 1 ] && [ ! -f "$DIR/model/qwen4exp-mtp-q2.gguf" ]; then
+if [ "$MODEL_KEY" = flashnext ] && [ $MTP = 1 ] && [ ! -f "$DIR/model/qwen4exp-mtp-q2.gguf" ]; then
     say "the MTP head: 31 tensors (5.2 GB) by byte range from Qwen/Qwen3.8-Flash-Next (Qwen Community License 1.0)"
     run "$PY" "$HERE/tools/qwen4exp_mtp_fetch.py" "$DIR/mtp-src"
     run env PYTHONPATH="$HERE" "$PY" -m kindi.qwen4exp_mtp_import "$DIR/mtp-src" "$DIR/model/qwen4exp-mtp.gguf"
     run env PYTHONPATH="$HERE" "$PY" "$HERE/tools/qwen4exp_mtp_compact.py" "$DIR/model/qwen4exp-mtp.gguf" "$DIR/model/qwen4exp-mtp-q2.gguf"
+    run rm -rf "$DIR/mtp-src"
+fi
+if [ "$MODEL_KEY" = a3b ] && [ $MTP = 1 ] && [ ! -f "$DIR/model/qwen35moe-mtp.gguf" ]; then
+    # the A3B head: 19 tensors (1.7 GB) of Qwen's release (Apache-2.0) at a fixed revision, converted here
+    # (kindi/qwen35moe_mtp_import.py, experts IQ4_NL, 0.53 GB); the server drafts with it (KINDI_FN_DRAFT=auto)
+    say "the MTP head: 19 tensors (1.7 GB) by byte range from Qwen/Qwen3.6-35B-A3B (Apache-2.0)"
+    run "$PY" "$HERE/tools/qwen4exp_mtp_fetch.py" "$DIR/mtp-src"         --repo https://huggingface.co/Qwen/Qwen3.6-35B-A3B/resolve/345d467b117d1fd5eda9b879a5988de9ae5f47a7
+    run env PYTHONPATH="$HERE" "$PY" -m kindi.qwen35moe_mtp_import "$DIR/mtp-src" "$DIR/model/qwen35moe-mtp.gguf"
     run rm -rf "$DIR/mtp-src"
 fi
 # ---- 6. the pack and the gate
@@ -155,29 +214,35 @@ fi
 # the engine's settings (the engine owner's defaults, 11-16): the mailbox pass and the adaptive card cache; the
 # experts' pages locked in RAM (KINDI_QXG_PIN, about 50 GB) only with RAM to spare; every physical core for the CPU
 # experts; the context from the main card's free memory (the expert plan keeps room for it)
-CORES_LIST=$(lscpu -p=CPU,CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -t, -k3,3n -k2,2n -u | awk -F, '!seen[$3","$2]++ {print $1}' | paste -sd, - || true)
+# (kindi.cores: one CPU per physical core, within the affinity and the container's CPU quota; lscpu if that fails)
+CORES_LIST=$(PYTHONPATH="$HERE" python3 -c 'from kindi.cores import default_cpu_list; print(default_cpu_list())' 2>/dev/null || true)
+[ -n "$CORES_LIST" ] || CORES_LIST=$(lscpu -p=CPU,CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -t, -k3,3n -k2,2n -u | awk -F, '!seen[$3","$2]++ {print $1}' | paste -sd, - || true)
 [ -n "$CORES_LIST" ] || CORES_LIST="0-$((CORES - 1))"
 MAIN=$(echo "$PLAN_ENV" | tr ' ' '\n' | sed -n 's/^CUDA_VISIBLE_DEVICES=\([^,]*\).*/\1/p')
 FREE_MIB=$(nvidia-smi ${MAIN:+-i "$MAIN"} --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc 0-9 || true)
 if [ "${FREE_MIB:-0}" -ge 11000 ]; then LMAX=16384; else LMAX=8192; fi
 ENG_ENV="KINDI_QXG_PASS=1 KINDI_QXG_ADAPT=1 KINDI_QXG_LMAX=$LMAX KINDI_FN_CPUS=$CORES_LIST"
-if [ "$RAM_GB" -ge 96 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
-if [ -f "$HOME/.config/systemd/user/kindi-dsv41.service" ]; then
+if [ "$MODEL_KEY" = flashnext ] && [ "$RAM_GB" -ge 96 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
+# a3b, ornith: the 18 GB of experts page-locked with 64 GB of RAM or more (the streamed, tensor-core prompt path needs it:
+# 3060, 4K prompt 1,174 tok/s against 240 without)
+if { [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ]; } && [ "$RAM_GB" -ge 64 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
+if [ "$MODEL_KEY" = flashnext ] && [ -f "$HOME/.config/systemd/user/kindi-dsv41.service" ]; then
     # a host that also serves DeepSeek: no nibble copies and no locked pages (they take the page cache DeepSeek uses)
     ENG_ENV="$ENG_ENV KINDI_QX_NIB=0"; ENG_ENV=${ENG_ENV/ KINDI_QXG_PIN=1/}
     say "kindi-dsv41.service is on this host: Flash-Next keeps off its page cache (KINDI_QX_NIB=0, no locked pages)"
 fi
 say "engine: $ENG_ENV"
-SVC_ENV="$PLAN_ENV $ENG_ENV KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_CPU_CACHE=$DIR/cpu KINDI_MODEL_NAME=qwen38-flash-next PYTHONUNBUFFERED=1"
-[ $MTP = 1 ] || SVC_ENV="$SVC_ENV KINDI_MTP=0"
+SVC_ENV="$PLAN_ENV $ENG_ENV KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_CPU_CACHE=$DIR/cpu KINDI_MODEL_NAME=$MODEL_NAME PYTHONUNBUFFERED=1"
+[ $MTP = 1 ] || [ "$MODEL_KEY" != flashnext ] || SVC_ENV="$SVC_ENV KINDI_MTP=0"
 if [ $VERIFY = 1 ]; then
-    say "the gate: kindi verify (8 prompts, 174 tokens, teacher-forced; minutes)"
+    case "$MODEL_KEY" in a3b) GATE="9 prompts, 194 tokens" ;; ornith) GATE="9 prompts, 206 tokens" ;; *) GATE="8 prompts, 174 tokens" ;; esac
+    say "the gate: kindi verify ($GATE, teacher-forced; minutes)"
     run env $SVC_ENV PYTHONPATH="$HERE" "$PY" -m kindi verify || die "kindi verify did not pass: no service is installed"
 fi
 # ---- 7. the service
-UNIT=$HOME/.config/systemd/user/kindi-flashnext.service
+UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
 if [ $SERVICE = 1 ] && [ -f "$UNIT" ] && [ $FORCE = 0 ]; then
-    say "a kindi-flashnext.service exists already ($UNIT); it is left as it is (use --force to replace it)"
+    say "a $SVC_NAME.service exists already ($UNIT); it is left as it is (use --force to replace it)"
     SERVICE=0
 fi
 if [ $SERVICE = 1 ]; then
@@ -186,7 +251,7 @@ if [ $SERVICE = 1 ]; then
         mkdir -p "$(dirname "$UNIT")"
         cat > "$UNIT" <<EOF
 [Unit]
-Description=Kindi Qwen3.8-Flash-Next server (OpenAI API on 127.0.0.1:$PORT)
+Description=Kindi $TITLE server (OpenAI API on 127.0.0.1:$PORT)
 After=network-online.target
 [Service]
 WorkingDirectory=$HERE
@@ -198,7 +263,7 @@ TimeoutStartSec=1800
 WantedBy=default.target
 EOF
         systemctl --user daemon-reload
-        systemctl --user enable --now kindi-flashnext.service
+        systemctl --user enable --now $SVC_NAME.service
     fi
     say "started; the first start reads the model (minutes on a cold disk). check: curl -s 127.0.0.1:$PORT/health"
 fi

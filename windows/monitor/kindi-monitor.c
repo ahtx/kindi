@@ -201,6 +201,7 @@ static ULONG_PTR g_gdi;
 static HICON g_icon_idle, g_icon_busy, g_icon_off;
 static int g_icon_state = -1;
 static int g_selected;           /* the server shown in the dashboard */
+static long long g_tray_toggle;  /* when a tray activation last toggled the popup */
 static long long g_popup_hid;    /* when the popup last hid (a tray click right after must not reopen it) */
 static HINTERNET g_http;
 
@@ -2111,7 +2112,7 @@ static void draw_dash(HDC mem, int W, int H, const State *st) {
                     kv(mem, x, y + D(102), cw, L"process", t);
                 }
                 if (s->models_401) kv(mem, x, y + D(119), cw, L"/v1/models", L"needs an API key");
-                y = y0 + D(146);
+                y = y0 + D(s->experts[0] ? 166 : 146);   /* the Server column has 8 rows when it lists the expert-card calibration */
             }
             /* slots */
             if (s->slots_n > 1) {
@@ -3156,9 +3157,16 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TRAY:
         switch (LOWORD(lp)) {
-        case NIN_SELECT: case NIN_KEYSELECT: case WM_LBUTTONUP:
-            if (IsWindowVisible(g_popup)) { ShowWindow(g_popup, SW_HIDE); update_ui_open(); }
-            else if (now_ms() - g_popup_hid > 400) place_popup();
+        case NIN_SELECT: case NIN_KEYSELECT:
+            /* NOTIFYICON_VERSION_4: a mouse click sends WM_LBUTTONUP and then NIN_SELECT, Enter sends NIN_SELECT and
+               NIN_KEYSELECT; only the NIN_* messages count, and one activation toggles the popup once (400 ms guard) */
+            {
+                long long t = now_ms();
+                if (t - g_tray_toggle < 400) return 0;
+                g_tray_toggle = t;
+                if (IsWindowVisible(g_popup)) { ShowWindow(g_popup, SW_HIDE); update_ui_open(); }
+                else if (t - g_popup_hid > 400) place_popup();
+            }
             return 0;
         case WM_LBUTTONDBLCLK: open_dash(); return 0;
         case WM_CONTEXTMENU: case WM_RBUTTONUP: {

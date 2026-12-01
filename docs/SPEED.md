@@ -1,4 +1,45 @@
-# Kindi 0.8 speed tests
+# Kindi speed tests
+
+## Kindi 0.9 speed tests
+
+Write means generated tokens per second. Read means prompt tokens per second. Tests ran one request at a time, with the same model file and the same context on both engines. Each row uses the best speed of each engine.
+
+**Qwen3.6-35B-A3B, RTX 3060 12 GB with 40 physical CPU cores for the experts.** Same Q4_K_M file, 20,480 context. llama.cpp (build ec92815) used `-ngl 99 --n-cpu-moe 21 -fa on -t 40`, its fastest setting that fits. Write: 8 chats of 200 tokens, greedy, thinking off. Read: one prompt. Reads ran without the MTP head (KINDI_MTP=0). With the MTP head, Kindi runs in fast mode, the default.
+
+| Measure | Kindi 0.9 | llama.cpp |
+|---|---:|---:|
+| Write, plain | 47.7 | 44.8 |
+| Write, MTP head, 2 drafted tokens (fast mode, the default) | 65.3 | - |
+| Read, 4,096-token prompt | 1,594 | 333 |
+| Read, 16,384-token prompt | 1,421 | 269 |
+
+**Ornith-1.5-35B-A3B, RTX 3060 12 GB with 40 physical CPU cores for the experts.** Same Q4_K_M file, 20,480 context. llama.cpp (build ec92815) used `-ngl 99 --n-cpu-moe 20 -fa on -t 40`, its fastest setting that fits. Write: 8 chats of 200 tokens, greedy, thinking off. Read: one prompt. The MTP block is inside the file.
+
+| Measure | Kindi 0.9 | llama.cpp |
+|---|---:|---:|
+| Write, plain | 61.2 | 50.9 |
+| Write, MTP block, 2 drafted tokens, fast mode (the default) | 74.4 | - |
+| Write, MTP block, 2 drafted tokens, exact path (`KINDI_FAST=0`, same tokens as plain) | 74.4 | - |
+| Read, 4,096-token prompt | 1,548 | 307 |
+
+**Qwen3.6-35B-A3B, CPU only.** Intel Core i5-8400 (6 cores, AVX2), 31 GB of RAM, same file, 6 threads. llama.cpp is the CPU build.
+
+| Measure | Kindi 0.9 | llama.cpp |
+|---|---:|---:|
+| Write, plain | 8.92 | 7.68 |
+| Write, MTP head, 2 drafted tokens (same tokens as plain) | 12.64 | - |
+| Read, 4,096-token prompt | 53.6 | 47.0 |
+
+`kindi verify` passes both configurations with 191 of 194 reference tokens (3 near-tie differences). See [A3B.md](A3B.md).
+
+**Bonsai 4B and 9B, RTX 3080 10 GB.** The 0.9 default uses the tensor cores. The output is exact, and `kindi verify` passes. Same card, same file, context of about 512 tokens. Write speed, 0.8 default and 0.9 default:
+
+| Model | 0.8 | 0.9 | Gain |
+|---|---:|---:|---:|
+| Bonsai 4B | 139 | 301 | 2.2 times |
+| Bonsai 9B | 105 | 207 | 2.0 times |
+
+## Kindi 0.8 speed tests
 
 Read means new prompt tokens per second. Write means generated tokens per second. Tests ran one request at a time, with the same model file, prompt and context on each row. Every "after" number uses the 0.8 defaults. [Turbo](TURBO.md) lists the faster settings that give slightly different output; its numbers are not in this table. The "before" column is the same build with the new setting turned off, or the 0.7.2 release where marked.
 
@@ -12,6 +53,7 @@ Read means new prompt tokens per second. Write means generated tokens per second
 | Bonsai 2.5 27B PTQ1_0, RTX 3090 24 GB | no MTP head | 4,096 | Not measured | 85.1 to 151.9 |
 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, RTX 3060 12 GB, HTTP | 0.8 without the prompt profile | 14,064 | 361 to 870 | 30.7 to 29.5 |
 | Same | Same | 4,601 | 345 to 454 | 36.4 to 34.5 |
+| Same, T=0 and T=0.7 | 0.8 (expert batch of 4,096 tokens) | 4,601 | Greedy 454 to 628; T=0.7 504 to 776 | Not measured |
 | DeepSeek V4.1 Flash 1017 UD-Q4_K_XL, RTX 3060 12 GB + M4000 8 GB, T=0.7 | full top-p sort | 13,779 | 91.7 to 92.3 | 12.84 to 16.49 |
 | Nemotron 3.5 Lightning Q2_0, GTX 1080 8 GB | 512-token chunks | 2,048 | 647.21 to 758.19 | 86.77 to 85.99 |
 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, dual Xeon E5-2673 v4, CPU only, 40 threads, HTTP | ik_llama.cpp, same file | 5,870 | 78-81 to 82-86 | Greedy 9.5-10.1 to 14.5-15.1; T=0.7 9.8-10.2 to 14.4-14.8 |

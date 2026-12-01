@@ -126,11 +126,13 @@ def to_chat(body):
         if not isinstance(body["stop_sequences"], list):
             raise BadRequest("stop_sequences: a list of strings")
         req["stop"] = body["stop_sequences"]
+    # thinking: "enabled" and "adaptive" turn it on; no field or "disabled" turns it off explicitly, as the Messages
+    # API means (a model whose chat template thinks by default, such as Qwen3.6-35B-A3B, would otherwise think)
     th = body.get("thinking")
-    if isinstance(th, dict) and th.get("type") == "enabled":
-        req["chat_template_kwargs"] = {"enable_thinking": True}
-        if isinstance(th.get("budget_tokens"), int):
-            req["thinking_budget_tokens"] = th["budget_tokens"]
+    on = isinstance(th, dict) and th.get("type") in ("enabled", "adaptive")
+    req["chat_template_kwargs"] = {"enable_thinking": on}
+    if on and isinstance(th.get("budget_tokens"), int):
+        req["thinking_budget_tokens"] = th["budget_tokens"]
     tools = body.get("tools")
     if tools:
         if not isinstance(tools, list):

@@ -58,13 +58,15 @@ CAUSAL_PREFILL = os.environ.get("KINDI_QXG_CAUSAL_PREFILL", "0") == "1"
 # every variable set in the environment still wins. Scheduling and upload items (the same bits):
 PROFILE_BASE = {"KINDI_QXG_COMPACT_STREAM": "1", "KINDI_QXG_STREAM_UPLOAD": "packed-pipeline", "KINDI_QXG_RING": "64",
                 "KINDI_QXG_PREFETCH_PHASES": "1", "KINDI_MTP_STAGE_PROMPT": "1"}
-# by prompt length and read (plain / drafted with the MTP head); the expert batch is then limited by the free memory
-PROFILE_PLAIN = ({"KINDI_QXG_LM_TOK": "4096", "KINDI_QXG_PREFETCH_PREFIX": "400", "KINDI_QXG_PREFETCH_ORDER": "usage",
+# by prompt length and read (plain / drafted with the MTP head); the expert batch is then limited by the prompt and
+# the free memory. Prompts up to PROFILE_LONG read in one batch (S1, 0.9: 4,096 split a 4,601-token read in two, and
+# each batch streams the experts it uses)
+PROFILE_PLAIN = ({"KINDI_QXG_LM_TOK": "8192", "KINDI_QXG_PREFETCH_PREFIX": "400", "KINDI_QXG_PREFETCH_ORDER": "usage",
                   "KINDI_QXG_PREFETCH_SLICE": "0"},
                  {"KINDI_QXG_LM_TOK": "16384", "KINDI_QXG_PREFETCH_PREFIX": "512", "KINDI_QXG_PREFETCH_ORDER": "index",
                   "KINDI_QXG_PREFETCH_SLICE": "8192", "KINDI_QXG_PREFETCH_COMPUTE_GROUP": "128",
                   "KINDI_QXG_TENSOR_QSA": "fp16", "KINDI_QXG_DEQ_REUSE": "1"})
-PROFILE_DRAFT = ({"KINDI_QXG_LM_TOK_DRAFT": "4096", "KINDI_QXG_PREFETCH_PREFIX": "320",
+PROFILE_DRAFT = ({"KINDI_QXG_LM_TOK_DRAFT": "8192", "KINDI_QXG_PREFETCH_PREFIX": "320",
                   "KINDI_QXG_PREFETCH_ORDER": "usage", "KINDI_QXG_PREFETCH_SLICE": "0",
                   "KINDI_QXG_PREFETCH_COMPUTE_GROUP": "128", "KINDI_QXG_TENSOR_QSA": "fp16"},
                  {"KINDI_QXG_LM_TOK_DRAFT": "8192", "KINDI_QXG_PREFETCH_PREFIX": "400",
@@ -138,6 +140,8 @@ def fast_summary():
 
 H = R.H
 _lib = None
+import threading as _threading
+_lib_lock = _threading.RLock()
 
 
 def hotset_path(model_path):
@@ -172,8 +176,10 @@ def lib():
     """the card kernels (kindi/qx_gpu.cu through kindi/qx_gpu.py: NVRTC + the driver API)"""
     global _lib
     if _lib is None:
-        from kindi.qx_gpu import Kernels
-        _lib = Kernels(os.environ.get("KINDI_QXG_ARCH") or None)
+        with _lib_lock:             # the page-lock thread and the main thread both come here first: one Kernels only
+            if _lib is None:        # (a second one drops the settings made on the first: KINDI_QX_DN 256 became 32)
+                from kindi.qx_gpu import Kernels
+                _lib = Kernels(os.environ.get("KINDI_QXG_ARCH") or None)
     return _lib
 
 
@@ -325,7 +331,8 @@ class Model(object):
             near = os.environ.get("KINDI_MTP_FILE") or next(
                 (os.path.join(here, n) for n in names if os.path.exists(os.path.join(here, n))), "")
             mtp = near if near and os.path.exists(near) else None
-        self.ref = R.Model(path, mtp=mtp)        # the config, the file's tensors, and the host-side helpers
+        from kindi.qwen35moe_ref import open_model
+        self.ref = open_model(path, mtp=mtp)     # the config, the file's tensors, and the host-side helpers
         self.ref.gdn_heads = "tile"
         m = self.ref
         W = m.w
@@ -401,7 +408,7 @@ class Model(object):
         spec = moe.MoESpec(range(self.L), m.n_exp, m.n_used, eb)
         # the seed profile: the given one, else KINDI_QXG_USAGE (a routing trace's OUT.json), else the shipped one
         use = moe.Usage.load(spec, usage or os.environ.get("KINDI_QXG_USAGE")
-                             or os.path.join(HERE, "qwen4exp-experts.json"))
+                             or os.path.join(HERE, getattr(m, "usage_file", "qwen4exp-experts.json")))
         self._prefetch_priority = {
             l: np.argsort(-np.asarray(counts, dtype=np.float64), kind="stable") for l, counts in use.counts.items()
         }
@@ -528,10 +535,20 @@ class Model(object):
                 self.cpu = RemoteExperts(cpu_experts[4:])
             else:
                 from kindi.qx_cpu import Experts
-                self.cpu = Experts(path, cpu_experts)
+                self.cpu = Experts(path, cpu_experts, locked=self._locked_ram())
         self.times = {"cpu_experts": 0.0}
 
     # ---------------------------------------------------------------- setup helpers
+    def _locked_ram(self):
+        """bytes of RAM the engine has page-locked or will: the experts (KINDI_QXG_PIN=1, the prompt stream or
+        KINDI_QXG_FETCH page-lock them) and the embedding tables (the PLE lock, decided in _willneed). The CPU experts'
+        copies are budgeted beside them (kindi.memfit.qx_copies; rc3: a 125 GB host stalled after the lock)"""
+        pin = (os.environ.get("KINDI_QXG_PIN", "0") == "1" or getattr(self, "stream", False) is True
+               or (os.environ.get("KINDI_QXG_FETCH", "0") or "0") != "0")
+        exp = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in self.ref.w.t.items()
+                  if "_exps." in name) if pin else 0
+        return exp + getattr(self, "_ple_locked", 0)
+
     def _cache_cal(self, dv, path, cpu_experts):
         """the extra reserve (GB) that shrinks the card's expert cache: 2.1 when the CPU experts' rate (one token, ten
         picks of real experts already in memory, the pool as configured) is at least KINDI_QXG_CAL_RATIO (0.05) of the
@@ -562,7 +579,7 @@ class Model(object):
         try:
             if getattr(self, "cpu", None) is None:          # the CPU experts, made now (the plan needs their rate)
                 from kindi.qx_cpu import Experts
-                self.cpu = Experts(path, cpu_experts)
+                self.cpu = Experts(path, cpu_experts, locked=self._locked_ram())
             rng = np.random.default_rng(0)
             K = H
             ts, nb = [], 0
@@ -714,14 +731,18 @@ class Model(object):
         if lock == "auto":
             # what stays available once the experts are page-locked too (KINDI_QXG_PIN=1: all of them), with the same
             # headroom as the read-ahead: smaller hosts keep the read-ahead only
-            pin = 0
-            if os.environ.get("KINDI_QXG_PIN", "0") == "1":
-                pin = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in self.ref.w.t.items()
-                          if "_exps." in name)
-            if avail - pin < need * 1.25 + 16e9:
-                self.log("embedding tables: not locked in RAM (%.0f GB available, %.0f GB of it for the experts' "
-                         "page lock; KINDI_QXG_PLE_LOCK=1 forces it)" % (avail / 1e9, pin / 1e9))
+            # C1a: the experts count whether or not they are locked: they have to stay cached for the speed, and the
+            # table lock next to them took a 92 GB host into 77 minutes of thrash (C3; kindi.memfit)
+            from . import memfit
+            exp = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in self.ref.w.t.items()
+                      if "_exps." in name)
+            pin = exp if os.environ.get("KINDI_QXG_PIN", "0") == "1" else 0
+            fit = memfit.plan_flashnext(avail, experts=exp, tables=need, pinned=pin)
+            self.log("host RAM %.0f GB available: %s" % (avail / 1e9, fit["note"]))
+            if not fit["lock_tables"]:
+                self.log("embedding tables: not locked in RAM (KINDI_QXG_PLE_LOCK=1 forces it)")
                 return
+        self._ple_locked = need                            # counted by the CPU experts' copies (_locked_ram)
         import threading
 
         dv0 = self.devices[0]
@@ -1041,7 +1062,7 @@ class Model(object):
         if st is not None:
             st["S"][l] = S
         o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + m.eps) * self.vec[p + "ssm_norm.weight"]
-        o = o * torch.sigmoid(z.view(T, nv, dv))
+        o = o * R.gdn_gate(m, z.view(T, nv, dv))
         return self.mv(p + "ssm_out.weight", o.reshape(T, -1))
 
     def _gdn_fused(self, l, x, st, qkv, z, b, a, cw, prev):
@@ -1075,7 +1096,8 @@ class Model(object):
             st["S"][l] = S
         o = torch.empty((T, nv * 128), dtype=torch.float32, device=dvc)
         z = z.contiguous()
-        L.gnormT(d_, s_, _p(out), _p(z), _p(self.vec[p + "ssm_norm.weight"]), _p(o), nv, m.eps, T, nv * 128, nv * 128)
+        L.gnormT(d_, s_, _p(out), _p(z), _p(self.vec[p + "ssm_norm.weight"]), _p(o), nv, m.eps, T, nv * 128, nv * 128,
+                 silu=getattr(m, "gdn_gate", "") == "silu")
         return self.mv(p + "ssm_out.weight", o)
 
     def attn(self, l, x, st):
@@ -1383,15 +1405,20 @@ class Model(object):
                     tiles = (xt[0][first_tile:], xt[1][u0:u1 + 1] - first_tile)
                 lo, hi = 0, u1 - u0
                 gp, vp, hp, hqp, hdp = gg, vv, h, hq, hd
-            for part, o in ((0, gg), (1, vv)):
-                _xmm(L, d_, st, gty, K, Fd, 256, part, md, pd, tk, sk, n, 0, _p(xq), _p(xd), _p(o),
-                     Fd, tiles, lo, hi)
-            L.silu_mul(d_, st, _p(gp), _p(vp), _p(hp), count)
+            if getattr(self, "tcx", True):
+                for part, o in ((0, gg), (1, vv)):
+                    _xmm(L, d_, st, gty, K, Fd, 256, part, md, pd, tk, sk, n, 0, _p(xq), _p(xd), _p(o),
+                         Fd, tiles, lo, hi)
+                L.silu_mul(d_, st, _p(gp), _p(vp), _p(hp), count)
+            else:
+                # without the int8 tensor-core kernels (KINDI_QXG_TCX=0; the K-quant experts of qwen35moe files):
+                # gate, up and silu on the CUDA-core rows (k_gate_up: the bits of the decode and the CPU)
+                L.gate_up(d_, st, gty, K, Fd, hi - lo, _p(md[3 * lo:]), _p(pd[lo:]), _p(tk), _p(xq), _p(xd), _p(h))
             L.quant_dn(d_, st, _p(hp), count, _p(hqp), _p(hdp))
             if down_ready is not None:
                 main.wait_event(down_ready)
-            if L.DN == 64:
-                _xmm(L, d_, st, dty, Fd, K, 64, 2, md, pd, tk, sk, n, 1, _p(hq), _p(hd), _p(parts),
+            if L.DN in (64, 256) and getattr(self, "tcx", True):
+                _xmm(L, d_, st, dty, Fd, K, L.DN, 2, md, pd, tk, sk, n, 1, _p(hq), _p(hd), _p(parts),
                      K, tiles, lo, hi)
             else:
                 L.down(d_, st, dty, K, Fd, n, hi - lo, _p(md[3 * lo:]), _p(pd[lo:]), _p(tk), _p(sk), _p(hq), _p(hd),
@@ -1527,8 +1554,8 @@ class Model(object):
             else:
                 L.gate_up(d_, st, gty, K, Fd, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(xq), _p(xd), _p(h))
             L.quant_dn(d_, st, _p(h), npair * Fd, _p(hq), _p(hd))
-            if tcx and L.DN == 64:
-                _xmm(L, d_, st, dty, Fd, K, 64, 2, mats_d, pstart_d, ptok_d, pslot_d, n, 1, _p(hq), _p(hd), _p(parts),
+            if tcx and L.DN in (64, 256):
+                _xmm(L, d_, st, dty, Fd, K, L.DN, 2, mats_d, pstart_d, ptok_d, pslot_d, n, 1, _p(hq), _p(hd), _p(parts),
                      K, xt, 0, len(uexp))
             else:
                 L.down(d_, st, dty, K, Fd, n, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(pslot_d), _p(hq),
@@ -1700,7 +1727,11 @@ class Model(object):
             lm_tok = min(lm_tok, 3072)
         lm_tok = max(pc, lm_tok // pc * pc)
         if key not in os.environ and key in _PROFILE and not draft_prefill_retry:
-            lm_tok = self._lm_fit(lm_tok, pc, 3072 if tap is not None else 4096)
+            # the profile's batch, no larger than this prompt's chunks (S1, 0.9: a 4,601-token read in one batch
+            # streams each expert once, not twice: 77.8 -> 46.4 GB, 500 -> 760 tok/s on the 3060), then fitted to the
+            # card's free memory
+            lm_tok = min(lm_tok, len(chunks) * pc)
+            lm_tok = self._lm_fit(lm_tok, pc, min(lm_tok, 3072 if tap is not None else 4096))
         per = max(1, lm_tok // pc)                       # chunks per experts call
         with torch.no_grad(), torch.cuda.device(dv):
             hs = [self.emb_rows(c, dv).repeat(1, m.hc) for c, _, _ in chunks]
@@ -1820,8 +1851,10 @@ class Model(object):
                 k = rms(self.mv(p + "attn_k.weight", x).view(T, nkv, hd), self.vec[p + "attn_k_norm.weight"], m.eps)
                 v = self.mv(p + "attn_v.weight", x).view(T, nkv, hd)
                 k = self._rope(k, torch.arange(p0, p0 + T, device=dv))
-                kr = self.mv(p + "indexer.k_proj.weight", x)
+                kr = self.mv(p + "indexer.k_proj.weight", x) if p + "indexer.k_proj.weight" in self.mat else None
                 for d, t_ in (("k", k), ("v", v), ("ik", kr)):
+                    if t_ is None:
+                        continue
                     state[d][L] = torch.cat([state[d][L], t_]) if L in state[d] else t_
                 state["pos"] += T
 
@@ -1928,8 +1961,9 @@ class GraphDecoder(object):
             self.hin[l] = z(1, m.hc * H) if l == 0 or gm.dev_of[l] != gm.dev_of[l - 1] else None
             if (l + 1) % m.interval == 0:
                 self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd), z(lmax, m.nkv, m.hd)
-                di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
-                self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
+                if "blk.%d.indexer.k_proj.weight" % l in gm.mat:      # QSA (qwen4exp); qwen35moe has none
+                    di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
+                    self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
             else:
                 dvv = gm.vec["blk.%d.ssm_norm.weight" % l].numel()
                 self.S[l] = z(nv, dk, dvv)
@@ -1954,8 +1988,9 @@ class GraphDecoder(object):
             dv = gm.devices[-1]
             z = lambda *s, dt=torch.float32: torch.zeros(s, dtype=dt, device=dv)   # noqa: E731
             self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd), z(lmax, m.nkv, m.hd)
-            di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
-            self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
+            if "blk.%d.indexer.k_proj.weight" % l in gm.mat:
+                di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
+                self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
             self.idx[l], self.top[l] = z(self.nsel, dt=torch.int32), z(self.nsel)
             self.hotp[l], self.coldp[l] = z(self.nsel, H), z(self.nsel, H)
             self.slotmap[l] = torch.from_numpy(gm.slot[l]).to(dv)
@@ -2063,9 +2098,9 @@ class GraphDecoder(object):
         with torch.cuda.device(dv):                  # the multi-matrix descriptors, made outside the capture
             x4, x1 = torch.zeros(1, m.hc * H, device=dv), torch.zeros(1, H, device=dv)
             for pre in ("hc_attn", "hc_ffn"):
-                g.mv_multi([p + pre + "_down.weight", p + pre + "_inject.weight"], x4)
-            g.mv_multi([p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "indexer.k_proj.weight",
-                        p + "indexer.q_proj.weight"], x1)
+                if p + pre + "_down.weight" in g.mat:
+                    g.mv_multi([p + pre + "_down.weight", p + pre + "_inject.weight"], x4)
+            g.mv_multi(self._attn_names(p), x1)
             g.mv_multi([p + "ffn_gate_inp.weight", p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"], x1)
             torch.cuda.synchronize(dv)
         cap = torch.cuda.Stream(dv)
@@ -2089,12 +2124,16 @@ class GraphDecoder(object):
         """the head's cache from its plain-path state (Model.mtp_logits over the prompt)"""
         m, l = self.m, self.m.L
         T = hst["pos"]
-        self.kc[l].zero_(); self.vc[l].zero_(); self.rk[l].zero_(); self.bk[l].zero_()
+        self.kc[l].zero_(); self.vc[l].zero_()
+        if l in self.rk:
+            self.rk[l].zero_(); self.bk[l].zero_()
         if l in hst["k"]:
             n = hst["k"][l].shape[0]
-            self.kc[l][:n].copy_(hst["k"][l]); self.vc[l][:n].copy_(hst["v"][l]); self.rk[l][:n].copy_(hst["ik"][l])
+            self.kc[l][:n].copy_(hst["k"][l]); self.vc[l][:n].copy_(hst["v"][l])
+            if l in self.rk:
+                self.rk[l][:n].copy_(hst["ik"][l])
             nb, ra = T // R.QSA_RATIO, R.QSA_RATIO
-            if nb:
+            if nb and l in self.rk:
                 p = "blk.%d." % l
                 pooled = hst["ik"][l][:nb * ra].view(nb, ra, -1).float().mean(1)
                 bk = self.g._rope(rms(pooled, self.g.vec[p + "indexer.k_norm.weight"], m.eps)[:, None, :],
@@ -2117,6 +2156,14 @@ class GraphDecoder(object):
         return (self.mtp_lg if logits else None), self._hout[bool(logits)]
 
     # ------------------------------------------------------------ the pieces with static state
+    def _attn_names(self, p):
+        """the projections of an attention layer's input, in one multi-matrix launch (q with its gate, k, v, and the
+        QSA indexer's k and q where the model has them)"""
+        names = [p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"]
+        if p + "indexer.k_proj.weight" in self.g.mat:
+            names += [p + "indexer.k_proj.weight", p + "indexer.q_proj.weight"]
+        return names
+
     def _gdn(self, l, x):
         g, m = self.g, self.m
         p = "blk.%d." % l
@@ -2148,7 +2195,7 @@ class GraphDecoder(object):
         S = self.S[l]
         lib().gdn(*_st(out), 1, nk, nv, _p(q), _p(kk), _p(v), _p(gg), _p(beta), _p(S), _p(out))
         o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + m.eps) * g.vec[p + "ssm_norm.weight"]
-        o = o * torch.sigmoid(z.view(1, nv, dv))
+        o = o * R.gdn_gate(m, z.view(1, nv, dv))
         return g.mv(p + "ssm_out.weight", o.reshape(1, -1))
 
     def _gdn_rest(self, l, qkv, z, b, a):
@@ -2168,7 +2215,8 @@ class GraphDecoder(object):
         L.gdn1(d_, st, nk, nv, _p(y), _p(b), _p(a), _p(g.vec[p + "ssm_a"]), _p(g.vec[p + "ssm_dt.bias"]),
                _p(self.S[l]), _p(raw))
         o = torch.empty(1, nv * dv, device=qkv.device)
-        L.gnorm(d_, st, _p(raw), _p(z), _p(g.vec[p + "ssm_norm.weight"]), _p(o), nv, m.eps)
+        L.gnorm(d_, st, _p(raw), _p(z), _p(g.vec[p + "ssm_norm.weight"]), _p(o), nv, m.eps,
+                silu=getattr(m, "gdn_gate", "") == "silu")
         return o
 
     def _attn(self, l, x):
@@ -2770,14 +2818,14 @@ class GraphDecoder(object):
         outs = []
         dv = x.device
         if (l + 1) % m.interval == 0:
-            qg, kx, vx, ik, iq = self.mv_multiT(
-                [p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "indexer.k_proj.weight",
-                 p + "indexer.q_proj.weight"], x)
-            if lib().QSAK:
+            pr = self.mv_multiT(self._attn_names(p), x)
+            qg, kx, vx = pr[:3]
+            ik, iq = (pr[3], pr[4]) if len(pr) > 3 else (None, None)
+            if lib().QSAK and ik is not None:
                 y = self.mvT(p + "attn_output.weight", self._qsa(l, qg, kx, vx, ik, iq, self.posw[dv], T))
             else:
                 for t in range(T):
-                    self._ik, self._iq = ik[t:t + 1], iq[t:t + 1]
+                    self._ik, self._iq = (ik[t:t + 1], iq[t:t + 1]) if ik is not None else (None, None)
                     outs.append(self._attn_rest(l, x[t:t + 1], qg[t:t + 1], kx[t:t + 1], vx[t:t + 1],
                                                 self.posw[dv][t]))
                 y = self.mvT(p + "attn_output.weight", torch.cat(outs))
@@ -2797,7 +2845,7 @@ class GraphDecoder(object):
                     _p(self.S[l]), _p(raw), T, C, b.shape[1], nv * dvv, _p(self.S_hist[l]))
             o = torch.empty(T, nv * dvv, device=dv)
             L.gnormT(d_, st, _p(raw), _p(z), _p(g.vec[p + "ssm_norm.weight"]), _p(o), nv, m.eps, T, nv * dvv,
-                     z.shape[1])
+                     z.shape[1], silu=getattr(m, "gdn_gate", "") == "silu")
             y = self.mvT(p + "ssm_out.weight", o)
         h = self._writeT(hin, y, wr)
         x, hin, wr = self._mixerT(h, "blk.%d.hc_ffn" % l)
@@ -2909,10 +2957,10 @@ class GraphDecoder(object):
         for l in range(m.L):                          # the multi-matrix launches' descriptors, before the capture
             p = "blk.%d." % l
             for pre in ("hc_attn", "hc_ffn"):
-                self._prep_multiT([p + pre + "_down.weight", p + pre + "_inject.weight"], T, dv)
+                if p + pre + "_down.weight" in g.mat:
+                    self._prep_multiT([p + pre + "_down.weight", p + pre + "_inject.weight"], T, dv)
             if (l + 1) % m.interval == 0:
-                self._prep_multiT([p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight",
-                                   p + "indexer.k_proj.weight", p + "indexer.q_proj.weight"], T, dv)
+                self._prep_multiT(self._attn_names(p), T, dv)
             else:
                 self._prep_multiT([p + "attn_qkv.weight", p + "attn_gate.weight", p + "ssm_beta.weight",
                                    p + "ssm_alpha.weight"], T, dv)
@@ -3071,6 +3119,8 @@ class GraphDecoder(object):
                 self.vc[l].zero_()
                 self.kc[l][:T].copy_(st["k"][l])
                 self.vc[l][:T].copy_(st["v"][l])
+                if l not in self.rk:
+                    continue
                 self.rk[l].zero_()
                 self.rk[l][:T].copy_(st["ik"][l])
                 nb, ra = T // R.QSA_RATIO, R.QSA_RATIO
@@ -3097,8 +3147,10 @@ class GraphDecoder(object):
             ra = R.QSA_RATIO
             lo, hi = T - T % ra, min(self.lmax, T + 64)
             spans = [(0, ra), (lo, hi)] if lo >= ra else [(0, hi)]
-            savedk = {l: [(a, b, self.kc[l][a:b].clone(), self.vc[l][a:b].clone(), self.rk[l][a:b].clone(),
-                           self.bk[l][a // ra:b // ra + 1].clone()) for a, b in spans] for l in self.kc}
+            savedk = {l: [(a, b, self.kc[l][a:b].clone(), self.vc[l][a:b].clone(),
+                           self.rk[l][a:b].clone() if l in self.rk else None,
+                           self.bk[l][a // ra:b // ra + 1].clone() if l in self.rk else None) for a, b in spans]
+                      for l in self.kc}
             savedp = {l: self.plec[l].clone() for l in self.plec}
             self._capture()                                  # the warm-up runs moved the states: put them back
             for l, t in saved[:len(self.S)]:
@@ -3109,6 +3161,8 @@ class GraphDecoder(object):
                 for a, b, k, v, rk, bk in spans_l:
                     self.kc[l][a:b].copy_(k)
                     self.vc[l][a:b].copy_(v)
+                    if rk is None:
+                        continue
                     self.rk[l][a:b].copy_(rk)
                     self.bk[l][a // ra:a // ra + bk.shape[0]].copy_(bk)
             for l, t in savedp.items():

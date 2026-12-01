@@ -7,17 +7,18 @@
 #include <string.h>
 #include <math.h>
 #include <omp.h>
+#include <stdlib.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
-
-/* The engine requires AVX.  Five tiers are buildable: AVX2/FMA/F16C, AVX2/F16C without FMA,
-   AVX2/FMA without F16C, AVX2, and AVX-only.  kindi/cpu.py builds the tier the host supports
-   and loads that library; kc_isa()/kc_isa_name() below report which tier was compiled, so a
-   stale cache entry cannot run instructions the CPU lacks.  FMA is optional (separate
-   multiply/add without it), and a build without F16C uses the software fp16 conversion.  Fail
-   at compile time with an actionable message instead of a target-mismatch error. */
-#if !defined(__AVX__)
-#error "kindi CPU engine requires AVX; build with -mavx (docs/CPU-SUPPORT.md)"
+#include <cpuid.h>
 #endif
+
+/* Six build tiers: AVX2/FMA/F16C, AVX2/F16C without FMA, AVX2/FMA without F16C, AVX2, AVX-only, and SSE2 (x86-64
+   baseline, for CPUs without AVX such as a Nehalem Xeon). kindi/cpu.py builds the tier the host supports and loads that
+   library; kc_isa()/kc_isa_name() report which tier was compiled, so a stale cache entry cannot run instructions the CPU
+   lacks. A tier sets the compiler flags of the whole engine; the ternary GEMV kernel is picked at run time by CPUID
+   (kc_kernel_name(): avx2, sse41 or scalar), and a build without F16C uses the software fp16 conversion below. Every
+   tier and kernel gives the same tokens. */
 
 #ifdef _WIN32
 #define KC_API __declspec(dllexport)      /* the ctypes loader needs the names in the DLL export table */
@@ -62,57 +63,35 @@ static inline void span(long long n, int* a, int* b){
   const int nt = omp_get_num_threads(), id = omp_get_thread_num();
   *a = (int)(n * id / nt); *b = (int)(n * (id + 1) / nt);
 }
+/* fp16 <-> fp32. With F16C (-march=native on a CPU that has it) the hardware instructions; otherwise our own conversion
+   with the same results (IEEE binary16, round to nearest even), so a CPU without F16C builds and gives the same bits. */
 #if defined(__F16C__)
 static inline float h2f(uint16_t h){ return _cvtsh_ss(h); }
 static inline uint16_t f2h(float f){ return _cvtss_sh(f, 0); }
 #else
-/* IEEE binary16 conversions for AVX-only hosts.  f2h is round-to-nearest-even, matching
-   _cvtss_sh(f, 0); h2f is exact for every finite, infinite and NaN input. */
 static inline float h2f(uint16_t h){
-  const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-  uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, bits;
-  if(exp == 0){
-    if(mant == 0) bits = sign;
-    else {
-      int e = -1;
-      do { mant <<= 1; e++; } while(!(mant & 0x400u));
-      mant &= 0x3ffu;
-      bits = sign | ((uint32_t)(127 - 15 - e) << 23) | (mant << 13);
-    }
-  } else if(exp == 31) bits = sign | 0x7f800000u | (mant << 13);
-  else bits = sign | ((exp + 112u) << 23) | (mant << 13);
-  union { uint32_t u; float f; } v; v.u = bits; return v.f;
+  const uint32_t sg = (uint32_t)(h & 0x8000u) << 16; uint32_t e = (h >> 10) & 31u, m = h & 1023u, u;
+  if(e == 31u) u = sg | 0x7f800000u | (m << 13);                       /* inf, NaN (payload kept) */
+  else if(e) u = sg | ((e + 112u) << 23) | (m << 13);                   /* normal */
+  else if(!m) u = sg;                                                   /* zero */
+  else { e = 113u; while(!(m & 1024u)){ m <<= 1; e--; } u = sg | (e << 23) | ((m & 1023u) << 13); }   /* subnormal */
+  float f; memcpy(&f, &u, 4); return f;
 }
 static inline uint16_t f2h(float f){
-  union { float f; uint32_t u; } v; v.f = f;
-  const uint32_t sign = (v.u >> 16) & 0x8000u;
-  const uint32_t abs = v.u & 0x7fffffffu;
-  if(abs >= 0x7f800000u){
-    if(abs > 0x7f800000u) return (uint16_t)(sign | 0x7e00u | ((abs >> 13) & 0x3ffu));
-    return (uint16_t)(sign | 0x7c00u);
+  uint32_t x; memcpy(&x, &f, 4);
+  const uint32_t sg = (x >> 16) & 0x8000u, a = x & 0x7fffffffu;
+  if(a >= 0x7f800000u) return (uint16_t)(sg | 0x7c00u | (a > 0x7f800000u ? 0x200u | ((a >> 13) & 0x3ffu) : 0u));   /* inf, NaN */
+  if(a >= 0x477ff000u) return (uint16_t)(sg | 0x7c00u);                 /* rounds to inf (65520 and above) */
+  if(a < 0x33000001u) return (uint16_t)sg;                              /* at most half the smallest subnormal: zero (ties to even) */
+  if(a < 0x38800000u){                                                  /* result is a half subnormal */
+    const uint32_t m = (a & 0x7fffffu) | 0x800000u; const int sh = 126 - (int)(a >> 23);   /* 14..24 */
+    uint32_t r = m >> sh; const uint32_t rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+    if(rem > half || (rem == half && (r & 1u))) r++;
+    return (uint16_t)(sg | r);
   }
-  if(abs >= 0x477ff000u) return (uint16_t)(sign | 0x7c00u);   /* 65520 rounds to infinity */
-  int exp = (int)(abs >> 23) - 127;
-  const uint32_t mant = abs & 0x7fffffu;
-  if(exp >= -14){
-    uint32_t q = (mant | 0x800000u) >> 13;
-    const uint32_t rem = (mant | 0x800000u) & 0x1fffu;
-    if(rem > 0x1000u || (rem == 0x1000u && (q & 1u))) q++;
-    if(q == 0x800u){ q = 0x400u; exp++; }
-    const uint32_t e = (uint32_t)(exp + 15);
-    if(e >= 31u) return (uint16_t)(sign | 0x7c00u);
-    return (uint16_t)(sign | (e << 10) | (q & 0x3ffu));
-  }
-  if(exp >= -25){
-    const uint32_t sig = mant | 0x800000u;
-    const int shift = -exp - 1;
-    uint32_t q = sig >> shift;
-    const uint32_t rem = sig & ((1u << shift) - 1u);
-    const uint32_t half = 1u << (shift - 1);
-    if(rem > half || (rem == half && (q & 1u))) q++;
-    return (uint16_t)(sign | q);
-  }
-  return (uint16_t)sign;
+  uint32_t r = ((a >> 13) - (112u << 10)); const uint32_t rem = a & 0x1fffu;   /* normal: rebias, round to nearest even */
+  if(rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r++;
+  return (uint16_t)(sg | r);
 }
 #endif
 static inline float silu(float x){ return x / (1.0f + expf(-x)); }
@@ -142,7 +121,8 @@ static void fold(const Model* m, const float* v, const float* sg, float* out, in
    Per call, a table of the 8 nonzero pair sums for every column pair (m->T, C/2 x 8 floats); then one vpermps per
    8 rows x 2 columns. Per-group sums are scaled (the 8 rows' scales are contiguous) into a vector accumulator, so a
    row's result needs no horizontal sum. Every pair sum is formed once in fp32; no activation quantisation. */
-KC_API void kc_init(void){}
+static void kc_pick_kernel(void);
+KC_API void kc_init(void){ kc_pick_kernel(); }
 static void pair_tables(const float* x, float* T, int p0, int p1){
   for(int p = p0; p < p1; ++p){
     const float x0 = x[2 * p], x1 = x[2 * p + 1];
@@ -151,8 +131,9 @@ static void pair_tables(const float* x, float* T, int p0, int p1){
     t[4] = x0; t[5] = -x0 + x1; t[6] = x1; t[7] = x0 + x1;
   }
 }
-#if defined(__AVX2__)
-static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){
+#if defined(__x86_64__) || defined(__i386__)
+#define KC_X86 1
+static __attribute__((target("avx2,fma"))) void rows8_avx2(const Mat* A, float* y, const float* T, int b0, int b1){
   const int G = A->C / 128;
   const __m256i sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
   const __m256i f = _mm256_set1_epi32(15);
@@ -173,63 +154,111 @@ static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){
         s0 = _mm256_add_ps(s0, _mm256_andnot_ps(z0, v0));
         s1 = _mm256_add_ps(s1, _mm256_andnot_ps(z1, v1));
       }
-#if defined(__FMA__)
       acc = _mm256_fmadd_ps(_mm256_add_ps(s0, s1), _mm256_loadu_ps(A->S + ((size_t)rb * G + g) * 8), acc);
-#else
-      /* AVX2/F16C hosts without FMA: keep the AVX2 table/permute path and round the product
-         before the add.  This is not bit-identical to FMA, but it is the documented fallback. */
-      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_add_ps(s0, s1),
-                                             _mm256_loadu_ps(A->S + ((size_t)rb * G + g) * 8)));
-#endif
     }
     _mm256_storeu_ps(y + rb * 8, acc);
   }
 }
-#else
-static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){
+/* SSE4.1 (128-bit; a Nehalem Xeon has it, not AVX): the same arithmetic as the AVX2 kernel, lane by lane in two halves
+   of 4. The table lookup is two pshufb and a blend (the AVX2 kernel's vpermps); the last multiply-add of each group is
+   a scalar fmaf, so the fused rounding, and so every token, equals the AVX2 kernel's. */
+static __attribute__((target("sse4.1"))) void rows8_sse41(const Mat* A, float* y, const float* T, int b0, int b1){
   const int G = A->C / 128;
-  const __m256 vfour = _mm256_set1_ps(4.0f), veight = _mm256_set1_ps(8.0f);
+  const uint32_t* P = (const uint32_t*)A->W;
+  /* the nibble of lane l (l = 0..3, then 4..7) is nibble l of the word: pshufb puts byte l/2 in the lane's low byte,
+     lanes with an odd l then take its high nibble */
+  const __m128i sel0 = _mm_setr_epi8(0, -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1);
+  const __m128i sel1 = _mm_setr_epi8(2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1);
+  const __m128i m15 = _mm_set1_epi32(15), m3 = _mm_set1_epi32(3);
+  const __m128i rep = _mm_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12), seq = _mm_set1_epi32(0x03020100);
   for(int rb = b0; rb < b1; ++rb){
-    __m256 acc = _mm256_setzero_ps();
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for(int g = 0; g < G; ++g){
-      const uint32_t* pw = (const uint32_t*)A->W + ((size_t)rb * G + g) * 64;
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
       const float* pt = T + (size_t)g * 64 * 8;
-      __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+      __m128 s0a = _mm_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+#define KC_LANES(W, SEL, TL, TH, SA) do {         const __m128i x = _mm_shuffle_epi8(W, SEL);         const __m128i c = _mm_blend_epi16(_mm_and_si128(x, m15), _mm_and_si128(_mm_srli_epi32(x, 4), m15), 0xCC);         const __m128i bi = _mm_add_epi32(_mm_shuffle_epi8(_mm_slli_epi32(_mm_and_si128(c, m3), 2), rep), seq);         const __m128 va = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(TL), bi));         const __m128 vb = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(TH), bi));         const __m128 v = _mm_blendv_ps(va, vb, _mm_castsi128_ps(_mm_slli_epi32(c, 29)));   /* index bit 2 (the sign bit of the blend) */         const __m128 z = _mm_castsi128_ps(_mm_srai_epi32(_mm_slli_epi32(c, 28), 31));       /* code 8: zero */         SA = _mm_add_ps(SA, _mm_andnot_ps(z, v)); } while(0)
       for(int p = 0; p < 64; p += 2){
-        const uint32_t w0 = pw[p], w1 = pw[p + 1];
-        float c0[8], c1[8];
-        int i0[8], i1[8];
-        for(int l = 0; l < 8; ++l){
-          const int a = (int)((w0 >> (4 * l)) & 15u);
-          const int b = (int)((w1 >> (4 * l)) & 15u);
-          c0[l] = (float)a; i0[l] = a & 3;
-          c1[l] = (float)b; i1[l] = b & 3;
-        }
-        const __m256 f0 = _mm256_loadu_ps(c0), f1 = _mm256_loadu_ps(c1);
-        const __m256i x0 = _mm256_loadu_si256((const __m256i*)i0);
-        const __m256i x1 = _mm256_loadu_si256((const __m256i*)i1);
-        const __m256 t0l = _mm256_broadcast_ps((const __m128*)(pt + 8 * p));
-        const __m256 t0h = _mm256_broadcast_ps((const __m128*)(pt + 8 * p + 4));
-        const __m256 t1l = _mm256_broadcast_ps((const __m128*)(pt + 8 * p + 8));
-        const __m256 t1h = _mm256_broadcast_ps((const __m128*)(pt + 8 * p + 12));
-        __m256 v0 = _mm256_blendv_ps(_mm256_permutevar_ps(t0l, x0),
-                                     _mm256_permutevar_ps(t0h, x0),
-                                     _mm256_cmp_ps(f0, vfour, _CMP_GE_OQ));
-        __m256 v1 = _mm256_blendv_ps(_mm256_permutevar_ps(t1l, x1),
-                                     _mm256_permutevar_ps(t1h, x1),
-                                     _mm256_cmp_ps(f1, vfour, _CMP_GE_OQ));
-        v0 = _mm256_andnot_ps(_mm256_cmp_ps(f0, veight, _CMP_EQ_OQ), v0);
-        v1 = _mm256_andnot_ps(_mm256_cmp_ps(f1, veight, _CMP_EQ_OQ), v1);
-        s0 = _mm256_add_ps(s0, v0);
-        s1 = _mm256_add_ps(s1, v1);
+        const __m128i w0 = _mm_set1_epi32((int)pw[p]), w1 = _mm_set1_epi32((int)pw[p + 1]);
+        const float* t0 = pt + 8 * p; const float* t1 = t0 + 8;
+        const __m128 a0 = _mm_load_ps(t0), a1 = _mm_load_ps(t0 + 4), b0_ = _mm_load_ps(t1), b1_ = _mm_load_ps(t1 + 4);
+        KC_LANES(w0, sel0, a0, a1, s0a); KC_LANES(w0, sel1, a0, a1, s0b);
+        KC_LANES(w1, sel0, b0_, b1_, s1a); KC_LANES(w1, sel1, b0_, b1_, s1b);
       }
-      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_add_ps(s0, s1),
-                                             _mm256_loadu_ps(A->S + ((size_t)rb * G + g) * 8)));
+#undef KC_LANES
+      float sum[8]; _mm_storeu_ps(sum, _mm_add_ps(s0a, s1a)); _mm_storeu_ps(sum + 4, _mm_add_ps(s0b, s1b));
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      for(int l = 0; l < 8; ++l) acc[l] = fmaf(sum[l], S[l], acc[l]);
     }
-    _mm256_storeu_ps(y + rb * 8, acc);
+    for(int l = 0; l < 8; ++l) y[rb * 8 + l] = acc[l];
   }
 }
 #endif
+/* the same arithmetic lane by lane in plain C (8 lanes, two partial sums, one fused multiply-add per group): equals the
+   vector kernels bit for bit */
+static void rows8_scalar(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const uint32_t* P = (const uint32_t*)A->W;
+  for(int rb = b0; rb < b1; ++rb){
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      float s0[8] = {0, 0, 0, 0, 0, 0, 0, 0}, s1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      for(int p = 0; p < 64; p += 2)
+        for(int l = 0; l < 8; ++l){
+          const uint32_t c0 = (pw[p] >> (4 * l)) & 15u, c1 = (pw[p + 1] >> (4 * l)) & 15u;
+          s0[l] += (c0 & 8u) ? 0.0f : pt[8 * p + (c0 & 7u)];                 /* code 8 is zero */
+          s1[l] += (c1 & 8u) ? 0.0f : pt[8 * p + 8 + (c1 & 7u)];
+        }
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      for(int l = 0; l < 8; ++l) acc[l] = fmaf(s0[l] + s1[l], S[l], acc[l]);
+    }
+    for(int l = 0; l < 8; ++l) y[rb * 8 + l] = acc[l];
+  }
+}
+
+typedef void (*rows8_fn)(const Mat*, float*, const float*, int, int);
+static rows8_fn rows8_impl = rows8_scalar;
+static const char* kc_kernel = "scalar";
+/* The GEMV kernel for this CPU, picked at run time whatever tier was compiled (each kernel carries its own target
+   attribute): AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx2|sse41|scalar picks one, for tests;
+   kc_kernel_name() reports it. All three give the same bits (one fused multiply-add per group). */
+#ifdef KC_X86
+/* CPUID and XGETBV directly (not __builtin_cpu_supports, whose __cpu_model needs compiler-rt under clang for MSVC):
+   AVX counts only when the OS saves the YMM state */
+static void kc_cpu(int* avx, int* avx2fma, int* sse41){
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  *avx = *avx2fma = *sse41 = 0;
+  if(!__get_cpuid(1, &a, &b, &c, &d)) return;
+  *sse41 = (c >> 19) & 1;
+  const int fma = (c >> 12) & 1;
+  if(((c >> 27) & 1) && ((c >> 28) & 1)){                          /* OSXSAVE and AVX */
+    unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); (void)hi;
+    *avx = (lo & 6u) == 6u;                                         /* XMM and YMM state enabled */
+  }
+  if(*avx && __get_cpuid_max(0, 0) >= 7){
+    __cpuid_count(7, 0, a, b, c, d);
+    *avx2fma = ((b >> 5) & 1) && fma;
+  }
+}
+#endif
+static void kc_pick_kernel(void){
+  const char* want = getenv("KINDI_CPU_KERNEL");
+  if(want && !*want) want = NULL;                                     /* set but empty: as if unset */
+#ifdef KC_X86
+  int avx, avx2, sse41;
+  kc_cpu(&avx, &avx2, &sse41);
+  if(avx2 && (!want || !strcmp(want, "avx2"))){ rows8_impl = rows8_avx2; kc_kernel = "avx2"; return; }
+  /* SSE4.1 only on a CPU that also has AVX (Sandy Bridge and later): on a Nehalem Xeon W3503 the SSE kernel took 1,129 s
+     against 760 s for plain C on the same 3 prompts (pshufb and blendv are slow there), and on an AVX2 Xeon D-1541 (SSE forced) 30.6 s
+     against 57 s. KINDI_CPU_KERNEL=sse41 forces it anyway. */
+  if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
+#endif
+  rows8_impl = rows8_scalar; kc_kernel = "scalar";
+}
+static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){ rows8_impl(A, y, T, b0, b1); }
+KC_API const char* kc_kernel_name(void){ return kc_kernel; }
 
 /* inside the parallel region: up to 3 matrices with the same input; the threads build the pair tables, then split
    the concatenated rows in 8-row blocks; ends in a barrier */
@@ -566,16 +595,18 @@ KC_API int kc_head(Model* m){
   return best;
 }
 
-/* The compiled tier. The numbers and names match kindi/cpu.py:ISA_ORDER; the loader compares
+/* The compiled tier: 5 for the first entry of kindi/cpu.py:ISA_ORDER down to 0 for the last; the loader compares
    kc_isa_name() with the tier it selected before the first model call. */
 KC_API int kc_isa(void){
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-  return 4;
+  return 5;
 #elif defined(__AVX2__) && defined(__F16C__)
-  return 3;
+  return 4;
 #elif defined(__AVX2__) && defined(__FMA__)
-  return 2;
+  return 3;
 #elif defined(__AVX2__)
+  return 2;
+#elif defined(__AVX__)
   return 1;
 #else
   return 0;
@@ -591,8 +622,10 @@ KC_API const char* kc_isa_name(void){
   return "avx2-fma";
 #elif defined(__AVX2__)
   return "avx2";
-#else
+#elif defined(__AVX__)
   return "avx-only";
+#else
+  return "sse2";
 #endif
 }
 

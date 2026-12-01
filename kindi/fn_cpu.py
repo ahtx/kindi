@@ -13,23 +13,31 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = ("moe_cpu.c", "fnmodel.c")          # fnmodel.c includes fncpu.c
 _lib = None
+# the model family the library is built for: "qwen4exp" (Flash-Next) or "qwen35moe" (the A3B family: fnmodel.c built
+# with FM_A3B, kindi/a3b_cpu.py); one family a process, set before the first lib() or pool() call
+VARIANT = "qwen4exp"
 
 
 def lib():
     global _lib
     if _lib is None:
-        srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in SOURCES]
+        names = SOURCES + (("xstore.c",) if VARIANT == "qwen35moe" else ())   # (the A3B expert tier)
+        srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in names]
         if PROMPT_CHUNK > 256:
             srcs[1] = f"#define FM_TMAX {PROMPT_CHUNK}\n" + srcs[1]
+        if VARIANT == "qwen35moe":
+            srcs[1] = "#define FM_A3B 1\n" + srcs[1]
+        elif VARIANT != "qwen4exp":
+            raise ValueError("fncpu: unknown variant %r" % VARIANT)
         grids = open(os.path.join(HERE, "nbq_grids.h"), encoding="utf-8").read()
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
         inc = open(os.path.join(HERE, "fncpu.c"), encoding="utf-8").read()
-        tag = hashlib.sha1(("fc1" + grids + inc + "".join(srcs)).encode()).hexdigest()[:12]
+        tag = hashlib.sha1(("fc1" + VARIANT + grids + inc + "".join(srcs)).encode()).hexdigest()[:12]
         so = os.path.join(cache, "fncpu_%s.so" % tag)
         if not os.path.exists(so):
             objs = []
-            for name, src in zip(SOURCES, srcs):
+            for name, src in zip(names, srcs):
                 c = os.path.join(cache, "%s_%s.c" % (name[:-2], tag))
                 with open(c, "w", encoding="utf-8", newline="") as f:
                     f.write(src)
@@ -53,6 +61,19 @@ def lib():
         L.fc_kind.argtypes = [V]
         L.fc_exact.argtypes = [I, V, I, I]
         L.fc_exact.restype = V
+        L.fc_file.argtypes = [I, V, I, I, I]
+        L.fc_file.restype = V
+        L.fc_set_eptr.argtypes = [V, I, V]
+        L.fc_file_bytes.argtypes = [V]
+        L.fc_file_bytes.restype = ctypes.c_long
+        if VARIANT == "qwen35moe":
+            L.fm_set_xs.argtypes = [V, I, I]
+            L.fm_xp_stats.argtypes = [V]
+            L.xs_add_file.argtypes = [V, ctypes.c_long, ctypes.c_char_p]
+            L.xs_add_layer.argtypes = [I, V, V, V, ctypes.c_long, ctypes.c_long]
+            L.xs_start.argtypes = [ctypes.c_double, I, ctypes.c_long]
+            L.xs_stats.argtypes = [V, V]
+            L.xs_print_stats.argtypes = [ctypes.c_char_p]
         L.fc_matvec.argtypes = [V, I, I, V, V]
         L.fc_matvec.restype = I
         L.fc_matvec_st.argtypes = [V, I, I, V, V]
@@ -61,6 +82,8 @@ def lib():
         L.fc_bench.restype = ctypes.c_double
         L.fc_gemm_st.argtypes = [V, I, I, V, V]
         L.fc_gemm_st.restype = I
+        L.fc_gemm_slices.argtypes = [V, I, I, V, V, I]
+        L.fc_gemm_slices.restype = I
         L.fc_prefill_bench.argtypes = [V, I, I, I, V, V]
         L.fc_prefill_bench.restype = ctypes.c_double
         L.fc_expert_bench.argtypes = [V, V, V, I, I, V, I, I, V, V]
@@ -123,11 +146,27 @@ class Tensor(object):
         self.bytes = lib().fc_bytes(self.h)
         return self
 
-    def gemm(self, x, e=0):
-        """y = W_e x through the fp32 prompt (GEMM) path, any number of rows of x, on the calling thread"""
+    @classmethod
+    def file(cls, ty, raw, R, C, E=1):
+        """a K-quant matrix (Q4_K, Q6_K) read in place from the mapped file (fncpu.c fc_file): raw must stay mapped"""
+        self = cls.__new__(cls)
+        self.ty, self.R, self.C, self.E = ty, R, C, E
+        self._raw = raw                            # (the mapping's slice: kept for the life of the tensor)
+        self.h = lib().fc_file(ty, raw.ctypes.data, R, C, E)
+        if not self.h:
+            raise ValueError("fncpu: no in-place form for type %d" % ty)
+        self.bytes = 0
+        self.expert_bytes = lib().fc_file_bytes(self.h)
+        return self
+
+    def gemm(self, x, e=0, slices=0):
+        """y = W_e x through the fp32 prompt (GEMM) path, any number of rows of x, on the calling thread; slices=n:
+        in the row slices n pool threads would take (tests)"""
         x = np.ascontiguousarray(np.atleast_2d(x), np.float32)
         y = np.empty((x.shape[0], self.R), np.float32)
-        if lib().fc_gemm_st(self.h, e, x.shape[0], x.ctypes.data, y.ctypes.data) != 0:
+        r = (lib().fc_gemm_slices(self.h, e, x.shape[0], x.ctypes.data, y.ctypes.data, slices) if slices else
+             lib().fc_gemm_st(self.h, e, x.shape[0], x.ctypes.data, y.ctypes.data))
+        if r != 0:
             raise ValueError("fncpu: GEMM product failed")
         return y
 

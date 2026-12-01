@@ -34,6 +34,14 @@ MODELS = {
     # experts). CUDA compute capability 5.0 and later.
     "flashnext": dict(id="qwen38-flash-next", one=8000, two=0, split=(8000, 1500), size=125, kinds="tc dense maxwell",
                       ram_gb=64),
+    # Qwen3.6-35B-A3B (Qwen's MoE, 35B total, 3B active; the Flash-Next engine, no MTP head): the dense layers
+    # (1.6 GB), the head and a reserve on the card, the hot experts in the rest; the other 18 GB of experts (Q4_K) run
+    # on the CPU from the 20.5 GB file in host RAM.
+    "a3b": dict(id="qwen36-35b-a3b", one=4000, two=0, split=(4000, 1500), size=35, kinds="tc dense maxwell",
+                ram_gb=32),
+    # Ornith-1.5-35B-A3B (ornith-ai, MIT; the same architecture, its MTP block in the file): as a3b, a 21.7 GB file
+    "ornith": dict(id="ornith-1.5-35b-a3b", one=4000, two=0, split=(4000, 1500), size=35, kinds="tc dense maxwell",
+                   ram_gb=32),
     # DeepSeek: the main card holds the dense layers, the drafter and the context (about 11.4 GB at 64K on an RTX
     # 3060); every other card in the server is an expert card (sm_50+, 4 GB+). Needs 560 GB of RAM or an NVMe drive.
     "dsv41": dict(id="deepseek-v4.1-flash", one=11000, two=0, size=552, kinds="tc dense", expert_min=4096,
@@ -307,7 +315,7 @@ def make_plan(inv, servers, ram_gb=None, cpus=None, name="kindi", port0=PORT_DEN
                 while port in ports or port in (PORT_DSV, front):
                     port += 1
             env = {"CUDA_VISIBLE_DEVICES": ",".join(ids), "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-            engine = {"nanbeige": "nanbeige", "lightning": "lightning", "nemotron": "gemma4", "flashnext": "flashnext"}.get(m, "plan")
+            engine = {"nanbeige": "nanbeige", "lightning": "lightning", "nemotron": "gemma4", "flashnext": "flashnext", "a3b": "flashnext", "ornith": "flashnext"}.get(m, "plan")
             if engine == "flashnext":     # the engine numbers the visible cards 0 .. n - 1, layers split in that order
                 env["KINDI_FN_CARDS"] = ",".join(str(i) for i in range(len(cs)))
             if len(cs) == 2 and engine in ("plan", "gemma4"):
@@ -403,7 +411,9 @@ def _host():
 
 def main(argv=None):
     import argparse
-    ap = argparse.ArgumentParser(prog="kindi plan")
+    ap = argparse.ArgumentParser(prog="kindi plan", epilog="kindi plan FILE (a GGUF, a URL or ORG/REPO/FILE.gguf on "
+                                 "Hugging Face): the model-family fingerprint, kernel coverage, verify status and "
+                                 "acceleration level of one file (kindi plan FILE --help)")
     ap.add_argument("--model", help="models to place, comma separated (%s); default: every card" % " ".join(sorted(MODELS)))
     ap.add_argument("--place", nargs="+", help="your own placement: MODEL:CARDS[@PORT] ... (dsv41:MAIN+EXPERT,...)")
     ap.add_argument("--pick", type=int, default=1, help="the proposal to write with --out (default 1)")

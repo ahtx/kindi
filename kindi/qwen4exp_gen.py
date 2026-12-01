@@ -137,9 +137,9 @@ class Engine(object):
     pos, ctx), over kindi.qwen4exp_gpu.Model. The prompt goes through Model.logits on a kept state; the decode
     steps through the CUDA-graph decoder loaded from a copy of it."""
 
-    def __init__(self, path, ctx, log=print):
+    def __init__(self, path, ctx, log=print, lora=None):
         import torch
-        from .qwen4exp_gpu import Model
+        from .qwen35moe_gpu import open_gpu as Model     # qwen4exp (Flash-Next) or qwen35moe (A3B)
         self.torch = torch
         devs = [int(x) for x in os.environ.get("KINDI_FN_CARDS", "0").split(",") if x.strip() != ""]
         from .cores import default_cpu_list
@@ -178,7 +178,11 @@ class Engine(object):
             log("Flash-Next: drafting is off and KINDI_FN_HEAD_IDLE=0: the MTP head is not loaded")
         if "KINDI_QXG_LMAX" not in os.environ and int(ctx) > 0:
             os.environ["KINDI_QXG_LMAX"] = str(int(ctx))
-        self.gm = Model(path, devices=devs, cpu_experts=cpus, expert_gb=eg, log=log)
+        # U3: the dense layers and the reserve must fit on the first card; otherwise say who holds it (not a quiet plan
+        # with fewer hot experts)
+        from . import vramguard
+        vramguard.check_torch(DENSE_GB + RESERVE_GB, devs[0] if devs else 0, "the Flash-Next dense layers", log=log)
+        self.gm = Model(path, devices=devs, cpu_experts=cpus, expert_gb=eg, log=log, lora=lora)
         lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         self.ctx = lmax
         # drafting with the MTP head (KINDI_FN_DRAFT=1): the engine's drafted stream (greedy, the same tokens as
@@ -206,15 +210,46 @@ class Engine(object):
     # ---- the state
     def reset(self):
         self.st, self.pos, self.live = self.gm.new_state(), 0, False
+        self._snap = None                             # the kept K/V rows are gone
         if self.draft_prompt_cache is not None:
             self.draft_prompt_cache.clear()
 
+    # the per-position caches of a state: tensors whose rows are positions 0 .. pos - 1, grown by appending (torch.cat
+    # keeps the rows before), so a snapshot needs only their lengths
+    _ROWS = ("k", "v", "ik")
+
     def snapshot(self):
-        self._snap = _clone(self.st)
+        """the state at the last assistant header: the small states copied, the K/V (and index keys) as their row
+        counts. The rows below the snapshot are never changed later (reads and the reply append after them), so a
+        restore takes them from the live state. Copying the K/V (0.9 rc4) kept two to three copies of a long prompt's
+        K/V on the card per turn: multi-turn serving ran out of memory on small cards."""
+        snap = {}
+        for key, val in self.st.items():
+            if key in self._ROWS and isinstance(val, dict):
+                snap[key] = {l: int(t.shape[0]) for l, t in val.items()}
+            else:
+                snap[key] = _clone({key: val})[key]
+        self._snap = snap
 
     def restore(self):
-        self.st, self.live = _clone(self._snap), False
+        """the snapshot's state; False (nothing changed) when the live state no longer holds its rows"""
+        live = self.st
+        if self._snap is None or live is None:
+            return False
+        for key in self._ROWS:
+            for l, n in (self._snap.get(key) or {}).items():
+                t = (live.get(key) or {}).get(l)
+                if t is None or t.shape[0] < n:
+                    return False
+        st = {}
+        for key, val in self._snap.items():
+            if key in self._ROWS and isinstance(val, dict):
+                st[key] = {l: live[key][l][:n] for l, n in val.items()}
+            else:
+                st[key] = _clone({key: val})[key]
+        self.st, self.live = st, False
         self.pos = self.st["pos"]
+        return True
 
     # ---- reading and writing
     def prefill(self, ids, start):
@@ -340,11 +375,16 @@ class CPUDecode:
     (KINDI_FN_DRAFT_K, default 2) checked in one window of the main model, greedy or by speculative sampling."""
 
     draft_prompt_cache = None
+    _gen = None          # the drafted reply generator; None = plain decode
 
     def __init__(self, path, ctx, log):
         import torch
         from .cores import parse_list
         from .fn_cpu import Model
+        from .gguf import GGUF
+        from .qwen4exp_ref import shards
+        if GGUF(shards(path)[0]).kv.get("general.architecture") == "qwen35moe":
+            from .a3b_cpu import Model             # Qwen3.6-35B-A3B on the CPU alone (FM_A3B; Ornith-1.5 with its in-file MTP block too)
         selected = os.environ.get("KINDI_FN_CPUS")
         self.model = Model(path, ctx=ctx or 8192, cpus=parse_list(selected) if selected else None, log=log)
         self.ctx = self.model.ctx
@@ -428,10 +468,62 @@ class FlashNextBackend(LightningBackend):
         self.im_start = self.tok.sid[_lg.IM_START]
         self.cpu = os.environ.get("KINDI_DEVICE", "gpu").lower() == "cpu"
         engine = CPUDecode if self.cpu else Engine
-        self.eng = engine(self.path, ctx=int(cfg["ctx"]), log=log)
+        lora = cfg.get("lora") or os.environ.get("KINDI_LORA", "")
+        if lora and self.cpu:
+            raise SystemExit("kindi: LoRA adapters need the card engine (KINDI_DEVICE=gpu)")
+        self.eng = engine(self.path, ctx=int(cfg["ctx"]), log=log, **({"lora": lora} if lora else {}))
         self.cached, self.snap = [], []
+        # LoRA (kindi/lora_qx.py): the adapter a request names, else the server's default (the first --lora, or
+        # KINDI_LORA_ACTIVE); "base" runs the adapted path with every adapter off
+        self.lora = getattr(self.eng.gm, "lora", None) if not self.cpu else None
+        self.lora_default = (self.lora.active, self.lora.active_scale) if self.lora else (None, 0.0)
         if os.environ.get("KINDI_FN_SELFCHECK", "1") != "0":
             self.selfcheck()
+
+    def adapter_for(self, req):
+        """the request's adapter -> (name or None, scale or None). Fields: "adapter" (a name, or "base" / "none"),
+        "adapter_scale"; or a model alias "<anything>+<name>", or the adapter's own name. ValueError for an unknown
+        name."""
+        name = req.get("adapter", req.get("lora"))
+        model = str(req.get("model") or "")
+        if name is None and self.lora is not None:
+            if "+" in model:
+                name = model.rsplit("+", 1)[1]
+            elif model in self.lora.adapters or model in ("base", "kindi-base"):
+                name = model
+        scale = req.get("adapter_scale", req.get("lora_scale"))
+        if scale is not None:
+            try:
+                scale = float(scale)
+            except (TypeError, ValueError):
+                raise ValueError("adapter_scale must be a number")
+        if name is None:
+            if self.lora is None:
+                return None, None
+            if scale is not None and self.lora_default[0] is not None:
+                return self.lora_default[0], scale
+            return self.lora_default
+        name = str(name)
+        if name in ("base", "none", "kindi-base", ""):
+            return None, None
+        if self.lora is None:
+            raise ValueError("adapter %r: this server has no LoRA adapters (kindi serve --lora FILE)" % name)
+        if name not in self.lora.adapters:
+            raise ValueError("adapter %r is not loaded (loaded: %s)" % (name, ", ".join(self.lora.names())))
+        return name, scale
+
+    def use_adapter(self, req):
+        """switch the card slots to the request's adapter; a switch drops the kept prompt states (they were read
+        with the other adapter)"""
+        if self.lora is None:
+            return
+        name, scale = self.adapter_for(req)
+        if self.lora.activate(name, scale):
+            self.cached, self.snap, self._prompt = [], [], []
+            self.eng.st = None
+            if getattr(self.eng, "draft_prompt_cache", None) is not None:
+                self.eng.draft_prompt_cache.clear()
+            self.log("LoRA: %s (scale %s)" % (name or "base", self.lora.active_scale))
 
     def selfcheck(self):
         """before the first request: the same greedy tokens twice from the same prompt, not a degenerate run"""
@@ -446,6 +538,16 @@ class FlashNextBackend(LightningBackend):
         # changes as the card cache fills after the first run: two runs can then differ at a near-tie. The exact
         # path (KINDI_FAST=0) must repeat token for token; fast mode must give two sound runs with the same start.
         exact = self.cpu or os.environ.get("KINDI_FAST", "1") != "1"
+        if not exact and ok(a) and ok(b) and a[0] != b[0]:
+            # K6 (C6): the first tokens of two sound runs differ at a near-tie (the card cache filled between them, so
+            # other experts were on the CPU). A third run decides: it must agree with one of them
+            c = self.eng.generate(ids, 10)
+            self.cached, self.snap = [], []
+            self.log("Flash-Next self-check: fast mode, the first tokens differ (%d / %d); a third run gives %d"
+                     % (a[0], b[0], c[0]))
+            if ok(c) and c[0] in (a[0], b[0]):
+                b = c if c[0] == a[0] else b
+                a = a if c[0] == a[0] else c
         if not (ok(a) and ok(b) and (a == b if exact else a[0] == b[0])):
             raise RuntimeError("Flash-Next self-check failed: %s / %s" % (a, b))
         if a != b:
@@ -484,8 +586,11 @@ class FlashNextBackend(LightningBackend):
                 and eng.st["pos"] == len(prev):
             start = len(prev)
         elif self.snap and _lg._lcp(self.snap, ids) == len(self.snap) and len(self.snap) < len(ids):
-            eng.restore()
-            start = len(self.snap)
+            if eng.restore():
+                start = len(self.snap)
+            else:
+                eng.reset()
+                start = 0
         else:
             eng.reset()
             start = 0
@@ -513,6 +618,7 @@ class FlashNextBackend(LightningBackend):
         return greedy, self.eng.dstats.get("reused", 0)
 
     def generate(self, K, req, cancel=None):
+        self.use_adapter(req)
         # Qwen's sampling defaults for the request's thinking mode (MODEL_SAMPLING of the Lightning backend)
         kw = req.get("chat_template_kwargs") or {}
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False

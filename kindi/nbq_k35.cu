@@ -240,6 +240,7 @@ NBQ_MVC(T_Q5K, nbq_mvc_q5k)
 NBQ_MVC(T_IQ3XXS, nbq_mvc_iq3xxs)
 NBQ_MVC(T_IQ3S, nbq_mvc_iq3s)
 NBQ_MVC(T_IQ2S, nbq_mvc_iq2s)
+NBQ_MVC(T_Q6K, nbq_mvc_q6k)
 
 /* the chunk-major layout of the nbq_mvc kernels: dst[c][r][4 blocks] = src[r][4 c .. 4 c + 4) (blocks past the row
    are zeros), the same for the fp16 scales when there are any (I-quants) */
@@ -348,6 +349,7 @@ NBQ_KMM(T_Q5K, nbq_kmm_q5k)
 NBQ_KMM(T_IQ3XXS, nbq_kmm_iq3xxs)
 NBQ_KMM(T_IQ3S, nbq_kmm_iq3s)
 NBQ_KMM(T_IQ2S, nbq_kmm_iq2s)
+NBQ_KMM(T_Q6K, nbq_kmm_q6k)
 
 /* ---------------------------------------------------------------- prompt through cuBLAS
    nbq_kdeq: rows [r0, r0 + nr) of a weight matrix as fp32 (scale * value - min), row-major [nr][cols]; one thread
@@ -380,6 +382,7 @@ NBQ_KDEQ(T_Q5K, nbq_kdeq_q5k)
 NBQ_KDEQ(T_IQ3XXS, nbq_kdeq_iq3xxs)
 NBQ_KDEQ(T_IQ3S, nbq_kdeq_iq3s)
 NBQ_KDEQ(T_IQ2S, nbq_kdeq_iq2s)
+NBQ_KDEQ(T_Q6K, nbq_kdeq_q6k)
 
 extern "C" __global__ void nbq_kx2f(const signed char* xq, const float* xs, int nt, int cols, float* out) {
     const size_t n = (size_t)nt * cols;

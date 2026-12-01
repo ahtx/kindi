@@ -31,6 +31,7 @@
    Built on first use with gcc -O3 -march=native (moe_cpu.py, dsv41.py) or by tools/moe_cpu_bench.c. */
 #define _GNU_SOURCE
 #include <immintrin.h>
+#include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>

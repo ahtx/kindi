@@ -9,10 +9,31 @@
 #include <sched.h>
 #include "fncpu.c"
 
+#ifdef FM_A3B
+/* qwen35moe (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B): one residual stream with RMSNorm before each block, 256 experts
+   (top 8) of 512, Gated DeltaNet 16 QK / 32 V heads with a SiLU-gated norm, dense gated attention (16 Q / 2 KV heads
+   of 256), no n-gram table. The same code as Flash-Next with these sizes; the differences are under FM_A3B. */
+#define HD 2048
+#define NHC 1
+#define LR 32                   /* (no mixers) */
+#define NE 256
+#define NSEL 8
+#define FF 512
+#define GK 16
+#define GV 32
+#define GD 128
+#define AH 16
+#define AKV 2
+#define AD 256
+#define IH 1                    /* (no indexer) */
+#define ID 32
+#define ROPE 64
+#define QSA_TOK (1 << 30)       /* dense attention: never select */
+#define QSA_R 4
+#define GDN_GATE(z) silu(z)
+#else
 #define HD 2560                 /* stream width */
 #define NHC 4                   /* streams */
-#define HH (HD * NHC)
-#define HNS (HH + 16)           /* the row stride of hn (rows 40 KiB apart would share L1 sets in the GEMM tiles) */
 #define LR 320                  /* the mixers' low rank */
 #define NE 512                  /* experts */
 #define NSEL 10
@@ -20,7 +41,6 @@
 #define GK 16                   /* Gated DeltaNet: QK heads */
 #define GV 48                   /* V heads */
 #define GD 128                  /* head size */
-#define QKVW (2 * GK * GD + GV * GD)
 #define AH 24                   /* attention heads */
 #define AKV 2
 #define AD 256
@@ -29,6 +49,11 @@
 #define ROPE 64
 #define QSA_TOK 2048
 #define QSA_R 4
+#define GDN_GATE(z) sigm(z)
+#endif
+#define HH (HD * NHC)
+#define HNS (HH + 16)           /* the row stride of hn (rows 40 KiB apart would share L1 sets in the GEMM tiles) */
+#define QKVW (2 * GK * GD + GV * GD)
 #define PLE_D 160
 #define PLE_ROWS 16
 #define PLE_K 4
@@ -36,6 +61,8 @@
 #ifndef FM_TMAX
 #define FM_TMAX 256             /* tokens a call (prompt chunks); all-rows logits only up to FC_TMAX */
 #endif
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define WMAX MAX2(HH, MAX2(GV * GD, AH * AD))   /* the widest row of ob and of a quantized input slot */
 
 enum { FM_STATE_ONLY = -1, FM_LAST_LOGITS = 0, FM_ALL_LOGITS = 1 };
 
@@ -47,6 +74,7 @@ typedef struct {
     fc_tensor *q, *k, *v, *iq, *ik, *o; const float *qn, *kn, *iqn, *ikn;
     fc_tensor *router, *sg, *su, *sd, *eg, *eu, *ed; const float* shg;
     int ple; fc_tensor *pk, *pv; const float *pnk, *pnq, *pnc, *pconv;
+    int xs1;                                /* the expert store's layer id + 1 (0: the experts are not in a store) */
     float *S, *convst, *kc, *vc, *ikc, *bk, *pst;
 } fm_layer;
 
@@ -362,6 +390,15 @@ static void mixer_priv(fm_model* M, int t, int n, const fm_mix* mx, float* x, fl
 
 static void mixer(fm_model* M, int t, int n, const fm_mix* mx, float* x, float* wr) {
     const int nt = M->nt;
+#ifdef FM_A3B
+    /* one stream: the "mixer" is the RMSNorm before the block, and the residual write gate is 1 */
+    for (int k = t; k < nt; k += n) {
+        rms_w(x + (size_t)k * HD, M->h + (size_t)k * HH, mx->norm, HD, M->eps);
+        if (wr) wr[k] = 1.f;
+    }
+    BAR;
+    return;
+#endif
     if (PRIV(M)) { mixer_priv(M, t, n, mx, x, wr); return; }
     int a, b; chunk(HH, 256, t, n, &a, &b);
     for (int k = 0; k < nt; k++) {
@@ -488,7 +525,7 @@ static void gdn_packed_recur(fm_model* M, int t, int n, fm_layer* L) {
         double s2 = 0;
         for (int j = 0; j < GD; j++) s2 += (double)out[j] * out[j];
         const float r = 1.f / sqrtf((float)(s2 / GD) + M->eps);
-        for (int j = 0; j < GD; j++) out[j] = out[j] * r * L->ssm_norm[j] * sigm(z[j]);
+        for (int j = 0; j < GD; j++) out[j] = out[j] * r * L->ssm_norm[j] * GDN_GATE(z[j]);
     }
 }
 
@@ -552,12 +589,12 @@ static void gdn(fm_model* M, int t, int n, fm_layer* L) {
                 float* Si = S + i * GD; const float ki = kk[i], qi = q[i];
                 for (int j = 0; j < GD; j++) { Si[j] += ki * dl[j]; o[j] += qi * Si[j]; }
             }
-            /* gated norm: rms over the head (eps), times ssm_norm, times sigmoid(z) */
+            /* gated norm: rms over the head (eps), times ssm_norm, times sigmoid(z) (qwen35moe: silu(z)) */
             double s2 = 0; for (int j = 0; j < GD; j++) s2 += (double)o[j] * o[j];
             const float r = 1.f / sqrtf((float)(s2 / GD) + M->eps);
             float* dst = M->ob + k * GV * GD + hv * GD;
             const float* z = M->zb + k * GV * GD + hv * GD;
-            for (int j = 0; j < GD; j++) dst[j] = o[j] * r * L->ssm_norm[j] * sigm(z[j]);
+            for (int j = 0; j < GD; j++) dst[j] = o[j] * r * L->ssm_norm[j] * GDN_GATE(z[j]);
             if (M->ck_on && k < nt - 1 && k < CK_MAX)
                 memcpy(M->ck_S + (((size_t)(L - M->l) * CK_MAX + k) * GV + hv) * GD * GD, S, sizeof(float) * GD * GD);
         }
@@ -726,7 +763,8 @@ static void attn_group(const fm_layer* L, const float* q, int kv, int positions,
     for (int kb = 0; kb < V; kb += 64) {
         const int ke = kb + 64 < V ? kb + 64 : V;
         for (int h = 0; h < AG; h += 3) {
-            const float *q0 = q + (size_t)h * 2 * AD, *q1 = q0 + 2 * AD, *q2 = q1 + 2 * AD;
+            /* (AG not a multiple of 3, qwen35moe's 8: the last tile repeats its first head and stores only its own) */
+            const float *q0 = q + (size_t)h * 2 * AD, *q1 = h + 1 < AG ? q0 + 2 * AD : q0, *q2 = h + 2 < AG ? q0 + 4 * AD : q0;
             for (int v = kb; v < ke; v += 4) {
                 const int nk = ke - v < 4 ? ke - v : 4;
                 const float* k0 = kc + vis[v] * rs;
@@ -750,7 +788,7 @@ static void attn_group(const fm_layer* L, const float* q, int kv, int positions,
                 _mm_store_ps(r[0], _mm_mul_ps(hsum4x(a00, a01, a02, a03), sc));
                 _mm_store_ps(r[1], _mm_mul_ps(hsum4x(a10, a11, a12, a13), sc));
                 _mm_store_ps(r[2], _mm_mul_ps(hsum4x(a20, a21, a22, a23), sc));
-                for (int i = 0; i < 3; i++) for (int j = 0; j < nk; j++) S[(size_t)(h + i) * cap + v + j] = r[i][j];
+                for (int i = 0; i < 3 && h + i < AG; i++) for (int j = 0; j < nk; j++) S[(size_t)(h + i) * cap + v + j] = r[i][j];
             }
         }
     }
@@ -771,6 +809,7 @@ static void attn_group(const fm_layer* L, const float* q, int kv, int positions,
         for (; v < V; v++) { sh[v] = expf(sh[v] - mx); z += sh[v]; }
         inv[h] = 1.f / z;
     }
+#if AG % 6 == 0
     memset(O, 0, sizeof(float) * AG * AD);
     for (int kb = 0; kb < V; kb += 128) {
         const int ke = kb + 128 < V ? kb + 128 : V;
@@ -800,6 +839,33 @@ static void attn_group(const fm_layer* L, const float* q, int kv, int positions,
             }
         }
     }
+#else
+    memset(O, 0, sizeof(float) * AG * AD);
+    /* O = W V by 4-head by 16-value tiles (AG a multiple of 4, not of 6: qwen35moe) */
+    for (int kb = 0; kb < V; kb += 128) {
+        const int ke = kb + 128 < V ? kb + 128 : V;
+        for (int h = 0; h < AG; h += 4) {
+            const float *w0 = S + (size_t)h * cap, *w1 = w0 + cap, *w2 = w1 + cap, *w3 = w2 + cap;
+            for (int d = 0; d < AD; d += 16) {
+                float* o = O + (size_t)h * AD + d;
+                __m256 c00 = _mm256_load_ps(o), c01 = _mm256_load_ps(o + 8), c10 = _mm256_load_ps(o + AD),
+                       c11 = _mm256_load_ps(o + AD + 8), c20 = _mm256_load_ps(o + 2 * AD), c21 = _mm256_load_ps(o + 2 * AD + 8),
+                       c30 = _mm256_load_ps(o + 3 * AD), c31 = _mm256_load_ps(o + 3 * AD + 8);
+                for (int v = kb; v < ke; v++) {
+                    const float* vv = vc + vis[v] * rs + d;
+                    const __m256 x0 = _mm256_loadu_ps(vv), x1 = _mm256_loadu_ps(vv + 8);
+                    __m256 b = _mm256_broadcast_ss(w0 + v); c00 = _mm256_fmadd_ps(b, x0, c00); c01 = _mm256_fmadd_ps(b, x1, c01);
+                    b = _mm256_broadcast_ss(w1 + v); c10 = _mm256_fmadd_ps(b, x0, c10); c11 = _mm256_fmadd_ps(b, x1, c11);
+                    b = _mm256_broadcast_ss(w2 + v); c20 = _mm256_fmadd_ps(b, x0, c20); c21 = _mm256_fmadd_ps(b, x1, c21);
+                    b = _mm256_broadcast_ss(w3 + v); c30 = _mm256_fmadd_ps(b, x0, c30); c31 = _mm256_fmadd_ps(b, x1, c31);
+                }
+                _mm256_store_ps(o, c00); _mm256_store_ps(o + 8, c01); _mm256_store_ps(o + AD, c10); _mm256_store_ps(o + AD + 8, c11);
+                _mm256_store_ps(o + 2 * AD, c20); _mm256_store_ps(o + 2 * AD + 8, c21); _mm256_store_ps(o + 3 * AD, c30);
+                _mm256_store_ps(o + 3 * AD + 8, c31);
+            }
+        }
+    }
+#endif
     for (int h = 0; h < AG; h++) {
         const float* gate = q + (size_t)h * 2 * AD + AD;
         const __m256 iz = _mm256_set1_ps(inv[h]);
@@ -959,7 +1025,7 @@ static void attn(fm_model* M, int t, int n, fm_layer* L) {
             memcpy(L->kc + ((size_t)pos * AKV + hh) * AD, kk, AD * sizeof(float));
             memcpy(L->vc + ((size_t)pos * AKV + hh) * AD, M->vb + k * AKV * AD + hh * AD, AD * sizeof(float));
         }
-        memcpy(L->ikc + (size_t)pos * ID, M->ikb + k * ID, ID * sizeof(float));
+        if (L->ikc) memcpy(L->ikc + (size_t)pos * ID, M->ikb + k * ID, ID * sizeof(float));
         if (pos + 1 > QSA_TOK) for (int hh = 0; hh < IH; hh++) {
             float* qi = M->iqb + k * IH * ID + hh * ID;
             rms_w(qi, qi, L->iqn, ID, M->eps);
@@ -983,7 +1049,7 @@ static void attn(fm_model* M, int t, int n, fm_layer* L) {
         rope(bk, rc, rs);
     }
     BAR;
-    if (GEMM(M) && attn_tiled == 2) {
+    if (GEMM(M) && attn_tiled == 2 && AG % 6 == 0) {
         /* AQ consecutive tokens a thread (attn_multi); each token's QSA selection first */
         static __thread unsigned char* mv; static __thread float *msc, *mcp; static __thread int mcap;
         if (mcap < M->ctx) {
@@ -1087,6 +1153,85 @@ static void attn(fm_model* M, int t, int n, fm_layer* L) {
     prod(M, t, n, &O, 1);
 }
 
+#ifdef FM_A3B
+/* ------------------------------------------------------------------ the expert tier (qwen35moe)
+   With the experts read in place (fncpu.c kind 16), a layer's experts can come from the expert store (xstore.c: a RAM
+   cache with a byte budget over direct reads of the file) or from the mapped file through the page cache. Either way
+   the next layer's experts are predicted while this layer runs: the next router on this layer's hidden state (normed
+   with the next layer's own norm), its top xp_k experts read ahead (the store's prefetch queue, or MADV_WILLNEED on the
+   mapping). KINDI_A3B_PF_K: experts predicted a token (default 12; 0: off). */
+int xs_on(void);
+int xs_acquire(int l, int n, const int* ids, const uint8_t** ptr);
+void xs_release(int l, int n, const int* ids);
+int xs_prefetch(int l, int n, const int* ids);
+static int xp_k = -1;
+static long long xp_calls, xp_hits, xp_total;   /* the predictor's record: predicted experts that the next layer used */
+static int xp_ids[FM_TMAX > 8 ? 8 * NE : FM_TMAX * NE], xp_n, xp_layer = -1;
+static void predict_next(fm_model* M, fm_layer* L) {
+    const int l = (int)(L - M->l);
+    if (xp_k < 0) { const char* v = getenv("KINDI_A3B_PF_K"); xp_k = v && *v ? atoi(v) : 12; }
+    xp_n = 0; xp_layer = -1;
+    if (xp_k <= 0 || l + 1 >= M->L || M->nt > 8) return;
+    fm_layer* N = L + 1;
+    if (!N->router || N->router->kind != 32 || N->eg->kind != 16) return;
+    static uint8_t want[NE];
+    memset(want, 0, sizeof(want));
+    for (int k = 0; k < M->nt; k++) {
+        float xn[HD] __attribute__((aligned(32))), lg[NE];
+        rms_w(xn, M->h + (size_t)k * HH, N->hf.norm, HD, M->eps);
+        rows_f32(N->router, 0, NE, 1, xn, lg, NE);
+        for (int j = 0; j < xp_k && j < NE; j++) {
+            int bi = 0;
+            for (int e = 1; e < NE; e++) if (lg[e] > lg[bi]) bi = e;
+            if (!want[bi]) { want[bi] = 1; xp_ids[xp_n++] = bi; }
+            lg[bi] = -INFINITY;
+        }
+    }
+    xp_layer = l + 1;
+    if (N->xs1) xs_prefetch(N->xs1 - 1, xp_n, xp_ids);
+    else {
+        fc_tensor* T3[3] = {N->eg, N->eu, N->ed};
+        for (int i = 0; i < xp_n; i++)
+            for (int m = 0; m < 3; m++) {
+                const uintptr_t a = (uintptr_t)(T3[m]->fraw + (size_t)xp_ids[i] * T3[m]->R * T3[m]->frb);
+                const uintptr_t a0 = a & ~(uintptr_t)4095, a1 = (a + (size_t)T3[m]->R * T3[m]->frb + 4095) & ~(uintptr_t)4095;
+                madvise((void*)a0, a1 - a0, MADV_WILLNEED);
+            }
+    }
+}
+/* the experts of this call from the store: their RAM copies for the kernels (thread 0, before the experts run) */
+static const uint8_t* xs_ptr[FM_TMAX * NSEL * 3 > 3 * NE ? 3 * NE : FM_TMAX * NSEL * 3];
+static void tier_acquire(fm_model* M, fm_layer* L) {
+    const int l = (int)(L - M->l);
+    if (xp_layer == l) {                                  /* the predictor's record for this layer */
+        xp_calls++; xp_total += xp_n;
+        for (int i = 0; i < xp_n; i++) for (int u = 0; u < M->nu; u++) if (M->ue[u] == xp_ids[i]) { xp_hits++; break; }
+    }
+    if (L->eg && L->eg->kind == 16) predict_next(M, L);
+    if (!L->xs1) return;
+    xs_acquire(L->xs1 - 1, M->nu, M->ue, xs_ptr);
+    for (int u = 0; u < M->nu; u++) {
+        fc_set_eptr(L->eg, M->ue[u], xs_ptr[3 * u]);
+        fc_set_eptr(L->eu, M->ue[u], xs_ptr[3 * u + 1]);
+        fc_set_eptr(L->ed, M->ue[u], xs_ptr[3 * u + 2]);
+    }
+}
+static void tier_release(fm_model* M, fm_layer* L) {
+    if (!L->xs1) return;
+    for (int u = 0; u < M->nu; u++) {
+        fc_set_eptr(L->eg, M->ue[u], NULL); fc_set_eptr(L->eu, M->ue[u], NULL); fc_set_eptr(L->ed, M->ue[u], NULL);
+    }
+    xs_release(L->xs1 - 1, M->nu, M->ue);
+}
+/* the predictor's record since the last call: [0] layers predicted, [1] predicted experts used, [2] predicted */
+void fm_xp_stats(double* out) { out[0] = xp_calls; out[1] = xp_hits; out[2] = xp_total; xp_calls = xp_hits = xp_total = 0; }
+void fm_set_xs(fm_model* M, int l, int id) { M->l[l].xs1 = id + 1; }
+
+#else
+#define tier_acquire(M, L) ((void)0)
+#define tier_release(M, L) ((void)0)
+#endif
+
 /* ------------------------------------------------------------------ the MoE block */
 static void moe(fm_model* M, int t, int n, fm_layer* L) {
     const int nt = M->nt, gemm = GEMM(M);
@@ -1146,6 +1291,7 @@ static void moe(fm_model* M, int t, int n, fm_layer* L) {
         for (int u = 0; u < M->nu; u++) { M->up0[u] = o; o += M->un[u]; M->un[u] = 0; }
         for (int i = 0; i < nt * NSEL; i++) { const int u = where[M->topi[i]]; M->plist[M->up0[u] + M->un[u]++] = i; }
         prof_mark(M, 3);
+        tier_acquire(M, L);
     }
     BAR;
     /* thread-local gather buffers (tokens of one expert) */
@@ -1302,6 +1448,7 @@ static void moe(fm_model* M, int t, int n, fm_layer* L) {
     }
     BAR;
     T0 prof_mark(M, 4);
+    T0 tier_release(M, L);
     T0 {
         for (int k = 0; k < nt; k++) {
             double d = 0; for (int i = 0; i < HD; i++) d += (double)M->x[k * HD + i] * L->shg[i];
@@ -1322,6 +1469,9 @@ static void decode_row(int ty, const uint8_t* p, int C, float* out) {
             float w;
             if (ty == T_IQ4_NL) w = B.h[0] * lv4[(int)B.c[i]];
             else if (ty == T_IQ4_XS) w = B.d * B.m16[(i / 32) * 2] * lv4[(int)B.c[i]];
+            else if (ty == T_Q4_K || ty == T_Q5_K) w = B.d * B.m16[i / 16] * B.c[i] - B.dmin * B.mn[i / 32];
+            else if (ty == T_Q6_K) w = B.d * B.m16[i / 16] * B.c[i];
+            else if (ty == T_Q8_0) w = B.h[0] * B.c[i];
             else w = 0;
             out[v + i] = w;
         }
@@ -1566,7 +1716,7 @@ fm_model* fm_new(int L, int ctx, int V, float eps, float rope_base) {
     A(M->h, TM * HH); A(M->hn, TM * HNS); A(M->x, TM * HD); A(M->y, TM * HD); A(M->tmp, TM * HD); A(M->big, TM * HH);
     A(M->logits, (size_t)FC_TMAX * V); A(M->probs, TM * NE); A(M->topw, TM * NSEL); A(M->topi, TM * NSEL);
     A(M->qkvb, TM * QKVW); A(M->zb, TM * GV * GD); A(M->bb, TM * GV); A(M->ab, TM * GV); A(M->qb, TM * AH * 2 * AD);
-    A(M->kb, TM * AKV * AD); A(M->vb, TM * AKV * AD); A(M->iqb, TM * IH * ID); A(M->ikb, TM * ID); A(M->ob, TM * HH);
+    A(M->kb, TM * AKV * AD); A(M->vb, TM * AKV * AD); A(M->iqb, TM * IH * ID); A(M->ikb, TM * ID); A(M->ob, TM * WMAX);
     A(M->eh, TM * NSEL * 2 * FF); A(M->pout, (size_t)FC_TMAX * NSEL * HD); A(M->sh, TM * 2 * FF); A(M->shd, TM * FF); A(M->lr, TM * LR); A(M->wr, 2 * TM * NHC);
     A(M->att, (size_t)(AH + 1) * ctx); A(M->pemb, TM * PLE_ROWS * PLE_D);
     A(M->part, 256 * TM * NHC); A(M->qsc, ctx / QSA_R + 1); A(M->qvis, ctx);
@@ -1584,7 +1734,7 @@ fm_model* fm_new(int L, int ctx, int V, float eps, float rope_base) {
             M->query_qvis = NULL;
         }
     }
-    ACAP = (size_t)TM * HH;
+    ACAP = (size_t)TM * WMAX;
     const int slots = 3;
     M->ehq = aligned_alloc(64, (size_t)TM * NSEL * FF); M->ehdx = calloc((size_t)TM * NSEL * FF / 32, 4);
     M->ehfx = calloc((size_t)TM * NSEL * FF / 32, 4);
@@ -1646,8 +1796,8 @@ void fm_reset(fm_model* M) {
         fm_layer* L = M->l + l;
         if (L->attn) {
             if (!L->kc) { L->kc = big_alloc(sizeof(float) * (size_t)M->ctx * AKV * AD); L->vc = big_alloc(sizeof(float) * (size_t)M->ctx * AKV * AD);
-                          L->ikc = big_alloc(sizeof(float) * (size_t)M->ctx * ID);
-                          if (M->ctx > QSA_TOK) L->bk = big_alloc(sizeof(float) * (size_t)(M->ctx / QSA_R) * ID); }
+                          if (L->ik) L->ikc = big_alloc(sizeof(float) * (size_t)M->ctx * ID);
+                          if (L->ik && M->ctx > QSA_TOK) L->bk = big_alloc(sizeof(float) * (size_t)(M->ctx / QSA_R) * ID); }
         } else {
             if (!L->S) { L->S = big_alloc_h(sizeof(float) * GV * GD * GD, 0); L->convst = calloc(3 * QKVW, sizeof(float)); }
             memset(L->convst, 0, sizeof(float) * 3 * QKVW);

@@ -163,6 +163,8 @@ class ThinkSorter(object):
 
 class LightningBackend(object):
     name = "Lightning"                  # (the log's prefix; the Flash-Next backend reuses this class)
+    render_kw = {}                      # extra arguments of lightning_chat.render (kq_gen: the template's bos_token)
+    translate = None                    # f(token, piece) -> piece before the sorter (kq_gen: MiniCPM5's call syntax)
 
     def __init__(self, man, cfg, log=print):
         from .gguf import GGUF
@@ -273,7 +275,8 @@ class LightningBackend(object):
         tools, _ = check(req, can_force=False)          # #38: a forced call or a JSON schema gets a 400, not free text
         kw = req.get("chat_template_kwargs") or {}
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
-        ids = self.tok.encode(render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking))
+        ids = self.tok.encode(render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
+                                     **self.render_kw))
         if len(ids) >= self.eng.ctx:
             raise OverflowError("the prompt has %d tokens; context is %d" % (len(ids), self.eng.ctx))
         if req.get("_kindi_check"):
@@ -350,6 +353,8 @@ class LightningBackend(object):
                     greedy = self.eng.step(token)
                     self.cached.append(token)
                 piece = decoder.decode(self.tok.decode_bytes(token))
+                if self.translate is not None:
+                    piece = self.translate(token, piece)
                 text += piece
                 if next((x for x in stop if x and x in text), None):
                     finish = "stop"

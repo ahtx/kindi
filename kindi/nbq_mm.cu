@@ -37,7 +37,7 @@ __device__ __forceinline__ float nbq_dotf(int c) { return __int_as_float(c) - 12
 template <int T>
 __device__ __forceinline__ void nbq_gemm(const u8* w, const __half* wd, const signed char* xq, const float* xs,
                                          float* y, int rows, int cols, int nt, int ldy, int yo, int rblk) {
-    const bool HALF = (T == T_IQ2S), MINS = (T == T_Q4K || T == T_Q5K);
+    const bool HALF = NBQ_HALF(T), MINS = (T == T_Q4K || T == T_Q5K);
     extern __shared__ __align__(16) unsigned char gsm[];
     u8* As = gsm;                                            /* [128][GLD] */
     u8* Bs = As + 128 * GLD;                                 /* [128][GLD] */
@@ -204,7 +204,7 @@ __device__ __forceinline__ __half2 nbq_i8x2(int x, int sh) {          /* bytes s
 template <int T>
 __device__ __forceinline__ void nbq_gemm_hm(const u8* w, const __half* wd, const signed char* xq, const float* xs,
                                             float* y, int rows, int cols, int nt, int ldy, int yo, int rblk) {
-    const bool HALF = (T == T_IQ2S), MINS = (T == T_Q4K || T == T_Q5K);
+    const bool HALF = NBQ_HALF(T), MINS = (T == T_Q4K || T == T_Q5K);
     extern __shared__ __align__(16) unsigned char gsm[];
     __half* Ah = reinterpret_cast<__half*>(gsm);             /* [128][HLD] */
     __half* Bh = Ah + 128 * HLD;                             /* [128][HLD] */
@@ -399,6 +399,8 @@ NBQ_GEMM3(T_IQ3XXS, T_IQ3XXS, nbq_mm_iq3xxs)
 NBQ_GEMM3(T_IQ3S, T_IQ3S, nbq_mm_iq3s)
 NBQ_GEMM3(T_IQ2S, T_IQ2S, nbq_mm_iq2s)
 NBQ_GEMM3(T_IQ2S, T_Q4K, nbq_mm_iq2s_q4k)
+NBQ_GEMM3(T_Q6K, T_Q6K, nbq_mm_q6k)
+NBQ_GEMM3(T_Q4K, T_Q6K, nbq_mm_q4k_q6k)
 #endif
 
 /* ---------------------------------------------------------------- prompt: per-token kernels */

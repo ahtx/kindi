@@ -100,8 +100,10 @@ def _compile_dspark():
 
 
 class DSparkDrafter(object):
-    def __init__(self, gguf_path, max_ctx=4096, threads=None):
-        self.lib = _compile_dspark()
+    def __init__(self, gguf_path, max_ctx=4096, threads=None, cpu=True):
+        """cpu=False: only map the tensors and build self.spec (for the GPU drafter, ik_gpu_ds_init); no CPU state"""
+        self.lib = _compile_dspark() if cpu else None
+        self._ctx = None
         self.gguf = GGUF(gguf_path)
         self.tmap = {}
         self._refs = []
@@ -185,6 +187,10 @@ class DSparkDrafter(object):
             ls.ffn_up = ptr_q8(p + "ffn_up.weight")
             ls.ffn_down = ptr_q8(p + "ffn_down.weight")
 
+        self.spec = spec
+        self._out_toks = (ctypes.c_int * DS_B)()
+        if not cpu:
+            return
         n_thr = int(threads or physical_cores())
         self._ctx = self.lib.ds_init(ctypes.byref(spec), n_thr)
         if not self._ctx:

@@ -32,6 +32,10 @@ static __device__ __forceinline__ int nbq_dp4a(int a, int b, int c) {
 #define NBQ_SIMT 0
 #endif
 
+/* sm_30 (GK107: Quadro K420, K600, GTX 650-680) has no read-only cache load: __ldg is a plain load there */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 320
+#define __ldg(p) (*(p))
+#endif
 /* Kepler (sm_35, sm_37) has no __dp4a and no tensor cores. __dp4a is then four byte products (exact); the
    tensor-core kernels compile to a trap and nanbeige.py does not launch them. */
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
@@ -57,6 +61,9 @@ typedef unsigned int u32;
 #define T_IQ3XXS 18
 #define T_IQ3S 21
 #define T_IQ2S 22
+#define T_Q6K 14            /* repacked: 208-byte body (ql, qh, 16 int8 scales) + the fp16 d in its own array */
+/* the types with a scale per 16 weights (s0 != s1 within a run of 32) */
+#define NBQ_HALF(T) ((T) == T_IQ2S || (T) == T_Q6K)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -143,6 +150,7 @@ template <> struct BT<T_Q5K>    { enum { B = 176 }; };
 template <> struct BT<T_IQ3XXS> { enum { B = 96 }; };
 template <> struct BT<T_IQ3S>   { enum { B = 108 }; };
 template <> struct BT<T_IQ2S>   { enum { B = 80 }; };
+template <> struct BT<T_Q6K>    { enum { B = 208 }; };
 
 // 6-bit scale d and min m number j (0..7) of a Q4_K/Q5_K block from its 12 scale bytes. With k = j mod 4 and
 // u = j / 4, the bytes x = sc[k], y = sc[k + 4], z = sc[k + 8] give: low 4 bits from x / y (u = 0) or from the low /
@@ -225,6 +233,25 @@ __device__ __forceinline__ void nbq_run(const u8* b, const __half* dh, int sub, 
         s0 = d * (0.5f + (float)(sc & 15)) * 0.25f;
         s1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
         mn = 0.0f;
+    } else if (T == T_Q6K) {
+        /* Q6_K, 256 weights in two halves of 128; run sub = 32 weights: half h = sub / 4, quarter j = sub % 4.
+           Weight 128 h + 32 j + l (l = 0..31) = d * sc[8 h + 2 j + l / 16] * (q - 32), q = 4 low bits from
+           ql[64 h + 32 (j & 1) + l] (low nibble for j < 2, high nibble for j >= 2) and 2 high bits from
+           qh[32 h + l] (bits 2 j, 2 j + 1). Body: ql 0..127, qh 128..191, scales (int8) 192..207. */
+        const float d = __half2float(*dh);
+        const int h = sub >> 2, j = sub & 3;
+        const u8* ql = b + 64 * h + 32 * (j & 1);
+        const u8* qh = b + 128 + 32 * h;
+        const int shl = 4 * (j >> 1), shh = 2 * j;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            u32 q = ((nbq_ld32(ql + 4 * k) >> shl) & 0x0f0f0f0fu) | (((nbq_ld32(qh + 4 * k) >> shh) & 0x03030303u) << 4);
+            v[k] = (int)__vsub4(q, 0x20202020u);
+        }
+        const signed char* sc = reinterpret_cast<const signed char*>(b + 192 + 8 * h + 2 * j);
+        s0 = d * (float)sc[0];
+        s1 = d * (float)sc[1];
+        mn = 0.0f;
     } else {                                    /* Q4_K, Q5_K */
         const float d = __half2float(*reinterpret_cast<const __half*>(b));
         const float dm = __half2float(*reinterpret_cast<const __half*>(b + 2));
@@ -283,6 +310,7 @@ __device__ __forceinline__ void nbq_mv(const u8* w, const __half* wd, const int*
     const int* xq, const float* xs, float* y, const float* add, int rows, int cols) { nbq_mv<T>(w, wd, xq, xs, y, add, rows, cols); }
 NBQ_MV(T_Q4K, nbq_mv_q4k)
 NBQ_MV(T_Q5K, nbq_mv_q5k)
+NBQ_MV(T_Q6K, nbq_mv_q6k)
 #if NBQ_REP
 extern "C" __global__ void __launch_bounds__(256) nbq_mv_iq3xxs(const u8* w, const __half* wd, const int* xq, const float* xs,
         float* y, const float* add, int rows, int cols) {
@@ -404,6 +432,16 @@ extern "C" __global__ void nbq_repack(const u8* src, u8* body, __half* d, long l
     if (threadIdx.x == 0) d[i] = __ushort_as_half((unsigned short)(s[0] | (s[1] << 8)));
 }
 
+/* Q6_K block (ql, qh, scales, fp16 d last) -> the 208-byte body + d in its own array */
+extern "C" __global__ void nbq_repack_q6k(const u8* src, u8* body, __half* d, long long nblk) {
+    long long i = (long long)blockIdx.x * blockDim.y + threadIdx.y;
+    if (i >= nblk) return;
+    const u8* s = src + i * 210;
+    u8* o = body + i * 208;
+    for (int k = threadIdx.x; k < 208; k += blockDim.x) o[k] = s[k];
+    if (threadIdx.x == 0) d[i] = __ushort_as_half((unsigned short)(s[208] | (s[209] << 8)));
+}
+
 /* ---------------------------------------------------------------- quantize, norms */
 /* one warp quantizes one run of 32: v is the value of this lane */
 __device__ __forceinline__ void nbq_q8_run(float v, int g, int lane, signed char* xq, float* xs) {
@@ -491,6 +529,7 @@ __device__ __forceinline__ void nbq_embed_t(const u8* w, const __half* wd, const
 extern "C" __global__ void nbq_embed_t21(const u8* w, const __half* wd, const int* tok, int cols, float* y) { nbq_embed_t<T_IQ3S>(w, wd, tok, cols, y); }
 extern "C" __global__ void nbq_embed_t12(const u8* w, const __half* wd, const int* tok, int cols, float* y) { nbq_embed_t<T_Q4K>(w, wd, tok, cols, y); }
 extern "C" __global__ void nbq_embed_t13(const u8* w, const __half* wd, const int* tok, int cols, float* y) { nbq_embed_t<T_Q5K>(w, wd, tok, cols, y); }
+extern "C" __global__ void nbq_embed_t14(const u8* w, const __half* wd, const int* tok, int cols, float* y) { nbq_embed_t<T_Q6K>(w, wd, tok, cols, y); }
 
 /* The K cache is kept in tiles of 32 positions: [nkv][ctx / 32][16 pieces][32 positions][8 halves], so that 32 lanes
    that take 32 positions read 512 contiguous bytes per piece. V stays [nkv][ctx][128]. */
@@ -535,17 +574,19 @@ extern "C" __global__ void nbq_rope_store(float* q, const float* k, const float*
 /* grid (nkv, NSPLIT), 256 threads. A block takes the 7 query heads of one K/V head and a run of positions; warp w
    takes the chunks of 32 positions w, w + 8, ... of the run (lane = position for the scores, lane = 4 dims for P V)
    with its own running max and sum. The 8 warps are merged at the end. */
-template <int G>
+/* W (LFM3 sliding layers): only the last win positions (the query's and the win - 1 before it) */
+template <int G, bool W = false>
 __device__ __forceinline__ void nbq_attn_part_t(const float* q, const __half* kc, const __half* vc,
-        const int* pos, int ctx, float scale, float* part_o, float* part_ms, int qstride) {
+        const int* pos, int ctx, float scale, float* part_o, float* part_ms, int qstride, int win = 0) {
     const int hk = blockIdx.x, sp = blockIdx.y, nsp = gridDim.y;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int n = pos[blockIdx.z] + 1;
+    const int lo = W ? max(0, n - win) : 0, lo32 = lo & ~31;   /* the splits start at the 32-position tile of lo */
     q += (size_t)blockIdx.z * qstride;
     part_o += (size_t)blockIdx.z * gridDim.x * G * nsp * 128;
     part_ms += (size_t)blockIdx.z * gridDim.x * G * nsp * 2;
-    const int per = max(256, ((n + nsp - 1) / nsp + 255) & ~255);
-    const int p0 = sp * per, p1 = min(n, p0 + per);
+    const int per = max(256, ((n - lo32 + nsp - 1) / nsp + 255) & ~255);
+    const int p0 = lo32 + sp * per, p1 = min(n, p0 + per);
     __shared__ __align__(16) float qs[G][128];
     __shared__ float wo[8][G][128];
     __shared__ float wm[8][G], wl[8][G];
@@ -565,7 +606,7 @@ __device__ __forceinline__ void nbq_attn_part_t(const float* q, const __half* kc
     const __half* vb = vc + (size_t)hk * ctx * 128 + 4 * lane;
     for (int c0 = p0 + 32 * warp; c0 < p1; c0 += 256) {
         const int p = c0 + lane;
-        const bool live = p < p1;
+        const bool live = p < p1 && (!W || p >= lo);
         float s[G];
 #pragma unroll
         for (int j = 0; j < G; j++) s[j] = 0.0f;
@@ -637,6 +678,11 @@ __device__ __forceinline__ void nbq_attn_part_t(const float* q, const __half* kc
     nbq_attn_part_t<G>(q, kc, vc, pos, ctx, scale, part_o, part_ms, qstride); }
 NBQ_ATTN(7, nbq_attn_part)
 NBQ_ATTN(5, nbq_attn_part_g5)
+NBQ_ATTN(8, nbq_attn_part_g8)
+NBQ_ATTN(4, nbq_attn_part_g4)
+extern "C" __global__ void __launch_bounds__(256, NBQ_ATT_MINB) nbq_attn_part_g4w(const float* q, const __half* kc,
+    const __half* vc, const int* pos, int ctx, float scale, float* part_o, float* part_ms, int qstride, int win) {
+    nbq_attn_part_t<4, true>(q, kc, vc, pos, ctx, scale, part_o, part_ms, qstride, win); }
 /* merge the splits: grid nh, 128 threads -> out [nh][128] fp32 */
 extern "C" __global__ void nbq_attn_merge(const float* part_o, const float* part_ms, int nsp, float* out) {
     int h = blockIdx.x, d = threadIdx.x;

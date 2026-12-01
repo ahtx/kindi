@@ -10,7 +10,9 @@ Kindi stores a converted adapter as FP16 in the pack: PACK/lora/<hash>/lora.npz 
 [r][in] and B' = scale * B [out][r]) + meta.json. The hash covers the adapter files and the pack's source model; the
 prompt cache keys its saved openings by it.
 
-Accepted input: a PEFT folder (adapter_config.json + adapter_model.safetensors) with HF Qwen3.5 module names, or
+Accepted input: a GGUF LoRA adapter (general.type "adapter", adapter.type "lora", adapter.lora.alpha; tensors
+blk.N.<tensor>.weight.lora_a [in][r] and .lora_b [r][out] in GGUF order, F32/F16/BF16; read by read_gguf_lora, our
+own reader of that file layout), a PEFT folder (adapter_config.json + adapter_model.safetensors) with HF Qwen3.5 module names, or
 GGUF tensor names (blk.N.attn_q ...); a single .safetensors / .npz with GGUF names (lora_alpha / basis from a
 neighbouring adapter_config.json or the npz keys). basis "unrotated" (default: A reads u, W_eff convention) or
 "rotated" (A already reads xp: no fold). Not adapted: the embeddings and the output head (the fast head stays valid),
@@ -69,6 +71,36 @@ def read_safetensors(path):
     return out
 
 
+def read_gguf_lora(path):
+    """A GGUF LoRA adapter -> ({tensor key: float32 array}, config). Each lora_a [r][in] / lora_b [out][r] in numpy order
+    (the GGUF lists the fastest dimension first). Config: lora_alpha, r (the largest rank), architecture."""
+    from .gguf import GGUF
+    g = GGUF(path)
+    if g.kv.get("general.type") != "adapter" or str(g.kv.get("adapter.type", "")).lower() != "lora":
+        raise SystemExit("kindi lora: %s is not a GGUF LoRA adapter (general.type %r, adapter.type %r)" % (
+            path, g.kv.get("general.type"), g.kv.get("adapter.type")))
+    dts = {0: "<f4", 1: "<f2", 30: "bf16"}
+    out, ranks = {}, set()
+    with open(path, "rb") as f:
+        for name, ne, ty, off in g.tensors:
+            if ty not in dts:
+                raise SystemExit("kindi lora: tensor %s has GGUF type %d (F32/F16/BF16 only)" % (name, ty))
+            n = int(np.prod(ne))
+            f.seek(g.data_start + off)
+            if ty == 30:
+                v = (np.frombuffer(f.read(2 * n), dtype="<u2").astype(np.uint32) << 16).view(np.float32)
+            else:
+                v = np.frombuffer(f.read(n * (4 if ty == 0 else 2)), dtype=dts[ty]).astype(np.float32)
+            out[name] = v.reshape(list(reversed(ne)))
+            if name.endswith("lora_a"):
+                ranks.add(int(ne[1]))
+    if not ranks:
+        raise SystemExit("kindi lora: %s has no lora_a tensors" % path)
+    cfg = {"lora_alpha": float(g.kv.get("adapter.lora.alpha", max(ranks))), "r": max(ranks),
+           "architecture": g.kv.get("general.architecture"), "name": g.kv.get("general.name")}
+    return out, cfg
+
+
 def _gguf_name(key):
     """An adapter key -> (layer, gguf tensor, 'A'|'B') or None."""
     m = re.search(r"blk\.(\d+)\.([a-z_]+?)(?:\.weight)?\.lora_([ab])\b", key, re.I)
@@ -86,6 +118,19 @@ def _gguf_name(key):
 def read_adapter(path):
     """-> (pairs {(layer, tensor): [A, B]}, config dict, list of source files)."""
     cfg, files = {}, []
+    if path.endswith(".gguf"):
+        tens, cfg = read_gguf_lora(path)
+        cfg["_hf_names"] = False
+        pairs = {}
+        for key, v in tens.items():
+            g = _gguf_name(key)
+            if g is None:
+                raise SystemExit("kindi lora: unrecognised adapter tensor %r" % key)
+            pairs.setdefault(g[:2], [None, None])[0 if g[2] == "A" else 1] = v
+        for k, (a, b) in pairs.items():
+            if a is None or b is None:
+                raise SystemExit("kindi lora: blk.%d.%s has only one of lora_a / lora_b" % k)
+        return pairs, cfg, [path]
     if os.path.isdir(path):
         cj = os.path.join(path, "adapter_config.json")
         if os.path.exists(cj):

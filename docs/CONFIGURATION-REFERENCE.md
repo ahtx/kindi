@@ -93,15 +93,20 @@ variables, and are therefore not listed twice here.
 
 | variable | default | read in |
 |---|---|---|
+| `KINDI_A3B_ATTNK` | `1` | `kindi/qwen35moe_gpu.py:26` |
+| `KINDI_A3B_CARDGRAPH` | `1` | `kindi/qwen35moe_gpu.py:24` |
+| `KINDI_A3B_EXACT_ROUTER` | `1` | `kindi/a3b_cpu.py:35` |
+| `KINDI_A3B_EXPERTS` | `auto` | `kindi/a3b_cpu.py:42` |
+| `KINDI_A3B_PF_K` | (unset) | `kindi/fnmodel.c:1172` |
 | `KINDI_ATT_TC` | `0` | `kindi/chunk.py:498` |
 | `KINDI_ATT_WIDE` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1142` |
 | `KINDI_ATT_X_MIN` | (unset) | `kindi/dsv41_gpu_fwd.cuh:816` |
-| `KINDI_BATCH` | `4` | `kindi/spec.py:1836` (+1 more) |
-| `KINDI_BENCH_ATTN` | (unset) | `kindi/dsv41.py:1373` |
+| `KINDI_BATCH` | `4` | `kindi/spec.py:1841` (+1 more) |
+| `KINDI_BENCH_ATTN` | (unset) | `kindi/dsv41.py:1377` |
 | `KINDI_BLOCKING_SYNC` | `1` | `kindi/chunk.py:530` (+9 more) |
-| `KINDI_BUSY_SHARE` | `0.25` | `kindi/cards.py:173` |
-| `KINDI_CACHE_TIMING` | (unset) | `kindi/cache.py:825` (+1 more) |
-| `KINDI_CARDS` | (unset) | `kindi/spec.py:1857` (+3 more) |
+| `KINDI_BUSY_SHARE` | `0.25` | `kindi/cards.py:218` |
+| `KINDI_CACHE_TIMING` | (unset) | `kindi/cache.py:865` (+1 more) |
+| `KINDI_CARDS` | (unset) | `kindi/spec.py:1862` (+3 more) |
 | `KINDI_CC` | `clang` or `"clang" if os.name == "nt" else "gcc"` or `"gcc" if os.name != "nt" else "clang"` | `kindi/caps.py:279` (+4 more) |
 | `KINDI_CHUNK` | `256` or `"512" if all(f16_prompt(s.card) for s in eng.cards) else "256"` or `512` or `"256" if major >= 5 else "128"` | `kindi/chunk.py:118` (+3 more) |
 | `KINDI_CHUNK_ATT` | `flash` | `kindi/chunk.py:494` |
@@ -114,15 +119,18 @@ variables, and are therefore not listed twice here.
 | `KINDI_CKPT_STREAM` | (empty) | `kindi/cache.py:62` |
 | `KINDI_CKPT_VRAM` | `0` | `kindi/spec.py:576` |
 | `KINDI_CONFIG` | (unset) | `kindi/config.py:78` (+1 more) |
-| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:220` (+8 more) |
-| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:378` |
+| `KINDI_CONTAINER_PATH` | (unset) | `kindi/container.py:323` (+1 more) |
+| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:224` (+8 more) |
+| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:389` |
+| `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:247` |
+| `KINDI_CPU_QUOTA` | `1` | `kindi/cores.py:218` |
 | `KINDI_CUDA_ARCH` | `sm_86` | `kindi/dsv41.py:47` |
 | `KINDI_D1` | `1` or `0` | `kindi/spec.py:720` (+1 more) |
-| `KINDI_DATA` | `/data` | `kindi/container.py:243` |
+| `KINDI_DATA` | `/data` | `kindi/container.py:348` (+1 more) |
 | `KINDI_DENSE_FUSE` | `1` | `kindi/engine.py:136` |
-| `KINDI_DENSE_SPACING` | `256` | `kindi/cache.py:791` |
-| `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+8 more) |
-| `KINDI_DOWNLOAD` | `1` | `kindi/container.py:108` |
+| `KINDI_DENSE_SPACING` | `256` | `kindi/cache.py:831` |
+| `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+9 more) |
+| `KINDI_DOWNLOAD` | `1` | `kindi/container.py:117` |
 | `KINDI_DP4A` | `"1" if rt.is_hip else "0"` | `kindi/tp.py:362` |
 | `KINDI_DSPINE` | (unset) | `kindi/dspine.py:41` (+1 more) |
 | `KINDI_DSPINE_K` | `str(_dsp.BLOCK - 1)` | `kindi/spec.py:1352` |
@@ -165,46 +173,46 @@ variables, and are therefore not listed twice here.
 | `KINDI_DSV_TPROF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2578` (+1 more) |
 | `KINDI_DSV_WIDE_MIN` | (unset) | `kindi/dsv41_gpu.cu:741` |
 | `KINDI_DSV_WSMEM` | (unset) | `kindi/dsv41_gpu.cu:739` |
-| `KINDI_DS_LOG` | (unset) | `kindi/dsv41.py:1249` (+1 more) |
+| `KINDI_DS_LOG` | (unset) | `kindi/dsv41.py:1252` (+1 more) |
 | `KINDI_DS_MS` | (unset) | `kindi/dsv41.py:803` |
 | `KINDI_DS_NGRAM` | (unset) | `kindi/dsv41.py:808` |
 | `KINDI_DS_SPLIT` | (unset) | `kindi/dsv41_cpu.c:2790` |
 | `KINDI_DS_STATS` | `0` | `kindi/dsv41.py:809` (+1 more) |
 | `KINDI_DS_UNION` | `1` | `kindi/dsv41.py:788` |
-| `KINDI_FAST` | `0` or `1` | `kindi/qwen4exp_cli.py:100` (+3 more) |
+| `KINDI_FAST` | `1` or `0` | `kindi/fingerprint.py:760` (+5 more) |
 | `KINDI_FD` | `0` | `kindi/spec.py:169` (+1 more) |
 | `KINDI_FD_CH` | (empty) or `str(FD_CH)` | `kindi/spec.py:133` (+1 more) |
 | `KINDI_FF` | (empty) or `1` | `kindi/spec.py:177` (+1 more) |
-| `KINDI_FNCPU_ATTN_TILE` | (unset) | `kindi/fnmodel.c:1558` |
-| `KINDI_FNCPU_BARPROF` | (unset) | `kindi/fnmodel.c:1552` |
-| `KINDI_FNCPU_BARRIER` | (unset) | `kindi/fnmodel.c:1556` |
-| `KINDI_FNCPU_BIND` | (unset) | `kindi/fncpu.c:252` |
-| `KINDI_FNCPU_CHUNK` | `1024` | `kindi/fn_cpu.py:161` |
-| `KINDI_FNCPU_DYN` | (unset) | `kindi/fnmodel.c:1550` |
-| `KINDI_FNCPU_EXACT_ROUTER` | `0` | `kindi/fn_cpu.py:160` |
-| `KINDI_FNCPU_GEMM` | (unset) | `kindi/fnmodel.c:1544` |
-| `KINDI_FNCPU_GEMM_2D` | (unset) | `kindi/fnmodel.c:1548` |
-| `KINDI_FNCPU_GEMM_EMIN` | (unset) | `kindi/fnmodel.c:1546` |
-| `KINDI_FNCPU_GEMM_TB` | (unset) | `kindi/fncpu.c:800` |
-| `KINDI_FNCPU_HUGE` | (unset) | `kindi/fncpu.c:239` |
-| `KINDI_FNCPU_K6` | (unset) | `kindi/fncpu.c:278` |
-| `KINDI_FNCPU_MTP` | (empty) | `kindi/fn_cpu.py:199` |
-| `KINDI_FNCPU_PACKED_GDN` | (unset) | `kindi/fnmodel.c:1542` |
-| `KINDI_FNCPU_PRIV` | (unset) | `kindi/fnmodel.c:1554` |
-| `KINDI_FNCPU_QUERY_PAIR` | (unset) | `kindi/fnmodel.c:1576` |
-| `KINDI_FNCPU_QUERY_PARALLEL` | (unset) | `kindi/fnmodel.c:1573` |
-| `KINDI_FNCPU_SHORT` | (unset) | `kindi/fnmodel.c:1560` |
-| `KINDI_FNCPU_WARM_PLE` | `bg` | `kindi/fn_cpu.py:304` |
+| `KINDI_FNCPU_ATTN_TILE` | (unset) | `kindi/fnmodel.c:1708` |
+| `KINDI_FNCPU_BARPROF` | (unset) | `kindi/fnmodel.c:1702` |
+| `KINDI_FNCPU_BARRIER` | (unset) | `kindi/fnmodel.c:1706` |
+| `KINDI_FNCPU_BIND` | (unset) | `kindi/fncpu.c:262` |
+| `KINDI_FNCPU_CHUNK` | `1024` | `kindi/fn_cpu.py:200` |
+| `KINDI_FNCPU_DYN` | (unset) | `kindi/fnmodel.c:1700` |
+| `KINDI_FNCPU_EXACT_ROUTER` | `0` | `kindi/fn_cpu.py:199` |
+| `KINDI_FNCPU_GEMM` | (unset) | `kindi/fnmodel.c:1694` |
+| `KINDI_FNCPU_GEMM_2D` | (unset) | `kindi/fnmodel.c:1698` |
+| `KINDI_FNCPU_GEMM_EMIN` | (unset) | `kindi/fnmodel.c:1696` |
+| `KINDI_FNCPU_GEMM_TB` | (unset) | `kindi/fncpu.c:914` |
+| `KINDI_FNCPU_HUGE` | (unset) | `kindi/fncpu.c:249` |
+| `KINDI_FNCPU_K6` | (unset) | `kindi/fncpu.c:288` |
+| `KINDI_FNCPU_MTP` | (empty) | `kindi/a3b_cpu.py:54` (+2 more) |
+| `KINDI_FNCPU_PACKED_GDN` | (unset) | `kindi/fnmodel.c:1692` |
+| `KINDI_FNCPU_PRIV` | (unset) | `kindi/fnmodel.c:1704` |
+| `KINDI_FNCPU_QUERY_PAIR` | (unset) | `kindi/fnmodel.c:1726` |
+| `KINDI_FNCPU_QUERY_PARALLEL` | (unset) | `kindi/fnmodel.c:1723` |
+| `KINDI_FNCPU_SHORT` | (unset) | `kindi/fnmodel.c:1710` |
+| `KINDI_FNCPU_WARM_PLE` | `bg` | `kindi/fn_cpu.py:343` |
 | `KINDI_FN_CARDS` | `0` | `kindi/qwen4exp_gen.py:144` |
 | `KINDI_FN_CPUS` | `os.environ.get("KINDI_MOE_CPUS0")` | `kindi/qwen4exp_gen.py:147` (+1 more) |
 | `KINDI_FN_DRAFT` | `auto` | `kindi/qwen4exp_gen.py:165` (+1 more) |
-| `KINDI_FN_DRAFT_CACHE` | `0` | `kindi/qwen4exp_gen.py:197` |
-| `KINDI_FN_DRAFT_K` | `2` | `kindi/qwen4exp_gen.py:239` (+2 more) |
-| `KINDI_FN_DRAFT_SAMPLED` | `1` | `kindi/qwen4exp_gen.py:527` |
+| `KINDI_FN_DRAFT_CACHE` | `0` | `kindi/qwen4exp_gen.py:201` |
+| `KINDI_FN_DRAFT_K` | `2` | `kindi/qwen4exp_gen.py:274` (+2 more) |
+| `KINDI_FN_DRAFT_SAMPLED` | `1` | `kindi/qwen4exp_gen.py:633` |
 | `KINDI_FN_EXPERT_GB` | (unset) | `kindi/qwen4exp_gen.py:150` |
-| `KINDI_FN_FCPU` | `0` | `kindi/qx_cpu.py:288` |
+| `KINDI_FN_FCPU` | `0` | `kindi/qx_cpu.py:316` |
 | `KINDI_FN_HEAD_IDLE` | `0` | `kindi/qwen4exp_gen.py:175` |
-| `KINDI_FN_SELFCHECK` | `1` | `kindi/qwen4exp_gen.py:433` |
+| `KINDI_FN_SELFCHECK` | `1` | `kindi/qwen4exp_gen.py:480` |
 | `KINDI_FOLD_SPLIT` | `1` | `kindi/spec.py:641` |
 | `KINDI_G4_CKPT_MAX` | `16` | `kindi/gemma4_cache.py:34` |
 | `KINDI_G4_DP4A` | `"1" if cc=="hip" or int(cc)>=61 else "0"` | `kindi/gemma4.py:57` |
@@ -216,7 +224,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_G4_PAD` | `1` | `kindi/gemma4.py:526` |
 | `KINDI_G4_PARK_MAX` | `4` | `kindi/gemma4_cache.py:35` |
 | `KINDI_G4_PLE_HOST` | `auto` | `kindi/gemma4.py:413` |
-| `KINDI_G4_PREFILL_BATCH` | `512` | `kindi/server.py:399` |
+| `KINDI_G4_PREFILL_BATCH` | `512` | `kindi/server.py:406` |
 | `KINDI_G4_PROMPT_CACHE` | `1` | `kindi/gemma4_cache.py:33` |
 | `KINDI_G4_Q5_DP4A` | `1` | `kindi/gemma4.py:53` |
 | `KINDI_G4_RESERVE_MB` | `1024` | `kindi/gemma4.py:473` |
@@ -241,21 +249,36 @@ variables, and are therefore not listed twice here.
 | `KINDI_HOT_MAX` | (unset) | `kindi/dsv41_cpu.c:1429` |
 | `KINDI_HOT_RESERVE2_MB` | (unset) | `kindi/dsv41_cpu.c:1449` (+1 more) |
 | `KINDI_HOT_RESERVE_MB` | (unset) | `kindi/dsv41_cpu.c:1428` (+1 more) |
-| `KINDI_INKLING2_DCACHE` | `default_dc` | `kindi/inkling2_gpu.py:305` |
+| `KINDI_INKLING2_DCACHE` | `default_dc` | `kindi/inkling2_gpu.py:330` |
 | `KINDI_INKLING2_MODE` | (empty) | `kindi/inkling2.py:315` (+1 more) |
-| `KINDI_INKLING_EFFORT` | (unset) | `kindi/inkling2_gen.py:149` |
-| `KINDI_INKLING_SELFCHECK` | `1` | `kindi/inkling2_gen.py:140` |
-| `KINDI_INKLING_TRACE` | (unset) | `kindi/inkling2_gpu.cu:2512` |
-| `KINDI_K420_MAX_EXPS` | `64` | `kindi/inkling2_gpu.py:252` |
-| `KINDI_K420_SPLIT` | `0.10` | `kindi/inkling2_gpu.py:239` |
+| `KINDI_INKLING_DRAFT` | (unset) | `kindi/inkling2_gen.py:184` |
+| `KINDI_INKLING_EFFORT` | (unset) | `kindi/inkling2_gen.py:173` |
+| `KINDI_INKLING_GRAPHS` | (unset) | `kindi/inkling2_gpu.cu:3917` |
+| `KINDI_INKLING_PARK_MB` | `0` | `kindi/inkling2_gen.py:145` |
+| `KINDI_INKLING_PARK_MIN` | `1024` | `kindi/inkling2_gen.py:147` |
+| `KINDI_INKLING_SELFCHECK` | `1` | `kindi/inkling2_gen.py:164` |
+| `KINDI_INKLING_SPEC` | `1` | `kindi/inkling2_gen.py:158` |
+| `KINDI_INKLING_SPEC_K` | `3` | `kindi/inkling2_gen.py:156` |
+| `KINDI_INKLING_TRACE` | (unset) | `kindi/inkling2_gpu.cu:2647` (+1 more) |
+| `KINDI_K420_MAX_EXPS` | `64` | `kindi/inkling2_gpu.py:277` |
+| `KINDI_K420_SPLIT` | `0.10` | `kindi/inkling2_gpu.py:264` |
 | `KINDI_KEEPALIVE_S` | `10` | `kindi/dsv41_server.py:69` (+1 more) |
 | `KINDI_KEXPF` | (empty) or `0` | `kindi/spec.py:153` (+1 more) |
-| `KINDI_LLVM` | (unset) | `kindi/cpu.py:100` |
-| `KINDI_LOG_RAW` | (unset) | `kindi/lightning_gen.py:332` (+2 more) |
+| `KINDI_KQ_SELFCHECK` | `1` | `kindi/kq_gen.py:153` |
+| `KINDI_LFM_PCHUNK` | `256` | `kindi/lfm3.py:214` |
+| `KINDI_LLVM` | (unset) | `kindi/cpu.py:104` |
+| `KINDI_LOG_RAW` | (unset) | `kindi/lightning_gen.py:335` (+2 more) |
+| `KINDI_LOOP_BA` | `ba` | `kindi/loop9b_ref.py:34` |
+| `KINDI_LOOP_GDN_HEADS` | `tile` | `kindi/loop9b_ref.py:98` |
+| `KINDI_LOOP_QKVZ` | `cat` | `kindi/loop9b_ref.py:33` |
+| `KINDI_LORA_ACTIVE` | (unset) | `kindi/lora_qx.py:321` |
 | `KINDI_LORA_BLOCKS` | `0` | `kindi/engine.py:322` |
+| `KINDI_LORA_DTYPE` | `f32` | `kindi/lora_qx.py:30` |
+| `KINDI_LORA_FUSED` | `1` | `kindi/lora_qx.py:35` |
 | `KINDI_LORA_KERNEL` | `"1" if nmp == 1 else "2"` | `kindi/engine.py:321` |
+| `KINDI_LORA_SCALE` | (unset) | `kindi/lora_qx.py:324` |
 | `KINDI_LT_ADAPT_PREFILL` | `1` | `kindi/lightning.py:147` |
-| `KINDI_LT_ADDED_TAGS` | `1` | `kindi/lightning_gen.py:176` |
+| `KINDI_LT_ADDED_TAGS` | `1` | `kindi/lightning_gen.py:178` |
 | `KINDI_LT_CHUNK` | (unset) | `kindi/lightning.py:145` |
 | `KINDI_LT_DCACHE` | `10` | `kindi/lightning.py:43` |
 | `KINDI_LT_DGRP` | `mvdg` | `kindi/lightning.py:794` |
@@ -268,41 +291,41 @@ variables, and are therefore not listed twice here.
 | `KINDI_LT_NSPLIT_TC` | `64` | `kindi/lightning.py:27` |
 | `KINDI_LT_PRE6` | `"1" if self.cc >= 60 else "0"` | `kindi/lightning.py:130` |
 | `KINDI_LT_RESERVE_MB` | `350` | `kindi/lightning.py:252` |
-| `KINDI_LT_SELFCHECK` | `1` | `kindi/lightning_gen.py:187` |
+| `KINDI_LT_SELFCHECK` | `1` | `kindi/lightning_gen.py:189` |
 | `KINDI_LT_SM75` | (unset) | `kindi/lightning.py:133` |
 | `KINDI_LT_TC` | `1` | `kindi/lightning.py:128` |
 | `KINDI_MEM_RESERVE_MB` | `96` or `256` or `32` | `kindi/engine.py:223` (+4 more) |
-| `KINDI_MODEL` | (empty) | `kindi/container.py:240` |
+| `KINDI_MODEL` | (empty) | `kindi/container.py:346` |
 | `KINDI_MOE_COPY` | `0` | `kindi/dsv41.py:451` |
 | `KINDI_MOE_CPUS0` | (unset) | `kindi/dsv41.py:126` (+3 more) |
 | `KINDI_MOE_CPUS1` | (unset) | `kindi/dsv41.py:127` (+2 more) |
 | `KINDI_MOE_DROP_CACHE` | `1` | `kindi/dsv41.py:475` |
-| `KINDI_MOE_FASTPF` | (unset) | `kindi/moe_cpu.c:1183` |
-| `KINDI_MOE_GB` | (unset) | `kindi/moe_cpu.c:1157` |
-| `KINDI_MOE_GB1` | (unset) | `kindi/moe_cpu.c:1160` |
-| `KINDI_MOE_GBD` | (unset) | `kindi/moe_cpu.c:1158` |
-| `KINDI_MOE_GBD1` | (unset) | `kindi/moe_cpu.c:1161` |
+| `KINDI_MOE_FASTPF` | (unset) | `kindi/moe_cpu.c:1184` |
+| `KINDI_MOE_GB` | (unset) | `kindi/moe_cpu.c:1158` |
+| `KINDI_MOE_GB1` | (unset) | `kindi/moe_cpu.c:1161` |
+| `KINDI_MOE_GBD` | (unset) | `kindi/moe_cpu.c:1159` |
+| `KINDI_MOE_GBD1` | (unset) | `kindi/moe_cpu.c:1162` |
 | `KINDI_MOE_IDLE` | `1` | `kindi/dsv41.py:432` (+1 more) |
 | `KINDI_MOE_PACK_GB` | (unset) | `kindi/dsv41_cpu.c:900` |
 | `KINDI_MOE_PACK_LIST` | (unset) | `kindi/dsv41_cpu.c:909` |
-| `KINDI_MOE_PFB` | (unset) | `kindi/moe_cpu.c:1162` |
-| `KINDI_MOE_PFD` | (unset) | `kindi/moe_cpu.c:1163` |
-| `KINDI_MOE_PROF` | (unset) | `kindi/moe_cpu.c:1250` |
+| `KINDI_MOE_PFB` | (unset) | `kindi/moe_cpu.c:1163` |
+| `KINDI_MOE_PFD` | (unset) | `kindi/moe_cpu.c:1164` |
+| `KINDI_MOE_PROF` | (unset) | `kindi/moe_cpu.c:1251` |
 | `KINDI_MOE_SHARE0` | `0.667` | `kindi/dsv41.py:435` (+2 more) |
 | `KINDI_MOE_SPIN` | `4000000` | `kindi/dsv41_cpu.c:1422` (+1 more) |
 | `KINDI_MOE_TRACE` | (unset) | `kindi/dsv41_cpu.c:2456` |
-| `KINDI_MOE_U12` | (unset) | `kindi/moe_cpu.c:1185` |
+| `KINDI_MOE_U12` | (unset) | `kindi/moe_cpu.c:1186` |
 | `KINDI_MOE_WEIGHTED` | `1` | `kindi/lightning.py:261` (+1 more) |
-| `KINDI_MOE_XCPUS` | (unset) | `kindi/moe_cpu.c:896` |
-| `KINDI_MOE_XSTEAL` | (unset) | `kindi/moe_cpu.c:1165` |
-| `KINDI_MTP` | `1` | `kindi/qwen4exp_gen.py:177` (+1 more) |
+| `KINDI_MOE_XCPUS` | (unset) | `kindi/moe_cpu.c:897` |
+| `KINDI_MOE_XSTEAL` | (unset) | `kindi/moe_cpu.c:1166` |
+| `KINDI_MTP` | `1` | `kindi/fingerprint.py:747` (+5 more) |
 | `KINDI_MTP_AMIN` | `0` | `kindi/qwen4exp_mtp.py:130` |
 | `KINDI_MTP_AUTO` | `0` | `kindi/qwen4exp_mtp.py:143` |
 | `KINDI_MTP_BACKOFF` | `8` | `kindi/qwen4exp_mtp.py:131` |
 | `KINDI_MTP_CHAIN` | `1` | `kindi/qwen4exp_mtp.py:255` |
-| `KINDI_MTP_COMPACT` | `1` | `kindi/qwen4exp_gpu.py:323` |
-| `KINDI_MTP_FILE` | (unset) | `kindi/qwen4exp_gpu.py:325` |
-| `KINDI_MTP_HEAD_N` | `0` | `kindi/qwen4exp_gpu.py:377` |
+| `KINDI_MTP_COMPACT` | `1` | `kindi/qwen4exp_gpu.py:329` |
+| `KINDI_MTP_FILE` | (unset) | `kindi/qwen35moe_gpu.py:93` (+1 more) |
+| `KINDI_MTP_HEAD_N` | `0` | `kindi/qwen4exp_gpu.py:384` |
 | `KINDI_MTP_HYST` | `0.10` | `kindi/qwen4exp_mtp.py:146` |
 | `KINDI_MTP_LM_PROMPT` | `1` | `kindi/qwen4exp_mtp.py:180` |
 | `KINDI_MTP_MIN_HOT_GB` | `0` | `kindi/qwen4exp_gen.py:167` (+2 more) |
@@ -310,136 +333,139 @@ variables, and are therefore not listed twice here.
 | `KINDI_MTP_PMIN` | `0.5` | `kindi/qwen4exp_mtp.py:123` |
 | `KINDI_MTP_PROBE` | `64` | `kindi/qwen4exp_mtp.py:144` |
 | `KINDI_MTP_PROBE_LEN` | `4` | `kindi/qwen4exp_mtp.py:145` |
-| `KINDI_MTP_RESERVE_GB` | `0.6` | `kindi/qwen4exp_gpu.py:794` |
+| `KINDI_MTP_RESERVE_GB` | `0.6` | `kindi/qwen4exp_gpu.py:815` |
 | `KINDI_MTP_STAGE_PROMPT` | (unset) | `kindi/qwen4exp_gpu.py:60` (+3 more) |
-| `KINDI_MTP_USAGE` | (unset) | `kindi/qwen4exp_gpu.py:380` |
-| `KINDI_MTP_USAGE_OUT` | (unset) | `kindi/qwen4exp_gpu.py:385` (+1 more) |
-| `KINDI_MTP_VOCAB` | (unset) | `kindi/fn_cpu.py:367` (+1 more) |
-| `KINDI_MTP_VOCAB_N` | `32768` | `kindi/qwen4exp_gpu.py:823` |
-| `KINDI_NB_BPS` | `4` | `kindi/nanbeige.py:691` |
-| `KINDI_NB_CPUF` | `0.55` | `kindi/nanbeige.py:34` |
-| `KINDI_NB_EMBD_HOST` | `"1" if kepler(cp, devices[0]) else "0"` | `kindi/nanbeige.py:284` |
-| `KINDI_NB_FA` | `1` | `kindi/nanbeige.py:970` |
-| `KINDI_NB_FASTMATH` | `1` | `kindi/nanbeige.py:61` |
+| `KINDI_MTP_USAGE` | (unset) | `kindi/qwen4exp_gpu.py:387` |
+| `KINDI_MTP_USAGE_OUT` | (unset) | `kindi/qwen4exp_gpu.py:392` (+1 more) |
+| `KINDI_MTP_VOCAB` | (unset) | `kindi/a3b_cpu.py:222` (+2 more) |
+| `KINDI_MTP_VOCAB_N` | `0` or `32768` | `kindi/a3b_cpu.py:224` (+1 more) |
+| `KINDI_NB_BPS` | `4` | `kindi/nanbeige.py:698` |
+| `KINDI_NB_CPUF` | `0.55` | `kindi/nanbeige.py:35` |
+| `KINDI_NB_EMBD_HOST` | `"1" if kepler(cp, devices[0]) else "0"` | `kindi/nanbeige.py:285` |
+| `KINDI_NB_FA` | `1` | `kindi/nanbeige.py:982` |
+| `KINDI_NB_FASTMATH` | `1` | `kindi/nanbeige.py:62` |
 | `KINDI_NB_FUSED_QKV` | `1` | `kindi/nanbeige.py:16` |
-| `KINDI_NB_HOST` | `1` | `kindi/nanbeige.py:410` |
-| `KINDI_NB_KBLAS` | `1` | `kindi/nanbeige.py:30` |
-| `KINDI_NB_KDQ_MB` | `128` | `kindi/nanbeige.py:31` |
-| `KINDI_NB_KFAST` | `1` | `kindi/nanbeige.py:208` |
-| `KINDI_NB_KINT` | (unset) | `kindi/nanbeige.py:209` |
-| `KINDI_NB_KROWS` | `0` | `kindi/nanbeige.py:1000` |
-| `KINDI_NB_KWARPS` | `2560` | `kindi/nanbeige.py:682` |
+| `KINDI_NB_HOST` | `1` | `kindi/nanbeige.py:414` |
+| `KINDI_NB_KBLAS` | `1` | `kindi/nanbeige.py:31` |
+| `KINDI_NB_KDQ_MB` | `128` | `kindi/nanbeige.py:32` |
+| `KINDI_NB_KFAST` | `1` | `kindi/nanbeige.py:209` |
+| `KINDI_NB_KINT` | (unset) | `kindi/nanbeige.py:210` |
+| `KINDI_NB_KROWS` | `0` | `kindi/nanbeige.py:1012` |
+| `KINDI_NB_KWARPS` | `2560` | `kindi/nanbeige.py:689` |
 | `KINDI_NB_LOGREQ` | (unset) | `kindi/nanbeige_gen.py:258` (+1 more) |
 | `KINDI_NB_LOOKUP_CONTEXT` | `0` | `kindi/nanbeige_gen.py:148` |
 | `KINDI_NB_LOOKUP_REUSE` | `0` | `kindi/nanbeige_gen.py:149` |
-| `KINDI_NB_PCHUNK` | `"256" if len(ids) <= 4096 and not self.k35 else "512"` | `kindi/nanbeige.py:1006` |
-| `KINDI_NB_REP` | (empty) | `kindi/nanbeige.py:221` |
-| `KINDI_NB_RESERVE_MB` | `300` | `kindi/nanbeige.py:275` |
+| `KINDI_NB_PCHUNK` | `"256" if len(ids) <= 4096 and not self.k35 else "512"` | `kindi/nanbeige.py:1018` |
+| `KINDI_NB_REP` | (empty) | `kindi/nanbeige.py:222` |
+| `KINDI_NB_RESERVE_MB` | `300` | `kindi/nanbeige.py:276` |
 | `KINDI_NB_SELFCHECK` | `1` | `kindi/nanbeige_gen.py:166` |
-| `KINDI_NB_SLOTS` | `2` | `kindi/nanbeige.py:35` |
-| `KINDI_NB_TC` | `1` | `kindi/nanbeige.py:305` |
-| `KINDI_NB_TSPLIT` | `0` | `kindi/nanbeige.py:1098` |
-| `KINDI_NB_TWARPS` | `24` | `kindi/nanbeige.py:1097` |
-| `KINDI_NB_VOLTA` | (empty) | `kindi/nanbeige.py:310` |
+| `KINDI_NB_SLOTS` | `2` | `kindi/nanbeige.py:36` |
+| `KINDI_NB_TC` | `1` | `kindi/nanbeige.py:306` |
+| `KINDI_NB_TSPLIT` | `0` | `kindi/nanbeige.py:1110` |
+| `KINDI_NB_TWARPS` | `24` | `kindi/nanbeige.py:1109` |
+| `KINDI_NB_VOLTA` | (empty) | `kindi/nanbeige.py:311` |
+| `KINDI_NEW_PYTHON` | `/opt/kindi-cu12/bin/python` | `kindi/container.py:246` |
 | `KINDI_NO_I8MM` | (unset) | `kindi/inkling2.py:137` |
 | `KINDI_NVCC` | `/usr/local/cuda/bin/nvcc` | `kindi/dsv41.py:53` |
 | `KINDI_NVCC2` | `/usr/local/cuda-12.4/bin/nvcc` | `kindi/dsv41.py:94` |
-| `KINDI_NVRTC` | (unset) | `kindi/qx_gpu.py:30` (+1 more) |
+| `KINDI_NVRTC` | (unset) | `kindi/qx_gpu.py:34` (+1 more) |
 | `KINDI_P100_FP16_PROMPT` | (empty) | `kindi/chunk.py:143` |
-| `KINDI_PARK_BRANCH` | `_PARK_DEFAULT` | `kindi/cache.py:964` (+1 more) |
-| `KINDI_PARK_SHARE` | `1` | `kindi/cache.py:965` |
+| `KINDI_PARK_BRANCH` | `_PARK_DEFAULT` | `kindi/cache.py:1004` (+1 more) |
+| `KINDI_PARK_SHARE` | `1` | `kindi/cache.py:1005` |
 | `KINDI_PIPE` | `1` | `kindi/dsv41.py:630` |
-| `KINDI_PROMPT_CACHE` | `1` | `kindi/cache.py:805` (+1 more) |
+| `KINDI_PROMPT_CACHE` | `1` | `kindi/cache.py:845` (+1 more) |
 | `KINDI_Q8X2` | `1` | `kindi/chunk.py:330` |
-| `KINDI_QXG_ADAPT` | `0` | `kindi/qwen4exp_gpu.py:505` |
-| `KINDI_QXG_ADAPT_DECAY` | `0.9` | `kindi/qwen4exp_cache.py:318` |
-| `KINDI_QXG_ADAPT_RING` | `32` | `kindi/qwen4exp_cache.py:416` |
-| `KINDI_QXG_ADAPT_SWAP` | `64` | `kindi/qwen4exp_cache.py:317` |
-| `KINDI_QXG_ADAPT_WINDOW` | `4` | `kindi/qwen4exp_cache.py:316` |
-| `KINDI_QXG_ARCH` | (unset) | `kindi/qwen4exp_gpu.py:176` |
-| `KINDI_QXG_CAL` | `1` | `kindi/qwen4exp_gpu.py:543` |
-| `KINDI_QXG_CAL_RATIO` | `0.05` | `kindi/qwen4exp_gpu.py:551` |
+| `KINDI_QD_CHUNK` | `512` | `kindi/qwen35dense.py:141` |
+| `KINDI_QXG_ADAPT` | `0` | `kindi/qwen4exp_gpu.py:512` |
+| `KINDI_QXG_ADAPT_DECAY` | `0.9` | `kindi/qwen4exp_cache.py:320` |
+| `KINDI_QXG_ADAPT_RING` | `32` | `kindi/qwen4exp_cache.py:424` |
+| `KINDI_QXG_ADAPT_SWAP` | `64` | `kindi/qwen4exp_cache.py:319` |
+| `KINDI_QXG_ADAPT_WINDOW` | `4` | `kindi/qwen4exp_cache.py:318` |
+| `KINDI_QXG_ARCH` | (unset) | `kindi/lora_qx.py:94` (+1 more) |
+| `KINDI_QXG_CAL` | `0` or `1` | `kindi/qwen35moe_gpu.py:106` (+1 more) |
+| `KINDI_QXG_CAL_RATIO` | `0.05` | `kindi/qwen4exp_gpu.py:568` |
 | `KINDI_QXG_CAUSAL_PREFILL` | `0` or `1` | `kindi/qwen4exp_gpu.py:54` (+1 more) |
-| `KINDI_QXG_CHUNK` | (unset) | `kindi/qwen4exp_gpu.py:643` |
-| `KINDI_QXG_COLDSUM` | `0` | `kindi/qwen4exp_gpu.py:1917` |
+| `KINDI_QXG_CHUNK` | `1024` | `kindi/qwen35moe_gpu.py:103` (+1 more) |
+| `KINDI_QXG_COLDSUM` | `0` | `kindi/qwen4exp_gpu.py:1950` |
 | `KINDI_QXG_COMPACT_STREAM` | (unset) | `kindi/qwen4exp_gpu.py:59` (+1 more) |
-| `KINDI_QXG_CUBIN` | `1` | `kindi/qx_gpu.py:119` |
-| `KINDI_QXG_D8MINB` | `3` | `kindi/qx_gpu.py:74` |
-| `KINDI_QXG_D8RW` | `2` | `kindi/qx_gpu.py:457` |
-| `KINDI_QXG_D8T1` | `auto` | `kindi/qx_gpu.py:616` |
-| `KINDI_QXG_D8T2` | `1` | `kindi/qx_gpu.py:456` |
-| `KINDI_QXG_D8TMINB` | `3` | `kindi/qx_gpu.py:77` |
-| `KINDI_QXG_DENSE1` | `8` | `kindi/qx_gpu.py:625` |
-| `KINDI_QXG_DEQ_REUSE` | `auto` | `kindi/qwen4exp_gpu.py:66` (+1 more) |
-| `KINDI_QXG_DLCM` | `auto` | `kindi/qx_gpu.py:82` (+1 more) |
-| `KINDI_QXG_EMB_GPU` | `1` | `kindi/qwen4exp_gpu.py:1600` |
-| `KINDI_QXG_EMB_STEP` | `1` | `kindi/qwen4exp_gpu.py:2856` |
+| `KINDI_QXG_CUBIN` | `1` | `kindi/qx_gpu.py:219` |
+| `KINDI_QXG_D8MINB` | `3` | `kindi/qx_gpu.py:146` |
+| `KINDI_QXG_D8RW` | `2` | `kindi/qx_gpu.py:558` |
+| `KINDI_QXG_D8T1` | `auto` | `kindi/qx_gpu.py:717` |
+| `KINDI_QXG_D8T2` | `1` | `kindi/qx_gpu.py:557` |
+| `KINDI_QXG_D8TMINB` | `3` | `kindi/qx_gpu.py:149` |
+| `KINDI_QXG_DENSE1` | `8` | `kindi/qx_gpu.py:726` |
+| `KINDI_QXG_DEQ_REUSE` | `auto` | `kindi/qwen4exp_gpu.py:68` (+1 more) |
+| `KINDI_QXG_DLCM` | `auto` | `kindi/qx_gpu.py:154` (+1 more) |
+| `KINDI_QXG_EMB_GPU` | `1` | `kindi/qwen4exp_gpu.py:1627` |
+| `KINDI_QXG_EMB_STEP` | `1` | `kindi/qwen4exp_gpu.py:2904` |
 | `KINDI_QXG_EXPSEG` | `1` | `kindi/qwen4exp_gpu.py:25` |
-| `KINDI_QXG_EXT` | `auto` | `kindi/qwen4exp_gpu.py:483` |
-| `KINDI_QXG_EXT_GB` | `0` | `kindi/qwen4exp_gpu.py:486` |
-| `KINDI_QXG_EXT_KEEP_GB` | `1.5` | `kindi/qwen4exp_gpu.py:494` |
-| `KINDI_QXG_EXT_MAX_GB` | `4` | `kindi/qwen4exp_gpu.py:493` |
-| `KINDI_QXG_EXT_PROMPT` | `256` | `kindi/qwen4exp_gpu.py:1628` |
-| `KINDI_QXG_FETCH` | `0` | `kindi/qwen4exp_cache.py:119` (+1 more) |
-| `KINDI_QXG_FETCH_N` | `1` | `kindi/qwen4exp_gpu.py:2563` |
-| `KINDI_QXG_FSGL` | `16` | `kindi/qx_gpu.py:330` |
-| `KINDI_QXG_FSLOTS` | `1` | `kindi/qx_gpu.py:329` |
-| `KINDI_QXG_FUSED` | `1` | `kindi/qwen4exp_gpu.py:1914` |
-| `KINDI_QXG_GDN4` | `0` | `kindi/qx_gpu.py:668` |
+| `KINDI_QXG_EXT` | `auto` | `kindi/qwen4exp_gpu.py:490` |
+| `KINDI_QXG_EXT_GB` | `0` | `kindi/qwen4exp_gpu.py:493` |
+| `KINDI_QXG_EXT_KEEP_GB` | `1.5` | `kindi/qwen4exp_gpu.py:501` |
+| `KINDI_QXG_EXT_MAX_GB` | `4` | `kindi/qwen4exp_gpu.py:500` |
+| `KINDI_QXG_EXT_PROMPT` | `256` | `kindi/qwen4exp_gpu.py:1655` |
+| `KINDI_QXG_FETCH` | `0` | `kindi/qwen4exp_cache.py:121` (+2 more) |
+| `KINDI_QXG_FETCH_N` | `1` | `kindi/qwen4exp_gpu.py:2611` |
+| `KINDI_QXG_FSGL` | `16` | `kindi/qx_gpu.py:431` |
+| `KINDI_QXG_FSLOTS` | `1` | `kindi/qx_gpu.py:430` |
+| `KINDI_QXG_FUSED` | `1` | `kindi/qwen35dense.py:184` (+1 more) |
+| `KINDI_QXG_GDN4` | `0` | `kindi/qx_gpu.py:769` |
 | `KINDI_QXG_GEMM_T` | `32` | `kindi/qwen4exp_gpu.py:42` |
-| `KINDI_QXG_GRAPH` | `1` | `kindi/qwen4exp_gpu.py:1839` |
-| `KINDI_QXG_HELPER_CPUS` | (unset) | `kindi/qwen4exp_cache.py:435` |
-| `KINDI_QXG_HOTSET` | (empty) | `kindi/qwen4exp_gpu.py:146` |
-| `KINDI_QXG_HOTSET_EVERY` | `512` | `kindi/qwen4exp_cache.py:505` |
-| `KINDI_QXG_I2F` | `1` | `kindi/qx_gpu.py:76` |
-| `KINDI_QXG_IDENSE` | `1` | `kindi/qx_gpu.py:464` |
-| `KINDI_QXG_KQ5` | `3` | `kindi/qx_gpu.py:80` |
-| `KINDI_QXG_LAYER_MAJOR` | `auto` | `kindi/qwen4exp_gpu.py:647` |
-| `KINDI_QXG_LMAX` | `8192` | `kindi/qwen4exp_gen.py:180` (+5 more) |
-| `KINDI_QXG_LM_MIN_HOT_GB` | `3` | `kindi/qwen4exp_gpu.py:462` |
-| `KINDI_QXG_LM_TOK` | `4096` | `kindi/qwen4exp_gpu.py:62` (+2 more) |
-| `KINDI_QXG_LM_TOK_DRAFT` | (unset) | `kindi/qwen4exp_gpu.py:67` (+1 more) |
-| `KINDI_QXG_PASS` | `0` | `kindi/qwen4exp_gen.py:189` (+1 more) |
+| `KINDI_QXG_GRAPH` | `1` | `kindi/qwen4exp_gpu.py:1872` |
+| `KINDI_QXG_HELPER_CPUS` | (unset) | `kindi/qwen4exp_cache.py:443` |
+| `KINDI_QXG_HOTSET` | (empty) | `kindi/qwen4exp_gpu.py:150` |
+| `KINDI_QXG_HOTSET_EVERY` | `512` | `kindi/qwen4exp_cache.py:513` |
+| `KINDI_QXG_I2F` | `1` | `kindi/qx_gpu.py:148` |
+| `KINDI_QXG_IDENSE` | `1` | `kindi/qx_gpu.py:565` |
+| `KINDI_QXG_KQ5` | `3` | `kindi/qx_gpu.py:152` |
+| `KINDI_QXG_LAYER_MAJOR` | `auto` | `kindi/qwen4exp_gpu.py:664` |
+| `KINDI_QXG_LMAX` | `8192` | `kindi/qwen35dense.py:169` (+7 more) |
+| `KINDI_QXG_LM_MIN_HOT_GB` | `3` | `kindi/qwen4exp_gpu.py:469` |
+| `KINDI_QXG_LM_TOK` | `4096` | `kindi/qwen4exp_gpu.py:64` (+2 more) |
+| `KINDI_QXG_LM_TOK_DRAFT` | (unset) | `kindi/qwen4exp_gpu.py:69` (+1 more) |
+| `KINDI_QXG_PASS` | `0` | `kindi/qwen4exp_gen.py:193` (+1 more) |
 | `KINDI_QXG_PFUSE` | `0` or `1` | `kindi/qwen4exp_gpu.py:47` (+1 more) |
 | `KINDI_QXG_PGEMM` | `tf32` or `fp16` | `kindi/qwen4exp_gpu.py:38` (+1 more) |
-| `KINDI_QXG_PIN` | `0` | `kindi/qwen4exp_cache.py:340` (+2 more) |
-| `KINDI_QXG_PLE_LOCK` | `auto` | `kindi/qwen4exp_gpu.py:711` |
-| `KINDI_QXG_PREFETCH_COMPUTE_GROUP` | `str(n_ready - n_hot)` | `kindi/qwen4exp_gpu.py:65` (+3 more) |
-| `KINDI_QXG_PREFETCH_ORDER` | (unset) | `kindi/qwen4exp_gpu.py:62` (+4 more) |
+| `KINDI_QXG_PIN` | `0` | `kindi/qwen4exp_cache.py:342` (+3 more) |
+| `KINDI_QXG_PLE_LOCK` | `auto` | `kindi/qwen4exp_gpu.py:728` |
+| `KINDI_QXG_PREFETCH_COMPUTE_GROUP` | `str(n_ready - n_hot)` | `kindi/qwen4exp_gpu.py:67` (+3 more) |
+| `KINDI_QXG_PREFETCH_ORDER` | (unset) | `kindi/qwen4exp_gpu.py:64` (+4 more) |
 | `KINDI_QXG_PREFETCH_PHASES` | (unset) | `kindi/qwen4exp_gpu.py:60` (+1 more) |
-| `KINDI_QXG_PREFETCH_PREFIX` | `0` | `kindi/qwen4exp_gpu.py:62` (+4 more) |
-| `KINDI_QXG_PREFETCH_SLICE` | `0` | `kindi/qwen4exp_gpu.py:63` (+4 more) |
-| `KINDI_QXG_PROFILE` | `1` | `kindi/qwen4exp_gpu.py:653` |
-| `KINDI_QXG_PROMPT_SUM` | (unset) | `kindi/qwen4exp_gpu.py:1536` |
-| `KINDI_QXG_Q6T` | `1` | `kindi/qx_gpu.py:79` |
+| `KINDI_QXG_PREFETCH_PREFIX` | `0` | `kindi/qwen4exp_gpu.py:64` (+4 more) |
+| `KINDI_QXG_PREFETCH_SLICE` | `0` | `kindi/qwen4exp_gpu.py:65` (+4 more) |
+| `KINDI_QXG_PROFILE` | `1` | `kindi/qwen4exp_gpu.py:670` |
+| `KINDI_QXG_PROMPT_SUM` | (unset) | `kindi/qwen4exp_gpu.py:1563` |
+| `KINDI_QXG_Q6T` | `1` | `kindi/qx_gpu.py:151` |
 | `KINDI_QXG_QCHUNK` | `64` | `kindi/qwen4exp_gpu.py:48` |
-| `KINDI_QXG_QSAK` | `1` | `kindi/qx_gpu.py:207` |
-| `KINDI_QXG_RESERVE_GB` | (unset) | `kindi/qwen4exp_gpu.py:435` (+1 more) |
+| `KINDI_QXG_QSAK` | `1` | `kindi/qx_gpu.py:299` |
+| `KINDI_QXG_RESERVE_GB` | (unset) | `kindi/qwen4exp_gpu.py:442` (+1 more) |
 | `KINDI_QXG_RING` | `32` | `kindi/qwen4exp_gpu.py:59` (+1 more) |
-| `KINDI_QXG_ROUTER2` | `1` | `kindi/qx_gpu.py:78` |
-| `KINDI_QXG_STREAM` | `auto` | `kindi/qwen4exp_gpu.py:639` |
-| `KINDI_QXG_STREAM_MIN` | `64` | `kindi/qwen4exp_gpu.py:1191` |
+| `KINDI_QXG_ROUTER2` | `1` | `kindi/qx_gpu.py:150` |
+| `KINDI_QXG_STREAM` | `auto` | `kindi/qwen4exp_gpu.py:656` |
+| `KINDI_QXG_STREAM_MIN` | `64` | `kindi/qwen4exp_gpu.py:1213` |
 | `KINDI_QXG_STREAM_UPLOAD` | (unset) | `kindi/qwen4exp_gpu.py:59` (+1 more) |
-| `KINDI_QXG_T2FIX` | `1` | `kindi/qx_gpu.py:458` |
-| `KINDI_QXG_TC` | `auto` | `kindi/qx_gpu.py:591` |
-| `KINDI_QXG_TCX` | `auto` | `kindi/qwen4exp_gpu.py:637` |
-| `KINDI_QXG_TENSOR_QSA` | (unset) | `kindi/qwen4exp_gpu.py:66` (+3 more) |
-| `KINDI_QXG_TIMELINE` | (unset) | `kindi/qwen4exp_gpu.py:2934` |
-| `KINDI_QXG_USAGE` | (unset) | `kindi/qwen4exp_gpu.py:403` |
-| `KINDI_QXG_WILLNEED` | `auto` | `kindi/qwen4exp_gpu.py:670` |
-| `KINDI_QXG_WIN_FREE` | `1` | `kindi/qwen4exp_gpu.py:1621` |
-| `KINDI_QXG_XTILE` | `1` | `kindi/qx_gpu.py:266` |
-| `KINDI_QX_COLLAPSE` | `1` | `kindi/qx_cpu.py:219` |
-| `KINDI_QX_CPUS` | (unset) | `kindi/qx_cpu.py:193` |
-| `KINDI_QX_DN` | `32` | `kindi/qwen4exp_gpu.py:628` (+3 more) |
-| `KINDI_QX_DNCOPY` | `auto` | `kindi/qx_cpu.py:222` |
-| `KINDI_QX_HOSTPIN` | `1` | `kindi/qx_cpu.py:255` |
-| `KINDI_QX_NIB` | `auto` | `kindi/qx_cpu.py:209` |
-| `KINDI_QX_NUMA` | `auto` | `kindi/qx_cpu.py:234` |
+| `KINDI_QXG_T2FIX` | `1` | `kindi/qx_gpu.py:559` |
+| `KINDI_QXG_TC` | `auto` | `kindi/qx_gpu.py:692` |
+| `KINDI_QXG_TCX` | `auto` | `kindi/qwen4exp_gpu.py:654` |
+| `KINDI_QXG_TENSOR_QSA` | (unset) | `kindi/qwen4exp_gpu.py:68` (+3 more) |
+| `KINDI_QXG_TIMELINE` | (unset) | `kindi/qwen4exp_gpu.py:2982` |
+| `KINDI_QXG_USAGE` | (unset) | `kindi/qwen4exp_gpu.py:410` |
+| `KINDI_QXG_WILLNEED` | `auto` | `kindi/qwen4exp_gpu.py:687` |
+| `KINDI_QXG_WIN_FREE` | `1` | `kindi/qwen4exp_gpu.py:1648` |
+| `KINDI_QXG_XTILE` | `1` | `kindi/qx_gpu.py:367` |
+| `KINDI_QX_COLLAPSE` | `1` | `kindi/qx_cpu.py:242` |
+| `KINDI_QX_CPUS` | (unset) | `kindi/qx_cpu.py:215` |
+| `KINDI_QX_DN` | `256` or `32` | `kindi/qwen35moe_gpu.py:101` (+4 more) |
+| `KINDI_QX_DNCOPY` | `auto` | `kindi/qx_cpu.py:234` |
+| `KINDI_QX_GUCOPY` | `0` | `kindi/qx_cpu.py:249` |
+| `KINDI_QX_HOSTPIN` | `1` | `kindi/qx_cpu.py:283` |
+| `KINDI_QX_NIB` | `auto` | `kindi/qx_cpu.py:233` |
+| `KINDI_QX_NUMA` | `auto` | `kindi/qx_cpu.py:262` |
 | `KINDI_QX_NUMA_FAKE` | (unset) | `kindi/qx_cpu.py:135` |
 | `KINDI_QX_ONE` | (unset) | `kindi/qx_cpu.py:90` (+1 more) |
 | `KINDI_QX_VDEC` | (unset) | `kindi/qx_cpu.py:92` (+1 more) |
-| `KINDI_QX_XS_GB` | `0` | `kindi/qx_cpu.py:204` |
+| `KINDI_QX_XS_GB` | `0` | `kindi/qx_cpu.py:226` |
 | `KINDI_RESPONSE_FORMAT` | (empty) | `kindi/oai.py:35` (+1 more) |
 | `KINDI_ROWS_PREFETCH` | `1` | `kindi/qwen4exp_ref.py:30` |
 | `KINDI_SAMPLER_ORDER` | `llama` | `kindi/sampling.py:19` |
@@ -450,19 +476,19 @@ variables, and are therefore not listed twice here.
 | `KINDI_SPEC` | `0` | `kindi/dspine.py:41` (+6 more) |
 | `KINDI_SPEC_B0_K2_MAX` | `1024` | `kindi/spec.py:58` |
 | `KINDI_SPEC_B2_MAX` | `0` | `kindi/spec.py:59` |
-| `KINDI_SPEC_CTX` | (unset) | `kindi/spec.py:1860` |
-| `KINDI_SPEC_DRAFT_HEAD` | (unset) | `kindi/spec.py:1805` (+2 more) |
+| `KINDI_SPEC_CTX` | (unset) | `kindi/spec.py:1865` |
+| `KINDI_SPEC_DRAFT_HEAD` | (unset) | `kindi/spec.py:1810` (+2 more) |
 | `KINDI_SPEC_GUARD` | `1` | `kindi/spec.py:1221` |
 | `KINDI_SPEC_GUARD_BOUND` | `2.5` | `kindi/spec.py:1098` |
 | `KINDI_SPEC_GUARD_BOUND_DEPTH` | `8192` | `kindi/spec.py:1100` |
 | `KINDI_SPEC_GUARD_FROM` | `32768` | `kindi/spec.py:62` |
 | `KINDI_SPEC_GUARD_LOG` | (unset) | `kindi/spec.py:1135` |
 | `KINDI_SPEC_K` | `"1" if mode == "mtp" else "4"` or `4` | `kindi/spec.py:1347` (+1 more) |
-| `KINDI_SPEC_KNOWN` | `1` | `kindi/cache.py:1075` |
+| `KINDI_SPEC_KNOWN` | `1` | `kindi/cache.py:1122` |
 | `KINDI_SPEC_MTP_K2_MAX` | `8192` | `kindi/spec.py:57` |
-| `KINDI_SPEC_PACK` | (unset) | `kindi/spec.py:1855` (+1 more) |
+| `KINDI_SPEC_PACK` | (unset) | `kindi/spec.py:1860` (+1 more) |
 | `KINDI_SPEC_SAMPLE` | `1` | `kindi/spec.py:1356` |
-| `KINDI_SPEC_WINDOW` | `8192` | `kindi/spec.py:1860` |
+| `KINDI_SPEC_WINDOW` | `8192` | `kindi/spec.py:1865` |
 | `KINDI_SPLIT` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1681` |
 | `KINDI_SPLIT_CARD` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2240` |
 | `KINDI_SPLIT_COPY_CPU` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2072` |
@@ -472,6 +498,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_SPLIT_PF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2179` |
 | `KINDI_SPLIT_PF_N` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2181` |
 | `KINDI_SPLIT_STREAM` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1683` |
+| `KINDI_STALL_LOG_S` | `30` | `kindi/cache.py:187` |
 | `KINDI_TC` | `0` | `kindi/engine.py:597` (+5 more) |
 | `KINDI_TC_B2` | (empty) | `kindi/tc.py:51` |
 | `KINDI_TC_DP4A` | `0` | `kindi/tc.py:74` |
@@ -485,13 +512,14 @@ variables, and are therefore not listed twice here.
 | `KINDI_TC_NW` | (empty) | `kindi/spec.py:405` |
 | `KINDI_TC_TMAX` | `8` | `kindi/spec.py:46` |
 | `KINDI_TC_TUNE` | `0` | `kindi/spec.py:426` (+1 more) |
-| `KINDI_TC_TURING` | `0` | `kindi/spec.py:1790` (+2 more) |
+| `KINDI_TC_TURING` | `0` | `kindi/spec.py:1795` (+2 more) |
 | `KINDI_TESTED_CC` | (empty) | `kindi/tc.py:39` |
 | `KINDI_THP` | `0` | `kindi/engine.py:71` |
 | `KINDI_THREADS` | (unset) | `kindi/inkling2.py:388` |
 | `KINDI_TP` | (empty) | `kindi/engine.py:631` |
 | `KINDI_TP_SPLIT` | `auto` | `kindi/tp.py:942` |
-| `KINDI_VERIFY_ON_START` | (unset) | `kindi/container.py:245` |
+| `KINDI_VERIFY_CACHE` | `~/.kindi/verified.json` | `kindi/fingerprint.py:626` |
+| `KINDI_VERIFY_ON_START` | (unset) | `kindi/container.py:360` |
 | `KINDI_XC_ADAPT` | (unset) | `kindi/dsv41_cpu.c:981` (+1 more) |
 | `KINDI_XC_ASYNC` | (unset) | `kindi/dsv41_cpu.c:2374` |
 | `KINDI_XC_CAL` | `1` | `kindi/dsv41.py:457` |
@@ -503,12 +531,13 @@ variables, and are therefore not listed twice here.
 | `KINDI_XS_AGE` | (unset) | `kindi/xstore.c:368` |
 | `KINDI_XS_CHECK` | (unset) | `kindi/xstore.c:370` |
 | `KINDI_XS_CHUNK` | `str(1 << 20)` | `kindi/dsv41_cpu.c:1194` (+1 more) |
+| `KINDI_XS_CHUNK_KB` | `0` | `kindi/a3b_cpu.py:198` |
 | `KINDI_XS_CPUS` | (unset) | `kindi/xstore.c:324` |
 | `KINDI_XS_DIRECT` | (unset) | `kindi/xstore.c:358` |
 | `KINDI_XS_DROP` | `0` | `kindi/dsv41.py:463` |
 | `KINDI_XS_EARLY` | (unset) | `kindi/dsv41_cpu.c:2550` |
 | `KINDI_XS_FB_KEEP` | (unset) | `kindi/xstore.c:457` |
-| `KINDI_XS_GB` | (unset) | `kindi/dsv41_cpu.c:1036` (+1 more) |
+| `KINDI_XS_GB` | `8` | `kindi/a3b_cpu.py:196` (+2 more) |
 | `KINDI_XS_LOG_S` | (unset) | `kindi/xstore.c:381` (+1 more) |
 | `KINDI_XS_MIRROR` | (unset) | `kindi/dsv41_cpu.c:1172` |
 | `KINDI_XS_MISS_LOG` | (unset) | `kindi/dsv41_cpu.c:1154` |
@@ -522,4 +551,4 @@ variables, and are therefore not listed twice here.
 | `KINDI_XS_PIN` | (unset) | `kindi/xstore.c:366` |
 | `KINDI_XS_PIN_LIST` | (unset) | `kindi/dsv41_cpu.c:1201` |
 | `KINDI_XS_PROTECT` | (unset) | `kindi/xstore.c:367` |
-| `KINDI_XS_THREADS` | `8` | `kindi/dsv41_cpu.c:1193` (+1 more) |
+| `KINDI_XS_THREADS` | `16` or `8` | `kindi/a3b_cpu.py:197` (+2 more) |

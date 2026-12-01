@@ -213,7 +213,11 @@ def cmd_fast_head(cfg, a):
 def cmd_verify(cfg, a):
     _setup_gpu_env(cfg)
     from .verify import run
-    return run(cfg, log=log)
+    rc = run(cfg, log=log)
+    if rc in (0, 1):                     # PASS or FAIL (2: no reference): kept for kindi plan (the verify-once cache)
+        from .fingerprint import record_verify
+        record_verify(cfg["pack"], rc, log=log)
+    return rc
 
 
 def cmd_bench(cfg, a):
@@ -340,6 +344,9 @@ def cmd_cards(cfg, a):
 
 
 def cmd_plan(cfg, a):
+    if a.rest and not a.rest[0].startswith("-"):
+        from . import fingerprint
+        return fingerprint.main(a.rest)
     from . import place
     return place.main(a.rest)
 
@@ -401,6 +408,9 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
         if args[0] == "plan":
+            if len(args) > 1 and not args[1].startswith("-"):     # kindi plan FILE: the model-family fingerprint
+                from . import fingerprint
+                return fingerprint.main(args[1:])
             from . import place
             return place.main(args[1:])
         from . import route
@@ -411,7 +421,10 @@ def main(argv=None):
     p.add_argument("--pack")
     p.add_argument("--state-dir", dest="state_dir")
     p.add_argument("--ctx", type=int)
-    p.add_argument("--lora", help="LoRA adapter: a PEFT folder, or the hash of one converted into the pack")
+    p.add_argument("--lora", action="append",
+                   help="LoRA adapter: [name=]FILE[:scale] (a GGUF LoRA, a PEFT folder, or the hash of one converted "
+                        "into the pack); repeat for more adapters (A3B / Flash-Next engine: chosen per request by "
+                        "the adapter field or the model alias MODEL+NAME)")
     p.add_argument("--version", action="version", version="kindi " + __version__)
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("convert", help="build the weight pack from the GGUF")
@@ -446,6 +459,10 @@ def main(argv=None):
     s.add_argument("--turbo", action="store_true",
                    help="faster settings with slightly different output (kindi turbo lists them)")
     s.add_argument("--explain", action="store_true", help="with --turbo: print what turbo changes and exit")
+    # docs/LORA.md and the 0.9 CHANGELOG write `kindi serve --lora ...`: the same option after the subcommand (its own
+    # dest, since a subparser's default would overwrite the value given before it)
+    s.add_argument("--lora", action="append", dest="serve_lora", metavar="[NAME=]FILE[:SCALE]",
+                   help="LoRA adapter (as kindi --lora); repeat for more adapters")
     sub.add_parser("turbo", help="list the turbo settings: speed and output change for each")
     s = sub.add_parser("chat", help="chat in the terminal")
     s.add_argument("--system", default="")
@@ -473,7 +490,9 @@ def main(argv=None):
     s.add_argument("--json", action="store_true", help="one JSON list (id, what, size_gb, fits, downloaded)")
     s = sub.add_parser("cards", help="list every GPU: VRAM, free memory, PCIe link, bandwidth, supported or not")
     s.add_argument("--json", action="store_true")
-    s = sub.add_parser("plan", help="place models on the cards and write the plan file (kindi plan --help)", add_help=False)
+    s = sub.add_parser("plan", help="kindi plan FILE: what a GGUF is and how Kindi runs it (header only; also "
+                                    "ORG/REPO/FILE.gguf on Hugging Face); kindi plan --model ...: place models on the "
+                                    "cards (kindi plan --help)", add_help=False)
     s.add_argument("rest", nargs=argparse.REMAINDER)
     s = sub.add_parser("route", help="one OpenAI endpoint in front of the plan's servers (kindi route --help)", add_help=False)
     s.add_argument("rest", nargs=argparse.REMAINDER)
@@ -499,6 +518,10 @@ def main(argv=None):
     if a.cmd == "serve" and getattr(a, "turbo", False):
         os.environ["KINDI_TURBO"] = "1"
     ov = {k: getattr(a, k, None) for k in ("pack", "state_dir", "ctx", "host", "port", "api_key", "head", "lora")}
+    if getattr(a, "serve_lora", None):
+        ov["lora"] = (ov.get("lora") or []) + a.serve_lora
+    if isinstance(ov.get("lora"), list):
+        ov["lora"] = ",".join(ov["lora"])
     cfg = C.load(a.config, ov)
     return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
             "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,

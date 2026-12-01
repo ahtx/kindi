@@ -1402,6 +1402,11 @@ def _dist(self, row, best):
     self._ylog_row, self._best, self._ylog_ok = row, best, True
     smp = self._spsampler
     yl, nl, ymap = self.ylog, int(self.ylog_n), self.ylog_map
+    with cp.cuda.Device(getattr(smp, "dev", cp.cuda.runtime.getDevice())):     # K3 (see kindi.sampling.Sampler)
+        return _dist_gpu(self, smp, yl, nl, ymap, temperature, top_p, top_k, min_p)
+
+
+def _dist_gpu(self, smp, yl, nl, ymap, temperature, top_p, top_k, min_p):
     smp.cn.fill(0)
     kk = int(top_k or 0)
     band = np.float32(sampling.BAND_T * temperature)

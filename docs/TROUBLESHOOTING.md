@@ -36,3 +36,85 @@ the `docker run` command. Rootless Docker runs the container's root as your user
 
 **`kindi verify` fails.** The pack is from a different model file, or the GPU stack differs from the tested one.
 Re-run `kindi convert --force` from the official file and check the driver.
+
+**How `kindi verify` decides a near-tie.** Kindi and llama.cpp add numbers in a different order. When the two best
+tokens have almost the same score, the two engines can choose different tokens. Such a difference is a near-tie. It is
+not a failure. A difference is a near-tie when one of these two gaps is within the limit of the model family:
+
+- llama.cpp's top-2 gap: the log-probability difference between its two best tokens at that position (from the
+  reference file).
+- Kindi's top-2 gap: the logit difference between Kindi's two best tokens at the same position.
+
+A difference where both gaps are above the limit fails. On a difference, `kindi verify` writes both gaps, for example
+`llama.cpp top-2 gap 0.1890, Kindi top-2 gap 0.0250`. The limits are:
+
+| Model family | Near-tie limit |
+|---|---|
+| Bonsai (ternary), Nanbeige | under 0.01 |
+| MiniCPM5, LFM3 (teacher-forced; at most 2% of the tokens) | under 0.15 |
+| Lightning | the noise floor of the reference file (the largest gap where llama.cpp disagrees with itself) |
+| Flash-Next, Qwen3.6-35B-A3B, Ornith, Qwen3.8-27B | 0.35 or less |
+| DeepSeek V4.1 Flash (`kindi-dsv41 verify`) | 0.75 or less, and 98.5% top-1 agreement |
+| Gemma 4, Nemotron | no near-tie rule: the first 12 tokens of each prompt must agree |
+
+Bonsai, Nanbeige and Lightning also accept a difference where llama.cpp itself gives Kindi's token with one token per
+batch (the `alt` run of the reference).
+
+## An agent cannot connect
+
+Go through these checks in order. Each one tells you which part is wrong. Replace `127.0.0.1:8093` with your address.
+
+1. **Does the server answer?** `curl -s 127.0.0.1:8093/health` must print `"ok":true`. If it does not, the server is not
+   running: `docker ps` (or `podman ps`) lists it, and `docker logs kindi` says why it stopped.
+2. **Does the API answer?** `curl -s 127.0.0.1:8093/v1/models` must print the model's name. With an API key, add
+   `-H "Authorization: Bearer <key>"`; without it you get `401`.
+3. **Does a chat request work?** Use the command in [TUTORIAL.md](TUTORIAL.md), step 3. If this works and the agent does
+   not, the problem is in the agent's settings.
+4. **Is it the right provider?** The base URL must end in `/v1` (`http://127.0.0.1:8093/v1`, not `.../v1/chat/completions`). The
+   API style is "openai-completions" (chat completions). In pi, do not choose the built-in OpenAI provider: it sends the
+   request to OpenAI's servers and answers `401`. Add a provider of your own ([DOCKER.md](DOCKER.md)).
+5. **Is the agent in a container or another computer?** `127.0.0.1` is then the container or that computer, not the one
+   with Kindi. Use `--network host`, or the address of the computer with Kindi and `install.sh --lan`
+   ([DOCKER.md](DOCKER.md#serve-your-local-network)).
+6. **Windows and WSL2.** An agent on Windows reaches a server in WSL2 at `http://localhost:8093/v1` in current Windows
+   builds. If it does not, use the WSL address (`wsl hostname -I`), or run the agent inside WSL ([WINDOWS.md](WINDOWS.md)).
+7. **Does it time out on the first request?** Kindi reads a long first prompt at tens of tokens a second. Raise the agent's
+   timeout to 30 minutes and allow one retry at most ([AGENTS.md](AGENTS.md)). `curl -s 127.0.0.1:8093/health` shows
+   `prompt_read` while it works.
+8. **`400` with `context_length_exceeded`.** The conversation is longer than the server's context. Let the agent
+   summarise earlier turns, or start with a larger `--ctx`.
+9. **Tool calls do not run.** Keep the list of tools the same on every request, and give the model a short system
+   prompt. A small model needs few tools ([AGENTS.md](AGENTS.md)).
+
+If every check passes and the agent still does not work, tell us the agent's name and version, the base URL that you set,
+and the output of checks 1 to 3.
+
+## Each request reads the whole prompt again
+
+Kindi keeps the prompt state of earlier requests. A new request reads only the tokens after the longest part that
+is the same as a kept prompt. A change near the start of the prompt makes Kindi read all the tokens after that
+change again. Do these checks:
+
+1. Look at the server log. The line `prompt: N reused, M read` shows how many prompt tokens Kindi reused.
+2. Make sure that the system prompt does not contain a clock time, a date, a random ID or a changing tool list.
+3. Make sure that the agent does not edit or shorten earlier turns. Some agents compact the history. After a
+   compaction, the next request reads the full prompt one time.
+4. Add new text only at the end of the prompt (append-only).
+
+## The server stops at start with "not enough GPU memory"
+
+Another process holds the card's memory. The message lists the processes (pid, name, MiB). Stop them and start
+Kindi again. Kindi does not move to the CPU by itself; set `KINDI_DEVICE=cpu` if you want the CPU. The exit code is 3.
+
+## `Failed to find CUDA headers` with a native CuPy install (not Docker)
+
+The Docker images carry their own CUDA toolkit. If you run Kindi from a Python environment of your own, CuPy compiles Kindi's
+kernels at the first start and needs the CUDA headers. A plain `pip install cupy-cuda12x` has no headers, and the first
+kernel stops with `RuntimeError: Failed to find CUDA headers`. Install CuPy with its toolkit extra:
+
+```sh
+pip install "cupy-cuda12x[ctk]"
+```
+
+or point `CUDA_PATH` at a CUDA toolkit. We checked this setup with CuPy 14.2 and the CUDA 12.9 runtime on two Quadro K1200
+cards (the 27B passes `kindi verify`, token-exact). On Windows, see the native install steps in [INSTALL.md](INSTALL.md).

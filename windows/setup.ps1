@@ -15,9 +15,21 @@ Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICE
 [CmdletBinding()]
 param([string]$Dir = "", [switch]$Uninstall, [switch]$Purge, [switch]$NoAutostart, [switch]$NoPath)
 $ErrorActionPreference = "Stop"
-if (-not $Dir) { $Dir = Join-Path $env:LOCALAPPDATA "Programs\Kindi" }
+# Folders: the environment first, then the shell's known folder, then a path under the profile. GetFolderPath returns an
+# empty string when the profile is redirected (a changed USERPROFILE) and for a few unusual accounts.
+function FirstSet([string[]]$c) { foreach ($x in $c) { if ($x -and $x.Trim()) { return $x } } return "" }
+$profileDir = FirstSet @($env:USERPROFILE, [Environment]::GetFolderPath("UserProfile"), $HOME)
+$localApp = FirstSet @($env:LOCALAPPDATA, [Environment]::GetFolderPath("LocalApplicationData"), $(if ($profileDir) { Join-Path $profileDir "AppData\Local" }))
+$roamApp = FirstSet @($env:APPDATA, [Environment]::GetFolderPath("ApplicationData"), $(if ($profileDir) { Join-Path $profileDir "AppData\Roaming" }))
+if (-not $localApp) { throw "cannot find the user's LOCALAPPDATA folder (neither LOCALAPPDATA nor USERPROFILE is set)" }
+# an uninstall without -Dir removes the folder the install recorded (a -Dir install is not at the default place)
+$appKeyEarly = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kindi"
+if (-not $Dir -and $Uninstall -and (Test-Path $appKeyEarly)) { $Dir = [string](Get-ItemProperty $appKeyEarly).InstallLocation }
+if (-not $Dir) { $Dir = Join-Path $localApp "Programs\Kindi" }
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
-$menu = Join-Path ([Environment]::GetFolderPath("Programs")) "Kindi"
+$programs = FirstSet @([Environment]::GetFolderPath("Programs"), $(if ($roamApp) { Join-Path $roamApp "Microsoft\Windows\Start Menu\Programs" }))
+if (-not $programs) { throw "cannot find the Start menu Programs folder (APPDATA is not set)" }
+$menu = Join-Path $programs "Kindi"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $appKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kindi"
 function Say($m) { Write-Host "kindi setup: $m" }
@@ -58,7 +70,7 @@ if ($Uninstall) {
     if (Test-Path $appKey) { Remove-Item -Recurse -Force $appKey }
     if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir; Say "removed $Dir" }
     if ($Purge) {
-        foreach ($p in (Join-Path $env:USERPROFILE ".kindi"), (Join-Path $env:APPDATA "Kindi"), (Join-Path $env:LOCALAPPDATA "Kindi")) {
+        foreach ($p in @(($profileDir | Where-Object { $_ } | ForEach-Object { Join-Path $_ ".kindi" }), ($roamApp | Where-Object { $_ } | ForEach-Object { Join-Path $_ "Kindi" }), (Join-Path $localApp "Kindi"))) {
             if (Test-Path $p) { Remove-Item -Recurse -Force $p; Say "removed $p" }
         }
     } else { Say "kept the models and settings (%USERPROFILE%\.kindi, %APPDATA%\Kindi); -Purge removes them" }

@@ -646,8 +646,8 @@ def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
         hp = tc_hp_for(man)
         if hp is not None:
             os.environ["KINDI_TC_HP"] = hp         # before kindi.spec is imported: it reads this once
-            log("Hadamard block 4096: high-precision activations on (measured 4/4 at 122 tok/s; "
-                "KINDI_TC_HP=0 asks for the default activations, measured 3/4)")
+            log("Hadamard block 4096: high-precision activations on (token-exact; "
+                "KINDI_TC_HP=0 asks for the int8 activations, which matched 1 of 4 prompts on an RTX 3080)")
         from .tp import TPEngine
         from . import spec
         spec.install(log)                       # KINDI_TC=1: tensor-core plans (one sm_80+ card); no-op otherwise
@@ -656,4 +656,12 @@ def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
         if lora is not None and lora[0]:
             raise SystemExit("kindi: LoRA adapters need the single-card engine (not the plan engine yet)")
         return TPEngine(pack, ctx=ctx, log=log)
-    return Engine(pack, ctx=ctx, clusters=clusters, log=log, lora=lora)
+    # U3: a card another process holds stops here with the holders named, not as a CuPy traceback
+    from . import vramguard
+    vramguard.check((weights >> 20) + vramguard.MARGIN_MIB, "this model's weights", log=log)
+    try:
+        return Engine(pack, ctx=ctx, clusters=clusters, log=log, lora=lora)
+    except cp.cuda.memory.OutOfMemoryError as e:
+        free = cp.cuda.runtime.memGetInfo()
+        vramguard.check(10 ** 9, "the weights and a %d-token context (%s)" % (ctx, str(e).split(".")[0]), log=log)
+        raise SystemExit("kindi: out of GPU memory loading the model (%d MiB free): %s" % (free[0] >> 20, e))

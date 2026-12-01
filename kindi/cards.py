@@ -28,7 +28,8 @@ BW_NAME = [("RTX 3090", 936), ("RTX 3080 Ti", 912), ("RTX 3080", 760), ("RTX 307
            ("GTX 1070", 256), ("GTX 1060", 192), ("TITAN X", 480), ("Tesla P100", 732), ("Tesla P40", 346),
            ("Tesla V100", 900), ("V100S", 1134), ("Tesla T4", 320), ("A100", 1555), ("CMP 170HX", 1500),
            ("Quadro M4000", 192), ("Quadro M5000", 211), ("Quadro M6000", 317), ("Quadro K1200", 80),
-           ("Quadro K420", 29), ("Quadro K4200", 173), ("Quadro K6000", 288), ("Tesla K40", 288), ("Tesla K80", 240)]
+           ("Quadro K420", 29), ("Quadro K4200", 173), ("Quadro K6000", 288), ("Tesla K40", 288), ("Tesla K80", 240), ("Tesla M10", 83), ("Quadro P400", 32),
+           ("P106", 192)]
 
 
 def cc_from_name(n):
@@ -42,12 +43,54 @@ def cc_from_name(n):
         (r"Quadro M2000|Quadro M4000|Quadro M5000|Quadro M6000|Quadro M3000M|Quadro M4000M|Quadro M5000M|Tesla M4$|"
          r"Tesla M40|Tesla M6$|Tesla M60|GTX 950|GTX 960|GTX 970|GTX 980|GTX 965M", 52),
         (r"K620|K1200|K2200|GTX 75|GTX 9|M[0-9]", 50),
-        (r"GTX 10|Quadro P|TITAN X|Tesla P", 61), (r"RTX 20|GTX 16|Quadro RTX|T4", 75),
+        (r"GTX 10|Quadro P|TITAN X|Tesla P|P10[2-6]-", 61), (r"RTX 20|GTX 16|Quadro RTX|T4", 75),
         (r"RTX 30|A[0-9]", 86), (r"RTX 40|L4", 89), (r"RTX 50", 120)]
     for pat, cc in rules:
         if re.search(pat, n):
             return cc
     return 61
+
+
+# the cards of docs/CARDS.md that we or a user ran (the same list as TESTED_RE in install.sh): any other card is
+# "untested", and what Kindi says about it comes from its compute capability and memory (H4: K80, M10, P400, P106, T4)
+TESTED_RE = (r"K420|K1200|K6000|M5000|GTX 1080$|GTX 1070$|P100|V100|GTX 1650 SUPER|RTX 2060|RTX 3060|RTX 3080|"
+             r"RTX 3090|CMP 170HX|RTX (40|50)[0-9]0")
+
+
+def tested(name):
+    """True when this card is one of the cards that docs/CARDS.md has measurements or a user report for"""
+    return bool(re.search(TESTED_RE, name or ""))
+
+
+def runs(c):
+    """[model id] the installer offers on one card of this kind, the best first: the same lists as card_models in
+    install.sh (tc and Pascal cards of 7.5 GB or more: 27B, Lightning 30B from 5.8 GB, Nemotron Bolt, 9B, 4B, 2B;
+    Tesla P100 without Nemotron; Kepler: from 11 GB the 27B and Lightning, then by memory; Maxwell and smaller
+    Pascal cards: 9B and Nemotron from 3.8 GB, ...)"""
+    if c.get("verdict") in ("no", "unknown") or not c.get("vram_mib"):
+        return []
+    v, sm = c["vram_mib"], c.get("sm") or 0
+    if sm >= 80 and v >= 9500 or sm >= 61 and v >= 7500:
+        ids = ["bonsai-27b"] + (["lightning-30b"] if v >= 5800 else []) + ["nemotron-e4b", "bonsai-9b", "bonsai-4b", "bonsai-2b"]
+    elif sm == 60 and v >= 12000:
+        ids = ["bonsai-27b", "lightning-30b", "bonsai-9b", "bonsai-4b", "bonsai-2b"]
+    elif sm < 50:
+        ids = (["bonsai-27b", "lightning-30b", "bonsai-9b", "bonsai-4b", "bonsai-2b"] if v >= 11000 else
+               ["bonsai-9b", "bonsai-4b", "bonsai-2b"] if v >= 3800 else ["bonsai-4b", "bonsai-2b"] if v >= 1900 else ["bonsai-2b"])
+    else:
+        ids = (["bonsai-9b", "nemotron-e4b", "bonsai-4b", "bonsai-2b"] if v >= 3800 else
+               ["bonsai-4b", "nemotron-e4b", "bonsai-2b"] if v >= 3300 else ["bonsai-4b", "bonsai-2b"] if v >= 1900 else ["bonsai-2b"])
+    return ids
+
+
+def will_it_work(c):
+    """one line: what runs on this card and how sure we are"""
+    r = runs(c)
+    if not r:
+        return "no model fits (or the card is not supported)"
+    how = ("tested by us or a user (docs/CARDS.md)" if tested(c.get("name"))
+           else "untested: expected from its architecture (sm_%d, %d MiB); run `kindi verify` after the install" % (c.get("sm") or 0, c["vram_mib"]))
+    return "runs %s; %s" % (", ".join(r), how)
 
 
 def _num(s):
@@ -162,6 +205,8 @@ def nvidia_cards(runner=None, driver_bw=None):
             c["pcie_max"] = "gen%d x%d" % (gm, wm)
         c.update(verdict(c))
         c.update(busy(c))
+        c["tested"] = tested(name)
+        c["runs"] = runs(c)
         if note:
             c["note"] = "; ".join(note)
         cards.append(c)
@@ -246,7 +291,7 @@ def table(inv):
                      "%s MiB" % c["free_mib"] if c.get("free_mib") is not None else "-",
                      c.get("pcie") or "-", "%s GB/s" % c["bandwidth_gbs"] if c.get("bandwidth_gbs") else "-",
                      c.get("driver") or "-", ("supported: " if c["verdict"] not in ("no", "unknown") else "not supported: ")
-                     + c.get("why", "") + ("; left out by default: %s" % c["busy_why"] if c.get("busy") and c["verdict"] != "no" else "")
+                     + c.get("why", "") + ("; " + will_it_work(c) if c["verdict"] not in ("no", "unknown") else "") + ("; left out by default: %s" % c["busy_why"] if c.get("busy") and c["verdict"] != "no" else "")
                      + (" [%s]" % c["note"] if c.get("note") else "")))
     for c in inv["amd"]:
         rows.append(("amd%d" % c["index"], c["name"], c["gfx"], "%d MiB" % c["vram_mib"], "-", "-", "-", "-",

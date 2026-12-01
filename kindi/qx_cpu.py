@@ -171,6 +171,28 @@ def _mem_available():
     return 0
 
 
+def _copy_plan(nib, dnc, need, dneed, xs_gb, locked, avail=None, total=None):
+    """-> (nibble copy, down copy): KINDI_QX_NIB / KINDI_QX_DNCOPY ("1", "0", "auto"), the copies' bytes, the bytes
+    the engine page-locks (taken or planned). auto: the available RAM holds the copy (as before) and the one budget
+    of kindi.memfit.qx_copies (the total RAM less the locks and the headroom) holds it too; logged when it drops one"""
+    from . import hostram, memfit
+    if xs_gb > 0:
+        return False, False
+    avail = _mem_available() if avail is None else avail
+    total = hostram.total() if total is None else total
+    forced = (need if nib == "1" else 0) + (dneed if dnc == "1" else 0)         # forced copies take their RAM too
+    kn, kd, room = memfit.qx_copies(total, locked + forced, need if nib == "auto" else 0,
+                                    dneed if dnc == "auto" else 0)
+    on = nib == "1" or nib == "auto" and avail > 1.5 * need + 8e9 and kn
+    dn = dnc == "1" or dnc == "auto" and avail > 1.5 * dneed + 8e9 + (need if on else 0) and kd
+    if (nib == "auto" and need and not kn) or (dnc == "auto" and dneed and not kd):
+        print("qx_cpu: RAM %.1f GB, %.1f GB page-locked (experts + tables), %.0f GB headroom: %.1f GB left; nibble "
+              "copy %.1f GB %s, down copy %.1f GB %s (KINDI_QX_NIB / KINDI_QX_DNCOPY=1 force them)" % (
+                  total / 1e9, locked / 1e9, memfit.HEADROOM / 1e9, room / 1e9, need / 1e9, "on" if on else "off",
+                  dneed / 1e9, "on" if dn else "off"), file=sys.stderr, flush=True)
+    return on, dn
+
+
 def _default_cpus():
     from .cores import default_cpu_list
     return default_cpu_list()
@@ -187,7 +209,7 @@ def cpus(text):
 class Experts(object):
     """the routed experts of every MoE layer of a qwen4exp GGUF (all shards), on the CPU"""
 
-    def __init__(self, path, cpu_list=None, xs_gb=None):
+    def __init__(self, path, cpu_list=None, xs_gb=None, locked=0):
         from .qwen4exp_ref import shards
         L = lib()
         cl = cpus(cpu_list or os.environ.get("KINDI_QX_CPUS") or _default_cpus())
@@ -206,23 +228,29 @@ class Experts(object):
             for p, base, size in self.files:
                 L.xs_add_file(base, size, p.encode())
         # the i-quant gate/up in nibble form (qx_transcode: same values, a faster decode) when the RAM allows it
+        # one RAM budget with the engine's page locks (locked: bytes of experts and tables locked, taken or planned;
+        # kindi.memfit.qx_copies): the nibble copy is dropped first, then the down copy; KINDI_QX_NIB/DNCOPY=0/1 win
         nib = os.environ.get("KINDI_QX_NIB", "auto")
-        if xs_gb > 0 or nib == "0":
-            on = False
-        else:
-            need = 0
-            for name, (ptr_, ne, ty) in t.items():
-                if name.endswith(("ffn_gate_exps.weight", "ffn_up_exps.weight")) and ty in (18, 21, 22):
-                    need += ne[0] // 256 * ne[1] * ne[2] * 146
-            on = nib == "1" or _mem_available() > 1.5 * need + 8e9
+        dnc = os.environ.get("KINDI_QX_DNCOPY", "auto")
+        need = 0
+        for name, (ptr_, ne, ty) in t.items():
+            if name.endswith(("ffn_gate_exps.weight", "ffn_up_exps.weight")) and ty in (18, 21, 22):
+                need += ne[0] // 256 * ne[1] * ne[2] * 146
+        dneed = sum(Q_nbytes(ty, ne) for name, (ptr_, ne, ty) in t.items() if name.endswith("ffn_down_exps.weight"))
+        on, dn_on = _copy_plan(nib, dnc, need, dneed, xs_gb, locked)
         ctypes.c_int.in_dll(L, "qx_nib").value = 1 if on else 0
         ctypes.c_int.in_dll(L, "qx_collapse").value = int(os.environ.get("KINDI_QX_COLLAPSE", "1"))
         # the down matrices in anonymous memory (KINDI_QX_DNCOPY, auto: when the RAM holds them beside the nibble
         # copies; xstore keeps the file mapping)
-        dnc = os.environ.get("KINDI_QX_DNCOPY", "auto")
-        dneed = sum(Q_nbytes(ty, ne) for name, (ptr_, ne, ty) in t.items() if name.endswith("ffn_down_exps.weight"))
-        ctypes.c_int.in_dll(L, "qx_dncopy").value = 1 if xs_gb <= 0 and (
-            dnc == "1" or dnc == "auto" and _mem_available() > 1.5 * dneed + 8e9 + (need if on else 0)) else 0
+        ctypes.c_int.in_dll(L, "qx_dncopy").value = 1 if dn_on else 0
+        # the K-quant gate/up matrices in anonymous memory too (KINDI_QX_GUCOPY=1, opt-in; auto: when the RAM holds
+        # them beside the down copies). a 30 GB, 4-core host: the expert reads 2.6 -> 7.1 GB/s alone, but the whole
+        # engine slower (7.5 against 14.8 tok/s: the card's cache and prompt read the file pages too), so off by default
+        guc = os.environ.get("KINDI_QX_GUCOPY", "0")
+        gneed = sum(Q_nbytes(ty, ne) for name, (ptr_, ne, ty) in t.items()
+                    if name.endswith(("ffn_gate_exps.weight", "ffn_up_exps.weight")) and ty in (12, 13))
+        ctypes.c_int.in_dll(L, "qx_gucopy").value = 1 if xs_gb <= 0 and gneed and (
+            guc == "1" or guc == "auto" and _mem_available() > 1.1 * (dneed + gneed) + 4e9) else 0
         # the pool: per NUMA node when the cores span two nodes and the RAM holds a node copy of every expert (each
         # node's threads then read only their node's memory); it stays awake between calls (KINDI_MOE_SPIN pauses,
         # default 4,000,000: the card's part of a layer is shorter than a sleep and a wake-up); the calling thread

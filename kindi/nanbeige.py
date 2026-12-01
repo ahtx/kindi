@@ -8,40 +8,41 @@ import time
 import numpy as np
 from .gguf import GGUF
 
-BLOCK = {12: 144, 13: 176, 18: 98, 21: 110, 22: 82}       # bytes per block of 256 weights in the file
-BLOCK_BODY = {12: 144, 13: 176, 18: 96, 21: 108, 22: 80}  # the same on the card (I-quants: without the fp16 scale)
-IQ = (18, 21, 22)                                           # repacked: fp16 scale array + aligned body
-MV = {12: "nbq_mv_q4k", 13: "nbq_mv_q5k", 18: "nbq_mv_iq3xxs", 21: "nbq_mv_iq3s", 22: "nbq_mv_iq2s"}
+BLOCK = {12: 144, 13: 176, 14: 210, 18: 98, 21: 110, 22: 82}   # bytes per block of 256 weights in the file
+BLOCK_BODY = {12: 144, 13: 176, 14: 208, 18: 96, 21: 108, 22: 80}  # the same on the card (I-quants, Q6_K: without the fp16 scale)
+IQ = (18, 21, 22, 14)                                       # repacked: fp16 scale array + aligned body (Q6_K: its d is last)
+MV = {12: "nbq_mv_q4k", 13: "nbq_mv_q5k", 14: "nbq_mv_q6k", 18: "nbq_mv_iq3xxs", 21: "nbq_mv_iq3s", 22: "nbq_mv_iq2s"}
 NULL = np.uint64(0)
 FUSED_QKV = os.environ.get("KINDI_NB_FUSED_QKV", "1") == "1"
 NSPLIT = 16                                                 # decode attention: position splits per K/V head
 KERNELS = ("nbq_mv_q4k", "nbq_mv_q5k", "nbq_mv_iq3xxs", "nbq_mv_iq3s", "nbq_mv_iq2s", "nbq_mv2_iq3xxs", "nbq_repack",
-           "nbq_add_rms_q8", "nbq_add_rms", "nbq_q8", "nbq_swiglu_q8", "nbq_embed_t21", "nbq_embed_t12", "nbq_embed_t13", "nbq_rope_store",
+           "nbq_add_rms_q8", "nbq_add_rms", "nbq_q8", "nbq_mv_q6k", "nbq_repack_q6k", "nbq_embed_t14", "nbq_attn_part_g4w",
+           "lfm_post_add_rms_q8_rows", "lfm_rms_q8_row", "lfm_conv_rows", "lfm_qk_rope_store_rows", "lfm_attn_merge_gate_q8_rows", "lfm_q8_rows", "nbq_swiglu_q8", "nbq_embed_t21", "nbq_embed_t12", "nbq_embed_t13", "nbq_rope_store",
            "nbq_attn_part", "nbq_attn_merge", "nbq_add", "nbq_argmax_part", "nbq_argmax_final",
-           "nbq_mm_q4k", "nbq_mm_q5k", "nbq_mm_iq3xxs", "nbq_mm_iq3s", "nbq_mm_iq2s", "nbq_mm_iq2s_q4k", "nbq_attn_part_g5", "nbq_fa_prefill_g5",
+           "nbq_mm_q4k", "nbq_mm_q5k", "nbq_mm_iq3xxs", "nbq_mm_iq3s", "nbq_mm_iq2s", "nbq_mm_iq2s_q4k", "nbq_mm_q6k", "nbq_mm_q4k_q6k", "nbq_attn_part_g5", "nbq_attn_part_g8", "nbq_attn_part_g4", "nbq_fa_prefill_g5", "nbq_fa_prefill_g8", "nbq_fa_prefill_g4",
            "nbq_add_rms_q8_rows", "nbq_swiglu_q8_rows", "nbq_q8_rows", "nbq_rope_store_rows", "nbq_fa_prefill", "nbq_qkv_rope", "nbq_attn_merge_q8", "nbq_attn_merge_q8_rows", "nbq_argmax_rows",
-           "nbq_rope_store_q8", "nbq_attn_q8", "nbq_attn_q8_g5", "nbq_fa_prefill_q8", "nbq_fa_prefill_q8_g5") + tuple(
-    "nbq_mvn_%s_%d" % (t, n) for t in ("q4k", "q5k", "iq3xxs", "iq3s", "iq2s") for n in range(1, 9))
-TCV = {12: "nbq_tcv_q4k", 13: "nbq_tcv_q5k", 18: "nbq_tcv_iq3xxs", 21: "nbq_tcv_iq3s", 22: "nbq_tcv_iq2s"}
+           "nbq_rope_store_q8", "nbq_attn_q8", "nbq_attn_q8_g5", "nbq_attn_q8_g8", "nbq_attn_q8_g4", "nbq_fa_prefill_q8", "nbq_fa_prefill_q8_g5", "nbq_fa_prefill_q8_g8", "nbq_fa_prefill_q8_g4") + tuple(
+    "nbq_mvn_%s_%d" % (t, n) for t in ("q4k", "q5k", "q6k", "iq3xxs", "iq3s", "iq2s") for n in range(1, 9))
+TCV = {12: "nbq_tcv_q4k", 13: "nbq_tcv_q5k", 14: "nbq_tcv_q6k", 18: "nbq_tcv_iq3xxs", 21: "nbq_tcv_iq3s", 22: "nbq_tcv_iq2s"}
 KERNELS = KERNELS + tuple(TCV.values()) + ("nbq_tcv_sum",)
 KERNELS = KERNELS + tuple("nbq_%s_%d" % (k, n) for k in ("mv2n_iq3xxs", "qkvn_rope") for n in (2, 3, 4))
-MVC = {12: "nbq_mvc_q4k", 13: "nbq_mvc_q5k", 18: "nbq_mvc_iq3xxs", 21: "nbq_mvc_iq3s", 22: "nbq_mvc_iq2s"}   # Kepler
-KDEQ = {12: "nbq_kdeq_q4k", 13: "nbq_kdeq_q5k", 18: "nbq_kdeq_iq3xxs", 21: "nbq_kdeq_iq3s", 22: "nbq_kdeq_iq2s"}
+MVC = {12: "nbq_mvc_q4k", 13: "nbq_mvc_q5k", 14: "nbq_mvc_q6k", 18: "nbq_mvc_iq3xxs", 21: "nbq_mvc_iq3s", 22: "nbq_mvc_iq2s"}   # Kepler
+KDEQ = {12: "nbq_kdeq_q4k", 13: "nbq_kdeq_q5k", 14: "nbq_kdeq_q6k", 18: "nbq_kdeq_iq3xxs", 21: "nbq_kdeq_iq3s", 22: "nbq_kdeq_iq2s"}
 KBLAS = os.environ.get("KINDI_NB_KBLAS", "1") == "1"
 KDQ_BYTES = int(os.environ.get("KINDI_NB_KDQ_MB", "128")) << 20                                        # Kepler prompt: fp32 weight rows per cublasSgemm
-KMM = {12: "nbq_kmm_q4k", 13: "nbq_kmm_q5k", 18: "nbq_kmm_iq3xxs", 21: "nbq_kmm_iq3s", 22: "nbq_kmm_iq2s"}
+KMM = {12: "nbq_kmm_q4k", 13: "nbq_kmm_q5k", 14: "nbq_kmm_q6k", 18: "nbq_kmm_iq3xxs", 21: "nbq_kmm_iq3s", 22: "nbq_kmm_iq2s"}
 K35_KERNELS = tuple(MVC.values()) + tuple(KMM.values()) + tuple(KDEQ.values()) + ("nbq_mvc_sum", "nbq_kreorder", "nbq_kx2f", "nbq_kcopy")
 CPU_F = float(os.environ.get("KINDI_NB_CPUF", "0.55"))        # Kepler host layers: FFN rows on the CPU in a step
 HOST_SLOTS = int(os.environ.get("KINDI_NB_SLOTS", "2"))     # device buffers for the host layers (whole layers)
 KRB = 8                                                      # nbq_k35.cu NBQ_KRB: rows per batch of nbq_mvc
-MVN = {12: "nbq_mvn_q4k", 13: "nbq_mvn_q5k", 18: "nbq_mvn_iq3xxs", 21: "nbq_mvn_iq3s", 22: "nbq_mvn_iq2s"}
+MVN = {12: "nbq_mvn_q4k", 13: "nbq_mvn_q5k", 14: "nbq_mvn_q6k", 18: "nbq_mvn_iq3xxs", 21: "nbq_mvn_iq3s", 22: "nbq_mvn_iq2s"}
 FA_SMEM = 2 * 64 * 136 * 2                                   # nbq_fa.cu: K and V tiles
-FAV_KERNELS = ("nbq_fav_prefill", "nbq_fav_prefill_g5")       # nbq_fa.cu, Volta (NBQ_HMMA)
+FAV_KERNELS = ("nbq_fav_prefill", "nbq_fav_prefill_g5", "nbq_fav_prefill_g8", "nbq_fav_prefill_g4")       # nbq_fa.cu, Volta (NBQ_HMMA)
 FAV_SMEM = (2 * 64 * 136 + 128 * 72 + 4 * 16 * 72) * 2        # NBQ_FAV_SMEM
-MM = {12: "nbq_mm_q4k", 13: "nbq_mm_q5k", 18: "nbq_mm_iq3xxs", 21: "nbq_mm_iq3s", 22: "nbq_mm_iq2s", (22, 12): "nbq_mm_iq2s_q4k"}
+MM = {12: "nbq_mm_q4k", 13: "nbq_mm_q5k", 14: "nbq_mm_q6k", (12, 14): "nbq_mm_q4k_q6k", 18: "nbq_mm_iq3xxs", 21: "nbq_mm_iq3s", 22: "nbq_mm_iq2s", (22, 12): "nbq_mm_iq2s_q4k"}
 GEMM_SMEM = 2 * 128 * 144 + 128 * 8 * 4 + 3 * 128 * 4 * 4    # NBQ_GEMM_SMEM in nbq_mm.cu
 HM_SMEM = 2 * 128 * 136 * 2 + 128 * 8 * 4 + 3 * 128 * 4 * 4   # NBQ_HM_SMEM (Volta, fp16 tensor cores)
-FA_KERNELS = ("nbq_fa_prefill", "nbq_fa_prefill_g5", "nbq_fa_prefill_q8", "nbq_fa_prefill_q8_g5")
+FA_KERNELS = tuple("nbq_fa_prefill%s%s" % (q, g) for q in ("", "_q8") for g in ("", "_g5", "_g8", "_g4"))
 TC_KERNELS = set(MM.values()) | set(TCV.values()) | set(FA_KERNELS)
 KV_TYPES = ("f16", "q8_0")                                  # the K/V cache (config kv_cache)
 KV_DEFAULT = "auto"                                         # f16 when it fits at ctx, else q8_0
@@ -51,7 +52,7 @@ ATT_SUB = 32                                                # prompt tokens per 
 
 def source():
     here = os.path.dirname(os.path.abspath(__file__))
-    return "".join(open(os.path.join(here, f), encoding="utf-8").read() for f in ("nbq_grids.h", "nbq.cu", "nbq_mm.cu", "nbq_fa.cu", "nbq_q8kv.cu", "nbq_mvn.cu", "nbq_tcv.cu", "nbq_k35.cu"))
+    return "".join(open(os.path.join(here, f), encoding="utf-8").read() for f in ("nbq_grids.h", "nbq.cu", "nbq_mm.cu", "nbq_fa.cu", "nbq_q8kv.cu", "nbq_mvn.cu", "nbq_tcv.cu", "nbq_k35.cu", "lfm3.cu"))
 
 
 def module(cp, src, tc=True, extra=()):
@@ -264,13 +265,13 @@ class Engine(object):
         self.n_embd = kv[a + ".embedding_length"]
         self.n_ff = kv[a + ".feed_forward_length"]
         self.n_head = kv[a + ".attention.head_count"]
-        self.n_kv = kv[a + ".attention.head_count_kv"]
+        self.n_kv = self._hkv(kv[a + ".attention.head_count_kv"])
         self.eps = float(kv[a + ".attention.layer_norm_rms_epsilon"])
         self.base = float(kv.get(a + ".rope.freq_base", 10000.0))
         self.hd = self.n_embd // self.n_head
         self.vocab = len(kv["tokenizer.ggml.tokens"])
         self.G = self.n_head // self.n_kv
-        assert self.hd == 128 and self.G in (5, 7), "nbq.cu is written for 128-wide heads, 5 or 7 per K/V head"
+        assert self.hd == 128 and self.G in (4, 5, 7, 8), "nbq.cu is written for 128-wide heads, 4, 5, 7 or 8 per K/V head"
         self.keep = keep or {}                             # bytes to leave free per device (for a draft model)
         self.reserve = int(os.environ.get("KINDI_NB_RESERVE_MB", "300") if reserve_mb is None else reserve_mb) * 2 ** 20
         self.tinfo = {n: (ne, ty, off) for n, ne, ty, off in g.tensors}
@@ -335,6 +336,9 @@ class Engine(object):
         self.h_tok = np.frombuffer(self.pinned_tok, np.int32, 4)
 
     # ------------------------------------------------------------------ loading
+    def _hkv(self, kv):
+        return kv
+
     def _nbytes(self, name):
         ne, ty, _ = self.tinfo[name]
         n = int(np.prod(ne))
@@ -593,7 +597,10 @@ class Engine(object):
         nblk = rows * cols // 256
         body = cp.empty(nblk * (BLOCK[ty] - 2), cp.uint8)
         d = cp.empty(nblk, cp.float16)
-        c.k["nbq_repack"](((nblk + 7) // 8,), (32, 8), (src, body, d, np.int64(nblk), np.int32(BLOCK[ty])))
+        if ty == 14:                                       # Q6_K: the fp16 d is the last 2 bytes of the block
+            c.k["nbq_repack_q6k"](((nblk + 7) // 8,), (32, 8), (src, body, d, np.int64(nblk)))
+        else:
+            c.k["nbq_repack"](((nblk + 7) // 8,), (32, 8), (src, body, d, np.int64(nblk), np.int32(BLOCK[ty])))
         del src
         return Weight(body, d, ty, rows, cols)
 
@@ -933,7 +940,12 @@ class Engine(object):
             return
         """one launch for up to three matrices with the same columns: segs = [(weight, y column offset)]"""
         tys = [w.ty for w, _ in segs]
-        name = MM[tys[0]] if len(set(tys)) == 1 else MM[(tys[0], tys[-1])]
+        key = tys[0] if len(set(tys)) == 1 else (tys[0], tys[-1])
+        if key not in MM or len(set(tys[:-1])) > 1:         # no kernel for this mix of types: one launch each
+            for w, yo in segs:
+                self._mm3(c, [(w, yo)], nt, y, ldy)
+            return
+        name = MM[key]
         segs = segs + [(None, 0)] * (3 - len(segs))
         args, nblk = [], 0
         for w, yo in segs:

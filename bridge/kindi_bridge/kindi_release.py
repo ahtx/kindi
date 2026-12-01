@@ -1,2 +1,2 @@
 # Written by Kindi tools/sync_bridge.sh: the Kindi release that carries this Bridge.
-KINDI_RELEASE = "0.8.1"
+KINDI_RELEASE = "0.9.0"

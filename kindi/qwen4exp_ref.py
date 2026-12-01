@@ -153,6 +153,12 @@ class Weights(object):
         return torch.from_numpy(self._raw(name, e * n, n).reshape(ne[1], ne[0]))
 
 
+def gdn_gate(m, z):
+    """the output gate of Gated DeltaNet's gated norm: sigmoid(z) in qwen4exp, z * sigmoid(z) (SiLU) in qwen35moe
+    (the model's gdn_gate)"""
+    return F.silu(z) if getattr(m, "gdn_gate", "sigmoid") == "silu" else torch.sigmoid(z)
+
+
 def rms(x, w, eps=1e-6, group=None):
     if group is not None:
         s = x.shape
@@ -330,7 +336,7 @@ class Model(object):
         if st is not None:
             st["S"][l] = S
         o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + self.eps) * W.get(p + "ssm_norm.weight")
-        o = o * torch.sigmoid(z.view(T, nv, dv))
+        o = o * gdn_gate(self, z.view(T, nv, dv))
         return o.reshape(T, -1) @ W.get(p + "ssm_out.weight").T
 
     def rope(self, x, pos):
@@ -429,8 +435,9 @@ class Model(object):
         with torch.no_grad():
             e = rms(W.rows("token_embd.weight", list(ids)), W.get("mtp.norm_emb.weight"), self.eps)
             e = e @ W.get("mtp.fc_emb.weight").T
-            hn = rms(hc, W.get("mtp.norm_hid.weight"), self.eps).view(T, self.hc, H)
-            h = (hn @ W.get("mtp.fc_hid.weight").T + e[:, None, :]).reshape(T, self.hc * H)
+            Hm = getattr(self, "H", H)           # the hidden size (qwen35moe sets its own)
+            hn = rms(hc, W.get("mtp.norm_hid.weight"), self.eps).view(T, self.hc, Hm)
+            h = (hn @ W.get("mtp.fc_hid.weight").T + e[:, None, :]).reshape(T, self.hc * Hm)
             x, hin, wr = self.mixer(h, "blk.%d.hc_attn" % L)
             h = self.write(hin, self.attn(L, x, state), wr)
             x, hin, wr = self.mixer(h, "blk.%d.hc_ffn" % L)

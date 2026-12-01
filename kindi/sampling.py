@@ -28,6 +28,7 @@ class Sampler(object):
         self.ci = cp.zeros(CAP, dtype=cp.int32)
         self.cv = cp.zeros(CAP, dtype=cp.float32)
         self.cn = cp.zeros(1, dtype=cp.int32)
+        self.dev = int(cp.cuda.runtime.getDevice())         # K3: the card these buffers are on
 
     def __call__(self, greedy_tok, temperature, top_p, top_k, rng, min_p=0.0, penalty=None, allowed=None):
         """penalty: None, or (repeat_penalty, the recent tokens). allowed: None, or an
@@ -47,6 +48,12 @@ class Sampler(object):
         if not self.gpu:
             return self._pick(np.asarray(ymap[:nl]).astype(np.int64) if ymap is not None else np.arange(nl),
                               np.asarray(yl[:nl]).astype(np.float64), temperature, top_p, kk, rng, min_p)
+        with cp.cuda.Device(self.dev):                   # K3: whatever card a chunked read or a restore left current
+            return self._gpu_pick(temperature, top_p, kk, rng, min_p)
+
+    def _gpu_pick(self, temperature, top_p, kk, rng, min_p):
+        e = self.eng
+        yl, nl, ymap = e.ylog, int(e.ylog_n), e.ylog_map
         self.cn.fill(0)
         band = np.float32(BAND_T * temperature)
         if 0 < kk <= 1024:

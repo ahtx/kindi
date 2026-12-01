@@ -16,7 +16,7 @@ template <int T>
 __device__ __forceinline__ void nbq_tcv(const u8* w, const __half* wd, const signed char* xq, const float* xs,
         float* y, int rows, int cols, int n, int ldy, int yo, float* part) {
     NBQ_TAB(T, tab);
-    const bool HALF = (T == T_IQ2S), MINS = (T == T_Q4K || T == T_Q5K);
+    const bool HALF = NBQ_HALF(T), MINS = (T == T_Q4K || T == T_Q5K);
     __shared__ __align__(16) u8 As[TCV_W][16 * TCV_LD];
     __shared__ float Sc[TCV_W][16][8][2], Mn[MINS ? TCV_W : 1][16][8];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, t4 = lane & 3;
@@ -110,6 +110,7 @@ NBQ_TCV(T_Q5K, nbq_tcv_q5k)
 NBQ_TCV(T_IQ3XXS, nbq_tcv_iq3xxs)
 NBQ_TCV(T_IQ3S, nbq_tcv_iq3s)
 NBQ_TCV(T_IQ2S, nbq_tcv_iq2s)
+NBQ_TCV(T_Q6K, nbq_tcv_q6k)
 #endif
 
 /* y[t][yo + r] = the sum over the ranges of part[range][t][r], in range order */

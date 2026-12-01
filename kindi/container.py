@@ -12,13 +12,22 @@ The pack is built once into /data/packs/<name> and selected for the command. A p
 GGUF (its sha256, or the size and time of an unknown file) is reused. Two containers that start at the same time on
 the same volume build it once: the second waits for the first. An interrupted build leaves no half pack behind.
 
+The cuda image holds two Pythons. Python 3.6 with CuPy 9.6 and NVRTC 10.2 runs the CuPy engines (ternary Bonsai,
+Nanbeige, Inkling, Lightning and the rest) on every card from Kepler on, with the 470 driver too. A venv with Python 3.11
+and PyTorch for CUDA 12.4 (NVRTC 12.4) runs the qwen engines (Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-27B).
+The entry point picks the Python by the model: a qwen GGUF or pack starts the second Python, if the driver supports
+CUDA 12 and every visible card is Pascal (sm_60) to Hopper (sm_90). Otherwise it stops with one line that names the
+reason. Each path logs the NVRTC it uses.
+
 KINDI_VERIFY_ON_START=1 runs `kindi verify` once for each pack and kind of GPU before the server starts, and stops
 the container if it does not pass. KINDI_DOWNLOAD=0 refuses downloads (air-gapped hosts). KINDI_DATA (default
 /data) is the mounted volume.
 
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
 """
+import ctypes
 import fcntl
+import glob
 import json
 import os
 import shutil
@@ -215,9 +224,13 @@ def _gpu_kind():
         import cupy as cp
         p = cp.cuda.runtime.getDeviceProperties(0)
         n = p["name"].decode() if isinstance(p["name"], bytes) else str(p["name"])
-        return "".join(c if c.isalnum() else "-" for c in n).strip("-") or "gpu"
-    except Exception:                             # noqa: BLE001
-        return "cpu"
+    except Exception:                             # noqa: BLE001 - the qwen path has PyTorch, not CuPy
+        try:
+            import torch
+            n = torch.cuda.get_device_name(0)
+        except Exception:                         # noqa: BLE001
+            return "cpu"
+    return "".join(c if c.isalnum() else "-" for c in n).strip("-") or "gpu"
 
 
 def verify_once(pack, kmain):
@@ -230,6 +243,99 @@ def verify_once(pack, kmain):
     open(mark, "w").close()
 
 
+NEW_PY = os.environ.get("KINDI_NEW_PYTHON", "/opt/kindi-cu12/bin/python")
+OLD_NVRTC = "/usr/local/cuda-10.2/lib64/libnvrtc.so.10.2"
+
+
+def _opt(args, name):
+    return args[args.index(name) + 1] if name in args[:-1] else None
+
+
+def qwen_target(args, spec, data):
+    """the command runs a qwen-family model (the PyTorch engines): a qwen GGUF (KINDI_MODEL or kindi convert) or a pack
+    with the kindi_qwen4exp backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
+    reports its own error."""
+    try:
+        from .gguf import GGUF
+        from .qwen4exp_cli import is_qwen4exp
+        gguf = None
+        if args[0] == "convert":
+            gguf = next((a for a in args[1:] if a.endswith(".gguf")), None)
+        elif spec and "--pack" not in args:
+            gguf = resolve(spec, data)[1]
+        if gguf:
+            return os.path.isfile(gguf) and is_qwen4exp(GGUF(gguf))
+        man = _manifest(_opt(args, "--pack") or os.environ.get("KINDI_PACK", "/data/pack")) or {}
+        return man.get("backend") == "kindi_qwen4exp"
+    except Exception:                             # noqa: BLE001
+        return False
+
+
+def new_path_refusal():
+    """None when the qwen path can run here (a driver for CUDA 12 and Pascal to Hopper cards, or no card: the CPU
+    engine), else the reason in one line"""
+    try:
+        cu = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return None
+    if cu.cuInit(0) != 0:
+        return None
+    v = ctypes.c_int()
+    if cu.cuDriverGetVersion(ctypes.byref(v)) == 0 and v.value < 12000:
+        return ("the NVIDIA driver supports CUDA %d.%d; the qwen engines in this image need a driver for CUDA 12 "
+                "(525 or newer)" % (v.value // 1000, v.value % 1000 // 10))
+    n = ctypes.c_int()
+    cu.cuDeviceGetCount(ctypes.byref(n))
+    for i in range(n.value):
+        d, a, b = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        name = ctypes.create_string_buffer(100)
+        cu.cuDeviceGet(ctypes.byref(d), i)
+        cu.cuDeviceGetAttribute(ctypes.byref(a), 75, d)       # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+        cu.cuDeviceGetAttribute(ctypes.byref(b), 76, d)       # ... _MINOR
+        cu.cuDeviceGetName(name, 100, d)
+        sm = a.value * 10 + b.value
+        if sm < 60:
+            return ("card %d (%s) is sm_%d; the qwen engines need Pascal (sm_60) or newer"
+                    % (i, name.value.decode(errors="replace"), sm))
+        if sm >= 100:
+            return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA 12.4) has no kernels for it: use "
+                    "tools/install_flashnext.sh on the host" % (i, name.value.decode(errors="replace"), sm))
+    return None
+
+
+def _new_env():
+    """the environment of the second Python: its own CUDA 12 libraries (PyTorch and the pip nvidia packages, NVRTC
+    12.4 with its builtins) on the loader path, and none of CUDA 10.2"""
+    env = dict(os.environ, KINDI_CONTAINER_PATH="qwen")
+    site = glob.glob(os.path.join(os.path.dirname(os.path.dirname(NEW_PY)), "lib", "python3*", "site-packages"))
+    libs = []
+    for s in site:
+        libs += [os.path.join(s, "torch", "lib")] + sorted(glob.glob(os.path.join(s, "nvidia", "*", "lib")))
+    env["LD_LIBRARY_PATH"] = ":".join(libs)
+    env["PATH"] = ":".join(p for p in env.get("PATH", "").split(":") if "cuda-10.2" not in p)
+    for k in ("CUDA_PATH", "CUDA_HOME"):
+        env.pop(k, None)
+    return env
+
+
+def log_nvrtc():
+    """one line: the Python and the NVRTC of this path"""
+    if os.environ.get("KINDI_CONTAINER_PATH") == "qwen":
+        try:
+            from .qx_gpu import Kernels
+            path, ver, _ = Kernels._nvrtcs(None)[0]
+            log("qwen path: Python %d.%d, PyTorch; NVRTC %d.%d %s (the newest this driver supports)"
+                % (sys.version_info[:2] + tuple(ver) + (path,)))
+        except Exception as e:                    # noqa: BLE001
+            log("qwen path: Python %d.%d, PyTorch; no card or NVRTC (%s)" % (sys.version_info[:2] + ((str(e).splitlines() or [""])[0],)))
+        return
+    try:
+        from cupy.cuda import nvrtc
+        log("CuPy path: Python %d.%d, CuPy; NVRTC %d.%d %s" % (sys.version_info[:2] + nvrtc.getVersion() + (OLD_NVRTC,)))
+    except Exception as e:                        # noqa: BLE001
+        log("CuPy path: Python %d.%d; no card or NVRTC (%s)" % (sys.version_info[:2] + ((str(e).splitlines() or [""])[0],)))
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv) or ["serve"]
     # compose files pass optional settings as empty strings; ROCm and the config must not see an empty value
@@ -238,6 +344,15 @@ def main(argv=None):
             del os.environ[k]
     from .__main__ import main as kmain
     spec = os.environ.get("KINDI_MODEL", "").strip()
+    if args[0] in PREPARE_FOR + ("convert",):
+        if os.environ.get("KINDI_CONTAINER_PATH") != "qwen" and os.path.isfile(NEW_PY) and                 qwen_target(args, spec, os.environ.get("KINDI_DATA", "/data")):
+            why = new_path_refusal()
+            if why:
+                log("ERROR: this is a qwen model, and the qwen path cannot run here: %s" % why)
+                return 2
+            sys.stdout.flush()
+            os.execve(NEW_PY, [NEW_PY, "-m", "kindi.container"] + args, _new_env())
+        log_nvrtc()
     try:
         if spec and args[0] in PREPARE_FOR and "--pack" not in args:
             pack = prepare(spec, os.environ.get("KINDI_DATA", "/data"))

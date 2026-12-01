@@ -3,7 +3,8 @@ render it: system / user / assistant / tool messages, the thinking block (<think
 (<tool_call><function=name><parameter=key>value</parameter></function></tool_call>)."""
 import json
 
-from jinja2 import ChainableUndefined, Environment
+from jinja2 import ChainableUndefined, Environment, nodes
+from jinja2.ext import Extension
 
 from .gguf import GGUF
 
@@ -19,12 +20,27 @@ def _items(value):
     return list(value.items()) if hasattr(value, "items") else []
 
 
+class _Generation(Extension):
+    """{% generation %} ... {% endgeneration %} (Hugging Face's mark of the assistant's own tokens, used by the
+    Qwen3.6 template): the body is rendered as it is"""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return nodes.Scope(body).set_lineno(lineno)
+
+
 def environment():
-    env = Environment(undefined=ChainableUndefined, autoescape=False, trim_blocks=True, lstrip_blocks=True)
+    env = Environment(undefined=ChainableUndefined, autoescape=False, trim_blocks=True, lstrip_blocks=True,
+                      extensions=[_Generation])
     env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
     env.filters["items"] = _items
     env.globals["raise_exception"] = _raise
     return env
+
+
+_special = {}
 
 
 def _template(model_path):
@@ -34,6 +50,13 @@ def _template(model_path):
         if not src:
             raise ValueError("kindi: the GGUF has no chat template")
         _compiled[model_path] = environment().from_string(src)
+        toks = kv.get("tokenizer.ggml.tokens") or []
+        sp = {}
+        for name in ("bos", "eos"):                   # {{ bos_token }} / {{ eos_token }} (MiniCPM5's template)
+            i = kv.get("tokenizer.ggml.%s_token_id" % name)
+            if i is not None and 0 <= int(i) < len(toks):
+                sp[name + "_token"] = toks[int(i)]
+        _special[model_path] = sp
     return _compiled[model_path]
 
 
@@ -60,12 +83,16 @@ def _args(messages):
     return out
 
 
-def render(model_path, messages, tools=None, enable_thinking=True, add_generation_prompt=True):
+def render(model_path, messages, tools=None, enable_thinking=True, add_generation_prompt=True, special=False):
+    """special: bos_token / eos_token from the GGUF for the template (MiniCPM5, LFM3; not Lightning's files)"""
     values = {"messages": _args(messages), "add_generation_prompt": bool(add_generation_prompt),
               "enable_thinking": bool(enable_thinking)}
     if tools:
         values["tools"] = tools
     try:
-        return _template(model_path).render(**values)
+        tpl = _template(model_path)
+        for k, v in (_special.get(model_path, {}) if special else {}).items():
+            values.setdefault(k, v)
+        return tpl.render(**values)
     except Exception as e:  # noqa: BLE001
         raise ValueError("kindi: the Lightning chat template failed: %s" % e)

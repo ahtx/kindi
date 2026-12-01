@@ -23,34 +23,106 @@ KERNELS = ("k_quant", "k_quant256", "k_gate_up", "k_down", "k_combine", "k_dense
            "k_deq16", "k_gdn4", "k_gdn_conv", "k_gdn_state", "k_gdn_norm", "k_xmm_tc", "k_silu_mul", "k_fetch_apply",
            "k_xtile_iq2s", "k_xtile_iq3xxs", "k_xtile_iq3s", "k_xtile_iq4xs", "k_xtile_iq4nl", "k_xtile_q20", "k_count",
            "k_qsa_prep", "k_qsa_bkey", "k_qsa_sel", "k_qsa_attn", "k_qsa_comb", "k_ts", "k_dense8T2", "k_dense8mT2",
-           "k_dense8T2_1", "k_dense8T2_2", "k_dense8T2_3", "k_dense8mT2_1", "k_dense8mT2_2", "k_dense8mT2_3", "k_qx8")
+           "k_dense8T2_1", "k_dense8T2_2", "k_dense8T2_3", "k_dense8mT2_1", "k_dense8mT2_2", "k_dense8mT2_3", "k_qx8",
+           "k_gnorm_silu", "k_gnormT_silu", "k_attn_dense",
+           "k_xtile_q4k", "k_xtile_q6k")
+
+
+def _nvrtc_paths():
+    """every NVRTC library this process can see: PyTorch's, the pip nvidia packages (cu13 and the CUDA 12 cuda_nvrtc),
+    CUDA_PATH / CUDA_HOME and /usr/local/cuda. KINDI_NVRTC: that library only."""
+    if os.environ.get("KINDI_NVRTC"):
+        return [os.environ["KINDI_NVRTC"]]
+    dirs = []
+    try:
+        import torch
+        dirs.append(os.path.join(os.path.dirname(torch.__file__), "lib"))
+    except ImportError:
+        pass
+    for p in sys.path:
+        dirs.append(os.path.join(p, "nvidia", "cu13", "lib"))
+        dirs.append(os.path.join(p, "nvidia", "cu13", "bin"))
+        dirs.append(os.path.join(p, "nvidia", "cuda_nvrtc", "lib"))
+        dirs.append(os.path.join(p, "nvidia", "cuda_nvrtc", "bin"))
+    for v in ("CUDA_PATH", "CUDA_HOME"):
+        if os.environ.get(v):
+            dirs += [os.path.join(os.environ[v], "bin"), os.path.join(os.environ[v], "lib64")]
+    if os.name != "nt":
+        dirs.append("/usr/local/cuda/lib64")
+    pat = "nvrtc64_*_0.dll" if os.name == "nt" else "libnvrtc.so*"
+    out, seen = [], set()
+    for d in dirs:
+        for h in sorted(glob.glob(os.path.join(d, pat))):
+            if "builtins" in h or ".alt." in h or h.endswith(".a"):
+                continue
+            r = os.path.realpath(h)
+            if r not in seen:
+                seen.add(r)
+                out.append(h)
+    return out
+
+
+def _open_nvrtc(path):
+    """load one NVRTC with its builtins library from the same folder (preloaded: NVRTC finds it by name, which fails
+    when that folder is not on the loader path, e.g. the pip cu13 package); returns (library, (major, minor))"""
+    d = os.path.dirname(path)
+    for b in sorted(glob.glob(os.path.join(d, "nvrtc-builtins64_*.dll" if os.name == "nt" else "libnvrtc-builtins.so*"))):
+        if ".alt." not in b and not b.endswith(".a"):
+            try:
+                ctypes.CDLL(b, mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+            except OSError:
+                pass
+            break
+    lib = ctypes.CDLL(path)
+    a, b = ctypes.c_int(), ctypes.c_int()
+    if lib.nvrtcVersion(ctypes.byref(a), ctypes.byref(b)):
+        raise OSError("nvrtcVersion failed: " + path)
+    return lib, (a.value, b.value)
+
+
+def _order_nvrtc(found, driver):
+    """found: [(path, (major, minor))]; driver: cuDriverGetVersion (13030 = 13.3). The newest NVRTC the driver
+    supports first (its PTX ISA must not be newer than the driver's JIT; an old NVRTC can fail on current kernels:
+    pip nvidia-cuda-nvrtc-cu12 12.1 leaves __dp4a unresolved, CUDA error 218 on the PTX), then any newer ones."""
+    key = lambda f: f[1][0] * 1000 + f[1][1] * 10
+    ok = sorted((f for f in found if key(f) <= driver), key=key, reverse=True)
+    new = sorted((f for f in found if key(f) > driver), key=key)
+    return ok + new
 
 
 def _find_nvrtc():
-    if os.environ.get("KINDI_NVRTC"):
-        return os.environ["KINDI_NVRTC"]
-    import torch
-    dirs = [os.path.join(os.path.dirname(torch.__file__), "lib")]
-    for p in sys.path:
-        dirs.append(os.path.join(p, "nvidia", "cuda_nvrtc", "lib"))
-        dirs.append(os.path.join(p, "nvidia", "cu13", "lib"))
-    pats = ["nvrtc64_*_0.dll"] if os.name == "nt" else ["libnvrtc.so*"]
-    for d in dirs:
-        for pat in pats:
-            hits = sorted(h for h in glob.glob(os.path.join(d, pat)) if "builtins" not in h and ".alt." not in h)
-            if hits:
-                return hits[-1]
-    raise OSError("NVRTC not found; set KINDI_NVRTC")
+    """the first NVRTC of _order_nvrtc (kept for callers that want one path)"""
+    return Kernels._nvrtcs(None)[0][0]
 
 
 class Kernels(object):
     def __init__(self, arch=None):
-        self.nvrtc = ctypes.CDLL(_find_nvrtc())
         self.cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
         self._chk(self.cu.cuInit(0), "cuInit")
+        self.nvrtcs = self._nvrtcs(self.cu)        # [(path, version, library)], the best first
+        self.nvrtc_path, self.nvrtc_version, self.nvrtc = self.nvrtcs[0]
         self.arch = arch
         self.ptx = {}
         self.mod = {}          # device -> {kernel name: CUfunction}
+
+    @staticmethod
+    def _nvrtcs(cu):
+        if cu is None:
+            cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+            cu.cuInit(0)
+        v = ctypes.c_int()
+        driver = v.value if cu.cuDriverGetVersion(ctypes.byref(v)) == 0 else 10 ** 6
+        found, libs = [], {}
+        for p in _nvrtc_paths():
+            try:
+                lib, ver = _open_nvrtc(p)
+            except OSError:
+                continue
+            found.append((p, ver))
+            libs[p] = lib
+        if not found:
+            raise OSError("NVRTC not found; set KINDI_NVRTC")
+        return [(p, ver, libs[p]) for p, ver in _order_nvrtc(found, driver)]
 
     def _chk(self, r, what):
         if r:
@@ -114,17 +186,23 @@ class Kernels(object):
             cu.cuDeviceGetAttribute(ctypes.byref(ma), 75, d)          # compute capability major
             cu.cuDeviceGetAttribute(ctypes.byref(mi), 76, d)
             arch = self.arch or "compute_%d%d" % (ma.value, mi.value)
-            mod = ctypes.c_void_p()
-            ptx = None
-            if not self.arch and os.environ.get("KINDI_QXG_CUBIN", "1") != "0":
-                try:    # the card's own cubin first; any failure falls back to the PTX below
-                    ptx = self._compile("sm_%d%d" % (ma.value, mi.value))
-                    self._load(cu, mod, ptx, ma.value)
-                except Exception:
-                    ptx, mod = None, ctypes.c_void_p()
-            if ptx is None:
-                ptx = self._compile(arch)
-                self._load(cu, mod, ptx, ma.value)
+            # the NVRTCs in order (the newest the driver supports first); one that cannot build or load the kernels
+            # (an old NVRTC: CUDA error 218 on its PTX) gives way to the next, and the module keeps the one that worked
+            err = None
+            start = next(i for i, n in enumerate(self.nvrtcs) if n[2] is self.nvrtc)
+            for i in range(start, len(self.nvrtcs)):
+                path, ver, lib = self.nvrtcs[i]
+                if lib is not self.nvrtc:
+                    sys.stderr.write("qx_gpu: NVRTC %d.%d (%s) failed: %s; trying NVRTC %d.%d (%s)\n" % (
+                        self.nvrtc_version + (self.nvrtc_path, (str(err).splitlines() or [""])[-1][:200]) + ver + (path,)))
+                    self.nvrtc_path, self.nvrtc_version, self.nvrtc, self.ptx = path, ver, lib, {}
+                try:
+                    mod = self._build(cu, arch, ma.value, mi.value)
+                    break
+                except Exception as e:  # noqa: BLE001 - compile or load failure: the next NVRTC, else raise
+                    err = e
+                    if i + 1 == len(self.nvrtcs):
+                        raise
             fns = {}
             for k in KERNELS:
                 f = ctypes.c_void_p()
@@ -134,6 +212,20 @@ class Kernels(object):
         else:
             self._chk(cu.cuCtxSetCurrent(self.mod[dev][0]), "cuCtxSetCurrent")
         return self.mod[dev][1]
+
+    def _build(self, cu, arch, major, minor):
+        """compile with the current NVRTC and load into the current context: the card's own cubin first (any failure
+        falls back to the PTX), then the PTX for arch; returns the module"""
+        if not self.arch and os.environ.get("KINDI_QXG_CUBIN", "1") != "0":
+            try:
+                mod = ctypes.c_void_p()
+                self._load(cu, mod, self._compile("sm_%d%d" % (major, minor)), major)
+                return mod
+            except Exception:  # noqa: BLE001
+                pass
+        mod = ctypes.c_void_p()
+        self._load(cu, mod, self._compile(arch), major)
+        return mod
 
     def _load(self, cu, mod, ptx, major):
         if True:
@@ -224,6 +316,13 @@ class Kernels(object):
                                                               ("p", part)])
         self.launch(dev, st, "k_qsa_comb", (T, nh), hd, [("p", part), ("p", qg), ("i", nh), ("p", out)])
 
+    def attn_dense(self, dev, st, pos, qo, kc, vc, nkv, rep, hd, qg, part, out):
+        """one token's dense attention over the cache positions 0 .. pos (k_attn_dense), joined with the output gate
+        (k_qsa_comb): out [nh * hd] = softmax attention * sigmoid(gate)"""
+        self.launch(dev, st, "k_attn_dense", (1, nkv, 16), hd, [("p", pos), ("p", qo), ("p", kc), ("p", vc),
+                                                                 ("i", nkv), ("i", rep), ("p", part)])
+        self.launch(dev, st, "k_qsa_comb", (1, nkv * rep), hd, [("p", part), ("p", qg), ("i", nkv * rep), ("p", out)])
+
     def count(self, dev, st, ids, n, counts):
         self.launch(dev, st, "k_count", ((n + 127) // 128,), 128, [("p", ids), ("i", n), ("p", counts)])
 
@@ -247,7 +346,9 @@ class Kernels(object):
 
     def quant_dn(self, dev, st, x, n, q, d):
         """the down input h quantized for the down rows (blocks of DN values)"""
-        if self.DN == 64:
+        if self.DN == 256:                              # K-quant experts (qwen35moe): as the expert input
+            self.quant256(dev, st, x, n, q, d)
+        elif self.DN == 64:
             nb = n // 64
             self.launch(dev, st, "k_quant_w", ((nb + 7) // 8,), 256, [("p", x), ("l", nb), ("p", q), ("p", d),
                                                                      ("i", 64)])
@@ -265,9 +366,9 @@ class Kernels(object):
     # the tiled expert GEMM (k_xtile_*, sm_80+; the same bits as k_xmm_tc): KINDI_QXG_XTILE=1 (default) or 0 (k_xmm_tc)
     XTILE = os.environ.get("KINDI_QXG_XTILE", "1") != "0"
     XT_KERNEL = {22: "k_xtile_iq2s", 18: "k_xtile_iq3xxs", 21: "k_xtile_iq3s", 23: "k_xtile_iq4xs", 20: "k_xtile_iq4nl",
-                 42: "k_xtile_q20"}
-    XT_PER = {22: 256, 18: 256, 21: 256, 23: 256, 20: 32, 42: 64}
-    XT_BYTES = {22: 82, 18: 98, 21: 110, 23: 136, 20: 18, 42: 18}
+                 42: "k_xtile_q20", 12: "k_xtile_q4k", 14: "k_xtile_q6k"}
+    XT_PER = {22: 256, 18: 256, 21: 256, 23: 256, 20: 32, 42: 64, 12: 256, 14: 256}
+    XT_BYTES = {22: 82, 18: 98, 21: 110, 23: 136, 20: 18, 42: 18, 12: 144, 14: 210}
     XT_BM, XT_BN = 128, 64
 
     def xtile_ok(self, ty, cols, rows, ntiles=0):
@@ -429,8 +530,8 @@ class Kernels(object):
                     [("i", nk), ("p", conv), ("p", b), ("p", a), ("p", ssm_a), ("p", dtb), ("p", S), ("p", out),
                      ("i", T), ("l", ldconv), ("l", ldba), ("l", ldout), ("p", Shist)])
 
-    def gnormT(self, dev, st, x, z, w, o, nh, eps, T, ldx, ldz):
-        self.launch(dev, st, "k_gnormT", (nh, 1, T), 128,
+    def gnormT(self, dev, st, x, z, w, o, nh, eps, T, ldx, ldz, silu=False):
+        self.launch(dev, st, "k_gnormT_silu" if silu else "k_gnormT", (nh, 1, T), 128,
                     [("p", x), ("p", z), ("p", w), ("p", o), ("f", eps), ("l", ldx), ("l", ldz)])
 
     def conv1(self, dev, st, x, state, w, y, C, kw):
@@ -441,8 +542,8 @@ class Kernels(object):
         self.launch(dev, st, "k_gdn1", (nv, 4), 128, [("i", nk), ("p", conv), ("p", b), ("p", a), ("p", ssm_a),
                                                       ("p", dtb), ("p", S), ("p", out)])
 
-    def gnorm(self, dev, st, x, z, w, o, nh, eps):
-        self.launch(dev, st, "k_gnorm", (nh,), 128, [("p", x), ("p", z), ("p", w), ("p", o), ("f", eps)])
+    def gnorm(self, dev, st, x, z, w, o, nh, eps, silu=False):
+        self.launch(dev, st, "k_gnorm_silu" if silu else "k_gnorm", (nh,), 128, [("p", x), ("p", z), ("p", w), ("p", o), ("f", eps)])
 
     @staticmethod
     def dense8_plan(rows, cols):

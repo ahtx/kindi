@@ -23,6 +23,13 @@
    node by first touch) and computes it in every product. */
 #define _GNU_SOURCE
 #include <immintrin.h>
+#include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
+/* GCC before 8 (the container's Ubuntu 18.04 gcc 7.5, which builds this file at first use) has no _mm256_set_m128i /
+   _mm256_setr_m128i: the same vector from two halves */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 8
+#define _mm256_set_m128i(hi, lo) _mm256_insertf128_si256(_mm256_castsi128_si256(lo), (hi), 1)
+#define _mm256_setr_m128i(lo, hi) _mm256_insertf128_si256(_mm256_castsi128_si256(lo), (hi), 1)
+#endif
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -61,6 +68,9 @@ typedef struct {
     uint8_t* mn;                        /* mins: [E][Rp][nb] */
     uint16_t* h;                        /* H32: [E][Rp][nb] fp16 */
     size_t bytes;                       /* bytes of the repacked form */
+    /* kind 16 (fc_file): the file's own blocks, read in place (Q4_K, Q6_K experts): rows of frb bytes from fraw, or
+       per expert from eptr[e] when set (an expert store's RAM slot with the same bytes) */
+    const uint8_t* fraw; long frb; const uint8_t** eptr;
 } fc_tensor;
 
 static const int8_t lv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -561,9 +571,86 @@ static void k8_rows(const fc_tensor* T, int e, int r0, int r1, int nt, const int
 static void k6_rows(const fc_tensor* T, int e, int r0, int r1, int nt, const int8_t* q, const float* dx,
                     const float* fx, float* y, long ys) { k8_rows_g(T, e, r0, r1, nt, q, dx, fx, y, ys, 1); }
 
+/* ------------------------------------------------------------------ kind 16: K-quant blocks read in place
+   The same integer codes, multipliers and float steps as the repacked forms (Q4_K as K4: codes 0-15, a multiplier
+   per 32 values, the mins; Q6_K as K8: codes q - 32, a multiplier per 16 values), so a product gives the same bits
+   whether its matrix was repacked or is read from the file (or from an expert store's copy of the file's bytes). */
+static inline const uint8_t* kf_row(const fc_tensor* T, int e, int r) {
+    const uint8_t* b = T->eptr && T->eptr[e] ? T->eptr[e] : T->fraw + (size_t)e * T->R * T->frb;
+    return b + (size_t)r * T->frb;
+}
+/* sub-block k (32 values) of the 256-value block at b: its int8 codes */
+static inline __attribute__((always_inline)) __m256i kf_codes(int ty, const uint8_t* b, int k) {
+    if (ty == T_Q4_K) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(b + 16 + (k >> 1) * 32));
+        return _mm256_and_si256(k & 1 ? _mm256_srli_epi16(v, 4) : v, _mm256_set1_epi8(15));
+    }
+    /* Q6_K: ql [128], qh [64], scales [16], d; half n = k / 4, part = k % 4 */
+    const int n = k >> 2, part = k & 3;
+    __m256i l = _mm256_loadu_si256((const __m256i*)(b + 64 * n + (part & 1) * 32));
+    if (part >= 2) l = _mm256_srli_epi16(l, 4);
+    l = _mm256_and_si256(l, _mm256_set1_epi8(15));
+    __m256i h = _mm256_loadu_si256((const __m256i*)(b + 128 + 32 * n));
+    h = _mm256_and_si256(_mm256_srlv_epi32(h, _mm256_set1_epi32(2 * part)), _mm256_set1_epi8(3));
+    return _mm256_sub_epi8(_mm256_or_si256(l, _mm256_slli_epi16(h, 4)), _mm256_set1_epi8(32));
+}
+static void kf_rows(const fc_tensor* T, int e, int r0, int r1, int nt, const int8_t* q, const float* dx,
+                    const float* fx, float* y, long ys) {
+    const int C = T->C, ty = T->src, bb = ty == T_Q4_K ? 144 : 210;
+    for (int r = r0; r < r1; r++) {
+        const uint8_t* row = kf_row(T, e, r);
+        __m256 acc[FC_TMAX];
+        float mins[FC_TMAX] = {0};
+        for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_ps();
+        for (int sb = 0; sb < T->nsb; sb++) {
+            const uint8_t* b = row + (size_t)sb * bb;
+            uint8_t sc[8], mn[8];
+            float d, dmin = 0;
+            if (ty == T_Q4_K) { d = f16(b); dmin = f16(b + 2); scale_min_k(b + 4, sc, mn); }
+            else d = f16(b + 208);
+            for (int k = 0; k < 8; k++) {
+                const __m256i c = kf_codes(ty, b, k);
+                __m256i mv;
+                if (ty == T_Q4_K) mv = _mm256_set1_epi16(sc[k]);
+                else mv = _mm256_set_m128i(_mm_set1_epi16(((const int8_t*)b)[192 + 2 * k + 1]),
+                                           _mm_set1_epi16(((const int8_t*)b)[192 + 2 * k]));
+                const __m256i a = _mm256_abs_epi8(c);
+                const int bk = sb * 8 + k;
+                for (int t = 0; t < nt; t++) {
+                    const __m256i x = _mm256_loadu_si256((const __m256i*)(q + (size_t)t * C + bk * 32));
+                    const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_sign_epi8(x, c)), mv);
+                    acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * dx[t * (C / 32) + bk]), acc[t]);
+                }
+            }
+            if (ty == T_Q4_K) {
+                uint64_t m8; memcpy(&m8, mn, 8);
+                const __m256 mf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)m8)));
+                for (int t = 0; t < nt; t++)
+                    mins[t] += dmin * hsum8(_mm256_mul_ps(mf, _mm256_loadu_ps(fx + t * (C / 32) + sb * 8)));
+            }
+        }
+        for (int t = 0; t < nt; t++) y[t * ys + r] = hsum8(acc[t]) - mins[t];
+    }
+}
+/* a matrix (or E experts) of type ty read in place from src (its file's bytes, which must stay mapped) */
+fc_tensor* fc_file(int ty, const uint8_t* src, int R, int C, int E) {
+    if ((ty != T_Q4_K && ty != T_Q6_K) || C % 256) return NULL;
+    fc_tensor* T = calloc(1, sizeof(*T));
+    T->R = R; T->C = C; T->E = E; T->src = ty; T->kind = 16; T->Rp = R;
+    T->nb = C / 32; T->nsb = C / 256; T->per16 = ty == T_Q6_K; T->mins = ty == T_Q4_K;
+    T->meta = META_SUP;
+    T->fraw = src; T->frb = (long)(C / 256) * block_bytes(ty);
+    T->eptr = calloc((size_t)E, sizeof(*T->eptr));
+    return T;
+}
+/* expert e's bytes at p from now on (NULL: the file's again) */
+void fc_set_eptr(fc_tensor* T, int e, const uint8_t* p) { if (T->kind == 16 && e >= 0 && e < T->E) T->eptr[e] = p; }
+long fc_file_bytes(const fc_tensor* T) { return T->kind == 16 ? T->frb * T->R : 0; }   /* one expert's bytes */
+
 static void rows_any(const fc_tensor* T, int e, int r0, int r1, int nt, const int8_t* q, const float* dx,
                      const float* fx, float* y, long ys) {
     if (r0 >= r1) return;
+    if (T->kind == 16) { kf_rows(T, e, r0, r1, nt, q, dx, fx, y, ys); return; }
     if (T->kind == 4) k4_rows(T, e, r0, r1, nt, q, dx, fx, y, ys);
     else if (T->kind == 6) k6_rows(T, e, r0, r1, nt, q, dx, fx, y, ys);
     else k8_rows(T, e, r0, r1, nt, q, dx, fx, y, ys);
@@ -602,6 +689,33 @@ static void gm_decode(const fc_tensor* T, int e, int r, int nr, int b0, int nbk,
         if (i >= nr) { memset(o, 0, sizeof(float) * ld); continue; }
         const int row = r + i;
         const size_t gr = (size_t)e * T->Rp + row;
+        if (T->kind == 16) {                      /* (in place: the same values as the repacked forms) */
+            const int ty = T->src, bb = ty == T_Q4_K ? 144 : 210;
+            const uint8_t* rp = kf_row(T, e, row);
+            for (int b = b0; b < b0 + nbk; b++) {
+                const uint8_t* blk = rp + (size_t)(b / 8) * bb;
+                const int k = b % 8;
+                const __m256i c = kf_codes(ty, blk, k);
+                float s0, s1, mn = 0;
+                if (ty == T_Q4_K) {
+                    uint8_t sc[8], m[8];
+                    scale_min_k(blk + 4, sc, m);
+                    s0 = s1 = f16(blk) * sc[k];
+                    mn = f16(blk + 2) * m[k];
+                } else {
+                    const float d = f16(blk + 208);
+                    s0 = d * ((const int8_t*)blk)[192 + 2 * k]; s1 = d * ((const int8_t*)blk)[192 + 2 * k + 1];
+                }
+                const __m128i lo = _mm256_castsi256_si128(c), hi = _mm256_extracti128_si256(c, 1);
+                const __m256 vs0 = _mm256_set1_ps(s0), vs1 = _mm256_set1_ps(s1), vm = _mm256_set1_ps(mn);
+                float* ob = o + (b - b0) * 32;
+                _mm256_store_ps(ob, _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), vs0, vm));
+                _mm256_store_ps(ob + 8, _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), vs0, vm));
+                _mm256_store_ps(ob + 16, _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), vs1, vm));
+                _mm256_store_ps(ob + 24, _mm256_fmsub_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), vs1, vm));
+            }
+            continue;
+        }
         for (int b = b0; b < b0 + nbk; b++) {
             __m256i c;
             if (T->kind == 4) {
@@ -875,9 +989,13 @@ int fc_gemm_st(fc_tensor* T, int e, int nt, const float* x, float* y) {
     return 0;
 }
 
-/* thread t's slice of R rows among n threads (pairs for K4) */
+/* thread t's slice of R rows among n threads, in whole 16-row blocks (a K4 pair never splits). The row kernels walk
+   16-row blocks from r0 (rows_gemm's 6x16 tile, its narrow tile for a block of 8 rows or fewer), so slices that start
+   off a multiple of 16 gave other blocks, other kernels and other bits: the logits depended on the thread count
+   (Ornith-1.5's 2,003-token gate prompt: 5 or 9 threads missed at llama.cpp gap 0.96, 1/4/8 passed). With 16-row
+   slices every thread count gives the bits of one thread. */
 static inline void slice(const fc_tensor* T, int t, int n, int* r0, int* r1) {
-    const int g = T->kind == 4 ? 2 : 1, units = (T->R + g - 1) / g;   /* (kind 32: rows) */
+    const int g = 16, units = (T->R + g - 1) / g;
     const long a = (long)units * t / n, b = (long)units * (t + 1) / n;
     *r0 = (int)(a * g); *r1 = (int)(b * g) > T->R ? T->R : (int)(b * g);
 }
@@ -1134,6 +1252,16 @@ typedef struct {
 } parts_t;
 static parts_t PJ;
 
+/* tests: the GEMM path in the row slices of n pool threads, run one after another on the calling thread (the bits
+   the pool gives with n threads) */
+int fc_gemm_slices(fc_tensor* T, int e, int nt, const float* x, float* y, int n) {
+    if (nt < 1 || n < 1 || T->kind == 32) return -1;
+    for (int t = 0; t < n; t++) {
+        int r0, r1; slice(T, t, n, &r0, &r1);
+        if (r0 < r1) rows_gemm(T, e, r0, r1, nt, x, T->C, NULL, y, T->R, NULL, 0);
+    }
+    return 0;
+}
 static void job_parts(int t, int n, void* arg) {
     parts_t* P = arg;
     const fc_tensor *G = FL[P->l][0], *U = FL[P->l][1], *D = FL[P->l][2];

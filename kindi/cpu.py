@@ -5,10 +5,12 @@ kindi.engine.Engine: reset(), feed(tok, pos), step(tok, pos) -> greedy token, ge
 self.ylog[:self.ylog_n]. Loads a Kindi pack (kindi convert) and repacks the ternary weights into pair codes
 ("perm8": per 8-row block and 128-column group, 64 words of 32 bits; one vpermps gives 8 rows x 2 columns).
 kcpu.c is built on first use into KINDI_CPU_CACHE (default ~/.cache/kindi): gcc on Linux, and on Windows
-clang with the MSVC headers and libomp that its driver finds (KINDI_CC, KINDI_LLVM override). Five ISA tiers
-are defined (AVX2/FMA/F16C, AVX2/F16C without FMA, AVX2/FMA without F16C, AVX2, AVX-only); the host's flags
-select one, it is built with explicit -m flags, and the loaded library reports its tier in kc_isa_name().
-KINDI_CPU_ISA=auto|avx2-fma-f16c|avx2-f16c-no-fma|avx2-fma|avx2|avx-only overrides the selection.
+clang with the MSVC headers and libomp that its driver finds (KINDI_CC, KINDI_LLVM override). Six ISA tiers
+are defined (AVX2/FMA/F16C, AVX2/F16C without FMA, AVX2/FMA without F16C, AVX2, AVX-only, SSE2 for CPUs without
+AVX); the host's flags select one, it is built with explicit -m flags, and the loaded library reports its tier in
+kc_isa_name(). KINDI_CPU_ISA=auto|avx2-fma-f16c|avx2-f16c-no-fma|avx2-fma|avx2|avx-only|sse2 overrides the selection.
+Independently of the tier, kcpu.c picks its ternary GEMV kernel at run time by CPUID (avx2 with FMA, sse41, or
+scalar; kc_kernel_name(), Engine.kernel); KINDI_CPU_KERNEL=avx2|sse41|scalar forces one. All give the same tokens.
 Threads: OMP_NUM_THREADS, or one per physical core of this process's CPUs by default (OMP_PROC_BIND=close,
 OMP_PLACES=cores). The physical-core default is the portable choice; 8 threads (two SMT pairs) can be
 faster under WSL2/libgomp on the 2B/9B, but 10/12 and native Windows 8 are slower. See
@@ -57,14 +59,16 @@ ISA_BUILDS = {
     "avx2-fma": ("-mavx2", "-mfma", "-mno-f16c"),
     "avx2": ("-mavx2", "-mno-fma", "-mno-f16c"),
     "avx-only": ("-mavx", "-mno-avx2", "-mno-fma", "-mno-f16c"),
+    "sse2": ("-march=x86-64", "-mtune=generic"),
 }
-ISA_ORDER = ("avx2-fma-f16c", "avx2-f16c-no-fma", "avx2-fma", "avx2", "avx-only")
+ISA_ORDER = ("avx2-fma-f16c", "avx2-f16c-no-fma", "avx2-fma", "avx2", "avx-only", "sse2")
 ISA_FEATURES = {
     "avx2-fma-f16c": ("avx", "avx2", "fma", "f16c"),
     "avx2-f16c-no-fma": ("avx", "avx2", "f16c"),
     "avx2-fma": ("avx", "avx2", "fma"),
     "avx2": ("avx", "avx2"),
     "avx-only": ("avx",),
+    "sse2": (),
 }
 FMA_ISAS = ("avx2-fma-f16c", "avx2-fma")
 
@@ -185,7 +189,7 @@ def _build(src, so, isa=None):
                          % (cmd[0], e))
     if result.returncode:
         raise SystemExit("kindi: could not build the CPU engine for %s (%s); it needs gcc with OpenMP, or "
-                         "clang and libomp on Windows, and a CPU with AVX (docs/CPU-SUPPORT.md)"
+                         "clang and libomp on Windows (docs/CPU-SUPPORT.md)"
                          % (isa or "native", so))
 
 
@@ -245,6 +249,8 @@ def _lib():
         raise SystemExit("kindi: the CPU library at %s reports %s, expected %s; delete it and retry"
                          % (so, built, isa))
     lib.kindi_isa = built
+    lib.kc_kernel_name.restype = ctypes.c_char_p
+    lib.kindi_kernel = lib.kc_kernel_name().decode("ascii")    # avx2 | sse41 | scalar, picked at run time
     lib.kc_step.argtypes = [ctypes.POINTER(Model), ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.kc_step.restype = ctypes.c_int
     lib.kc_embed.argtypes = [ctypes.POINTER(Model), ctypes.c_int]
@@ -290,16 +296,17 @@ def _read(path):
 
 
 CPU_FEATURES = (("avx", "AVX"), ("avx2", "AVX2"), ("fma", "FMA3"), ("f16c", "F16C"))
-CPU_REQUIRED = (("avx", "AVX"),)
+CPU_REQUIRED = ()        # any x86-64 CPU: without AVX the SSE2 tier builds (the GEMV kernel then is sse41 or scalar)
 
 CPU_TIER_LABELS = {
     "avx2-fma-f16c": "AVX2/FMA/F16C fast path",
     "avx2-f16c-no-fma": "AVX2/F16C without FMA (separate multiply/add)",
     "avx2-fma": "AVX2/FMA with software F16C",
     "avx2": "AVX2 with software F16C and no FMA",
-    "avx-only": "AVX-only fallback",
+    "avx-only": "AVX-only (SSE4.1 GEMV kernel)",
+    "sse2": "no AVX: SSE2 baseline build (plain C GEMV kernel)",
     "unknown": "unknown until the compiler selects the path",
-    "unsupported": "unsupported (AVX missing)",
+    "unsupported": "unsupported (not an x86-64 CPU)",
 }
 
 
@@ -342,17 +349,17 @@ def feature_report():
 
 
 def cpu_tier(report=None):
-    """The `kcpu.c` path this host should use: AVX2 (with optional FMA/F16C) or AVX-only.
+    """The `kcpu.c` build tier this host should use: AVX2 (with optional FMA/F16C), AVX-only, or SSE2.
 
-    AVX remains the baseline.  AVX2 is used whenever the compiler enables it; FMA is optional,
-    and an AVX2/F16C host without it takes the separate multiply/add branch in `rows8`.  An
-    AVX-only host uses the scalar fallback.  Unknown flags make no claim: the compile-time checks
-    in `kcpu.c` remain the authority.
+    The tier sets the compiler flags; the ternary GEMV kernel is picked at run time by CPUID
+    (AVX2 with FMA, else SSE4.1, else plain C), and every combination gives the same tokens.
+    An x86-64 CPU without AVX (Nehalem and older) builds the SSE2 tier.  Unknown flags make no
+    claim: the `-march=native` build and kcpu.c's run-time checks remain the authority.
     """
     report = feature_report() if report is None else report
     f = report["features"]
     if f.get("avx") is False:
-        return "unsupported"
+        return "sse2" if _x86() else "unsupported"
     if f.get("avx") is None:
         return "unknown"
     if f.get("avx2"):
@@ -366,6 +373,10 @@ def cpu_tier(report=None):
     return "avx-only"
 
 
+def _x86():
+    return platform.machine().lower() in ("x86_64", "amd64", "x86", "i386", "i686")
+
+
 def select_isa(report=None, forced=None):
     """The ISA tier to load: the best one this CPU supports, or KINDI_CPU_ISA / `forced`.
 
@@ -377,7 +388,7 @@ def select_isa(report=None, forced=None):
     flags = report["features"]
     choice = os.environ.get("KINDI_CPU_ISA", "auto") if forced is None else forced
     choice = (choice or "auto").strip().lower().replace("_", "-")
-    choice = {"native": "auto", "avxonly": "avx-only",
+    choice = {"native": "auto", "avxonly": "avx-only", "baseline": "sse2", "x86-64": "sse2",
               "avx2-f16c": "avx2-f16c-no-fma"}.get(choice, choice)
     if choice != "auto" and choice not in ISA_BUILDS:
         raise SystemExit("kindi: KINDI_CPU_ISA must be auto or one of %s (got %r)"
@@ -391,7 +402,7 @@ def select_isa(report=None, forced=None):
         return choice
     tier = cpu_tier(report)
     if tier == "unsupported":
-        raise SystemExit("kindi: the CPU engine needs AVX; this CPU lacks AVX (%s)" % report["model"])
+        raise SystemExit("kindi: the CPU engine needs an x86-64 CPU (%s)" % report["model"])
     return None if tier == "unknown" else tier
 
 
@@ -402,12 +413,12 @@ def missing_features(report=None):
 
 
 def check_features():
-    """Stop before compiling when /proc/cpuinfo says this CPU cannot run kcpu.c."""
+    """Stop before compiling when /proc/cpuinfo says this CPU cannot run kcpu.c (CPU_REQUIRED; empty on x86-64)."""
     report = feature_report()
     missing = missing_features(report)
     if missing:
-        raise SystemExit("kindi: the CPU engine needs AVX; this CPU lacks %s (%s)"
-                         % (", ".join(missing), report["model"]))
+        raise SystemExit("kindi: the CPU engine needs %s; this CPU lacks %s (%s)"
+                         % (", ".join(label for _, label in CPU_REQUIRED), ", ".join(missing), report["model"]))
     return report
 
 
@@ -523,7 +534,8 @@ class Engine(object):
         from .cores import set_omp_default
         self.threads = set_omp_default(threads)  # OMP_NUM_THREADS, else the physical cores (kindi.cores)
         self.lib = _lib()
-        self.isa = getattr(self.lib, "kindi_isa", "native")
+        self.isa = getattr(self.lib, "kindi_isa", "native")          # the tier compiled
+        self.kernel = getattr(self.lib, "kindi_kernel", "?")          # the GEMV kernel picked at run time
         self.ctx = int(ctx)
         man = load_json(os.path.join(pack, "kindi_pack.json"))
         d = self.dims = dict(DEFAULT_DIMS, **man.get("dimensions", {}))
@@ -676,8 +688,8 @@ class Engine(object):
         self.hsl, self.shortlist = None, 0
         self.shortlist = 0
         self.vocab = load_json(os.path.join(pack, "vocab.json"))
-        (log or (lambda *a: None))("kindi-cpu ready: %s, %s, %s threads, ctx %d (%.1fs)" % (
-            man.get("model"), self.isa, self.threads, self.ctx, time.time() - t0))
+        (log or (lambda *a: None))("kindi-cpu ready: %s, %s build, %s kernel, %s threads, ctx %d (%.1fs)" % (
+            man.get("model"), self.isa, self.kernel, self.threads, self.ctx, time.time() - t0))
 
     def reset(self):
         for a in self.M + self.conv + self.Kc + self.Vc:

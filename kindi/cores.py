@@ -42,13 +42,25 @@ def format_list(cpus):
     return ",".join(out)
 
 
-def _allowed():
-    """the logical CPUs this process may run on"""
+def _start_affinity():
     if hasattr(os, "sched_getaffinity"):
         try:
             return sorted(os.sched_getaffinity(0))
         except OSError:
             pass
+    return None
+
+
+# the affinity when Kindi was imported: the Flash-Next decode thread later pins itself to one core
+# (KINDI_QX_HOSTPIN), after which sched_getaffinity gives that core, and kindi bench printed "1 CPU cores" for a pool
+# of 9 (a P100 test host, no KINDI_FN_CPUS)
+_AFFINITY0 = _start_affinity()
+
+
+def _allowed():
+    """the logical CPUs this process may run on (as at the start)"""
+    if _AFFINITY0:
+        return list(_AFFINITY0)
     return list(range(os.cpu_count() or 1))
 
 
@@ -169,8 +181,8 @@ def _darwin_perf_cores():
 
 
 def physical_cores():
-    """the number of physical cores this process can use (at least 1)"""
-    cs = physical_cpus()
+    """the number of physical cores this process can use (at least 1; within the cgroup CPU quota)"""
+    cs = _capped(physical_cpus())
     if cs:
         return len(cs)
     n = _darwin_perf_cores()
@@ -185,9 +197,32 @@ def physical_cores():
     return max(1, logical // 2 if smt else logical)
 
 
+def cpu_quota(root="/sys/fs/cgroup"):
+    """the whole CPUs of this process's cgroup CPU quota (a container started with docker --cpus, a cloud or
+    Kubernetes pod), or None without a quota. On an RTX 5060 Ti host (48 physical cores, quota 23 CPUs) the
+    A3B expert pool on all 48 cores wrote 17-24 tok/s: its threads wait for each other while the quota throttles them."""
+    try:
+        q, p = _read(os.path.join(root, "cpu.max")).split()[:2]           # cgroup v2: "quota period" or "max period"
+        return None if q == "max" else max(1, int(q) // int(p))
+    except (OSError, ValueError):
+        pass
+    try:
+        q, p = int(_read(os.path.join(root, "cpu", "cpu.cfs_quota_us"))), int(_read(os.path.join(root, "cpu", "cpu.cfs_period_us")))
+        return max(1, q // p) if q > 0 and p > 0 else None                # cgroup v1: quota -1 = none
+    except (OSError, ValueError):
+        return None
+
+
+def _capped(cpus):
+    """at most one CPU per whole CPU of the cgroup quota (KINDI_CPU_QUOTA=0 ignores the quota)"""
+    n = cpu_quota() if os.environ.get("KINDI_CPU_QUOTA", "1") != "0" else None
+    return cpus[:n] if n and len(cpus) > n else cpus
+
+
 def default_cpu_list(node=None):
-    """the default CPU list ("0-19,..."): one logical CPU per physical core, of one NUMA node or of all"""
-    cs = physical_cpus(node)
+    """the default CPU list ("0-19,..."): one logical CPU per physical core, of one NUMA node or of all, and no more
+    CPUs than the cgroup CPU quota allows (cpu_quota)"""
+    cs = _capped(physical_cpus(node))
     if cs:
         return format_list(cs)
     allowed = _allowed()
@@ -198,14 +233,14 @@ def default_cpu_list(node=None):
         elif node > 0:
             return ""
     n = max(1, len(allowed) // 2) if _smt_on() else len(allowed)
-    return format_list(allowed[:n])
+    return format_list(_capped(allowed[:n]))
 
 
 def default_omp_threads():
     """OMP_NUM_THREADS for the dense CPU engines: the physical cores of the first NUMA node (on one socket: every
     physical core). The OpenMP pool runs one parallel region per token; across sockets its barriers cost more than
     the second socket's cores give (install.sh's CPU profile takes the cores of socket 0 too)."""
-    cs = physical_cpus(0) or physical_cpus()
+    cs = _capped(physical_cpus(0) or physical_cpus())
     return len(cs) if cs else physical_cores()
 
 
@@ -219,3 +254,23 @@ def set_omp_default(threads=None):
         os.environ.setdefault("OMP_PLACES", "cores")
         os.environ.setdefault("OMP_PROC_BIND", "close")
     return int(os.environ["OMP_NUM_THREADS"])
+
+
+def cores_used(kind):
+    """the number of CPU cores the expert pool of an engine uses with the current environment (the same rule the
+    engine applies): kind "flashnext" (KINDI_FN_CPUS, else KINDI_MOE_CPUS0, else one CPU per physical core) or
+    "deepseek" (KINDI_MOE_CPUS0 + KINDI_MOE_CPUS1, else the physical cores of each NUMA node). Benchmark rows print
+    it beside tok/s (C1b), since the same file runs at different speeds on 8 and on 40 cores."""
+    env = os.environ
+    if kind == "flashnext":
+        spec = env.get("KINDI_FN_CPUS", env.get("KINDI_MOE_CPUS0")) or default_cpu_list()
+        return 0 if str(spec).startswith("tcp:") else len(parse_list(spec))
+    n0 = parse_list(env.get("KINDI_MOE_CPUS0") or default_cpu_list(0))
+    n1 = [] if env.get("KINDI_MOE_CPUS1") == "" else parse_list(env.get("KINDI_MOE_CPUS1") or default_cpu_list(1))
+    return len(n0) + len(n1)
+
+
+def spec_text(stats):
+    """"drafted 120, accepted 87 (72%)" for the stats of one drafted run (keys drafted, accepted, passes)"""
+    d, a = int((stats or {}).get("drafted", 0)), int((stats or {}).get("accepted", 0))
+    return "drafted %d, accepted %d%s" % (d, a, " (%.0f%%)" % (100.0 * a / d) if d else "")

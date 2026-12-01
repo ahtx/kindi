@@ -44,6 +44,15 @@ MODELS = {
                           sha="38854de649212dc2761006b75afbc41412e7531f763c3ff965bd31f969bb14f3", size=9472656320,
                           one=5800, two=0, what="Nemotron 3.5 Lightning 30B-A3B, ternary (Nota AI), Q2_0",
                           card="https://huggingface.co/boro64/Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF"),
+    # k09 models (0.9): the publishers' own Q4_K_M GGUFs
+    "minicpm5-2b": dict(file="MiniCPM5-2B-Q4_K_M.gguf", repo="openbmb/MiniCPM5-2B-GGUF",
+                        sha="ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd", size=1561318368,
+                        one=2400, two=0, what="OpenBMB MiniCPM5-2B, Q4_K_M (Apache-2.0)",
+                        card="https://huggingface.co/openbmb/MiniCPM5-2B"),
+    "lfm3-1.7b": dict(file="LFM3-1.7B-Q4_K_M.gguf", repo="LiquidAI/LFM3-1.7B-GGUF",
+                      sha="3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", size=1099627808,
+                      one=1500, two=0, what="Liquid AI LFM3-1.7B, Q4_K_M (LFM Open License v1.0)",
+                      card="https://huggingface.co/LiquidAI/LFM3-1.7B"),
 }
 
 

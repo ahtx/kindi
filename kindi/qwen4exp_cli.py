@@ -4,41 +4,66 @@ pack holds only kindi_pack.json: the engine (kindi.qwen4exp_gpu) reads the weigh
 kindi verify is the Flash-Next gate (tools/qwen4exp_gate.py's test, on the card engine): the reference prompts and
 the black-box greedy run with its top-2 log-probabilities (kindi/reference-qwen38-flash-next.jsonl, 8 prompts, 174
 generated tokens) are read teacher-forced, and Kindi must pick the same top-1 token at every generated position. A
-miss counts as a near-tie when the reference's own top-2 log-probabilities are within 0.35 nats (the gate's
---tie). It passes with no miss outside a near-tie; on the release file it gives 173 of 174 with the one miss a
+miss counts as a near-tie when the reference's own top-2 log-probabilities, or Kindi's own top-2 logits at that
+position, are within 0.35 nats (the gate's --tie). It passes with no miss outside a near-tie; on the release file it gives 173 of 174 with the one miss a
 near-tie (gap 0.14)."""
 import json
 import os
+import re
 import time
 
 MODEL_ID = "qwen38-flash-next"
+# the same engine runs Qwen3.6-35B-A3B (architecture qwen35moe, kindi/qwen35moe_gpu.py)
+MODEL_IDS = {"qwen4exp": MODEL_ID, "qwen35moe": "qwen36-35b-a3b", "qwen35": "qwen38-27b"}   # qwen35: kindi/qwen35dense.py
 TIE = 0.35
 
 
+def model_id(kv):
+    """the served model id: by architecture, and for qwen35moe by the release (Ornith-1.5 is a qwen35moe file too)"""
+    arch = kv.get("general.architecture")
+    name = str(kv.get("general.basename") or kv.get("general.name") or "").strip()
+    low = name.lower()
+    if arch == "qwen35moe" and low.startswith("ornith-1.5"):
+        return "ornith-1.5-35b-a3b"
+    # a fine-tune of the family (another general.name) is served under its own name, not the release's id
+    release = {"qwen35moe": ("qwen3.6",), "qwen35": ("qwen3.8", "qwen_qwen3.8")}.get(arch)
+    if release and name and not low.startswith(release):
+        slug = re.sub(r"[^a-z0-9.]+", "-", low).strip("-.")
+        if slug:
+            return slug
+    return MODEL_IDS[arch]
+
+
 def is_qwen4exp(g):
-    return g.kv.get("general.architecture") == "qwen4exp"
+    arch = g.kv.get("general.architecture")
+    if arch == "qwen35":
+        # qwen35 is also the architecture of the ternary Bonsai files (PTQ1_0, GGUF type 143), which stay on the
+        # ternary engine (kindi/convert.py); only a K-quant qwen35 file (Qwen3.8-27B dense) comes here
+        return not any(ty == 143 for _, _, ty, _ in g.tensors)
+    return arch in MODEL_IDS
 
 
 def convert(g, gguf_path, out_dir, version, pack_format, sha256=None, log=print):
     from .packcheck import fast_hash
     from .qwen4exp_ref import shards
     kv = g.kv
+    arch = kv.get("general.architecture")
     files = shards(gguf_path)
     os.makedirs(out_dir, exist_ok=True)
     man = {
         "kindi_version": version, "pack_format": pack_format, "backend": "kindi_qwen4exp",
-        "model": kv.get("general.name"), "model_id": MODEL_ID,
+        "model": kv.get("general.name"), "model_id": model_id(kv), "architecture": arch,
         "source_file": os.path.basename(gguf_path), "model_path": os.path.abspath(gguf_path),
         # the shards' sizes and fast hashes (the installer checks their sha256 at download; a full hash of 83 GB here
         # would take minutes): kindi serve and kindi verify check the sizes before they load
         "shards": [{"file": os.path.basename(f), "size": os.path.getsize(f), "fast": fast_hash(f)} for f in files],
         "source_sha256": None,
-        "context_length": kv.get("qwen4exp.context_length"),
+        "context_length": kv.get("%s.context_length" % arch),
     }
     with open(os.path.join(out_dir, "kindi_pack.json"), "w") as f:
         json.dump(man, f, indent=2)
-    log("recognized %s (qwen4exp, %d shards): the Kindi Flash-Next engine; the weights stay in the GGUF files"
-        % (man["model"], len(files)))
+    log("recognized %s (%s, %d shards): the Kindi Flash-Next engine; the weights stay in the GGUF files"
+        % (man["model"], arch, len(files)))
     return man
 
 
@@ -57,9 +82,9 @@ def check_shards(man):
             raise SystemExit("kindi: the Flash-Next shard %s is not the file the pack was made from (fast hash)" % p)
 
 
-def reference():
+def reference(model_id=MODEL_ID):
     here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(here, "reference-%s.jsonl" % MODEL_ID)
+    return os.path.join(here, "reference-%s.jsonl" % model_id)
 
 
 def gate(model, rows, log=print, tie=TIE):
@@ -79,10 +104,11 @@ def gate(model, rows, log=print, tie=TIE):
                 continue
             top = g.get("top") or []
             gap = (top[0][1] - top[1][1]) if len(top) >= 2 and None not in (top[0][1], top[1][1]) else None
-            t = gap is not None and abs(gap) <= tie
+            from .verify import gaps_text, near_tie, top2_gap
+            kg = top2_gap(lg[i])
+            t = near_tie(gap, kg, tie, inclusive=True)
             ties += t
-            miss.append("token %d (reference gap %s%s)" % (i, "%.3f" % gap if gap is not None else "?",
-                                                           ", a near-tie" if t else ""))
+            miss.append("token %d (%s%s)" % (i, gaps_text(gap, kg, "reference"), ", a near-tie" if t else ""))
         log("prompt %-40r %s  %d/%d tokens  (%.1fs)%s" % (r.get("prompt", "")[:40], "PASS" if not miss else (
             "TIE" if all("near-tie" in x for x in miss) else "FAIL"), len(gen) - len(miss), len(gen),
             time.time() - t1, ("  " + "; ".join(miss)) if miss else ""))
@@ -90,11 +116,23 @@ def gate(model, rows, log=print, tie=TIE):
 
 
 def verify(cfg, man, log=print):
-    rp = reference()
+    rp = reference(man.get("model_id") or MODEL_ID)
     if not os.path.exists(rp):
         log("no reference for this model in this version of Kindi")
         return 2
     check_shards(man)
+    try:                                         # the reference is for one file: say so when this is another one
+        from .fingerprint import _pack_file, classify
+        fp, _ident = _pack_file(man)
+        if fp is not None:
+            _fam, ref, must, _may = classify(fp)
+            if not ref or must or ref.get("reference") != os.path.basename(rp) or (
+                    fp["header_sha256"] != ref.get("header_sha256")):
+                log("note: %s is not the file this reference was made from (%s); a miss can come from the other "
+                    "weights or quants, not from Kindi" % (os.path.basename(man["model_path"]),
+                                                          ref.get("file") if ref else "?"))
+    except Exception:
+        pass
     rows = [json.loads(l) for l in open(rp) if l.strip()]
     # verify checks the exact path against the reference: fast mode (the default) is off here unless set explicitly
     os.environ.setdefault("KINDI_FAST", "0")
@@ -109,3 +147,60 @@ def verify(cfg, man, log=print):
     log("%s: %d of %d tokens the reference's top-1, %d misses at near-ties (%.0f s)" % (
         "PASS" if s["pass"] else "FAIL", s["agree"], s["total"], s["near_tie_misses"], time.time() - t0))
     return 0 if s["pass"] else 1
+
+
+def bench(cfg, man, log=print):
+    """read speed of 512 / 4K token prompts, then plain write speed and (when the engine drafts) drafted write speed,
+    each row with the CPU cores of the expert pool (C1b) and the drafted and accepted token counts of the run (C1c).
+    The random prompt is seeded, so two processes read the same tokens."""
+    import random
+    from .cores import cores_used, spec_text
+    cpu = os.environ.get("KINDI_DEVICE", "gpu").lower() == "cpu"
+    from .qwen4exp_gen import CPUDecode, Engine
+    ctx = int(cfg.get("ctx") or 0)
+    eng = (CPUDecode if cpu else Engine)(man["model_path"], ctx=ctx or 8192, log=log)
+    cores = cores_used("flashnext")
+    sync = (lambda: None) if cpu else eng.torch.cuda.synchronize
+    where = "CPU" if cpu else "card(s) %s" % ",".join(str(d) for d in eng.devices)
+    log("Flash-Next bench: %s, %d CPU cores for the experts, %d-token context, drafting %s" % (
+        where, cores, eng.ctx, "on" if eng.draft_on else "off"))
+    random.seed(7)
+    n_write = 48
+    for n in [x for x in (512, 4096) if x + 2 * n_write + 64 < eng.ctx]:
+        ids = [random.randrange(1000, 100000) for _ in range(n)]
+        eng.reset()
+        sync()
+        t0 = time.time()
+        tok = eng.prefill(ids, 0) if not cpu else eng.prefill(ids)
+        sync()
+        read = n / (time.time() - t0)
+        for _ in range(8):                                       # warm-up
+            tok = eng.step(tok)
+        sync()
+        t0 = time.time()
+        for _ in range(n_write):
+            tok = eng.step(tok)
+        sync()
+        plain = n_write / (time.time() - t0)
+        log("context %5d: read %7.1f tok/s, write %6.2f tok/s plain, %d CPU cores, drafted 0, accepted 0" % (
+            n, read, plain, cores))
+        if eng.draft_on:
+            eng.reset()
+            # the clock starts after the first token: start_drafted reads the prompt (4,096 tokens at 108 tok/s on a
+            # P100 made the drafted row 1.4 tok/s against 35.6 plain); the plain row above times only the steps too
+            first = eng.start_drafted(ids, n_write + 1)
+            sync()
+            t0 = time.time()
+            tok, got = first, 0
+            while got < n_write:
+                nxt = eng.step(tok)
+                if nxt == tok and not eng.drafting_now():
+                    break
+                tok, got = nxt, got + 1
+            sync()
+            dt = time.time() - t0
+            st = dict(eng.dstats)
+            eng.end_drafted()
+            log("context %5d: write %6.2f tok/s drafted (greedy), %d CPU cores, %s, %d passes" % (
+                n, got / dt, cores, spec_text(st), int(st.get("passes", 0))))
+    return 0

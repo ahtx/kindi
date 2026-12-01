@@ -18,6 +18,8 @@ import torch
 
 from kindi import qwen4exp_quant as Q
 
+_PIN_FAILED = 0          # the CUDA error of a failed KINDI_QXG_PIN page-locking (_pin)
+
 
 # ---------------------------------------------------------------- the elastic part (KINDI_QXG_EXT)
 class _Prop(ctypes.Structure):          # CUmemAllocationProp
@@ -341,6 +343,9 @@ class CardCache(object):
         return True
 
     def _pin(self):
+        global _PIN_FAILED
+        if _PIN_FAILED:                                   # failed once in this process: staging copies, no retry
+            return False
         from kindi.qwen4exp_gpu import lib
         cu = lib().cu
         page = 4096
@@ -364,6 +369,9 @@ class CardCache(object):
                 # read-only, and mapped into the card's address space (the PCIe share reads it from the card)
                 r = cu.cuMemHostRegister_v2(ctypes.c_void_p(a + lo), ctypes.c_size_t(hi - lo), 0x08 | 0x02)
                 if r:
+                    # once per process (a container without page-locking, CUDA error 801 on a rented RTX 4060 Ti
+                    # box, printed this line for every expert cache, about 250 times)
+                    _PIN_FAILED = r
                     self.g.log("KINDI_QXG_PIN=1: page-locking the experts failed (CUDA error %d); staging copies" % r)
                     return False
                 d = ctypes.c_uint64()

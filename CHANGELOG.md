@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.9.0 (2026-12-01)
+
+### New models
+
+- Qwen3.6-35B-A3B (Qwen, Apache-2.0) runs on one card with the CPU for the experts, with the standard `Qwen3.6-35B-A3B-Q4_K_M.gguf` file. The installer imports Qwen's MTP head. `kindi verify` matches 191 of 194 reference tokens, and the 3 differences are near-ties. See [docs/A3B.md](docs/A3B.md).
+- Qwen3.6-35B-A3B runs on the CPU alone (AVX2), with the experts read in place from the GGUF file and MTP drafting on the CPU. The gate matches 191 of 194 tokens.
+- Ornith-1.5-35B-A3B (ornith-ai, MIT) runs with the same engine as Qwen3.6-35B-A3B, on one card with the CPU for the experts and on the CPU alone. Its MTP block is inside the GGUF file. Install it with `install.sh --model ornith`. See [docs/A3B.md](docs/A3B.md).
+- Experimental: Qwen3.8-27B dense from the lmstudio-community Q4_K_M file runs on cards. The token gate matches 204 of 206. See [docs/QWEN27B-DENSE.md](docs/QWEN27B-DENSE.md).
+- Experimental: LoRA adapters. `kindi serve --lora name=FILE[:scale]` loads GGUF LoRA files. A request chooses one with the `adapter` field or the `MODEL+NAME` alias. An unknown name gives HTTP 400, and scale 0 gives the base output. See [docs/LORA.md](docs/LORA.md).
+- Experimental: MiniCPM5-2B (OpenBMB) and LFM3-1.7B (Liquid AI). Their token gates pass. See [docs/NEW-MODELS-0.9.md](docs/NEW-MODELS-0.9.md).
+- Inkling 2 Mini parks conversations in host memory and restores them. This is off by default.
+
+### Speed
+
+- Qwen3.6-35B-A3B on an RTX 3060 12 GB with 40 physical CPU cores (20,480 context, same file): 65.3 tokens/s written with the MTP head in fast mode, 47.7 without it (llama.cpp 44.8). It reads a 4,096-token prompt at 1,594 tokens/s (llama.cpp 333) and a 16,384-token prompt at 1,421 (llama.cpp 269).
+- Qwen3.6-35B-A3B on an Intel Core i5-8400 with no card (6 threads, same file): 12.64 tokens/s written with the MTP head, 8.92 without it (llama.cpp 7.68). It reads a 4,096-token prompt at 53.6 tokens/s (llama.cpp 47.0).
+- Bonsai 4B and 9B use the tensor cores by default on cards that have them. The output is exact. On an RTX 3080 10 GB, write speed rose from 139 to 301 tokens/s for 4B and from 105 to 207 for 9B (context of about 512 tokens).
+- Qwen3.8-Flash-Next reads a prompt of up to 8,192 tokens in one expert batch. On an RTX 3060 12 GB, a 4,601-token prompt now reads at 628 tokens/s greedy (0.8: 454) and 776 at T=0.7 (0.8: 504). The output is exact. Longer prompts read at the same speed as in 0.8.
+
+- Ornith-1.5-35B-A3B on an RTX 3060 12 GB with CPU experts (20,480 context, same file; llama.cpp ec92815 with `--n-cpu-moe 20`): 61.2 tokens/s written plain (llama.cpp 50.9), 74.4 with the MTP block in fast mode (the default; the output is not token-identical to plain) and 74.4 on the exact path. It reads a 4,096-token prompt at 1,548 tokens/s (llama.cpp 307).
+
+See [docs/SPEED.md](docs/SPEED.md) for the conditions.
+- Inkling 2 Mini drafts with its DSpark head on the GPU and decodes with CUDA graphs on one card. Drafting covers greedy requests only and needs `dspark-Inkling-2-Mini-Q8_0.gguf` beside the model (or `KINDI_INKLING_DRAFT`). On an RTX 3080 10 GB (IQ2_M, 12,288 context, greedy), code writes at 56.3 tokens/s with drafting, 41.9 with graphs only and 36.3 in 0.8.
+
+### Server and API
+
+- The server answers the OpenAI Responses API at `/v1/responses`.
+- Structured output: `response_format` accepts `json_schema` and `json_object`. A grammar engine with Kindi's own JSON grammar enforces them.
+- Chat sessions over HTTP (`/sessions`) and `kindi chat --resume`. `kindi chat` now records sessions by default. It saves each session as one JSON file in `~/.kindi/state/sessions/` (the `state_dir` setting). Use `kindi chat --no-record` to turn it off.
+- `kindi caps` reports CPU and GPU capabilities. `kindi io` probes the memory tiers.
+- BF16 and FP8 codecs, an Ollama GGUF linker and a stock-parity gate.
+- `docs/CONFIGURATION-REFERENCE.md` comes from the code.
+
+### Usability
+
+- The cuda container image runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5 and the Qwen3.8-27B dense model on Pascal and newer cards with a CUDA 12 driver (525 or newer). These models use a second Python with PyTorch and NVRTC 12.4 in the image. The other models keep the CUDA 10.2 path, which also runs on 470 drivers and Kepler cards. The image is larger: about 3.9 GB compressed (0.8: about 0.8 GB).
+- `kindi plan FILE` tells what a GGUF file is before it is downloaded or converted. It reads only the header and the
+  tensor table, from a local file or from Hugging Face (`kindi plan ORG/REPO/FILE.gguf`, HTTP range requests). It
+  prints the model-family fingerprint (architecture, layer pattern, heads, RoPE, experts, tensor shapes and quant
+  types, tokenizer, chat template, MTP and mmproj), the differences from the family's release file, the kernel
+  coverage of the family's engine on the card and the CPU, the llama.cpp reference and `kindi verify` status, the
+  acceleration level, and the cards that passed the family's gates. `kindi plan --model ...` still places models on
+  the cards.
+- `kindi convert` stops with the list of tensor types that have no kernel, instead of failing later.
+- `kindi verify` keeps its result per file (sha256) in `~/.kindi/verified.json` (`KINDI_VERIFY_CACHE`). On the
+  Qwen3.6 / Ornith / Flash-Next / Qwen3.8-27B engine, `kindi serve` runs a file without a llama.cpp reference that
+  has not passed `kindi verify` here on the exact path (`KINDI_FAST=0`) unless `KINDI_FAST` is set, and turns MTP
+  drafting off when only the MTP block has a tensor type without a kernel.
+- The CPU engine runs on CPUs without AVX, AVX2 or F16C (issue #88). The tokens are the same on every tier.
+- When another program holds the card memory, Kindi stops with a message that names the program.
+- CARDS.md has rows for the K80, M10, P400, P106 and T4 (untested). The installer and `kindi cards` show a "will it work" line for each card.
+- RAM fit report for each model ([docs/MACHINES.md](docs/MACHINES.md)).
+- Podman works as a second container runtime. New [docs/TUTORIAL.md](docs/TUTORIAL.md). The agent checklist for "cannot connect" and a note on append-only prompts are new.
+- `kindi bench` shows the CPU cores and the drafted and accepted counts beside tokens/s.
+- Native CuPy needs `cupy-cuda12x[ctk]`.
+
+### Fixes
+
+- A prompt-cache cleanup no longer blocks a request.
+- The sampler runs on the card that holds its buffers.
+- The Flash-Next self-check no longer fails on a near-tie at the first token.
+- `kindi serve` starts in the CUDA image (the 0.8.1 fix).
+- The CPU expert kernel for Q6_K down projections gave wrong results. We fixed it.
+- The drafter's window cache gave a garbled reply after a long prompt. We fixed it.
+- CPU logits no longer depend on the number of threads.
+- The exact path (`KINDI_FAST=0`) reads prompts with fp32 GEMMs, so it is slower than fast mode at prompt reads.
+- The MTP head or block is off by default on Turing cards (compute capability 7.5), because the drafts gave no gain there. `KINDI_MTP=1` turns it on.
+- Kindi now picks the newest NVRTC that the driver supports, and it tries the next one if a kernel build or load fails. Before, some hosts with several NVRTC libraries could not start Qwen3.6-35B-A3B, Ornith or Flash-Next on the card. They stopped with CUDA error 218.
+- Flash-Next and the A3B models no longer stop on hosts with about 128 GB of RAM. Kindi now makes the CPU copies of the experts only when they fit. It counts the page-locked experts and tables and keeps 16 GB free. `python -m kindi.memfit flashnext` shows the choice.
+- `kindi serve` lists a fine-tune of the Qwen3.6 or Qwen3.8 family under its own name from the GGUF file, not under the release name.
+- Inkling 2 Mini: an attention kernel read past a shared table, and the expert buffers were not cleared before the repack. We fixed both. On a second card, 8K prompts gave the same tokens on 20 of 20 runs.
+- Long chats with Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5 no longer run out of card memory. On a 12 GB RTX 3060, an 11-turn chat with Qwen3.6-35B-A3B grew to 60,256 tokens without an error.
+- `/v1/messages` turns thinking off when the request has no `thinking` field or sets `{"type": "disabled"}`, as the Messages API means. `"enabled"` and `"adaptive"` turn it on. Before, a model that thinks by default (Qwen3.6-35B-A3B, Ornith-1.5) thought on every reply to Anthropic API clients.
+- Windows: one left click on the tray icon opens or closes the window once, the Server panel shows the full calibration row, `setup.ps1` finds its paths in more install layouts, and `setup.ps1 -Uninstall` without `-Dir` removes the recorded install folder.
+
+
+### Contributors
+
+Thank you to atimelessrage for #52, #54, #56, #57, #59, #60, #61, #62, #65, #73 and #74. We wrote these changes again in Kindi's code from their pull requests.
+
 ## 0.8.1 (2026-11-28)
 
 - Fixes `kindi serve` failing to start in the CUDA image (issue #88).

@@ -10,7 +10,7 @@ card's and the CPU's expert kernels give the same bits, so where an expert runs 
 | Part | Requirement |
 |---|---|
 | Graphics card | NVIDIA, compute capability 5.0 or later; cards below 7.5 use a CUDA 12.x PyTorch build (the installer picks it). 8 GB free on the main card; 12 GB or more is better (more experts on the card). With several cards, Kindi splits the layers over them |
-| RAM | Flash-Next keeps most experts in host RAM, and each token reads most of the 50 GB from it. About 96 GB or more is recommended. With less RAM Kindi reads the experts from the disk, which is much slower. On hosts with less than about 128 GB, set `KINDI_QXG_PLE_LOCK=0`. Memory thrash occurred on a 97 GB host with the default lock |
+| RAM | Flash-Next keeps most experts in host RAM, and each token reads most of the 50 GB from it. A 96 GB host runs it with the experts in RAM. With about 102 GB available, Kindi also locks the embedding tables in RAM, and on large hosts it also makes CPU copies of the experts. Kindi picks these from the RAM at start (`python -m kindi.memfit flashnext` shows the choice; [MACHINES.md](MACHINES.md) has the table). With less RAM, Kindi reads the experts from the disk, which is much slower. |
 | CPU | x86-64 with AVX2. The CPU runs the experts that are not on the card: more cores give more speed |
 | Disk | about 92 GB free: the model (83.6 GB) and the MTP head during its conversion |
 | Software | Linux, the NVIDIA driver, Python 3.10 or newer with `venv`, gcc. The installer puts PyTorch and the server's packages in its own environment |
@@ -30,7 +30,7 @@ The installer:
 3. downloads the two shards from ISTA-DASLab's repository on Hugging Face and checks each shard's sha256;
 4. fetches the MTP head (see below) and converts it;
 5. runs `kindi verify`: 8 prompts, 174 generated tokens, read teacher-forced against a reference run of the same
-   file; each token must be the reference's top token or a near-tie (top two within 0.35 nats);
+   file; each token must be the reference's top token or a near-tie (the reference's or Kindi's top two within 0.35 nats);
 6. installs and starts the service `kindi-flashnext.service`: Kindi's OpenAI server on `127.0.0.1:8102`.
 
 `--no-mtp` (or `KINDI_MTP=0`) leaves out the MTP head. `tools/install_flashnext.sh --help` lists the other options.

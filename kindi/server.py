@@ -184,10 +184,17 @@ class Kindi(object):
             self.variant = "nanbeige"
             self.nanbeige = NanbeigeBackend(man, cfg, log=log)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_kq":            # BPE models on the Nanbeige kernels (MiniCPM5, LFM3)
+            from .kq_gen import KQBackend
+            self.variant = "kq"
+            self.nanbeige = KQBackend(man, cfg, log=log)          # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_qwen4exp":      # Qwen3.8-Flash-Next (the qwen4exp card engine)
             from .qwen4exp_cli import check_shards
-            from .qwen4exp_gen import FlashNextBackend
             check_shards(man)
+            from .fingerprint import fast_path_gate
+            fast_path_gate(man, log=log)         # a file without a reference that is not verified: the exact path
+            from .qwen4exp_gen import FlashNextBackend
             self.variant = "flashnext"
             self.nanbeige = FlashNextBackend(man, cfg, log=log)   # (the backend interface of Lightning's)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
@@ -503,6 +510,21 @@ class Kindi(object):
                    "prompt_tokens_details":{"cached_tokens":self.busy.get("cached",0)}},
           "timing":{"prompt_s":round(prompt_done-started,2),"prompt_new_tokens":len(ids),
                     "gen_s":round(elapsed,2),"gen_tok_s":round(len(generated)/elapsed,2)}}
+
+    def check_adapter(self, req):
+        """a request's LoRA adapter (Flash-Next / A3B backend): ValueError (HTTP 400) for an unknown one"""
+        f = getattr(self.nanbeige, "adapter_for", None)
+        if f is not None:
+            f(req)
+        elif req.get("adapter") not in (None, "base", "none"):
+            raise ValueError("adapter %r: this model's engine has no per-request adapters" % req.get("adapter"))
+
+    def adapters(self):
+        bank = getattr(self.nanbeige, "lora", None)
+        if bank is None:
+            return None
+        return {"loaded": bank.names(), "active": bank.active, "scale": bank.active_scale,
+                "default": self.nanbeige.lora_default[0]}
 
     def check_prompt(self, req):
         """Renders and counts the prompt of a request without the GPU or the lock, and returns its token ids. Raises
@@ -1057,7 +1079,7 @@ def create_app(cfg, log=print):
         views = getattr(K, "slot_views", None) or [K]
         each = [_busy(v.busy) for v in views]
         busy = next((e for e in each if e), None)
-        return dict({"ok": True, "kindi": __version__, "commit": COMMIT, "model": model_id, "ctx": K.eng.ctx, "lora": getattr(K.eng, "lora_hash", None),
+        return dict({"ok": True, "kindi": __version__, "commit": COMMIT, "model": model_id, "ctx": K.eng.ctx, "lora": getattr(K.eng, "lora_hash", None) or K.adapters(),
                      "head": K.head_active(), "uptime_s": round(time.time() - K.t0), "busy": busy, "stats": K.stats,
                      "drafting": K.drafting(), "queue": dict(SCHED.counts(), yields=getattr(K, "yields", 0),
                                                             **(adm[-1].stats() if adm else {})),
@@ -1087,9 +1109,13 @@ def create_app(cfg, log=print):
             return _err(401, "invalid API key", "authentication_error")
         ctx = K.eng.ctx
         # the real window under every name that agent harnesses read (vLLM, llama.cpp, LM Studio, OpenRouter style)
-        return {"object": "list", "data": [{"id": model_id, "object": "model", "created": int(K.t0),
+        ad = K.adapters()
+        ids = [model_id] + (["%s+%s" % (model_id, n) for n in ad["loaded"]] + ["%s+base" % model_id] if ad else [])
+        # the real window under every name that agent harnesses read (vLLM, llama.cpp, LM Studio, OpenRouter style);
+        # with LoRA adapters, one alias per adapter (<model>+<adapter>, and <model>+base for none)
+        return {"object": "list", "data": [{"id": i, "object": "model", "created": int(K.t0),
                                             "owned_by": "kindi", "context_length": ctx, "max_model_len": ctx,
-                                            "max_context_length": ctx, "meta": {"n_ctx": ctx}}]}
+                                            "max_context_length": ctx, "meta": {"n_ctx": ctx}} for i in ids]}
 
     async def _tokenize(request: Request):
         if not _auth(request):
@@ -1143,6 +1169,7 @@ def create_app(cfg, log=print):
         from . import oai
         try:
             oai.check_messages(req)
+            getattr(K, "check_adapter", lambda r: None)(req)   # test doubles and older backends have no adapters
         except ValueError as e:
             return _bad(e)
         try:

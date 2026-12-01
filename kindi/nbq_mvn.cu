@@ -72,6 +72,7 @@ NBQ_MVN(T_Q5K, nbq_mvn_q5k)
 NBQ_MVN(T_IQ3XXS, nbq_mvn_iq3xxs)
 NBQ_MVN(T_IQ3S, nbq_mvn_iq3s)
 NBQ_MVN(T_IQ2S, nbq_mvn_iq2s)
+NBQ_MVN(T_Q6K, nbq_mvn_q6k)
 
 /* gate and up for N inputs in one launch: rows [0, rows) of y[t] from wg, [rows, 2 rows) from wu (ld 2 rows) */
 template <int N>

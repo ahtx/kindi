@@ -1,0 +1,82 @@
+"""C1a/U1: what fits in this machine's RAM, before anything is downloaded or locked.
+
+Flash-Next keeps its routed experts (about 50 GB) in host RAM and reads most of them for every token. Its embedding
+tables (29 GB, about 17 random rows a token) can be locked in RAM too (KINDI_QXG_PLE_LOCK). On a 92 GB host the
+lock took 29 GB of the 77.9 GB that the experts and tables need to stay cached together, and the machine thrashed
+for 77 minutes (C3). plan_flashnext() decides the lock from the RAM it finds, the experts always counted, and says
+what that gives. `python -m kindi.memfit flashnext [--ram-gb N]` prints the same plan (the installer shows it before
+it downloads).
+
+qx_copies() is the same budget for the CPU experts' anonymous copies (kindi.qx_cpu: the nibble gate/up, about 45 GB,
+and the down matrices, about 20.5 GB): on a 125 GB host they came on top of the 50.3 GB of page-locked experts and
+the 29.1 GB table lock, and the engine stalled after the lock (rc3). The copies are counted beside every lock."""
+import sys
+
+GB = 1e9
+HEADROOM = 16 * GB                 # the OS, the server, the dense mmaps and the page cache of other files
+FILE_GB, EXPERTS_GB, TABLES_GB = 83.6, 50.0, 29.0           # the IQ3_S release file, docs/FLASHNEXT.md
+NIB_GB, DOWN_GB = 45.0, 20.5       # its qx_cpu copies: the nibble gate/up and the down matrices (coverage09, rc3)
+
+
+def qx_copies(total, locked, nib, down):
+    """-> (keep_nib, keep_down, room): the CPU experts' copies that fit in total bytes of RAM beside locked bytes (the
+    page-locked experts and the table lock, taken or planned) and HEADROOM, each copy costed as qx_cpu always did
+    (1.5 x its bytes + 8 GB). The nibble copy goes first: it is the larger, and the down copy is the bigger gain per GB
+    (mapped down rows read at a fifth of the copies' speed, kindi/qx_cpu.c). total None: no limit."""
+    if total is None:
+        return True, True, float("inf")
+    room = total - locked - HEADROOM
+    cost = lambda n: 1.5 * n + 8 * GB if n else 0        # noqa: E731
+    if cost(nib + down) <= room:
+        return True, True, room
+    if cost(down) <= room:
+        return False, True, room
+    return False, False, room
+
+
+def plan_flashnext(avail, experts=EXPERTS_GB * GB, tables=TABLES_GB * GB, pinned=0):
+    """-> dict(mode, lock_tables, note). avail: bytes of RAM available (hostram.available()); experts, tables: bytes of
+    the routed experts and of the embedding tables; pinned: bytes of experts the engine locks itself (KINDI_QXG_PIN).
+    The experts count whether they are locked or stay in the page cache: the lock only fits next to them."""
+    need_lock = max(experts, pinned) + tables * 1.25 + HEADROOM
+    need_ram = experts + HEADROOM
+    if avail >= need_lock:
+        return {"mode": "all-ram", "lock_tables": True, "need_gb": need_lock / GB,
+                "note": "the experts stay in RAM and the embedding tables are locked in RAM (needs %.0f GB available)"
+                        % (need_lock / GB)}
+    if avail >= need_ram:
+        return {"mode": "experts-ram", "lock_tables": False, "need_gb": need_ram / GB,
+                "note": "the experts stay in RAM; the embedding tables are read from the file for each token (about 17 "
+                        "random rows; the page cache keeps what fits, so a fast drive is best); no RAM lock. Locking "
+                        "needs %.0f GB available (KINDI_QXG_PLE_LOCK=1 forces it)" % (need_lock / GB)}
+    return {"mode": "disk", "lock_tables": False, "need_gb": need_ram / GB,
+            "note": "%.0f GB available is less than the %.0f GB that the experts and the system need: part of the "
+                    "experts is read from the drive for each token, much slower. Use an NVMe drive, or a host with %.0f "
+                    "GB of RAM or more" % (avail / GB, need_ram / GB, need_ram / GB)}
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] != "flashnext":
+        print("usage: python -m kindi.memfit flashnext [--ram-gb N]")
+        return 2
+    avail = None
+    if "--ram-gb" in argv:
+        avail = float(argv[argv.index("--ram-gb") + 1]) * GB
+    else:
+        from . import hostram
+        avail = hostram.total()
+        avail = None if avail is None else avail - 4 * GB          # MemTotal, less what the system keeps
+    if avail is None:
+        print("kindi.memfit: the RAM size is unknown on this system")
+        return 0
+    p = plan_flashnext(avail)
+    pin = EXPERTS_GB * GB if p["mode"] == "all-ram" else 0          # the cards' fast path page-locks the experts
+    kn, kd, _ = qx_copies(avail + 4 * GB, pin + (TABLES_GB * GB if p["lock_tables"] else 0), NIB_GB * GB, DOWN_GB * GB)
+    print("Flash-Next, %.0f GB of RAM: %s: %s; CPU expert copies: nibble %s, down %s" % (
+        avail / GB, p["mode"], p["note"], "kept" if kn else "off", "kept" if kd else "off"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

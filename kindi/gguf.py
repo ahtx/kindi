@@ -6,11 +6,13 @@ STRING, ARRAY = 8, 9
 
 
 class GGUF(object):
-    def __init__(self, path):
+    def __init__(self, path, f=None):
+        """path: the file; f: an open binary file object to read instead (kindi.fingerprint: a header prefix or an
+        HTTP range reader). Only the header and the tensor table are read."""
         self.path = path
         self.kv = {}
         self.tensors = []                  # [(name, ne (fastest first), type, offset)] in file order
-        with open(path, "rb") as f:
+        with (open(path, "rb") if f is None else _Keep(f)) as f:
             if f.read(4) != b"GGUF":
                 raise ValueError("%s is not a GGUF file" % path)
             self.version = self._u(f, "I")
@@ -29,15 +31,23 @@ class GGUF(object):
                 self.tensors.append((name, ne, ty, off))
             align = int(self.kv.get("general.alignment", 32))
             pos = f.tell()
+            self.header_end = pos              # the header and tensor table end here (before the alignment padding)
             self.data_start = (pos + align - 1) // align * align
 
     @staticmethod
     def _u(f, fmt):
-        return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+        n = struct.calcsize("<" + fmt)
+        b = f.read(n)
+        if len(b) != n:
+            raise ValueError("GGUF header ends early (truncated file or header prefix)")
+        return struct.unpack("<" + fmt, b)[0]
 
     def _str(self, f):
         n = self._u(f, "Q")
-        return f.read(n).decode("utf-8", errors="replace")
+        b = f.read(n)
+        if len(b) != n:
+            raise ValueError("GGUF header ends early (truncated file or header prefix)")
+        return b.decode("utf-8", errors="replace")
 
     def _value(self, f, ty):
         if ty == STRING:
@@ -48,5 +58,20 @@ class GGUF(object):
                 return [self._str(f) for _ in range(n)]
             fmt = _SCALAR[et]
             size = struct.calcsize("<" + fmt)
-            return list(struct.unpack("<%d%s" % (n, fmt), f.read(size * n)))
+            b = f.read(size * n)
+            if len(b) != size * n:
+                raise ValueError("GGUF header ends early (truncated file or header prefix)")
+            return list(struct.unpack("<%d%s" % (n, fmt), b))
         return self._u(f, _SCALAR[ty])
+
+
+class _Keep(object):
+    """a with-block over a caller's file object that leaves it open"""
+    def __init__(self, f):
+        self.f = f
+
+    def __enter__(self):
+        return self.f
+
+    def __exit__(self, *a):
+        return False

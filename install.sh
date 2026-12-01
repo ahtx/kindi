@@ -19,7 +19,7 @@
 # password or a key. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only.
 set -euo pipefail
 
-KINDI_VERSION="0.8.1"
+KINDI_VERSION="0.9.0"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -93,6 +93,7 @@ Kindi ${KINDI_VERSION} installer
 
 Options:
   --dry-run        print every step and command, change nothing
+  --runtime R      container runtime: docker, podman or auto (default: docker; podman when there is no Docker)
   --no-dspine      the 27B on tensor-core cards drafts with the 2B, not Tencent's DSpine (4 GB, Apache-2.0)
   --no-mtp         Flash-Next: leave out the MTP head (the drafter; fetched from Qwen's release and converted here)
   --yes, -y        answer yes to every question (for scripts); takes the recommended setup
@@ -101,8 +102,8 @@ Options:
   --config N       take setup N of the list that the installer prints (see --dry-run); N,M runs several setups
                    side by side, one server each (for example a 27B on each of two cards); NxK runs setup N on
                    K cards of that kind. Each server gets its own container (kindi, kindi-2, ...) and port.
-  --model M        2b | 4b | 9b | 27b | lightning | nemotron | nanbeige | flashnext (default: the recommended model for the
-                   card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
+  --model M        2b | 4b | 9b | 27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith (default: the recommended
+                   model for the card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
   --gpu G          N (one NVIDIA card), N,M (two cards), amd or amdN (an AMD card), all, or cpu (default: choose)
@@ -134,6 +135,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --no-dspine) NO_DSPINE=1 ;;
+    --runtime) shift; RUNTIME="${1:-}" ;;
     --no-mtp) NO_MTP=1 ;;
     --yes|-y) YES=1 ;;
     --auto) AUTO=1; YES=1 ;;
@@ -196,6 +198,7 @@ need_sudo() {
 }
 human() { awk -v b="$1" 'BEGIN { split("B KB MB GB TB", u); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ } printf "%.1f %s", b, u[i] }'; }
 
+RUNTIME="${RUNTIME:-auto}"      # docker | podman | auto (U2: Podman is a second runtime)
 DOCKER="docker"
 STATE="$DIR/install.json"
 
@@ -356,8 +359,11 @@ bridge_uninstall() {
 if [ "$MODE" = uninstall ]; then
   bridge_uninstall
   step "Remove the Kindi servers" "Stops and removes this installer's containers. The models in ${DIR} stay unless --purge."
-  command -v docker >/dev/null || die "Docker is not installed: nothing to remove"
-  docker info >/dev/null 2>&1 || DOCKER="sudo docker"
+  if ! command -v docker >/dev/null && command -v podman >/dev/null; then DOCKER=podman     # U2: containers made by --runtime podman
+  else
+    command -v docker >/dev/null || die "Docker is not installed: nothing to remove"
+    docker info >/dev/null 2>&1 || DOCKER="sudo docker"
+  fi
   names="$NAME"; imgs="kindi:${IMAGE_TAG}"   # only what this installer made (other Kindi containers and images stay)
   if [ -f "$STATE" ]; then
     names=$(sed -n 's/.*"container": "\([^"]*\)".*/\1/p' "$STATE" | tr '\n' ' ')
@@ -586,7 +592,19 @@ fi
 
 # ------------------------------------------------------------------------------------------------ 2. docker
 step "Check Docker and GPU access" "Kindi runs in a Docker container with CUDA 10.2 (NVIDIA) or ROCm 6.3 / 7 (AMD) inside, so the host needs only the driver."
-if ! command -v docker >/dev/null; then
+case "$RUNTIME" in docker|podman|auto) ;; *) die "--runtime must be docker, podman or auto" ;; esac
+# U2: Podman. auto takes it when Docker is missing or does not answer and Podman is there; --runtime podman forces it
+if [ "$RUNTIME" = auto ] && command -v podman >/dev/null && { ! command -v docker >/dev/null || { [ "$DRY" = 0 ] && ! docker info >/dev/null 2>&1 && ! sudo -n docker info >/dev/null 2>&1; }; }; then
+  RUNTIME=podman
+fi
+PODMAN=0
+if [ "$RUNTIME" = podman ]; then
+  command -v podman >/dev/null || die "--runtime podman: podman is not installed (apt install podman)"
+  PODMAN=1; DOCKER="podman"
+  [ "$DRY" = 1 ] || podman info >/dev/null 2>&1 || die "podman does not answer ('podman info' fails)"
+  ok "Podman $(podman --version 2>/dev/null | awk '{print $3}')"
+fi
+if [ "$PODMAN" = 0 ] && ! command -v docker >/dev/null; then
   warn "Docker is not installed"
   case "$OS_ID" in
     ubuntu|debian|linuxmint|pop)
@@ -597,25 +615,43 @@ if ! command -v docker >/dev/null; then
     *) die "install Docker for ${OS_ID} (https://docs.docker.com/engine/install/), then run this again" ;;
   esac
 fi
-if [ "$DRY" = 0 ] && ! docker info >/dev/null 2>&1; then
+if [ "$PODMAN" = 0 ] && [ "$DRY" = 0 ] && ! docker info >/dev/null 2>&1; then
   if sudo -n docker info >/dev/null 2>&1 || { need_sudo; $SUDO docker info >/dev/null 2>&1; }; then
     DOCKER="sudo docker"; warn "your user cannot use Docker yet (log out and in after 'usermod -aG docker'); using sudo docker"
   elif [ "$IS_WSL" = 1 ]; then
     die "Docker does not answer. Under WSL2, Docker needs systemd ([boot] systemd=true in /etc/wsl.conf, then 'wsl --terminate <distribution>' in Windows) or Docker Desktop's WSL integration. install.ps1 sets this up."
   else die "Docker does not answer (is the daemon running? 'sudo systemctl start docker')"; fi
 fi
-ok "Docker $(docker --version 2>/dev/null | awk '{print $3}' | tr -d ,)"
+[ "$PODMAN" = 1 ] || ok "Docker $(docker --version 2>/dev/null | awk '{print $3}' | tr -d ,)"
 # rootless Docker maps the container's root to this user: '-u' would make /data read-only, and the daemon is a user service
 ROOTLESS=0
-if [ "$DRY" = 0 ] && $DOCKER info -f '{{println .SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+if [ "$PODMAN" = 1 ]; then
+  # rootless Podman maps the container's root to this user, as rootless Docker does
+  if [ "$DRY" = 0 ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
+    ROOTLESS=1; ok "rootless Podman: the containers run as your user (-u 0:0 inside)"
+  fi
+elif [ "$DRY" = 0 ] && $DOCKER info -f '{{println .SecurityOptions}}' 2>/dev/null | grep -q rootless; then
   ROOTLESS=1; ok "rootless Docker: the containers run as your user without '-u'"
 fi
 restart_docker() {
-  if [ "$ROOTLESS" = 1 ]; then run systemctl --user restart docker; else run $SUDO systemctl restart docker; fi
+  if [ "$PODMAN" = 1 ]; then return 0
+  elif [ "$ROOTLESS" = 1 ]; then run systemctl --user restart docker; else run $SUDO systemctl restart docker; fi
 }
 
 GPU_MODE=none
-if [ "$NG" -gt 0 ] && [ "$GPU" != cpu ]; then
+if [ "$NG" -gt 0 ] && [ "$GPU" != cpu ] && [ "$PODMAN" = 1 ]; then
+  # Podman gives NVIDIA cards through CDI (--device nvidia.com/gpu=all), not --gpus
+  if ls /etc/cdi/nvidia.yaml /var/run/cdi/nvidia.yaml >/dev/null 2>&1; then
+    GPU_MODE=cdi; ok "NVIDIA CDI file found: the container gets the GPUs with --device nvidia.com/gpu=all"
+  elif command -v nvidia-ctk >/dev/null; then
+    if ask "Make the NVIDIA CDI file /etc/cdi/nvidia.yaml (sudo nvidia-ctk cdi generate)?"; then
+      need_sudo; run $SUDO mkdir -p /etc/cdi; run $SUDO nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml >/dev/null && GPU_MODE=cdi
+    fi
+    [ "$GPU_MODE" = cdi ] || die "Podman needs the CDI file for the NVIDIA cards: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+  else
+    die "Podman needs the NVIDIA container toolkit for the cards (nvidia-ctk cdi generate); install it, or use --gpu cpu (docs/CONTAINERS.md, Podman)"
+  fi
+elif [ "$NG" -gt 0 ] && [ "$GPU" != cpu ]; then
   if [ "$IS_WSL" = 1 ] && [ "$DRY" = 0 ] && $DOCKER info -f '{{.OperatingSystem}}' 2>/dev/null | grep -q 'Docker Desktop'; then
     GPU_MODE=toolkit; ok "Docker Desktop (WSL2): the container gets the GPUs with --gpus"
   # the toolkit binaries must be present: a daemon.json that only names an nvidia runtime (some VM images) is not enough,
@@ -755,6 +791,27 @@ add_cfg() { CFG+=("$1"); CFG_N+=("$2"); }
 want() { [ "$MODEL" = auto ] || [ "$MODEL" = "$1" ]; }
 SINGLE=()         # the single-server setups (for the all-cards setup)
 PAIR=""          # two NVIDIA cards that run one model together
+# H4, "will it work": what the installer offers on each card, before anything is downloaded, and whether anyone ran
+# that card. TESTED_RE is the list of cards that docs/CARDS.md has measurements or a user report for (the same list as
+# TESTED_RE in kindi/cards.py); any other card is untested: its models come from its compute capability and memory.
+TESTED_RE='K420|K1200|K6000|M5000|GTX 1080$|GTX 1070$|P100|V100|GTX 1650 SUPER|RTX 2060|RTX 3060|RTX 3080|RTX 3090|CMP 170HX|RTX (40|50)[0-9]0'
+will_it_work() {
+  local k how big=0
+  for k in $(seq 0 $((NG - 1))); do
+    if printf '%s' "${GNAME[$k]}" | grep -Eq "$TESTED_RE"; then how="tested (docs/CARDS.md)"
+    else how="untested: expected to work from its architecture (sm_${GCC[$k]/./}, ${GMEM[$k]} MiB); run kindi verify after the install"; fi
+    info "will it work: GPU ${GIDX[$k]} (${GNAME[$k]}) runs: $(card_models "$k" | sed 's/ /, /g'); ${how}"
+    case " $(card_models "$k") " in *" 27b "*) big=1 ;; esac
+  done
+  # U1: the host side of the same question (docs/MACHINES.md): the 27B's first start needs about 14 GB of free RAM
+  # and 19 GB of disk; the 2B, 4B and 9B need far less
+  if [ "${big:-0}" = 1 ]; then
+    if [ "$AVAIL_MB" -lt 14336 ]; then warn "the 27B's first start needs about 14 GB of free RAM; $((AVAIL_MB / 1024)) GB is free now (a smaller model is not affected)"
+    else info "host: $((AVAIL_MB / 1024)) GB of RAM free, enough for the 27B's first start (about 14 GB)"; fi
+    if [ "$FREE_DISK" -lt 19000000000 ]; then warn "the 27B needs about 19 GB of disk; $(human "$FREE_DISK") is free for ${DIR}"; fi
+  fi
+}
+[ "$NG" -gt 0 ] && will_it_work || true
 if [ "$GPU" != cpu ]; then
   if [ "$NG" -gt 0 ]; then
     if [[ "$GPU" == *,* ]]; then pa=$(card_k "${GPU%%,*}") || die "no NVIDIA GPU ${GPU%%,*}"; pb=$(card_k "${GPU##*,}") || die "no NVIDIA GPU ${GPU##*,}"
@@ -817,7 +874,7 @@ for m in 2b 4b 9b; do
   fi
   add_cfg "cpu|$m|" "$(model_label "$m") on the CPU ($CORES threads; slow, no GPU needed)"
 done
-[ "${#CFG[@]}" -gt 0 ] || [ "$MODEL" = flashnext ] || [ "$PLAN_MODE" = 1 ] || die "model '${MODEL}' does not run on the selected hardware$([ "$GPU" = cpu ] && echo " (the CPU engine runs the 2B, 4B and 9B)") (run without --model to see what does)"
+[ "${#CFG[@]}" -gt 0 ] || [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$PLAN_MODE" = 1 ] || die "model '${MODEL}' does not run on the selected hardware$([ "$GPU" = cpu ] && echo " (the CPU engine runs the 2B, 4B and 9B)") (run without --model to see what does)"
 # the all-cards setup: the best model on every card (a pair that runs one model together counts as one); first
 # when the machine has more than one GPU that is not in such a pair
 if [ "$GPU" = auto ] || [ "$GPU" = all ]; then
@@ -878,8 +935,8 @@ src_dir() {
   fi
 }
 kplan() { PYTHONPATH="$SRC" python3 -m kindi.place "$@"; }
-if [ "$MODEL" = flashnext ] && [ "$PLAN_MODE" = 0 ]; then
-  PLAN_MODE=1; FN_AUTO=1           # Flash-Next: kindi plan picks its cards (docs/FLASHNEXT.md)
+if { [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ]; } && [ "$PLAN_MODE" = 0 ]; then
+  PLAN_MODE=1; FN_AUTO=1           # Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5: kindi plan picks its cards (docs/FLASHNEXT.md)
 fi
 if [ "$PLAN_MODE" = 1 ]; then
   command -v python3 >/dev/null || die "--place, --plan and Flash-Next need python3 on this machine"
@@ -893,7 +950,7 @@ if [ "$PLAN_MODE" = 1 ]; then
     kplan --check "$PLAN" || die "the plan ${PLAN_IN} does not fit the cards in this machine (see above; kindi plan makes a new one)"
     kplan --show "$PLAN" | sed 's/^/    /'
   else
-    if [ "${FN_AUTO:-0}" = 1 ]; then where=(--model flashnext); else where=(--place "${PLACE[@]}"); fi
+    if [ "${FN_AUTO:-0}" = 1 ]; then where=(--model "$MODEL"); else where=(--place "${PLACE[@]}"); fi
     kplan "${where[@]}" --name "$NAME" --port-base "$PORT" --front-port "$ROUTE_PORT" --out "$PLAN.new" > "$PLAN.log" 2>&1 || { sed 's/^/    /' "$PLAN.log"; rm -f "$PLAN.log"; die "--place: see above"; }
     sed 's/^/    /' "$PLAN.log"; rm -f "$PLAN.log"
     mv "$PLAN.new" "$PLAN"
@@ -902,7 +959,7 @@ if [ "$PLAN_MODE" = 1 ]; then
   while IFS='|' read -r m c nm pt; do
     [ -n "$m" ] || continue
     if [ "$m" = dsv41 ]; then DSV_PLAN=1; continue; fi
-    if [ "$m" = flashnext ]; then FN_PLAN=1; continue; fi
+    if [ "$m" = flashnext ] || [ "$m" = a3b ] || [ "$m" = ornith ]; then FN_PLAN=1; FN_MODEL=$m; continue; fi
     SV_B+=("cuda"); SV_M+=("$m"); SV_C+=("$c"); SV_NAME+=("$nm"); SV_PORT+=("$pt")
     for x in ${c//,/ }; do USED="$USED$x|"; done
   done < <(python3 -c '
@@ -925,7 +982,7 @@ for s in p["servers"]:
   [ "${#SV_B[@]}" -gt 0 ] || [ "$DSV_PLAN" = 1 ] || [ "${FN_PLAN:-0}" = 1 ] || die "the plan has no server"
   if [ "${#SV_B[@]}" = 0 ] && [ "${FN_PLAN:-0}" = 1 ] && [ "$DSV_PLAN" = 0 ]; then
     step "Qwen3.8-Flash-Next (native install)" "The plan has only the Flash-Next server: tools/install_flashnext.sh installs it with the plan's cards."
-    bash "$SRC/tools/install_flashnext.sh" --plan "$PLAN" --dir "$DIR/flashnext" $([ "$YES" = 1 ] && echo --yes) \
+    bash "$SRC/tools/install_flashnext.sh" --model "${FN_MODEL:-flashnext}" --plan "$PLAN" --dir "$DIR/${FN_MODEL:-flashnext}" $([ "$YES" = 1 ] && echo --yes) \
       $([ "$DRY" = 1 ] && echo --dry-run) $([ "${NO_MTP:-0}" = 1 ] && echo --no-mtp)
     exit $?
   fi
@@ -1001,6 +1058,10 @@ profile_of() {
                 ENV+=(-e KINDI_SPEC_K=3 -e KINDI_SPEC_PACK=/data/pack-2b -e KINDI_SPEC_WINDOW=8192 -e KINDI_TC_TMAX=4)
                 XPACKS+=(2b)
               fi
+            elif [ "$M" = 4b ] || [ "$M" = 9b ]; then
+              # the plan engine on the tensor cores (the 9B selects KINDI_TC_HP=1 itself): RTX 3080, 0.9 gate 11-28/29,
+              # write 4B 139 -> 291 and 9B 105 -> 195 tok/s at 512, kindi verify passes, the same tokens run to run
+              ENV+=(-e KINDI_TC=1 -e KINDI_TP=1 -e KINDI_FD=1 -e KINDI_ATT_TC=1 -e KINDI_TC_TMAX=4)
             elif [ "$M" = 2b ] && mtp_ready; then   # the 2B with its own MTP head: the plan engine on the tensor cores
               ENV+=(-e KINDI_TC=1 -e KINDI_TP=1 -e KINDI_FD=1 -e KINDI_ATT_TC=1 -e KINDI_TC_TMAX=4
                     -e KINDI_SPEC=auto -e "KINDI_MTP_HEAD=/data/mtp/$MTPF")
@@ -1067,6 +1128,7 @@ gpu_args() {
     GARGS=(--device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined)
     for g in video render; do gid=$(getent group "$g" | cut -d: -f3); [ -n "$gid" ] && GARGS+=(--group-add "$gid"); done
   elif [ "$1" = cpu ]; then :
+  elif [ "$GPU_MODE" = cdi ]; then GARGS=(--device nvidia.com/gpu=all)
   elif [ "$GPU_MODE" = toolkit ]; then GARGS=(--gpus all)
   elif [ "$GPU_MODE" = passthrough ]; then
     for d in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do [ -e "$d" ] && GARGS+=(--device "$d"); done
@@ -1142,6 +1204,10 @@ for e in $IMAGES; do
 done
 # the daemon finds the NVIDIA toolkit only when it starts: check '--gpus' before convert and verify
 nv=0; for b in $BACKENDS; do [ "$b" != cpu ] && [ "$b" != rocm ] && nv=1; done
+if [ "$GPU_MODE" = cdi ] && [ "$nv" = 1 ] && [ "$DRY" = 0 ]; then
+  podman run --rm --device nvidia.com/gpu=all --entrypoint true "kindi:${IMAGE_TAG}" >/dev/null 2>&1     || die "'podman run --device nvidia.com/gpu=all' does not work: make the CDI file again (sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml)"
+  ok "podman run --device nvidia.com/gpu=all works"
+fi
 if [ "$GPU_MODE" = toolkit ] && [ "$nv" = 1 ] && [ "$DRY" = 0 ]; then
   gpu_ok() { $DOCKER run --rm --gpus all --entrypoint true "kindi:${IMAGE_TAG}" >/dev/null 2>&1; }
   if ! gpu_ok; then
@@ -1368,7 +1434,7 @@ EOF
 
 if [ "$PLAN_MODE" = 1 ] && [ "${FN_PLAN:-0}" = 1 ]; then
   step "Qwen3.8-Flash-Next (native install)" "The plan's Flash-Next server: tools/install_flashnext.sh with the plan's cards and port."
-  run bash "$SRC/tools/install_flashnext.sh" --plan "$PLAN" --dir "$DIR/flashnext" $([ "$YES" = 1 ] && echo --yes) \
+  run bash "$SRC/tools/install_flashnext.sh" --model "${FN_MODEL:-flashnext}" --plan "$PLAN" --dir "$DIR/${FN_MODEL:-flashnext}" $([ "$YES" = 1 ] && echo --yes) \
     $([ "$DRY" = 1 ] && echo --dry-run) $([ "${NO_MTP:-0}" = 1 ] && echo --no-mtp) \
     || warn "the Flash-Next install stopped (see above); the other servers run"
 fi

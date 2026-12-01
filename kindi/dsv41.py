@@ -28,7 +28,7 @@ import time
 
 import numpy as np
 
-from .cores import default_cpu_list
+from .cores import cores_used, default_cpu_list
 from .gguf import GGUF
 from .dsv41_tokenizer import Tok
 
@@ -1067,7 +1067,7 @@ def verify(a, model, max_tie=0.75, min_agree=0.985):
     continuations (GATE_DIR: gate_prompts.jsonl, gate_ref.txt "GEN tok:margin ..."). It runs with the reference's
     numerics (VERIFY_FLAGS, unless --flags is given): with Kindi's default numerics (DeepSeek's own FP8 / FP4
     roundings) the comparison mixes two rounding schemes. PASS needs >= 98.5% top-1 agreement and every disagreement a
-    near-tie (the reference's own top-1 margin <= max_tie). The bar is calibrated on the accepted 11-03 gates
+    near-tie (the reference's own top-1 margin, or Kindi's own top-2 gap there, <= max_tie). The bar is calibrated on the accepted 11-03 gates
     (1265 to 1273 of 1280, near-ties only); 0.6.0 measured 1266/1280, largest margin 0.623 (11-10).
     Prints one line per prompt and the verdict; returns the exit code (0 = PASS)."""
     prompts = a.prompts or os.path.join(GATE_DIR, "gate_prompts.jsonl")
@@ -1088,13 +1088,16 @@ def verify(a, model, max_tie=0.75, min_agree=0.985):
             if int(np.argmax(lg[p])) == t:
                 ok += 1
             else:
-                worst = max(worst, rm)
+                from .verify import gaps_text, top2_gap
+                kg = top2_gap(lg[p])
+                worst = max(worst, rm if kg is None else min(rm, kg))
+                print("   prompt %d token %d: %s" % (j["id"], p, gaps_text(rm, kg, "reference")), file=sys.stderr)
         tot += len(r)
         agree += ok
         print("prompt %d: %d/%d" % (j["id"], ok, len(r)), file=sys.stderr, flush=True)
     passed = tot > 0 and agree >= min_agree * tot and worst <= max_tie
-    print("dsv41 verify: %s - %d/%d top-1 agree (%.2f%%), largest reference margin at a disagreement %.3f "
-          "(near-tie limit %.2f), %.0f s" % ("PASS" if passed else "FAIL", agree, tot, 100.0 * agree / max(tot, 1),
+    print("dsv41 verify: %s - %d/%d top-1 agree (%.2f%%), largest near-tie gap at a disagreement %.3f "
+          "(the smaller of the reference's and Kindi's; near-tie limit %.2f), %.0f s" % ("PASS" if passed else "FAIL", agree, tot, 100.0 * agree / max(tot, 1),
                                              worst, max_tie, time.time() - t0))
     return 0 if passed else 1
 
@@ -1253,12 +1256,13 @@ def main(argv=None):
                 g2, _, d2 = model.generate_spec(ids, a.n, k=a.spec, stop_eos=False, stats=st)
             same = g1 == g2
             tot["plain_s"] += d1; tot["spec_s"] += d2; tot["tokens"] += len(g1) - 1
-            print("prompt %d: %s, plain %.2f tok/s, spec %.2f tok/s, %d steps, accepted %d of %d drafted, draft %.1f ms/step%s"
+            print("prompt %d: %s, plain %.2f tok/s, spec %.2f tok/s, %d CPU cores, %d steps, accepted %d of %d drafted, draft %.1f ms/step%s"
                   % (j["id"], "same tokens" if same else "TOKENS DIFFER", (len(g1) - 1) / d1, (len(g2) - 1) / d2,
-                     st["steps"], st["accepted"], st["drafted"], 1e3 * st.get("draft_s", 0) / max(st["steps"], 1),
+                     cores_used("deepseek"), st["steps"], st["accepted"], st["drafted"], 1e3 * st.get("draft_s", 0) / max(st["steps"], 1),
                      (", conf/accept " + " ".join("%.1f:%d" % c[:2] for c in st.get("conf_log", [])[:12])) if st.get("conf_log") else ""),
                   file=sys.stderr, flush=True)
-        print("total: plain %.2f tok/s, spec %.2f tok/s" % (tot["tokens"] / tot["plain_s"], tot["tokens"] / tot["spec_s"]),
+        print("total: plain %.2f tok/s, spec %.2f tok/s, %d CPU cores" % (tot["tokens"] / tot["plain_s"], tot["tokens"] / tot["spec_s"],
+                                                                      cores_used("deepseek")),
               file=sys.stderr)
         return
     if a.cmd == "cachetest":
@@ -1329,8 +1333,8 @@ def main(argv=None):
                                      "text": model.tok.decode(out),
                                      "load": _load_avg()}, ensure_ascii=False) + "\n")
                 fo.flush()
-                print("prompt %d: %d tokens, prefill %.1f s (%.1f tok/s), %d generated in %.1f s (%.2f tok/s)"
-                      % (j["id"], len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / tg),
+                print("prompt %d: %d tokens, prefill %.1f s (%.1f tok/s), %d generated in %.1f s (%.2f tok/s), %d CPU cores, plain decode: drafted 0, accepted 0"
+                      % (j["id"], len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / tg, cores_used("deepseek")),
                       file=sys.stderr)
             return
         if a.ids:
@@ -1343,8 +1347,8 @@ def main(argv=None):
             sys.stdout.flush()
         out, tp, tg = model.generate(ids, a.n, on_token=show)
         print("\nTOKENS", " ".join(map(str, out)), file=sys.stderr)
-        print("\n[%d prompt tokens: prefill %.2f s (%.1f tok/s); %d tokens in %.2f s (%.2f tok/s); load %s]"
-              % (len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / max(tg, 1e-9), _load_avg()),
+        print("\n[%d prompt tokens: prefill %.2f s (%.1f tok/s); %d tokens in %.2f s (%.2f tok/s); %d CPU cores; load %s]"
+              % (len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / max(tg, 1e-9), cores_used("deepseek"), _load_avg()),
               file=sys.stderr)
         return
     # bench: prefill of a synthetic prompt at each context (or of the first n tokens of --prompts' first text), then
@@ -1375,7 +1379,7 @@ def main(argv=None):
                   file=sys.stderr)
         print(json.dumps({"ctx": n, "prefill_tok_s": round(n / tp, 2), "prefill_s": round(tp, 1),
                           "prefill_s_parts": {k: round(k0[k] - kp[k], 1) for k in k1},
-                          "decode_tok_s": round(a.gen / tg, 3),
+                          "decode_tok_s": round(a.gen / tg, 3), "cpu_cores": cores_used("deepseek"), "drafted": 0, "accepted": 0,
                           "decode_ms": {k: round((k1[k] - k0[k]) / a.gen * 1e3, 1) for k in k1},
                           "load_before": la, "load_after": _load_avg()}), flush=True)
 

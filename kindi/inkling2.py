@@ -449,6 +449,7 @@ class Engine(object):
         self._state_sz = int(self.lib.ik_state_bytes())
         self.dspark = None
         self.dspark_path = None
+        self.ds_gpu = None
         self._dspark_feat_buf = None
         self._embd_buf = (ctypes.c_float * IK_D)()
         self._is_full_gpu = (self.gpu_ctx is not None and self.mode not in ("cpu", "hetero_k420"))
@@ -496,6 +497,28 @@ class Engine(object):
         else:
             buf = ctypes.create_string_buffer(state, self._state_sz)
             self.lib.ik_restore(buf, ctypes.c_int(pos))
+        self.pos = int(pos)
+
+    # ---- parked conversations (inkling2_gen.InklingBackend keeps several): the state in a host buffer, and back
+    def can_park(self):
+        return bool(self._is_full_gpu)
+
+    def park_bytes(self, pos, rings_only=False):
+        return int(self.gpu_ctx.lib.ik_gpu_park_bytes(self.gpu_ctx.ctx_ptr, int(pos), int(bool(rings_only))))
+
+    def park(self, pos=None, rings_only=False):
+        """-> a numpy buffer with the whole state at position pos (default: now): short-conv history, sliding-window
+        rings and the global-attention K/V rows 0 .. pos - 1 (not with rings_only)"""
+        pos = self.pos if pos is None else int(pos)
+        buf = np.empty(self.park_bytes(pos, rings_only), dtype=np.uint8)
+        if self.gpu_ctx.lib.ik_gpu_park(self.gpu_ctx.ctx_ptr, buf.ctypes.data, pos, int(bool(rings_only))) != 0:
+            raise RuntimeError("Inkling-2: the state could not be copied to the host")
+        return buf
+
+    def unpark(self, buf, pos, rings_only=False):
+        """put a park() buffer back; the engine is then at position pos"""
+        if self.gpu_ctx.lib.ik_gpu_unpark(self.gpu_ctx.ctx_ptr, buf.ctypes.data, int(pos), int(bool(rings_only))) != 0:
+            raise RuntimeError("Inkling-2: the state could not be copied back to the card")
         self.pos = int(pos)
 
     def prefill(self, ids, pos=None, return_gap=False):
@@ -711,6 +734,147 @@ class Engine(object):
         }
         return (out, stats) if return_stats else out
 
+    # ---- DSpark drafting on the GPU (k09-inkling): the official draft head next to the model on one card
+    def attach_dspark_gpu(self, gguf_path):
+        """load the DSpark drafter (dflash GGUF) onto the card that runs the whole forward pass. Only mode
+        gpu_full (one card). VRAM: about 0.55 GB of weights plus 2 KB per context position."""
+        from .inkling2_dspark import DSparkDrafter
+        if self.mode != "gpu_full" or self.gpu_ctx is None:
+            raise RuntimeError("the GPU drafter needs mode gpu_full (got %s)" % self.mode)
+        dr = DSparkDrafter(gguf_path, max_ctx=self.ctx + 16, cpu=False)
+        try:
+            g = self.gpu_ctx
+            rc = g.lib.ik_gpu_ds_init(g.ctx_ptr, ctypes.byref(dr.spec), int(self.ctx + 16))
+            layers, block = list(dr.target_layers), int(dr.block_size)
+        finally:
+            dr.close()
+        if rc != 0:
+            raise RuntimeError("ik_gpu_ds_init failed (%d)" % rc)
+        self.ds_gpu = {"path": os.path.abspath(gguf_path), "layers": layers, "block": block}
+        self._ds_tids = (ctypes.c_int * 4)(*layers)
+        self._ds_in = (ctypes.c_int * IK_MAXB)()
+        self._ds_out = (ctypes.c_int * IK_MAXB)()
+        self._ds_drafts = (ctypes.c_int * 8)()
+        self.log("DSpark drafter on the GPU (%s, block %d, taps %s)" % (os.path.basename(gguf_path), block, layers))
+
+    def _ds_taps(self, on):
+        g = self.gpu_ctx
+        if on:
+            g.lib.ik_gpu_set_dspark_targets(g.ctx_ptr, 4, self._ds_tids, None)
+        else:
+            g.lib.ik_gpu_set_dspark_targets(g.ctx_ptr, 0, None, None)
+        g.lib.ik_gpu_ds_tap(g.ctx_ptr, 1 if on else 0)
+
+    def ds_prefill(self, ids, pos=None):
+        """prefill that also fills the drafter's cache; returns the greedy next token"""
+        g = self.gpu_ctx
+        if pos is not None:
+            self.pos = int(pos)
+        n = len(ids)
+        assert self.pos + n <= self.ctx, "prompt exceeds ctx %d" % self.ctx
+        out_tok, out_gap = ctypes.c_int(), ctypes.c_float()
+        self._ds_taps(True)
+        try:
+            c0 = 0
+            while c0 < n:
+                part = ids[c0:c0 + self.maxb]
+                T = len(part)
+                arr = (ctypes.c_int * T)(*[int(x) for x in part])
+                if c0 + T == n:
+                    rc = self.lib.ik_forward_greedy(arr, T, self.pos, ctypes.byref(out_tok), ctypes.byref(out_gap))
+                else:
+                    rc = self.lib.ik_forward(arr, T, self.pos, None, 0)
+                if rc != 0:
+                    raise RuntimeError("ik_forward failed (%d)" % rc)
+                if g.lib.ik_gpu_ds_inject(g.ctx_ptr, self.pos, T) != 0:
+                    raise RuntimeError("ik_gpu_ds_inject failed")
+                self.pos += T
+                c0 += T
+        finally:
+            self._ds_taps(False)
+        return int(out_tok.value)
+
+    def ds_tokens(self, anchor, max_new, k=7, stats=None, fed=None):
+        """greedy speculative decoding as a generator: yields anchor (the chosen token for self.pos), then each
+        verified token, the same tokens as step() one at a time, up to max_new. fed (a list) gets the tokens whose
+        K/V the engine holds, in order. Closing the generator early is safe."""
+        g, c = self.gpu_ctx.lib, self.gpu_ctx.ctx_ptr
+        st = stats if stats is not None else {}
+        for key in ("passes", "drafted", "accepted", "draft_s", "verify_s"):
+            st.setdefault(key, 0)
+        fed = fed if fed is not None else []
+        k = max(1, min(int(k), self.ds_gpu["block"] - 1))
+        n_out = 1
+        yield int(anchor)
+        self._ds_taps(True)
+        g.ik_gpu_enable_conv_trace(c, 1)
+        try:
+            while n_out < max_new and self.pos < self.ctx:
+                remain, room = max_new - n_out, self.ctx - self.pos
+                nd = min(k, room - 1, remain - 1)
+                pos0 = self.pos
+                t0 = time.perf_counter()
+                if nd >= 1:
+                    self.lib.ik_get_tok_embd_normed(int(anchor), self._embd_buf)
+                    nd = g.ik_gpu_ds_draft(c, int(anchor), pos0, nd, ctypes.addressof(self._embd_buf), self._ds_drafts)
+                    if nd < 0:
+                        raise RuntimeError("ik_gpu_ds_draft failed (%d)" % nd)
+                t1 = time.perf_counter()
+                T = 1 + max(nd, 0)
+                self._ds_in[0] = int(anchor)
+                for i in range(T - 1):
+                    self._ds_in[i + 1] = self._ds_drafts[i]
+                if g.ik_gpu_forward_greedy_batch(c, T, pos0, self._ds_in, self._ds_out) != 0:
+                    raise RuntimeError("verify forward failed")
+                m = T - 1
+                for i in range(T - 1):
+                    if self._ds_out[i] != self._ds_in[i + 1]:
+                        m = i
+                        break
+                acc = m + 1
+                g.ik_gpu_rollback_conv(c, acc)
+                if g.ik_gpu_ds_inject(c, pos0, acc) != 0:
+                    raise RuntimeError("ik_gpu_ds_inject failed")
+                st["verify_s"] += time.perf_counter() - t1
+                st["draft_s"] += t1 - t0
+                st["passes"] += 1
+                st["drafted"] += T - 1
+                st["accepted"] += m
+                self.pos = pos0 + acc
+                fed.extend(int(self._ds_in[i]) for i in range(acc))
+                anchor = int(self._ds_out[m])
+                outs = [int(self._ds_out[i]) for i in range(acc)]
+                for tk in outs:
+                    if n_out >= max_new:
+                        break
+                    n_out += 1
+                    yield tk
+        finally:
+            g.ik_gpu_enable_conv_trace(c, 0)
+            self._ds_taps(False)
+
+    def ds_decode(self, anchor, max_new, stop=(), k=7, stats=None, emit=None):
+        """the tokens of ds_tokens as a list (anchor first), ending at a stop token or when emit(tok) is True"""
+        stop_set = set(stop)
+        out = []
+        it = self.ds_tokens(anchor, max_new, k=k, stats=stats)
+        try:
+            for tk in it:
+                out.append(tk)
+                if (emit is not None and emit(tk)) or tk in stop_set:
+                    break
+        finally:
+            it.close()
+        return out
+
+    def generate_spec_gpu(self, ids, max_new, stop=(), k=7, return_stats=False):
+        """greedy generation with the GPU drafter; the same tokens as generate()"""
+        self.reset()
+        st = {}
+        first = self.ds_prefill(ids, 0)
+        out = self.ds_decode(first, max_new, stop=stop, k=k, stats=st)
+        return (out, st) if return_stats else out
+
     def profile(self, reset=False):
         cnt = np.zeros((IK_NL_PHYS, IK_NE), dtype=np.uint64)
         tm = (ctypes.c_double * 6)()
@@ -729,6 +893,12 @@ class Engine(object):
         return u
 
     def close(self):
+        if getattr(self, "ds_gpu", None) is not None and self.gpu_ctx is not None:
+            try:
+                self.gpu_ctx.lib.ik_gpu_ds_free(self.gpu_ctx.ctx_ptr)
+            except Exception:
+                pass
+            self.ds_gpu = None
         if getattr(self, "dspark", None) is not None:
             try:
                 self.dspark.close()

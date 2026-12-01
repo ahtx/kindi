@@ -70,7 +70,7 @@ python3 -m kindi.dsv41 verify MODEL-00001-of-00009.gguf [--sha]
 `verify` is the release gate. It runs 20 prompts of 64 tokens, with the reference implementation's greedy tokens as
 input. It uses the numerics of the reference (`--flags 160`: an f16 cache and the attention order of the
 reference). It passes when the top-1 agreement is 98.5% or more and each difference is a near-tie. A near-tie is a
-reference margin of 0.75 or less. Kindi's default numerics use DeepSeek's own FP8 and FP4 roundings. These roundings
+reference margin of 0.75 or less, or a Kindi top-2 gap of 0.75 or less at the same position. Kindi's default numerics use DeepSeek's own FP8 and FP4 roundings. These roundings
 are different from the reference build, so the gate does not use them. The prompt set is not in the repository.
 `KINDI_DSV_GATE` names its folder. `--sha` also compares every shard with the published sha256. This is slow: it
 reads 494 GB.

@@ -6,7 +6,7 @@ language modelling.
 import os
 import subprocess
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 
 
 def _commit():

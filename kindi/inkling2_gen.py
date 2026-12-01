@@ -137,6 +137,30 @@ class InklingBackend(object):
         self.cached = []              # the tokens in the engine, in order
         self.snap = []                # the prompt whose end state is copied (engine.snapshot)
         self.snap_state = None
+        # parked conversations (0.9): another client's prompt does not throw the last conversation away. The state of a
+        # conversation (K/V rows, sliding-window rings, short-conv history) goes to a host buffer when another one
+        # takes the engine, and comes back when a prompt continues it. KINDI_INKLING_PARK_MB is the host RAM for all
+        # of them (0: off, the default); park_max the number of conversations kept.
+        self.parked = []              # newest first: {"tokens", "pos", "end", "snap", "ringp", "bytes"}
+        self.park_mb = int(os.environ.get("KINDI_INKLING_PARK_MB", "0") or 0)
+        self.park_max = int(cfg.get("park_max") or 0) if self.park_mb else 0
+        self.park_min = int(os.environ.get("KINDI_INKLING_PARK_MIN", "1024"))
+        if self.park_max and not self.eng.can_park():
+            self.log("Inkling: parked conversations need the whole-GPU mode; off")
+            self.park_max = 0
+        if self.park_max:
+            self.log("Inkling: up to %d parked conversations in %d MB of host RAM" % (self.park_max, self.park_mb))
+        # speculative decoding (0.9.1): the official draft head (dspark-*.gguf next to the model, or KINDI_INKLING_DRAFT)
+        # on the same card; greedy requests only (temperature 0, no repeat penalty), the same tokens as without it.
+        # KINDI_INKLING_SPEC=0 turns it off; KINDI_INKLING_SPEC_K is the number of drafted tokens per pass.
+        self.spec, self.spec_k = False, int(os.environ.get("KINDI_INKLING_SPEC_K", "3") or 3)
+        draft = self._draft_path(man)
+        if draft and os.environ.get("KINDI_INKLING_SPEC", "1") != "0":
+            try:
+                self.eng.attach_dspark_gpu(draft)
+                self.spec = True
+            except Exception as e:  # noqa: BLE001 - drafting is optional; plain decoding goes on
+                self.log("Inkling: no speculative decoding (%s)" % e)
         if os.environ.get("KINDI_INKLING_SELFCHECK", "1") != "0":
             self.selfcheck()
 
@@ -156,7 +180,18 @@ class InklingBackend(object):
         return render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
                       reasoning_effort=effort)
 
-    def _read(self, ids, want_logits):
+    def _draft_path(self, man):
+        p = os.environ.get("KINDI_INKLING_DRAFT") or man.get("draft_path")
+        if p:
+            return p if os.path.exists(p) else None
+        d = os.path.dirname(os.path.abspath(self.path))
+        try:
+            hits = sorted(f for f in os.listdir(d) if f.startswith("dspark-") and f.endswith(".gguf"))
+        except OSError:
+            return None
+        return os.path.join(d, hits[0]) if hits else None
+
+    def _read(self, ids, want_logits, spec=False):
         """bring the engine to the end of ids, reusing what it holds; returns (greedy next token, logits of the last
         position or None, reused tokens)"""
         eng = self.eng
@@ -166,15 +201,26 @@ class InklingBackend(object):
             eng.restore(self.snap_state)                   # the prompt continues the last prompt
             start = len(self.snap)
         else:
-            eng.reset()
-            start = 0
+            hit = self._best_parked(ids) if self.park_max else None
+            if self.park_max:
+                self._park_active(keep=hit[0] if hit else None)
+            if hit is not None:
+                start = self._unpark(*hit)
+            else:
+                eng.reset()
+                start = 0
         self.cached = []                                   # (until the read is done)
         body, last = ids[start:-1], ids[-1]
         if body:
-            eng.prefill(body, start)
+            if spec:
+                eng.ds_prefill(body, start)                # (also fills the draft head's cache)
+            else:
+                eng.prefill(body, start)
         else:
             eng.pos = start
-        if want_logits:
+        if spec:
+            row, greedy = None, eng.ds_prefill([last])     # one token, as step() reads it
+        elif want_logits:
             row = eng.forward_logits([last])[-1]
             greedy = int(np.argmax(row))
         else:
@@ -183,6 +229,58 @@ class InklingBackend(object):
         self.cached = list(ids)
         self.snap_state, self.snap = eng.snapshot(), list(ids)
         return greedy, row, start
+
+    # ---- parked conversations
+    def _best_parked(self, ids):
+        """(entry, kind, length): the parked conversation that ids continues furthest. kind "end": ids starts with the
+        tokens the engine held at the end of its reply; "prompt": with the prompt before the reply (the client wrote
+        the assistant turn differently)"""
+        best = None
+        for e in self.parked:
+            for kind, toks in (("end", e["tokens"]), ("prompt", e["snap"])):
+                n = len(toks)
+                if toks and n < len(ids) and _lcp(toks, ids) == n and (best is None or n > best[2]):
+                    best = (e, kind, n)
+        return best
+
+    def _park_active(self, keep):
+        """copy the engine's conversation to a host buffer before another one overwrites it"""
+        eng = self.eng
+        toks = self.cached
+        if len(toks) < self.park_min or eng.pos != len(toks):
+            return
+        if any(e["tokens"] == toks for e in self.parked if e is not keep):
+            return
+        t0 = time.time()
+        try:
+            end = eng.park(len(toks))
+            ringp, snap = None, []
+            if self.snap and self.snap_state is not None and len(self.snap) < len(toks) and toks[:len(self.snap)] == self.snap:
+                eng.restore(self.snap_state)                    # the engine is overwritten next: go back to the prompt's end
+                ringp, snap = eng.park(len(self.snap), rings_only=True), list(self.snap)
+        except Exception as e:  # noqa: BLE001 - parking is a convenience; the read goes on from scratch
+            self.log("Inkling: could not park the conversation (%s)" % e)
+            self.parked = []
+            return
+        ent = {"tokens": list(toks), "pos": len(toks), "end": end, "snap": snap, "ringp": ringp,
+               "bytes": int(end.nbytes + (ringp.nbytes if ringp is not None else 0))}
+        self.parked.insert(0, ent)
+        while len(self.parked) > self.park_max or sum(e["bytes"] for e in self.parked) > self.park_mb << 20:
+            if len(self.parked) <= 1 and sum(e["bytes"] for e in self.parked) <= self.park_mb << 20:
+                break
+            self.parked.pop()
+        self.log("Inkling: parked a %d-token conversation (%.0f MB, %.2f s); %d parked" % (
+            len(toks), ent["bytes"] / 2 ** 20, time.time() - t0, len(self.parked)))
+
+    def _unpark(self, ent, kind, n):
+        eng = self.eng
+        t0 = time.time()
+        eng.unpark(ent["end"], ent["pos"])
+        if kind == "prompt":
+            eng.unpark(ent["ringp"], len(ent["snap"]), rings_only=True)
+        self.parked = [e for e in self.parked if e is not ent]
+        self.log("Inkling: brought back a parked conversation, %d tokens (%s state, %.2f s)" % (n, kind, time.time() - t0))
+        return n
 
     def _next(self, token, want_logits):
         if want_logits:
@@ -284,8 +382,13 @@ class InklingBackend(object):
         generated, text, finish = [], "", "length"
         got = {"text": [], "reasoning": []}
         reuse = 0
+        spec_it, fed, spec_st = None, [], {}
         try:
-            greedy, row, reuse = self._read(ids, want_logits)
+            use_spec = self.spec and not want_logits
+            greedy, row, reuse = self._read(ids, want_logits, spec=use_spec)
+            if use_spec:
+                fed, spec_st = [], {}
+                spec_it = self.eng.ds_tokens(greedy, max_new, k=self.spec_k, stats=spec_st, fed=fed)
             K.busy.update(read=len(ids), cached=reuse, phase="generating")
             prompt_done = time.time()
             for n in range(max_new):
@@ -293,7 +396,12 @@ class InklingBackend(object):
                     finish = "stop"
                     break
                 pen = (rp, set((ids + generated)[-rlast:] if rlast > 0 else ids + generated)) if rp > 1.0 else None
-                token = self._pick(greedy, row, temperature, top_p, top_k, rng, min_p, pen)
+                if spec_it is not None:
+                    token = next(spec_it, None)
+                    if token is None:
+                        break
+                else:
+                    token = self._pick(greedy, row, temperature, top_p, top_k, rng, min_p, pen)
                 pieces = reply.feed(token)
                 if reply.ended:
                     finish = "stop"
@@ -304,8 +412,8 @@ class InklingBackend(object):
                     self.log(self.name + ": the reply repeats a block of tokens; stopped (repeat_stop)")
                     finish = "stop"
                     break
-                full = self.eng.pos >= self.eng.ctx
-                if n + 1 < max_new and not full:
+                full = spec_it is None and self.eng.pos >= self.eng.ctx
+                if spec_it is None and n + 1 < max_new and not full:
                     greedy, row = self._next(token, want_logits)
                     self.cached.append(token)
                 hit = False
@@ -324,6 +432,9 @@ class InklingBackend(object):
                     break
         finally:
             K.busy["active"] = False
+            if spec_it is not None:
+                spec_it.close()
+                self.cached = list(ids) + fed               # the tokens whose K/V the engine holds
         elapsed = max(0.001, time.time() - prompt_done)
         calls = reply.calls if tools else []
         if reply.bad:
@@ -335,6 +446,9 @@ class InklingBackend(object):
         K.stats["completion_tokens"] += len(generated)
         self.log(self.name + ": prompt %d (%d reused, %.2f s), %d tokens at %.1f tok/s, %s" % (
             len(ids), reuse, prompt_done - started, len(generated), len(generated) / elapsed, finish))
+        if spec_st.get("passes"):
+            self.log(self.name + ": drafted %d, accepted %d in %d passes" % (
+                spec_st["drafted"], spec_st["accepted"], spec_st["passes"]))
         yield "done", {"content": "".join(got["text"]).strip(), "tool_calls": calls,
                        "reasoning": "".join(got["reasoning"]).strip() or None, "finish": finish, "logprobs": None,
                        "usage": {"prompt_tokens": len(ids), "completion_tokens": len(generated),
@@ -346,5 +460,7 @@ class InklingBackend(object):
 
     # ---- /health
     def drafting(self):
-        """DSpark drafting is not used by the server: on the GTX 1080 it slowed decoding (docs/dev/INKLING2.md)"""
-        return {"enabled": False, "method": None}
+        """the official draft head on the GPU (greedy requests), or off"""
+        if not self.spec:
+            return {"enabled": False, "method": None}
+        return {"enabled": True, "method": "dspark-gpu", "k": self.spec_k, "greedy_only": True}

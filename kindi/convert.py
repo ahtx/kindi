@@ -78,6 +78,8 @@ def convert(gguf_path, out_dir, log=print):
     t0 = time.time()
     selftest()
     g = GGUF(gguf_path)
+    from .fingerprint import check_convert
+    check_convert(gguf_path, log=log)         # the family and the kernel check: a missing kernel stops here
     if g.kv.get("general.architecture") == "gemma4":
         from .gemma4 import inspect_model
         info = inspect_model(gguf_path)

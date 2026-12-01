@@ -156,8 +156,12 @@ __device__ __forceinline__ void nbq_fa_t(const float* qkv, int ld, int nt, int p
 #if NBQ_TC
 NBQ_FA(7, nbq_fa_prefill)
 NBQ_FA(5, nbq_fa_prefill_g5)
+NBQ_FA(8, nbq_fa_prefill_g8)
+NBQ_FA(4, nbq_fa_prefill_g4)
 NBQ_FA_Q8(7, nbq_fa_prefill_q8)
 NBQ_FA_Q8(5, nbq_fa_prefill_q8_g5)
+NBQ_FA_Q8(8, nbq_fa_prefill_q8_g8)
+NBQ_FA_Q8(4, nbq_fa_prefill_q8_g4)
 #endif
 
 #if NBQ_HMMA
@@ -285,4 +289,6 @@ __device__ __forceinline__ void nbq_fa_v(const float* qkv, int ld, int nt, int p
     nbq_fa_v<G>(qkv, ld, nt, pos0, kc, vc, ctx, scale, out); }
 NBQ_FAV(7, nbq_fav_prefill)
 NBQ_FAV(5, nbq_fav_prefill_g5)
+NBQ_FAV(8, nbq_fav_prefill_g8)
+NBQ_FAV(4, nbq_fav_prefill_g4)
 #endif
