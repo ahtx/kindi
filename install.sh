@@ -31,10 +31,12 @@ GGUF[2b]="Ternary-Bonsai-2-2B-PTQ1_0.gguf";  SHA[2b]="36061ad406df8a4903a6db005b
 GGUF[4b]="Ternary-Bonsai-2-4B-PTQ1_0.gguf";  SHA[4b]="56711263ec9a9ffeaa74a3a0e58dece8127cf9268404746c721113ca76994d60"; SIZE[4b]=949549920
 GGUF[9b]="Ternary-Bonsai-2-9B-PTQ1_0.gguf";  SHA[9b]="3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b"; SIZE[9b]=1997486976
 GGUF[27b]="Ternary-Bonsai-2-27B-PTQ1_0.gguf"; SHA[27b]="53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3"; SIZE[27b]=5946648928
+GGUF[bonsai25-27b]="Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"; SHA[bonsai25-27b]="929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe"; SIZE[bonsai25-27b]=5993834848
 # NVIDIA Nemotron 3.5 Bolt E4B (Gemma 4), from unsloth's GGUF repository
 GGUF[nemotron]="NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf"; SHA[nemotron]="3f8032b9d2c18536c4ac51b97959a563cc27434de99823640c98147edc62ce9b"; SIZE[nemotron]=4219133120
 declare -A URL
 for p in 2b 4b 9b 27b; do URL[$p]="$HF/Ternary-Bonsai-2-${p^^}-gguf/resolve/main/${GGUF[$p]}"; done
+URL[bonsai25-27b]="$HF/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/${GGUF[bonsai25-27b]}"
 URL[nemotron]="https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/${GGUF[nemotron]}"
 # Nemotron 3.5 Lightning 30B-A3B, Nota AI's ternary version (GGUF by boro64; licence OpenMDW 1.1): the Lightning
 # MoE engine. A 10 GB card holds all of it; on 6 to 8 GB cards the least used experts stay in host memory.
@@ -101,7 +103,7 @@ Options:
   --config N       take setup N of the list that the installer prints (see --dry-run); N,M runs several setups
                    side by side, one server each (for example a 27B on each of two cards); NxK runs setup N on
                    K cards of that kind. Each server gets its own container (kindi, kindi-2, ...) and port.
-  --model M        2b | 4b | 9b | 27b | lightning | nemotron | nanbeige | flashnext (default: the recommended model for the
+  --model M        2b | 4b | 9b | 27b | bonsai25-27b | lightning | nemotron | nanbeige | flashnext (default: the recommended model for the
                    card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
@@ -119,9 +121,9 @@ Options:
                    asks when it has a terminal)
   --no-bridge      do not ask about Kindi Bridge
   --bridge-source D   install Kindi Bridge from folder D (default: bridge/ in the Kindi source)
-  --place P ...    place the servers yourself, one argument per server: MODEL:CARDS[@PORT] (MODEL: 2b 4b 9b 27b
+  --place P ...    place the servers yourself, one argument per server: MODEL:CARDS[@PORT] (MODEL: 2b 4b 9b 27b bonsai25-27b
                    nemotron lightning nanbeige dsv41; CARDS: card numbers of kindi cards / nvidia-smi, or UUIDs;
-                   27b:2,3 splits one 27B over two cards by free memory; dsv41:0+1,2 = DeepSeek with card 0 as the
+                   27b:2,3 or bonsai25-27b:2,3 splits one 27B over two cards by free memory; dsv41:0+1,2 = DeepSeek with card 0 as the
                    main card and cards 1 and 2 as expert cards, dsv41:0+ = every card that no other server takes).
                    Example: --place "dsv41:0+" "27b:3". The plan goes to ${DIR}/plan.json; no card is in two servers
   --plan FILE      install the servers of a plan file (kindi plan --out FILE); it is checked against the cards
@@ -709,6 +711,7 @@ nb_cards() {      # NVIDIA card positions (candidates) -> the fewest of them, la
 }
 card_models() {   # NVIDIA card position -> the models that run on it, the best first
   local V=${GMEM[$1]}
+  [ "$V" -ge 7800 ] && echo "bonsai25-27b"
   case "$(card_class "$1")" in
     tc|pascal8) if [ "$V" -ge 5800 ]; then echo "27b lightning nemotron 9b 4b 2b"; else echo "27b nemotron 9b 4b 2b"; fi ;;
     p100) echo "27b lightning 9b 4b 2b" ;;
@@ -728,18 +731,21 @@ amd_models() {    # AMD GPU position -> the models that run on it, the best firs
   local V=${AMEM[$1]} m=""
   if [[ "${AGFX[$1]}" == gfx115* || "${AGFX[$1]}" == gfx103* ]]; then
     # RDNA 3.5 (the Radeon 840M) and RDNA2 (the Radeon PRO W6800): the Ternary-Bonsai-2 models were measured; Nemotron was not
-    [ "$V" -ge 12000 ] && m="27b"
+    [ "$V" -ge 7800 ] && m="bonsai25-27b"
+    [ "$V" -ge 12000 ] && m="$m 27b"
     [ "$V" -ge 4000 ] && m="$m 9b"
     [ "$V" -ge 2500 ] && m="$m 4b"
     echo "$m 2b"; return 0
   fi
-  [ "$V" -ge 12000 ] && [ "$RAM_MB" -ge 24000 ] && m="27b"
+  [ "$V" -ge 7800 ] && [ "$RAM_MB" -ge 24000 ] && m="bonsai25-27b"
+  [ "$V" -ge 12000 ] && [ "$RAM_MB" -ge 24000 ] && m="$m 27b"
   [ "$V" -ge 6000 ] && m="$m nemotron"
   echo "$m 2b"
 }
 model_label() {
   case "$1" in
     27b) echo "Ternary-Bonsai-2 27B" ;;
+    bonsai25-27b) echo "Ternary-Bonsai-2.5 27B" ;;
     nemotron) echo "NVIDIA Nemotron 3.5 Bolt E4B" ;;
     lightning) echo "Nemotron 3.5 Lightning 30B-A3B (ternary)" ;;
     nanbeige) echo "AH-Nanbeige4.3-33B IQ3_XXS" ;;
@@ -748,7 +754,7 @@ model_label() {
 }
 # A setup is one or more servers. Each server is "backend|model|cards", where cards is a card list ("0,1": one model
 # split over both), "kind:0 3 5" (any free card of this kind: each pick takes the next one) or "" (the CPU).
-short() { case "$1" in nemotron) echo Nemotron ;; lightning) echo Lightning ;; nanbeige) echo Nanbeige ;; *) echo "${1^^}" ;; esac; }
+short() { case "$1" in nemotron) echo Nemotron ;; lightning) echo Lightning ;; nanbeige) echo Nanbeige ;; bonsai25-27b) echo "Bonsai 2.5 27B" ;; *) echo "${1^^}" ;; esac; }
 CFG=()            # the servers of each setup, separated by ";"
 CFG_N=()          # the label of each setup
 add_cfg() { CFG+=("$1"); CFG_N+=("$2"); }
@@ -763,6 +769,9 @@ if [ "$GPU" != cpu ]; then
     PAIR=""
     if [ -n "$pa" ] && pair_ok "$pa" "$pb"; then
       PAIR="${GIDX[$pa]},${GIDX[$pb]}"
+      if want bonsai25-27b && [ "${GMEM[$pa]}" -ge 4000 ] && [ "${GMEM[$pb]}" -ge 4000 ]; then
+        add_cfg "cuda|bonsai25-27b|$PAIR" "$(model_label bonsai25-27b) on GPUs ${PAIR}, split over both cards"
+      fi
       want 27b && add_cfg "cuda|27b|$PAIR" "$(model_label 27b) on GPUs ${PAIR}, split over both cards"
       want nemotron && add_cfg "cuda|nemotron|$PAIR" "$(model_label nemotron) on GPUs ${PAIR}, split over both cards"
     elif [[ "$GPU" == *,* ]] && ! { want nanbeige && nb_cards "$pa" "$pb" >/dev/null; }; then die "GPUs ${GPU} cannot run one model together (two Maxwell cards of 4 GB, such as two K1200s, can; Nanbeige 33B needs sm_80 cards or Tesla P100s with 16.2 GB in total, plus 0.7 GB for each more card)"
@@ -1013,7 +1022,7 @@ profile_of() {
                 # the 4B on a 2 GB card: the context that the engine fits on the Quadro K420 2 GB (849 MiB free)
                 [ "$M" = 4b ] && [ "$V" -lt 2500 ] && C=${CTX/auto/23808}
                 # the 27B on a 12 GB Kepler card (Quadro K6000): the one-card engine, as on the GTX 1080
-                [ "$M" = 27b ] && { MEM=14g; ENV+=(-e KINDI_CARDS=1 -e KINDI_REPEAT_STOP=1 -e KINDI_MAX_TOKENS=65536); } ;;
+                { [ "$M" = 27b ] || [ "$M" = bonsai25-27b ]; } && { MEM=14g; ENV+=(-e KINDI_CARDS=1 -e KINDI_REPEAT_STOP=1 -e KINDI_MAX_TOKENS=65536); } ;;
         *) C=${CTX/auto/24576} ;;
       esac
     fi
@@ -1030,12 +1039,12 @@ profile_of() {
   [ -n "$MEMORY" ] && MEM="$MEMORY"
   return 0
 }
-model_name() { case "$1" in nemotron) echo "nemotron-bolt-e4b" ;; lightning) echo "nemotron-lightning-30b" ;; nanbeige) echo "nanbeige-33b-iq3" ;; *) echo "bonsai2-$1" ;; esac; }
+model_name() { case "$1" in bonsai25-27b) echo "bonsai25-27b" ;; nemotron) echo "nemotron-bolt-e4b" ;; lightning) echo "nemotron-lightning-30b" ;; nanbeige) echo "nanbeige-33b-iq3" ;; *) echo "bonsai2-$1" ;; esac; }
 
 PACKS=(); BACKENDS=" "; ram_need=0; cwsr=0
 for i in $(seq 0 $((NS - 1))); do
   profile_of "$i"; M=${SV_M[$i]}
-  [ -n "${GGUF[$M]:-}" ] || die "unknown model '${M}' (2b, 4b, 9b, 27b, lightning, nemotron or nanbeige)"
+  [ -n "${GGUF[$M]:-}" ] || die "unknown model '${M}' (2b, 4b, 9b, 27b, bonsai25-27b, lightning, nemotron or nanbeige)"
   for p in "$M" ${XPACKS[@]+"${XPACKS[@]}"}; do case " ${PACKS[*]+${PACKS[*]}} " in *" $p "*) ;; *) PACKS+=("$p") ;; esac; done
   case "$BACKENDS" in *" ${SV_B[$i]} "*) ;; *) BACKENDS="$BACKENDS${SV_B[$i]} " ;; esac
   [[ "$MEM" =~ ^[0-9]+g$ ]] && ram_need=$((ram_need + ${MEM%g} * 1024))
@@ -1049,10 +1058,10 @@ if [ "$NS" -gt 1 ] && [ "$ram_need" -gt "$RAM_MB" ]; then
   warn "the ${NS} servers may use up to $((ram_need / 1024)) GB of RAM together (this machine: $((RAM_MB / 1024)) GB); they start one after another"
 fi
 for i in $(seq 0 $((NS - 1))); do
-  if [ "${SV_M[$i]}" = 27b ] && [[ "${SV_C[$i]}" == *,* ]] && [ "$AVAIL_MB" -lt 5000 ] && [ -z "$OURS" ] && [ "${KINDI_HOST_RAM_CHECK:-1}" = 1 ]; then
+  if { [ "${SV_M[$i]}" = 27b ] || [ "${SV_M[$i]}" = bonsai25-27b ]; } && [[ "${SV_C[$i]}" == *,* ]] && [ "$AVAIL_MB" -lt 5000 ] && [ -z "$OURS" ] && [ "${KINDI_HOST_RAM_CHECK:-1}" = 1 ]; then
     die "the 27B on two cards needs about 5 GB of free RAM while it loads (free now: $((AVAIL_MB / 1024)) GB of $((RAM_MB / 1024)) GB).
   Stop the other model servers and large programs, then run the installer again (KINDI_HOST_RAM_CHECK=0 skips this check)."
-  elif [ "${SV_M[$i]}" = 27b ] && [[ "${SV_C[$i]}" != *,* ]] && [ "$AVAIL_MB" -lt 14000 ]; then
+  elif { [ "${SV_M[$i]}" = 27b ] || [ "${SV_M[$i]}" = bonsai25-27b ]; } && [[ "${SV_C[$i]}" != *,* ]] && [ "$AVAIL_MB" -lt 14000 ]; then
     warn "a 27B needs about 14 GB of free RAM for its first load (free now: $((AVAIL_MB / 1024)) GB of $((RAM_MB / 1024)) GB)"
     break
   fi
@@ -1253,7 +1262,7 @@ for i in $(seq 0 $((NS - 1))); do
   else k=$(card_k "${SV_C[$i]%%,*}"); kind="${GNAME[$k]}/${GMEM[$k]}/${SV_C[$i]//[0-9]/}"; fi
   key="$M/$PROFILE/$kind"
   if [ -n "${SPK[$key]:-}" ]; then SPEED+=("${SPK[$key]}"); ok "server $((i + 1)): checked above (the same model on the same kind of card)"; continue; fi
-  [ "$M" = 27b ] && [ "$PROFILE" != k1200x2 ] && [ "$PROFILE" != kepler ] && info "the first 27B start writes its 5-trit weights into the pack (5.6 GB, up to 15 minutes)"
+  { [ "$M" = 27b ] || [ "$M" = bonsai25-27b ]; } && [ "$PROFILE" != k1200x2 ] && [ "$PROFILE" != kepler ] && info "the first 27B start writes its 5-trit weights into the pack (5.6 GB, up to 15 minutes)"
   base_of "$i"; gpu_args "$b"; IMAGE=$(image_of "$b" "$i")
   VERIFY_OUT="$DIR/verify-$((i + 1)).log"; sp="?"
   if [ "$DRY" = 1 ]; then info "\$ $DOCKER run --rm ${BASE[*]} ${GARGS[*]:-} ${ENV[*]:-} -e KINDI_PACK=/data/pack-$M $IMAGE verify"
@@ -1268,6 +1277,7 @@ for i in $(seq 0 $((NS - 1))); do
       [ -z "$sp" ] || speed_note=" ($sp tokens/s over the check)"
       if [ "$M" = nanbeige ] || [ "$M" = lightning ]; then ok "server $((i + 1)): agrees with llama.cpp on each prompt, up to a llama.cpp tie$speed_note"
       elif [ "$M" = nemotron ]; then ok "server $((i + 1)): agrees with llama.cpp on the first 12 tokens or more of each prompt$speed_note"
+      elif [ "$M" = bonsai25-27b ]; then ok "server $((i + 1)): token-exact with the Bonsai 2.5 llama.cpp reference$speed_note"
       else ok "server $((i + 1)): token-exact with llama.cpp$speed_note"; fi
     else
       tail -15 "$VERIFY_OUT" | sed 's/^/    /'
