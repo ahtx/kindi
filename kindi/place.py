@@ -42,6 +42,11 @@ MODELS = {
     # Ornith-1.5-35B-A3B (ornith-ai, MIT; the same architecture, its MTP block in the file): as a3b, a 21.7 GB file
     "ornith": dict(id="ornith-1.5-35b-a3b", one=4000, two=0, split=(4000, 1500), size=35, kinds="tc dense maxwell",
                    ram_gb=32),
+    # Qwen4-35B-A3B (Qwen, Apache-2.0; Flash-Next's architecture at 256 experts, width 2048; the Flash-Next engine, no
+    # MTP head in 0.9.5): the dense layers, the head and a reserve on the card, the hot experts in the rest; the other
+    # experts run on the CPU from the 32.8 GB file in host RAM.
+    "qwen4": dict(id="qwen4-35b-a3b", one=6000, two=0, split=(6000, 1500), size=35, kinds="tc dense maxwell",
+                  ram_gb=48),
     # DeepSeek: the main card holds the dense layers, the drafter and the context (about 11.4 GB at 64K on an RTX
     # 3060); every other card in the server is an expert card (sm_50+, 4 GB+). Needs 560 GB of RAM or an NVMe drive.
     "dsv41": dict(id="deepseek-v4.1-flash", one=11000, two=0, size=552, kinds="tc dense", expert_min=4096,
@@ -315,7 +320,7 @@ def make_plan(inv, servers, ram_gb=None, cpus=None, name="kindi", port0=PORT_DEN
                 while port in ports or port in (PORT_DSV, front):
                     port += 1
             env = {"CUDA_VISIBLE_DEVICES": ",".join(ids), "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-            engine = {"nanbeige": "nanbeige", "lightning": "lightning", "nemotron": "gemma4", "flashnext": "flashnext", "a3b": "flashnext", "ornith": "flashnext"}.get(m, "plan")
+            engine = {"nanbeige": "nanbeige", "lightning": "lightning", "nemotron": "gemma4", "flashnext": "flashnext", "a3b": "flashnext", "ornith": "flashnext", "qwen4": "flashnext"}.get(m, "plan")
             if engine == "flashnext":     # the engine numbers the visible cards 0 .. n - 1, layers split in that order
                 env["KINDI_FN_CARDS"] = ",".join(str(i) for i in range(len(cs)))
             if len(cs) == 2 and engine in ("plan", "gemma4"):

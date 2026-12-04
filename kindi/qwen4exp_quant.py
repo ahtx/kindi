@@ -19,6 +19,7 @@ BLOCK = {
     Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18),
     Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
+    108: (32, 34),        # Q8R: Q8_0 regrouped on the card (kindi/qwen4exp_gpu.py q8r_regroup), not a file type
 }
 NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
          IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0"}

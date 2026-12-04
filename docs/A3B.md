@@ -128,8 +128,41 @@ ec92815) ran at its fastest setting that fits (`--n-cpu-moe 20`).
 
 In fast mode the drafted output is not token-identical to plain output. On the exact path it is token-identical.
 
+## Qwen4-35B-A3B
+
+Kindi 0.9.5 runs Qwen4-35B-A3B (Qwen, Apache-2.0), text only. It has the architecture of Qwen3.8-Flash-Next at a
+smaller size: 40 layers (30 Gated DeltaNet, 10 sparse attention), four residual streams of 2,048, an n-gram embedding
+table, and 256 experts of which the router picks 8, plus a shared expert. Kindi runs it with the Flash-Next engine.
+
+```bash
+bash install.sh --model qwen4
+```
+
+The file: `ggml-org/Qwen4-35B-A3B-GGUF`, the Q4_K_M GGUF in 3 shards (32.9 GB in all). The installer checks each
+shard's sha256, runs `kindi verify`, and installs the service `kindi-qwen4.service` on `127.0.0.1:8105`. The model id
+is `qwen4-35b-a3b`. Use 48 GB of RAM or more: the n-gram table (12 GB) stays in host memory.
+
+`kindi verify` reads 9 prompts and 194 generated tokens teacher-forced against a reference run of llama.cpp on the same
+file. The release file gives 185 of 194 on an RTX 3090 and 186 of 194 on an RTX 3060; every miss is a near-tie.
+
+Speeds, in tokens per second, from the same `Q4_K_M` file in both engines at 20,480 context, on cloud-based test systems (llama.cpp on the RTX 3060 uses `--n-cpu-moe 22`):
+
+| | RTX 3060 12 GB, 40 CPU threads: Kindi | llama.cpp | RTX 3090 24 GB: Kindi | llama.cpp |
+|---|---|---|---|---|
+| Writing | 57.4 | 50.6 | 122.0 | 112.4 |
+| Reading a 2,048-token prompt | 1,165 | 583 | 3,777 | 3,296 |
+| Reading an 8,192-token prompt | 1,257 | 672 | 3,860 | 3,678 |
+
+Known limit: greedy output can differ from other engines after the first tokens on some prompts; higher-precision expert math is planned for 1.0.
+
+Thinking is on by default. `"chat_template_kwargs": {"enable_thinking": false}` turns it off. Tool calls use the
+model's chat template; Kindi returns them as OpenAI `tool_calls`.
+
+Not in 0.9.5: image input, the MTP head (drafting), and AMD and Intel cards.
+
 ## Licenses
 
+- Qwen4-35B-A3B and its GGUF file: Apache-2.0 (Qwen's release; ggml-org's conversion).
 - Qwen3.6-35B-A3B and its GGUF file: Apache-2.0 (Qwen's release; ggml-org's conversion).
 - Ornith-1.5-35B-A3B and its GGUF file: MIT (ornith-ai).
 - Kindi: AGPL-3.0 (LICENSE).

@@ -474,8 +474,12 @@ FAMILIES = [
                 "with the experts on the CPU (AVX2) as needed",
                 "PASS CPU only on AVX2 hosts (Xeon E5 v3/v4, i5-8400, Threadripper 2950X, EPYC)",
                 "not run: GTX 1080 on a host without AVX2 (the CPU expert kernels need AVX2)"]),
+    dict(id="qwen4-35b-a3b", name="Qwen4-35B-A3B (qwen4exp, 256 experts)", engine="qwen", arch="qwen4exp",
+         test=lambda fp: (fp["hp"] or {}).get("expert_count") == 256,
+         cards=["PASS Ampere (RTX 3090) with the experts on the card and an AVX2 CPU as needed",
+                "not in 0.9.5: images (the vision tower), AMD and Intel cards"]),
     dict(id="qwen4exp-flash-next", name="Qwen3.8-Flash-Next (qwen4exp)", engine="qwen", arch="qwen4exp",
-         test=lambda fp: True,
+         test=lambda fp: (fp["hp"] or {}).get("expert_count") != 256,
          cards=["NVIDIA sm_50+ with 8 GB free (12 GB or more is better) and the experts on an AVX2 CPU; several "
                 "cards split the layers (RTX 3060 12 GB, RTX 3080s, M4000)"]),
     dict(id="deepseek-v41", name="DeepSeek V4.1 Flash", engine="dsv41", arch="deepseek41",

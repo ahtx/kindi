@@ -70,6 +70,12 @@ Qwen3.6-35B-A3B (model weights, GGUF, MTP head)      Apache License 2.0
   The installer fetches the MTP head's tensors from Qwen's release and converts them on the user's computer.
   Kindi reads the weights as they are.
 
+Qwen4-35B-A3B (model weights, GGUF)                  Apache License 2.0
+  Qwen team (Alibaba Cloud). GGUF conversion (Q4_K_M) by ggml-org.
+  https://huggingface.co/Qwen/Qwen4-35B-A3B
+  https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF
+  Kindi reads the weights as they are.
+
 Ornith-1.5-35B-A3B (model weights, GGUF)             MIT License
   ornith-ai. https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF
   Kindi reads the weights as they are.

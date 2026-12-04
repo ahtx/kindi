@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.5 (2026-12-04)
+
+### New models
+
+- Qwen4-35B-A3B (Qwen, Apache-2.0) generates text on one card with the CPU for the experts, from the `Q4_K_M` file (32.9 GB). `kindi verify` matches 185 of 194 reference tokens. Install it with `install.sh --model qwen4`. See [docs/A3B.md](docs/A3B.md).
+
+### Speeds
+
+Same file, same context and same card for each pair of numbers. Tokens per second.
+
+- Qwen4-35B-A3B on an RTX 3060 12 GB with 40 CPU threads (20,480 context): write 57.4 (llama.cpp 50.6, with `--n-cpu-moe 22`). Read 1,165 for a 2,048-token prompt (llama.cpp 583) and 1,257 for an 8,192-token prompt (llama.cpp 672).
+- Qwen4-35B-A3B on an RTX 3090 24 GB (20,480 context): write 122.0 (llama.cpp 112.4). Read 3,777 for a 2,048-token prompt (llama.cpp 3,296) and 3,860 for an 8,192-token prompt (llama.cpp 3,678).
+
+The tests used the same `Q4_K_M` file for both engines, on cloud-based test systems.
+
+### Known limit
+
+Qwen4-35B-A3B: greedy output can differ from other engines after the first tokens on some prompts; higher-precision expert math is planned for 1.0.
+
+### Unchanged
+
+Everything else is Kindi 0.9.0: the models, cards, commands and API features of that release work as before.
+
 ## 0.9.0 (2026-12-01)
 
 ### New models

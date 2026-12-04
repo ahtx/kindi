@@ -1,8 +1,8 @@
 #!/bin/bash
 # Kindi: Qwen3.8-Flash-Next and Qwen3.6-35B-A3B (native install; docs/FLASHNEXT.md). install.sh calls this for
-# --model flashnext or --model a3b, or a plan with a server of either model; it also runs on its own.
+# --model flashnext, a3b, ornith or qwen4, or a plan with a server of either model; it also runs on its own.
 #
-#   bash tools/install_flashnext.sh [--model flashnext|a3b|ornith] [--dir DIR] [--plan PLAN.json] [--port 8102]
+#   bash tools/install_flashnext.sh [--model flashnext|a3b|ornith|qwen4] [--dir DIR] [--plan PLAN.json] [--port 8102]
 #                                   [--no-mtp] [--no-service] [--skip-download] [--skip-verify] [--dry-run] [--yes]
 #                                   [--force]
 #
@@ -13,7 +13,9 @@
 # RAM or more is recommended; dir ~/.kindi/a3b, port 8103, kindi-a3b.service, kindi plan --model a3b. --model ornith
 # installs Ornith-1.5-35B-A3B (ornith-ai's fine-tune of the same architecture, MIT): ornith-ai's Q4_K_M GGUF (21.7 GB)
 # with its MTP block inside the file (blk.40, no separate head), the same engine and RAM advice; dir ~/.kindi/ornith,
-# port 8104, kindi-ornith.service, kindi plan --model ornith.
+# port 8104, kindi-ornith.service, kindi plan --model ornith. --model qwen4 installs Qwen4-35B-A3B (Qwen, Apache-2.0;
+# text only): ggml-org's Q4_K_M GGUF (3 shards, 32.8 GB), the same engine; 48 GB of RAM or more is recommended; dir
+# ~/.kindi/qwen4, port 8105, kindi-qwen4.service, kindi plan --model qwen4.
 #
 # What it does:
 #   1. checks the host: Linux x86-64 with AVX2, gcc, python3 (3.10 or newer) with venv, the NVIDIA driver, the RAM
@@ -84,7 +86,21 @@ case "$MODEL_KEY" in
         SIZES=(21713463040)
         NEED_GB=25
         ;;
-    *) echo "unknown model: $MODEL_KEY (flashnext, a3b or ornith)" >&2; exit 2;;
+    qwen4)
+        # Qwen4-35B-A3B (Qwen, Apache-2.0): the qwen4exp architecture (Flash-Next's) at 256 experts; text only
+        TITLE="Qwen4-35B-A3B"; SVC_NAME=kindi-qwen4; MODEL_NAME=qwen4-35b-a3b
+        PORT_DEFAULT=8105; DIR_DEFAULT=$HOME/.kindi/qwen4; MODEL_GB=33
+        REPO=https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30
+        SHARDS=("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"
+                "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf")
+        SHAS=(3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
+              5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+              70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7)
+        SIZES=(10948032 27989660224 4897230240)
+        NEED_GB=36
+        MTP=0                           # (the MTP head of this release is not used in 0.9.5)
+        ;;
+    *) echo "unknown model: $MODEL_KEY (flashnext, a3b, ornith or qwen4)" >&2; exit 2;;
 esac
 [ -n "$DIR" ] || DIR=$DIR_DEFAULT
 [ -n "$PORT" ] || PORT=$PORT_DEFAULT
@@ -104,7 +120,7 @@ CORES=$(nproc)
 mkdir -p "$DIR" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
 say "RAM ${RAM_GB} GB, ${CORES} CPU threads; ${DIR}: ${FREE_GB:-?} GB free"
-if [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ]; then
+if [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ] || [ "$MODEL_KEY" = qwen4 ]; then
     if [ "$RAM_GB" -lt 32 ]; then
         say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the card (most of the 18 GB) are then read from the"
         say "         disk at each token, which is much slower than from RAM (32 GB or more is recommended)"
@@ -225,7 +241,7 @@ ENG_ENV="KINDI_QXG_PASS=1 KINDI_QXG_ADAPT=1 KINDI_QXG_LMAX=$LMAX KINDI_FN_CPUS=$
 if [ "$MODEL_KEY" = flashnext ] && [ "$RAM_GB" -ge 96 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
 # a3b, ornith: the 18 GB of experts page-locked with 64 GB of RAM or more (the streamed, tensor-core prompt path needs it:
 # 3060, 4K prompt 1,174 tok/s against 240 without)
-if { [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ]; } && [ "$RAM_GB" -ge 64 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
+if { [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ] || [ "$MODEL_KEY" = qwen4 ]; } && [ "$RAM_GB" -ge 64 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
 if [ "$MODEL_KEY" = flashnext ] && [ -f "$HOME/.config/systemd/user/kindi-dsv41.service" ]; then
     # a host that also serves DeepSeek: no nibble copies and no locked pages (they take the page cache DeepSeek uses)
     ENG_ENV="$ENG_ENV KINDI_QX_NIB=0"; ENG_ENV=${ENG_ENV/ KINDI_QXG_PIN=1/}
@@ -235,7 +251,7 @@ say "engine: $ENG_ENV"
 SVC_ENV="$PLAN_ENV $ENG_ENV KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_CPU_CACHE=$DIR/cpu KINDI_MODEL_NAME=$MODEL_NAME PYTHONUNBUFFERED=1"
 [ $MTP = 1 ] || [ "$MODEL_KEY" != flashnext ] || SVC_ENV="$SVC_ENV KINDI_MTP=0"
 if [ $VERIFY = 1 ]; then
-    case "$MODEL_KEY" in a3b) GATE="9 prompts, 194 tokens" ;; ornith) GATE="9 prompts, 206 tokens" ;; *) GATE="8 prompts, 174 tokens" ;; esac
+    case "$MODEL_KEY" in a3b) GATE="9 prompts, 194 tokens" ;; ornith) GATE="9 prompts, 206 tokens" ;; qwen4) GATE="the qwen4 reference prompts" ;; *) GATE="8 prompts, 174 tokens" ;; esac
     say "the gate: kindi verify ($GATE, teacher-forced; minutes)"
     run env $SVC_ENV PYTHONPATH="$HERE" "$PY" -m kindi verify || die "kindi verify did not pass: no service is installed"
 fi

@@ -1,14 +1,14 @@
-<p align="center"><img src="assets/kindi-banner.svg?v=0.9.0" alt="Kindi 0.9.0: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini." width="100%"></p>
+<p align="center"><img src="assets/kindi-banner.svg?v=0.9.5" alt="Kindi 0.9.5: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen4-35B-A3B and Inkling 2 Mini." width="100%"></p>
 
-# Kindi 0.9.0
+# Kindi 0.9.5
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Commercial licenses available](https://img.shields.io/badge/commercial%20licenses-available-green.svg)](COMMERCIAL-LICENSE.md)
-[![Release v0.9.0](https://img.shields.io/badge/release-v0.9.0-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v0.9.0)
+[![Release v0.9.5](https://img.shields.io/badge/release-v0.9.5-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v0.9.5)
 
 Kindi is a custom inference engine for language models on low-cost GPUs. It runs Prism ML's ternary
 Bonsai models (2B, 4B, 9B and 27B), Ternary Bonsai 2.5 27B, AH-Nanbeige4.3-33B,
-Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B.
+Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen4-35B-A3B and Ornith-1.5-35B-A3B.
 Kindi supports NVIDIA cards from the 1 GB Quadro K420 (Kepler) to the RTX 50 series and the CMP 170HX. It also
 supports AMD Radeon 780M, 840M and 8060S graphics, and x86-64 CPUs. The OpenAI-compatible server has a prompt
 cache, tool calls, a thinking mode and speculative decoding. With the exact head, the greedy output is the same as
@@ -16,6 +16,7 @@ the output of llama.cpp for the same model file, token for token. Version 0.7.0 
 model for one 8 GB card, AMD RDNA2 support, native Windows with a tray monitor, several requests at once and card placement. Kindi 0.8 adds Bonsai 2.5 27B and a CPU path for Flash-Next. It speeds up prompt reads for Flash-Next, DeepSeek and
 Nemotron 3.5 Lightning on tested configurations. [Kindi 0.8 benchmarks](docs/SPEED.md) lists the settings and results.
 
+**Kindi 0.9.5** adds Qwen4-35B-A3B (Qwen, Apache-2.0; text, [docs/A3B.md](docs/A3B.md#qwen4-35b-a3b)).
 **Kindi 0.9** adds Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (ornith-ai, MIT) on one card with the CPU for the experts, and on the CPU alone, both with an MTP head
 ([docs/A3B.md](docs/A3B.md)). Bonsai 4B and 9B use the tensor cores by default and write 2.0 to 2.2 times faster on an
 RTX 3080. Experimental: Qwen3.8-27B dense ([docs/QWEN27B-DENSE.md](docs/QWEN27B-DENSE.md)), LoRA adapters
@@ -133,6 +134,7 @@ kindi serve
 | AMD Radeon 780M, 840M, 8060S | Bonsai 2B to 27B (the 27B needs 32 GB of system memory or more) |
 | x86-64 CPU | Bonsai 2B, 4B and 9B, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (the CPU engine; AVX2 for the fast path, and CPUs without AVX also work) |
 | One NVIDIA card (4 GB or more) and 32 GB of RAM or more | Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B ([docs/A3B.md](docs/A3B.md)) |
+| One NVIDIA card (8 GB or more) and 48 GB of RAM or more | Qwen4-35B-A3B ([docs/A3B.md](docs/A3B.md#qwen4-35b-a3b)) |
 | Experimental, NVIDIA cards | Qwen3.8-27B dense, MiniCPM5-2B, LFM3-1.7B, LoRA adapters |
 | One NVIDIA card with 12 GB or more and 512 GB of RAM (or less RAM and an NVMe drive) | DeepSeek-V4.1-Flash |
 
@@ -195,7 +197,7 @@ By [Amir Husain](https://www.amirhusain.com).
 - [Troubleshooting](#troubleshooting)
 - [License](#license)
 - [Inkling 2 Mini (experimental)](#inkling-2-mini-experimental)
-- [Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B](docs/A3B.md)
+- [Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B and Qwen4-35B-A3B](docs/A3B.md)
 - [LoRA adapters (experimental)](docs/LORA.md)
 - [Qwen3.8-27B dense (experimental)](docs/QWEN27B-DENSE.md)
 - [MiniCPM5 and LFM3 (experimental)](docs/NEW-MODELS-0.9.md)
@@ -264,22 +266,22 @@ exactly that.
 
 ```sh
 git clone https://github.com/ahtx/kindi.git && cd kindi
-docker build -t kindi:0.9.0 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
+docker build -t kindi:0.9.5 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
 ```
 
-For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:0.9.0`, about 6 GB to download). For
-RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:0.9.0`, about 9 GB to download). See
+For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:0.9.5`, about 6 GB to download). For
+RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:0.9.5`, about 9 GB to download). See
 [docs/AMD.md](docs/AMD.md).
 
-You can also use the release archive. Download `kindi-0.9.0.tar.gz` from the
-[v0.9.0 release](https://github.com/ahtx/kindi/releases/tag/v0.9.0), then run
-`tar xzf kindi-0.9.0.tar.gz && cd kindi-0.9.0` and build the image with the same `docker build` command.
+You can also use the release archive. Download `kindi-0.9.5.tar.gz` from the
+[v0.9.5 release](https://github.com/ahtx/kindi/releases/tag/v0.9.5), then run
+`tar xzf kindi-0.9.5.tar.gz && cd kindi-0.9.5` and build the image with the same `docker build` command.
 
 Check that Docker sees the GPU (create `~/.kindi` first, so it belongs to you and not to root):
 
 ```sh
 mkdir -p ~/.kindi
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:0.9.0 info
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:0.9.5 info
 ```
 
 More in [docs/DOCKER.md](docs/DOCKER.md).
@@ -607,9 +609,9 @@ Kindi exists because of the models it runs. Thank you to the teams that release 
   for the GSQ-RCO IQ3_S GGUF that Kindi runs.
 - Thinking Machines Lab for Inkling 2 Mini and its DSpark drafter, and Unsloth for the Inkling 2 Mini GGUF conversion.
 
-- The [Qwen](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) team at Alibaba Cloud for Qwen3.6-35B-A3B (Apache-2.0) and
-  Qwen3.8-27B, and for the MTP head of Qwen3.6-35B-A3B. Thank you to
-  [ggml-org](https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF) and
+- The [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B) team at Alibaba Cloud for Qwen4-35B-A3B (Apache-2.0),
+  [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (Apache-2.0) and Qwen3.8-27B, and for the MTP head of
+  Qwen3.6-35B-A3B. Thank you to [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) and
   [lmstudio-community](https://huggingface.co/lmstudio-community) for the GGUF conversions of these models.
 - [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) for Ornith-1.5-35B-A3B (MIT).
 - [OpenBMB](https://huggingface.co/openbmb/MiniCPM5-2B) for MiniCPM5-2B and

@@ -15,6 +15,7 @@ import time
 MODEL_ID = "qwen38-flash-next"
 # the same engine runs Qwen3.6-35B-A3B (architecture qwen35moe, kindi/qwen35moe_gpu.py)
 MODEL_IDS = {"qwen4exp": MODEL_ID, "qwen35moe": "qwen36-35b-a3b", "qwen35": "qwen38-27b"}   # qwen35: kindi/qwen35dense.py
+QWEN4_A3B_ID = "qwen4-35b-a3b"
 TIE = 0.35
 
 
@@ -25,6 +26,12 @@ def model_id(kv):
     low = name.lower()
     if arch == "qwen35moe" and low.startswith("ornith-1.5"):
         return "ornith-1.5-35b-a3b"
+    # Qwen4-35B-A3B is a qwen4exp file too (Flash-Next's architecture at 256 experts and width 2048)
+    if arch == "qwen4exp" and int(kv.get("qwen4exp.expert_count", 512) or 512) != 512:
+        if not name or low.startswith("qwen4-35b-a3b"):
+            return QWEN4_A3B_ID
+        slug = re.sub(r"[^a-z0-9.]+", "-", low).strip("-.")
+        return slug or QWEN4_A3B_ID
     # a fine-tune of the family (another general.name) is served under its own name, not the release's id
     release = {"qwen35moe": ("qwen3.6",), "qwen35": ("qwen3.8", "qwen_qwen3.8")}.get(arch)
     if release and name and not low.startswith(release):

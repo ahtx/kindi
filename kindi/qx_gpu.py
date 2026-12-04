@@ -25,7 +25,7 @@ KERNELS = ("k_quant", "k_quant256", "k_gate_up", "k_down", "k_combine", "k_dense
            "k_qsa_prep", "k_qsa_bkey", "k_qsa_sel", "k_qsa_attn", "k_qsa_comb", "k_ts", "k_dense8T2", "k_dense8mT2",
            "k_dense8T2_1", "k_dense8T2_2", "k_dense8T2_3", "k_dense8mT2_1", "k_dense8mT2_2", "k_dense8mT2_3", "k_qx8",
            "k_gnorm_silu", "k_gnormT_silu", "k_attn_dense",
-           "k_xtile_q4k", "k_xtile_q6k")
+           "k_xtile_q4k", "k_xtile_q6k", "k_dv8", "k_dv8m", "k_gus4", "k_dns4", "k_moe_sort", "k_qsa_fa", "k_mask_bits")
 
 
 def _nvrtc_paths():
@@ -143,6 +143,9 @@ class Kernels(object):
             raise RuntimeError("nvrtcCreateProgram failed (%d)" % r)
         opts = [("--gpu-architecture=" + arch).encode(), b"-default-device", b"--std=c++14",
                 ("-DXG_RW=%d" % self.D8RW).encode(),
+                ("-DXG_DV8Q=%d" % int(os.environ.get("KINDI_QXG_DV8Q", "1"))).encode(),
+                ("-DXG_XTMINB=%d" % int(os.environ.get("KINDI_QXG_XTMINB", "1"))).encode(),
+                ("-DXG_DV8MINB=%d" % int(os.environ.get("KINDI_QXG_DV8MINB", "1"))).encode(),
                 ("-DXG_D8MINB=%d" % int(os.environ.get("KINDI_QXG_D8MINB", "3"))).encode(),
                 ("-DXG_GL=%d" % self.FS_GL).encode(),
                 ("-DXG_I2F=%d" % int(os.environ.get("KINDI_QXG_I2F", "1"))).encode(),
@@ -313,7 +316,7 @@ class Kernels(object):
         S = min(nk, nb) * ra + ra - 1
         self.launch(dev, st, "k_qsa_attn", (T, nkv, 16), hd, [("p", sel), ("p", ok), ("i", S), ("p", qo),
                                                               ("p", kc), ("p", vc), ("i", nkv), ("i", nh // nkv),
-                                                              ("p", part)])
+                                                              ("p", part), ("p", pos), ("i", ra), ("i", min(nk, nb))])
         self.launch(dev, st, "k_qsa_comb", (T, nh), hd, [("p", part), ("p", qg), ("i", nh), ("p", out)])
 
     def attn_dense(self, dev, st, pos, qo, kc, vc, nkv, rep, hd, qg, part, out):
@@ -385,6 +388,28 @@ class Kernels(object):
                         [("i", cols), ("i", ab), ("p", mats), ("i", part), ("i", ubase), ("p", tiles), ("p", ptok),
                          ("p", pslot), ("i", nsel), ("i", in_pair), ("p", xq), ("p", xs), ("p", out), ("i", ldo)])
 
+    def qsa_fa(self, dev, st, q, k16, v16, mbits, out, T, S, nkv, words, scale):
+        """the prompt's masked attention on tensor cores (k_qsa_fa, sm_80+): q, out [T, 8 nkv, 256] fp32; k16, v16
+        [S, nkv, 256] fp16; mbits [T, words] int32, bit j of word w = key 32 w + j visible"""
+        self.launch(dev, st, "k_qsa_fa", ((T + 7) // 8, nkv), 128,
+                    [("p", q), ("p", k16), ("p", v16), ("p", mbits), ("p", out), ("i", T), ("i", S), ("i", nkv),
+                     ("i", words), ("f", scale)])
+
+    def mask_bits(self, dev, st, m, T, S, words, out):
+        """a [T, S] bool / uint8 mask as bits [T, words] int32 (k_mask_bits)"""
+        n = T * words
+        self.launch(dev, st, "k_mask_bits", ((n + 255) // 256,), 256,
+                    [("p", m), ("i", T), ("i", S), ("i", words), ("p", out)])
+
+    def moe_sort(self, dev, st, idx, T, nsel, n_exp, bn, maxtiles, pstart, ptok, pslot, tiles, info):
+        """P4: the (token, slot) pairs of idx [T, nsel] (int32 on the card) grouped by expert on the card (k_moe_sort):
+        pstart [n_exp + 1], ptok / pslot [T * nsel], tiles [maxtiles, 4] int32 padded with empty tiles, info [2]"""
+        if n_exp > 1024:
+            raise ValueError("k_moe_sort: at most 1,024 experts")
+        self.launch(dev, st, "k_moe_sort", (1,), 1024,
+                    [("p", idx), ("i", T), ("i", nsel), ("i", n_exp), ("i", bn), ("i", maxtiles), ("p", pstart),
+                     ("p", ptok), ("p", pslot), ("p", tiles), ("p", info)])
+
     def silu_mul(self, dev, st, g, v, h, n):
         self.launch(dev, st, "k_silu_mul", ((n + 255) // 256,), 256, [("p", g), ("p", v), ("p", h), ("l", n)])
 
@@ -443,6 +468,12 @@ class Kernels(object):
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
                          ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
             return
+        if self.KS4 and ty == 12 and K % 256 == 0:
+            # Q4_K: a warp a row, 16-byte loads (k_gus4: k_gate_up_slots' bits)
+            self.launch(dev, st, "k_gus4", ((F + 7) // 8, nsel), 256,
+                        [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes), ("p", xq),
+                         ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
+            return
         self.launch(dev, st, "k_gate_up_slots", ((F + 15) // 16, nsel), 128,
                     [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
                      ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
@@ -455,6 +486,12 @@ class Kernels(object):
             self.launch(dev, st, "k_fdn", (K // 16, nsel), 256,
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
                          ("l", 2 * F * rbg), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot)])
+            return
+        if self.KS4 and ty == 12 and tyg == 12 and self.DN == 256 and K % 256 == 0 and F % 256 == 0:
+            # Q4_K gate/up and down, 256-value down inputs: 8 lanes a row, 16-byte loads (k_dns4: k_down_slots' bits)
+            self.launch(dev, st, "k_dns4", ((K + 31) // 32, nsel), 256,
+                        [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
+                         ("l", 2 * F * (K // 256) * 144), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot)])
             return
         self.launch(dev, st, "k_down_slots", ((K // 2 + 15) // 16, nsel), 128,
                     [("i", tyg), ("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot),
@@ -610,14 +647,67 @@ class Kernels(object):
         split, rpb = cls.dense8_plan(rows, cols)
         return split, (cls.D8RW * rpb if (cls.D8T2 and T <= 5) else rpb)
 
-    def dense8m(self, dev, st, desc, nm, nblocks, X, cols=0):
+    # KINDI_QXG_DV8 (q4perf): one token through the Q8_0, BF16 and F32 matrices on k_dv8 / k_dv8m (whole blocks a
+    # lane, two in flight; k_dense8 reads a Q8_0 block as four 8-byte pieces at 2-byte aligned addresses). Their sums
+    # in another order, so other bits than k_dense8's: auto (default) = on for a model that asks for it (dv8_model:
+    # Qwen4-35B-A3B) when no drafting window must repeat a single step's bits (no MTP head); 1: on; 0: off
+    DV8 = os.environ.get("KINDI_QXG_DV8", "auto")
+    dv8_model = False
+    # KINDI_QXG_KS4=1 (default, q4perf): the one-token Q4_K expert slots on k_gus4 / k_dns4 (the same bits as
+    # k_gate_up_slots / k_down_slots: exact integer sums per superblock, the float steps in the same order); 0: off
+    KS4 = os.environ.get("KINDI_QXG_KS4", "1") == "1"
+
+    def dv8_on(self, ty):
+        if ty not in (0, 8, 30, 108) or self.DV8 == "0":
+            return False
+        return self.DV8 == "1" or (self.dv8_model and not self.tc_drafting)
+
+    @staticmethod
+    def dv8_plan(ty, rows, cols):
+        """(code, rows per block) of k_dv8: code = split + 16 * RW (the kernel's lanes-a-row rule, dv8_units). RW rows
+        share each lane's inputs (3090, Qwen4-35B-A3B Q8_0: the 248,320-row head 1,115 -> 633 us with RW 4, the
+        8,192-row matrices 44 -> 28 us and the 2,048 x 4,096 ones 25 -> 17 us with RW 2; the 8,192 x 256 mixer rows
+        8.1 -> 6.2 and the 256 x 8,192 ones on split warps 9.2 -> 6.6 us with RW 2: decode 8.89 -> 8.26 ms a token)"""
+        env = os.environ.get
+        units = cols // 32 if ty in (8, 108) else cols // 8 if ty == 30 else cols // 4
+        lpr = min(32, units)
+        rpw = 32 // lpr
+        if rpw > 1:                                  # short rows: 32 / LPR rows a warp
+            rw = int(env("KINDI_QXG_DV8RW_SHORT", "2")) if rows >= 2048 else 1
+            split = 1
+        else:
+            rw = int(env("KINDI_QXG_DV8RW_BIG", "4")) if rows >= 16384 else \
+                int(env("KINDI_QXG_DV8RW", "2")) if rows >= 4096 else \
+                int(env("KINDI_QXG_DV8RW_MID", "2")) if rows >= 2048 else 1
+            steps = units // 32
+            split = 1 if rows >= 2048 else 8 if steps >= 8 else 4 if steps >= 4 else 2 if steps >= 2 else 1
+            if split > 1:
+                rw = int(env("KINDI_QXG_DV8RW_SPLIT", "2"))
+        rw = rw if rw in (1, 2, 4) else 1
+        return split + 16 * rw, (8 // split) * rpw * rw
+
+    @staticmethod
+    def dv8_shape_ok(ty, cols):
+        units = cols // 32 if ty in (8, 108) else cols // 8 if ty == 30 else cols // 4
+        return cols % 256 == 0 and (units >= 32 or 32 % units == 0)
+
+    def dense8m(self, dev, st, desc, nm, nblocks, X, cols=0, dv8=False):
+        """dv8: every matrix of the list is Q8_0 / BF16 / F32, planned with dv8_plan (k_dv8m)"""
+        if dv8:
+            self.launch(dev, st, "k_dv8m", (nblocks,), 256, [("p", desc), ("i", nm), ("p", X)])
+            return
         if self.IDENSE and not cols:
             raise ValueError("dense8m: IDENSE needs the input's columns")
         keep, xq = self.qx8(dev, st, X, 1, cols)
         self.launch(dev, st, "k_dense8m", (nblocks,), 256, [("p", desc), ("i", nm), ("p", X), ("p", xq)])
 
     def dense8_1(self, dev, st, ty, W, rows, cols, rb, X, Y, split):
-        """one token through one matrix with k_dense8 (split warps a row)"""
+        """one token through one matrix with k_dense8 (split warps a row); Q8_0 / F32 on k_dv8 when dv8_on"""
+        if self.dv8_on(ty) and self.dv8_shape_ok(ty, cols):
+            split, rpb = self.dv8_plan(ty, rows, cols)                # (split: the plan's code)
+            self.launch(dev, st, "k_dv8", ((rows + rpb - 1) // rpb,), 256,
+                        [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", X), ("p", Y), ("i", split)])
+            return
         keep, xq = self.qx8(dev, st, X, 1, cols)
         rpb = 8 // split
         self.launch(dev, st, "k_dense8", ((rows + rpb - 1) // rpb,), 256,

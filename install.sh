@@ -19,7 +19,7 @@
 # password or a key. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only.
 set -euo pipefail
 
-KINDI_VERSION="0.9.0"
+KINDI_VERSION="0.9.5"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -102,7 +102,7 @@ Options:
   --config N       take setup N of the list that the installer prints (see --dry-run); N,M runs several setups
                    side by side, one server each (for example a 27B on each of two cards); NxK runs setup N on
                    K cards of that kind. Each server gets its own container (kindi, kindi-2, ...) and port.
-  --model M        2b | 4b | 9b | 27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith (default: the recommended
+  --model M        2b | 4b | 9b | 27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith | qwen4 (default: the recommended
                    model for the card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
@@ -874,7 +874,7 @@ for m in 2b 4b 9b; do
   fi
   add_cfg "cpu|$m|" "$(model_label "$m") on the CPU ($CORES threads; slow, no GPU needed)"
 done
-[ "${#CFG[@]}" -gt 0 ] || [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$PLAN_MODE" = 1 ] || die "model '${MODEL}' does not run on the selected hardware$([ "$GPU" = cpu ] && echo " (the CPU engine runs the 2B, 4B and 9B)") (run without --model to see what does)"
+[ "${#CFG[@]}" -gt 0 ] || [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$MODEL" = qwen4 ] || [ "$PLAN_MODE" = 1 ] || die "model '${MODEL}' does not run on the selected hardware$([ "$GPU" = cpu ] && echo " (the CPU engine runs the 2B, 4B and 9B)") (run without --model to see what does)"
 # the all-cards setup: the best model on every card (a pair that runs one model together counts as one); first
 # when the machine has more than one GPU that is not in such a pair
 if [ "$GPU" = auto ] || [ "$GPU" = all ]; then
@@ -935,7 +935,7 @@ src_dir() {
   fi
 }
 kplan() { PYTHONPATH="$SRC" python3 -m kindi.place "$@"; }
-if { [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ]; } && [ "$PLAN_MODE" = 0 ]; then
+if { [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$MODEL" = qwen4 ]; } && [ "$PLAN_MODE" = 0 ]; then
   PLAN_MODE=1; FN_AUTO=1           # Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5: kindi plan picks its cards (docs/FLASHNEXT.md)
 fi
 if [ "$PLAN_MODE" = 1 ]; then
@@ -959,7 +959,7 @@ if [ "$PLAN_MODE" = 1 ]; then
   while IFS='|' read -r m c nm pt; do
     [ -n "$m" ] || continue
     if [ "$m" = dsv41 ]; then DSV_PLAN=1; continue; fi
-    if [ "$m" = flashnext ] || [ "$m" = a3b ] || [ "$m" = ornith ]; then FN_PLAN=1; FN_MODEL=$m; continue; fi
+    if [ "$m" = flashnext ] || [ "$m" = a3b ] || [ "$m" = ornith ] || [ "$m" = qwen4 ]; then FN_PLAN=1; FN_MODEL=$m; continue; fi
     SV_B+=("cuda"); SV_M+=("$m"); SV_C+=("$c"); SV_NAME+=("$nm"); SV_PORT+=("$pt")
     for x in ${c//,/ }; do USED="$USED$x|"; done
   done < <(python3 -c '

@@ -31,6 +31,28 @@
 #define QSA_TOK (1 << 30)       /* dense attention: never select */
 #define QSA_R 4
 #define GDN_GATE(z) silu(z)
+#elif defined(FM_Q4)
+/* qwen4exp at the Qwen4-35B-A3B size: Flash-Next's layer (4 streams, gated-residual mixers, n-gram table, Qwen Sparse
+   Attention) with width 2048, mixers of rank 256, 256 experts (top 8) of 512, Gated DeltaNet 16 QK / 32 V heads,
+   16 attention heads. */
+#define HD 2048
+#define NHC 4
+#define LR 256
+#define NE 256
+#define NSEL 8
+#define FF 512
+#define GK 16
+#define GV 32
+#define GD 128
+#define AH 16
+#define AKV 2
+#define AD 256
+#define IH 4
+#define ID 128
+#define ROPE 64
+#define QSA_TOK 2048
+#define QSA_R 4
+#define GDN_GATE(z) sigm(z)
 #else
 #define HD 2560                 /* stream width */
 #define NHC 4                   /* streams */
@@ -54,7 +76,7 @@
 #define HH (HD * NHC)
 #define HNS (HH + 16)           /* the row stride of hn (rows 40 KiB apart would share L1 sets in the GEMM tiles) */
 #define QKVW (2 * GK * GD + GV * GD)
-#define PLE_D 160
+#define PLE_D (HD * NHC / 64)   /* the n-gram embedding per head: Flash-Next 160, Qwen4-35B-A3B 128 */
 #define PLE_ROWS 16
 #define PLE_K 4
 #define PLE_DIL 3

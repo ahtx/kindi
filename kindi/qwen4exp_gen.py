@@ -450,6 +450,9 @@ class CPUDecode:
         return self._gen is not None
 
 
+PROTOCOL_TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+
+
 class FlashNextBackend(LightningBackend):
     """The Lightning backend's chat handling with the Flash-Next engine, tokenizer and sampling defaults"""
 
@@ -465,6 +468,9 @@ class FlashNextBackend(LightningBackend):
         self.tok = LightningTokenizer(GGUF(self.path).kv, user_defined=True)
         self.tok.tokens = self.tok.vocab
         self.stop_ids = {self.tok.eos} | {i for i, t in enumerate(self.tok.types) if t == 3}
+        # in ggml-org's Qwen4-35B-A3B GGUF the thinking and tool-call tags are control tokens (type 3): they are part
+        # of the reply there, not its end (stopping on them ended every reply at </think> or <tool_call>)
+        self.stop_ids -= {self.tok.sid[t] for t in PROTOCOL_TAGS if t in self.tok.sid}
         self.im_start = self.tok.sid[_lg.IM_START]
         self.cpu = os.environ.get("KINDI_DEVICE", "gpu").lower() == "cpu"
         engine = CPUDecode if self.cpu else Engine

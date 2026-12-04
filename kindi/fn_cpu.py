@@ -14,8 +14,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = ("moe_cpu.c", "fnmodel.c")          # fnmodel.c includes fncpu.c
 _lib = None
 # the model family the library is built for: "qwen4exp" (Flash-Next) or "qwen35moe" (the A3B family: fnmodel.c built
-# with FM_A3B, kindi/a3b_cpu.py); one family a process, set before the first lib() or pool() call
+# with FM_A3B, kindi/a3b_cpu.py) or "qwen4moe" (Qwen4-35B-A3B: a qwen4exp file at 256 experts, fnmodel.c built with
+# FM_Q4); one family a process, set before the first lib() or pool() call (Model() sets it from the file)
 VARIANT = "qwen4exp"
+WIDTH = {"qwen4exp": 2560, "qwen4moe": 2048}
 
 
 def lib():
@@ -27,6 +29,8 @@ def lib():
             srcs[1] = f"#define FM_TMAX {PROMPT_CHUNK}\n" + srcs[1]
         if VARIANT == "qwen35moe":
             srcs[1] = "#define FM_A3B 1\n" + srcs[1]
+        elif VARIANT == "qwen4moe":
+            srcs[1] = "#define FM_Q4 1\n" + srcs[1]
         elif VARIANT != "qwen4exp":
             raise ValueError("fncpu: unknown variant %r" % VARIANT)
         grids = open(os.path.join(HERE, "nbq_grids.h"), encoding="utf-8").read()
@@ -276,8 +280,18 @@ class Model(object):
         import time
         from .gguf import GGUF
         from . import qwen4exp_quant as Q
-        from .qwen4exp_ref import shards
+        from .qwen4exp_ref import fused_parts, shards
+        global VARIANT
         t0 = time.time()
+        kv0 = GGUF(shards(path)[0]).kv
+        want = "qwen4moe" if int(kv0.get("qwen4exp.expert_count", 512)) == 256 else "qwen4exp"
+        if _lib is not None and VARIANT != want:
+            raise RuntimeError("fncpu: the library is built for %s; this file is %s (one family a process)"
+                               % (VARIANT, want))
+        VARIANT = want
+        if int(kv0.get("qwen4exp.embedding_length", 0)) != WIDTH[want]:
+            raise ValueError("fncpu: no CPU engine for this qwen4exp shape (width %s)"
+                             % kv0.get("qwen4exp.embedding_length"))
         pool(cpus)
         L = lib()
         _setup_model_api(L)
@@ -289,7 +303,12 @@ class Model(object):
             self._keep.append(mm)
             kv.update(g.kv)
             for name, ne, ty, off in g.tensors:
-                t[name] = (ty, list(ne), mm, g.data_start + off)
+                parts = fused_parts(name, ne, kv0)
+                if parts is None:
+                    t[name] = (ty, list(ne), mm, g.data_start + off)
+                    continue
+                for part, r0, n in parts:                  # (kindi.qwen4exp_ref.FUSED: row views of one matrix)
+                    t[part] = (ty, [ne[0], n], mm, g.data_start + off + Q.nbytes(ty, r0 * ne[0]))
         a = "qwen4exp"
         self.nl = kv[a + ".block_count"]
         self.V = t["output.weight"][1][1]
@@ -414,7 +433,7 @@ class Model(object):
         L.fm_set_mtp(self.m, parts[0].h, parts[1].h, parts[2].h, parts[3].h, draft.h, vec("mtp.norm_emb.weight"),
                      vec("mtp.norm_hid.weight"), vec("mtp.output_hc_norm.weight"), ids.ctypes.data, len(ids))
         self.has_mtp = True
-        self.H = int(4 * 2560)
+        self.H = int(4 * WIDTH[VARIANT])
         log("Flash-Next CPU: MTP head %s, draft vocabulary %d tokens" % (os.path.basename(mtp), len(ids)))
         return nbytes
 

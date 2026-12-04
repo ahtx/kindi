@@ -86,6 +86,45 @@ def shards(path):
     return ["%s-%05d-of-%05d.gguf" % (m.group(1), i, n) for i in range(1, n + 1)]
 
 
+# Fused tensors of newer qwen4exp conversions (ggml-org's Qwen4-35B-A3B GGUF): one matrix holds the rows of several
+# of the names the engine reads. Each part is a whole range of rows (ne[1]) in the file's own type, so it is a view of
+# the same bytes, in the order of the names (the fp32 reference with this order matches the llama.cpp reference rows).
+FUSED = {
+    "hc_attn_down_inject.weight": (("hc_attn_down.weight", None), ("hc_attn_inject.weight", 4)),
+    "hc_ffn_down_inject.weight": (("hc_ffn_down.weight", None), ("hc_ffn_inject.weight", 4)),
+    "attn_qkv_gate.weight": (("attn_qkv.weight", None), ("attn_gate.weight", "gate")),
+    "ssm_beta_alpha.weight": (("ssm_beta.weight", "half"), ("ssm_alpha.weight", "half")),
+}
+
+
+def fused_parts(name, ne, kv):
+    """[(part name, first row, rows)] of a fused tensor (ne = [cols, rows]), or None for any other name"""
+    head, _, tail = name.partition(".") if not name.startswith("blk.") else (
+        ".".join(name.split(".")[:2]), ".", ".".join(name.split(".")[2:]))
+    spec = FUSED.get(tail)
+    if spec is None or len(ne) != 2:
+        return None
+    rows = int(ne[1])
+    a = kv.get("general.architecture", "qwen4exp")
+    sizes = []
+    for part, n in spec:
+        if n == "half":
+            n = rows // 2
+        elif n == "gate":                      # Gated DeltaNet's z: one row per V-head channel
+            n = int(kv["%s.ssm.inner_size" % a])
+        sizes.append(n)
+    if None in sizes:
+        i = sizes.index(None)
+        sizes[i] = rows - sum(v for v in sizes if v is not None)
+    if sum(sizes) != rows or min(sizes) <= 0:
+        raise ValueError("%s: %d rows do not split as %s" % (name, rows, sizes))
+    out, r0 = [], 0
+    for (part, _), n in zip(spec, sizes):
+        out.append((head + "." + part, r0, n))
+        r0 += n
+    return out
+
+
 class Weights(object):
     """the tensors of all shards, decoded on demand (dense tensors are kept, experts and embedding rows are not)"""
 
@@ -103,7 +142,12 @@ class Weights(object):
                 self.extra_kv = getattr(self, "extra_kv", {})
                 self.extra_kv.update(g.kv)
             for name, ne, ty, off in g.tensors:
-                self.t[name] = (mm, g.data_start + off, ne, ty)
+                parts = fused_parts(name, ne, self.kv) if p in main else None
+                if parts is None:
+                    self.t[name] = (mm, g.data_start + off, ne, ty)
+                    continue
+                for part, r0, n in parts:            # views of the fused matrix's rows (see FUSED)
+                    self.t[part] = (mm, g.data_start + off + Q.nbytes(ty, r0 * ne[0]), [ne[0], n], ty)
         self.cache = {}
 
     def has(self, name):
@@ -179,12 +223,18 @@ class Model(object):
         if a != "qwen4exp":
             raise ValueError("not a qwen4exp file: %s" % a)
         g = lambda k: kv["%s.%s" % (a, k)]     # noqa: E731
+        # the stream width: 2560 for Flash-Next, 2048 for Qwen4-35B-A3B (the same architecture, smaller). Module-wide
+        # like the card engine's G.H: one model a process.
+        global H
+        H = self.H = g("embedding_length")
         self.L = g("block_count")
         self.interval = g("full_attention_interval")
         self.nh, self.nkv, self.hd = g("attention.head_count"), g("attention.head_count_kv"), g("attention.key_length")
         self.rope_dim, self.rope_base = g("rope.dimension_count"), g("rope.freq_base")
         self.eps = g("attention.layer_norm_rms_epsilon")
         self.n_exp, self.n_used = g("expert_count"), g("expert_used_count")
+        # Flash-Next's shipped routing counts are for its 512 experts; Qwen4-35B-A3B (256) has its own file, when made
+        self.usage_file = "qwen4exp-experts.json" if self.n_exp == 512 else "qwen4moe-experts.json"
         self.hc = g("hyper_connection.count")
         self.ssm_groups, self.ssm_state = g("ssm.group_count"), g("ssm.state_size")
         self.ssm_heads = g("ssm.time_step_rank")
