@@ -84,3 +84,24 @@ context length.
 - [Dory1.0-4B GGUF](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-GGUF)
 - [Dory1.0-4B: A Looped Normalized-GPT](https://arxiv.org/abs/2611.03998)
 - llama.cpp PR 30306, `src/models/dory.cpp` at `1c3cdd2` (contract reference)
+
+## Reference forward
+
+`tools/dory_reference.py` is a streaming NumPy transcription of the pinned
+`dory.cpp` graph: Q5_K/Q6_K dequantization, the nGPT L2 and residual rules, the
+loop schedule, NeoX split-half RoPE, F16 K/V and CPU flash-attention emulation.
+It re-runs the prefix per token and is deliberately slow.
+
+The acceptance gate is **4/4 greedy prompts token-exact at the same loop
+count**. The fork's Arc run reached **3/4 at k=1** and **3/4 at k=2**; the host
+path reached 15/32 on p4. The gate is therefore **open**, and this reference is
+a diagnostic only. It is not an engine, a converter, or a support claim. This
+tree does not include the fork's Arc Q5_K/Q6_K device path; it is NumPy-only.
+The tracked goldens and the exact commands are in
+[benchmarks/dory-d0](benchmarks/dory-d0/README.md).
+
+```text
+python tools/dory_reference.py --model dory-q5_k_m.gguf --ids 1784,8961,1307,5498,1395
+python tools/dory_reference.py --model dory-q5_k_m.gguf \
+  --goldens docs/benchmarks/dory-d0/goldens/goldens.json --k 1
+```
