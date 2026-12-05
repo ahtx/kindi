@@ -966,10 +966,21 @@ def _after_engine_error(K, e):
     """An engine error other than a bad request. Drop the cache state (it may be half updated), and if the GPU
     context is broken (an illegal memory access is sticky in CUDA: every later call fails too), exit so that the
     container's restart policy brings the server back, in place of answering every request with an error."""
+    # every engine error reaches the journal (0.9.5: a CUDA out-of-memory went back to the client with no log line)
+    import traceback
+    oom = "out of memory" in str(e).lower() or type(e).__name__ == "OutOfMemoryError"
+    print("[kindi] engine error%s: %s: %s" % (" (CUDA out of memory)" if oom else "", type(e).__name__, e), flush=True)
+    print("".join(traceback.format_exception(type(e), e, e.__traceback__)[-6:]), flush=True)
     r = getattr(K, "runner", None)
     if r is not None:
         try:
             r.eng.reset(); r.tokens = []; r.ckpt.clear()
+        except Exception:
+            pass
+    fb = getattr(K, "nanbeige", None)            # the Flash-Next / Qwen backend keeps its prompt state on the card
+    if oom and fb is not None and hasattr(fb, "drop_state"):
+        try:
+            fb.drop_state()
         except Exception:
             pass
     if getattr(K, "cp", None) is None or os.environ.get("KINDI_DEVICE", "gpu") == "cpu":

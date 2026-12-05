@@ -14,10 +14,10 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Kindi"
       VALUE "FileDescription", "Kindi Monitor"
-      VALUE "FileVersion", "0.9.5"
+      VALUE "FileVersion", "0.9.6"
       VALUE "LegalCopyright", "Copyright (c) 2026 Amir Husain. AGPL-3.0-only."
       VALUE "ProductName", "Kindi"
-      VALUE "ProductVersion", "0.9.5"
+      VALUE "ProductVersion", "0.9.6"
     END
   END
   BLOCK "VarFileInfo"

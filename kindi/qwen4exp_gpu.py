@@ -545,6 +545,18 @@ class Model(object):
                                                           lmb / 1e9, min(lmb, cal_gb * 1e9) / 1e9,
                                                           (room - max(lm_take, draft_take)) / 1e9))
                 room -= max(lm_take, draft_take)
+                # KINDI_QXG_FIT_MARGIN_GB (1.0 with the layer-major prompt on, else 0): card memory the plan does not
+                # see. 0.9.5 on a 3090 (Qwen4, 20,480 context, every expert on the card, the plan "18.83 GB for the
+                # experts" against 18.12 used): the decoder's full-context buffers (0.98 GiB, made at the first
+                # decode) stay while a later long prompt's layer-major read peaks 1.76 GiB on top, and about 0.55 GB of
+                # allocations made after this measurement plus the allocator's slack left 0.15 GiB; a 15K agent
+                # prompt beside a load test then ran out of memory. With the margin the least used experts (1-2%)
+                # run on the CPU instead.
+                margin = float(os.environ.get("KINDI_QXG_FIT_MARGIN_GB") or (1.0 if self.layer_major else 0.0)) * 1e9
+                if margin:
+                    room -= margin
+                    self.log("fit margin: %.2f GB of card memory kept out of the expert plan (KINDI_QXG_FIT_MARGIN_GB)"
+                             % (margin / 1e9))
             room = max(0.0, room)
             sp = moe.MoESpec(layers, m.n_exp, m.n_used, {l: eb[l] for l in layers})
             u = moe.Usage(sp, {l: use.counts[l] for l in layers}) if use.has_counts() else moe.Usage(sp)

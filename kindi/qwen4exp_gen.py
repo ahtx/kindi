@@ -574,7 +574,40 @@ class FlashNextBackend(LightningBackend):
             return int(idx[0])
         return int(rng.choice(idx, p=p))
 
+    def drop_state(self):
+        """after an engine error (a CUDA out-of-memory): forget the kept prompt, its snapshot and the decoder's live
+        state, and give PyTorch's cached blocks back, so the next request starts from a clean card"""
+        import torch
+        self._prompt, self.snap, self.cached = [], [], []
+        eng = self.eng
+        if not self.cpu:
+            eng.reset()
+            eng.live = False
+            for d in getattr(eng.gm, "devices", []):
+                with torch.cuda.device(d):
+                    torch.cuda.empty_cache()
+
     def _read(self, ids):
+        """_read_once(); a CUDA out-of-memory there (before any token of the reply exists) is logged, the kept state is
+        dropped and the cached blocks given back, and the prompt is read once more from a clean card. 0.9.5 (reality,
+        3090, all experts on the card, 2.6 GB free): a 15K-token agent prompt read after a load test's requests ran
+        out of card memory and the error went back to the client, with no journal line."""
+        import torch
+        try:
+            return self._read_once(ids)
+        except torch.cuda.OutOfMemoryError as e:
+            self.log(self.name + ": CUDA out of memory reading a %d-token prompt (%s); kept state dropped, reading "
+                     "it again from a clean card" % (len(ids), str(e).splitlines()[0][:160] if str(e) else ""))
+        self.drop_state()
+        try:
+            return self._read_once(ids)
+        except torch.cuda.OutOfMemoryError as e:
+            self.log(self.name + ": CUDA out of memory again for the %d-token prompt: %s" % (len(ids), e))
+            self.drop_state()
+            raise RuntimeError("kindi: the card has no room for this %d-token prompt now (out of memory after "
+                               "freeing the kept state); retry, or lower the context" % len(ids))
+
+    def _read_once(self, ids):
         """the kept state holds the last prompt (not its reply): reuse it when ids continues that prompt, or the copy
         at its last assistant header; else read from the start"""
         eng = self.eng

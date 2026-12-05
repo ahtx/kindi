@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.6 (2026-12-05)
+
+### Fixes
+
+- Qwen tool calls kept or lost newlines in argument values. Files that a tool call wrote lost their last newline, and edit texts changed, so edits failed to match and agents looped. The values now keep their newlines.
+- A reply that ran out of tokens inside a tool call returned the raw `<tool_call>` text as the answer. The server now keeps the call when every required argument is present.
+- The server logs every engine error, with the end of the traceback. A CUDA out-of-memory error went to the client with no log line.
+- Fixes out-of-memory errors when a long prompt follows a long conversation.
+- A CUDA out-of-memory error while a prompt is read now frees the kept state and reads the prompt once more. A second error returns a clear message.
+
+### Unchanged
+
+Everything else is Kindi 0.9.5.
+
 ## 0.9.5 (2026-12-04)
 
 ### New models

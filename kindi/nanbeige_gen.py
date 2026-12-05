@@ -26,10 +26,14 @@ def _lcp(a, b):
 
 
 def _value(v, typ):
-    v = v.strip("\n")
+    """a parameter value as the model wrote it: the call format puts one newline after <parameter=k> and one before
+    </parameter> (parse_calls takes those off, as Qwen's reference parser does); any other leading or trailing
+    newline is part of the value (a file's last newline, the blank line an edit replaces). Stripping them all
+    (0.9.5) dropped the final newline of every written file and changed edit texts, so edits failed to match.
+    Non-string parameters are read as JSON."""
     if typ and typ != "string":
         try:
-            return json.loads(v)
+            return json.loads(v.strip())
         except ValueError:
             return v
     return v

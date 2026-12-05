@@ -395,7 +395,7 @@ class LightningBackend(object):
             K.busy["active"] = False
         elapsed = max(0.001, time.time() - prompt_done)
         calls = calls_of(sorter.tail, tools) if (tools and sorter.tail) else []
-        if tools and not calls and sorter.tail and finish == "stop":
+        if tools and not calls and sorter.tail and finish in ("stop", "length"):
             # the reply ended inside a call (a stop token before </tool_call>): close the open tags and parse again.
             # parse_calls keeps a call only when every required parameter is there, so a cut call is not invented.
             calls = calls_of(close_call(sorter.tail), tools)
@@ -412,7 +412,9 @@ class LightningBackend(object):
             calls = calls_of(CALL_OPEN + body[j:], tools)
             if calls:                         # the call text is not part of the visible answer
                 got["text"] = [body[:j].replace(CALL_OPEN, "").replace(CALL_CLOSE, "").rstrip()]
-        if sorter.tail and not calls:
+        if sorter.tail and not calls and not (tools and finish == "length"):
+            # (a call cut by the token limit is not echoed as raw "<tool_call>..." text: the client would keep it
+            # in the conversation and the model would read its own broken call back)
             got["text"].append(sorter.tail)
             yield "text", sorter.tail
         if finish == "stop" and sorter.mode == "think" and not got["text"]:
