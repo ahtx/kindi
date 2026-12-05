@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Speeds
+
+- The CPU engine has an AVX-512 kernel for the ternary matrices (`KINDI_CPU_KERNEL=avx512`). It is picked at run time
+  on CPUs with AVX-512 F and DQ (Skylake-SP, Cascade Lake and later) and gives the same bits as the AVX2 kernel.
+
+Bonsai on a Xeon W-2235, CPU engine, 4 threads, same files. Tokens per second, two runs each: the lower AVX-512 number
+and the higher AVX2 number.
+
+- Reading a prompt: 2B 50.0 (AVX2 kernel 35.1), 4B 20.5 (13.9), 9B 9.7 (7.0).
+- Writing at position 100: 2B 32.7 (27.4), 4B 12.6 (12.0), 9B 8.9 (6.3).
+- Over the `kindi verify` run: 2B 38.0, 4B 18.7, 9B 9.8.
+
+### Unchanged
+
+- Other CPUs keep their kernels. Bonsai 2B, 4B and 9B pass `kindi verify` on a Core i7-9700T (avx2 kernel) and a Xeon
+  E5-4640 (sse41 kernel).
+
 ## 0.9.6 (2026-12-05)
 
 ### Fixes

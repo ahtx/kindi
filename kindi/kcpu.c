@@ -17,7 +17,7 @@
    baseline, for CPUs without AVX such as a Nehalem Xeon). kindi/cpu.py builds the tier the host supports and loads that
    library; kc_isa()/kc_isa_name() report which tier was compiled, so a stale cache entry cannot run instructions the CPU
    lacks. A tier sets the compiler flags of the whole engine; the ternary GEMV kernel is picked at run time by CPUID
-   (kc_kernel_name(): avx2, sse41 or scalar), and a build without F16C uses the software fp16 conversion below. Every
+   (kc_kernel_name(): avx512, avx2, sse41 or scalar), and a build without F16C uses the software fp16 conversion below. Every
    tier and kernel gives the same tokens. */
 
 #ifdef _WIN32
@@ -159,6 +159,38 @@ static __attribute__((target("avx2,fma"))) void rows8_avx2(const Mat* A, float* 
     _mm256_storeu_ps(y + rb * 8, acc);
   }
 }
+/* AVX-512 (F and DQ: Skylake-SP, Cascade Lake, Ice Lake, Zen 4 and later): the AVX2 kernel with both column pairs of an
+   iteration in one 512-bit register. Row l takes lanes 2l and 2l + 1: the even lane sums pair p (the AVX2 kernel's s0),
+   the odd lane pair p + 1 (its s1), in the same order, and the two are added before the one fused multiply-add per group,
+   so every token is the same. One 64-bit broadcast loads both code words and one load the 16 table floats of the two
+   pairs. A variable left shift puts each lane's 4-bit code at bits 28..31, so the zero bit (code 8) is the sign bit,
+   which vpmovd2m reads into a mask; that keeps a single shuffle-port uop (vpermps) per 16 lookups, against two for AVX2. */
+static __attribute__((target("avx512f,avx512dq,avx2,fma"))) void rows8_avx512(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const __m512i sh = _mm512_setr_epi32(28, 28, 24, 24, 20, 20, 16, 16, 12, 12, 8, 8, 4, 4, 0, 0);
+  const __m512i odd = _mm512_setr_epi32(0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8);   /* pair p + 1: table floats 8..15 */
+  const __m512i unz = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+  const uint32_t* P = (const uint32_t*)A->W;
+  for(int rb = b0; rb < b1; ++rb){
+    __m256 acc = _mm256_setzero_ps();
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      __m512 s = _mm512_setzero_ps();
+      for(int p = 0; p < 64; p += 2){
+        uint64_t w2; memcpy(&w2, pw + p, 8);                         /* word p in the even lanes, word p + 1 in the odd */
+        const __m512i x = _mm512_sllv_epi32(_mm512_set1_epi64((long long)w2), sh);
+        const __mmask16 nz = (__mmask16)~_mm512_movepi32_mask(x);    /* code 8 (both weights zero) adds +0 */
+        const __m512i idx = _mm512_xor_si512(_mm512_srli_epi32(x, 28), odd);
+        s = _mm512_add_ps(s, _mm512_maskz_permutexvar_ps(nz, idx, _mm512_loadu_ps(pt + 8 * p)));
+      }
+      const __m512 u = _mm512_permutexvar_ps(unz, s);               /* s0 in the low 8 lanes, s1 in the high 8 */
+      const __m256 s0 = _mm512_castps512_ps256(u), s1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(u), 1));
+      acc = _mm256_fmadd_ps(_mm256_add_ps(s0, s1), _mm256_loadu_ps(A->S + ((size_t)rb * G + g) * 8), acc);
+    }
+    _mm256_storeu_ps(y + rb * 8, acc);
+  }
+}
 /* SSE4.1 (128-bit; a Nehalem Xeon has it, not AVX): the same arithmetic as the AVX2 kernel, lane by lane in two halves
    of 4. The table lookup is two pshufb and a blend (the AVX2 kernel's vpermps); the last multiply-add of each group is
    a scalar fmaf, so the fused rounding, and so every token, equals the AVX2 kernel's. */
@@ -222,24 +254,27 @@ typedef void (*rows8_fn)(const Mat*, float*, const float*, int, int);
 static rows8_fn rows8_impl = rows8_scalar;
 static const char* kc_kernel = "scalar";
 /* The GEMV kernel for this CPU, picked at run time whatever tier was compiled (each kernel carries its own target
-   attribute): AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx2|sse41|scalar picks one, for tests;
-   kc_kernel_name() reports it. All three give the same bits (one fused multiply-add per group). */
+   attribute): AVX-512 (F, DQ), else AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx512|avx2|sse41|scalar
+   picks one, for tests; kc_kernel_name() reports it. All of them give the same bits (one fused multiply-add per group). */
 #ifdef KC_X86
 /* CPUID and XGETBV directly (not __builtin_cpu_supports, whose __cpu_model needs compiler-rt under clang for MSVC):
    AVX counts only when the OS saves the YMM state */
-static void kc_cpu(int* avx, int* avx2fma, int* sse41){
-  unsigned a = 0, b = 0, c = 0, d = 0;
-  *avx = *avx2fma = *sse41 = 0;
+static void kc_cpu(int* avx, int* avx2fma, int* sse41, int* avx512){
+  unsigned a = 0, b = 0, c = 0, d = 0, xcr0 = 0;
+  *avx = *avx2fma = *sse41 = *avx512 = 0;
   if(!__get_cpuid(1, &a, &b, &c, &d)) return;
   *sse41 = (c >> 19) & 1;
   const int fma = (c >> 12) & 1;
   if(((c >> 27) & 1) && ((c >> 28) & 1)){                          /* OSXSAVE and AVX */
     unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); (void)hi;
     *avx = (lo & 6u) == 6u;                                         /* XMM and YMM state enabled */
+    xcr0 = lo;
   }
   if(*avx && __get_cpuid_max(0, 0) >= 7){
     __cpuid_count(7, 0, a, b, c, d);
     *avx2fma = ((b >> 5) & 1) && fma;
+    /* AVX512F (bit 16) and DQ (bit 17), and the OS saves the opmask and ZMM state (XCR0 bits 5..7) */
+    *avx512 = *avx2fma && ((b >> 16) & 1) && ((b >> 17) & 1) && (xcr0 & 0xe0u) == 0xe0u;
   }
 }
 #endif
@@ -247,13 +282,14 @@ static void kc_pick_kernel(void){
   const char* want = getenv("KINDI_CPU_KERNEL");
   if(want && !*want) want = NULL;                                     /* set but empty: as if unset */
 #ifdef KC_X86
-  int avx, avx2, sse41;
-  kc_cpu(&avx, &avx2, &sse41);
-  if(avx2 && (!want || !strcmp(want, "avx2"))){ rows8_impl = rows8_avx2; kc_kernel = "avx2"; return; }
+  int avx, avx2, sse41, avx512;
+  kc_cpu(&avx, &avx2, &sse41, &avx512);
+  if(avx512 && (!want || !strcmp(want, "avx512"))){ rows8_impl = rows8_avx512; kc_kernel = "avx512"; return; }
+  if(avx2 && (!want || !strcmp(want, "avx2") || !strcmp(want, "avx512"))){ rows8_impl = rows8_avx2; kc_kernel = "avx2"; return; }
   /* SSE4.1 only on a CPU that also has AVX (Sandy Bridge and later): on a Nehalem Xeon W3503 the SSE kernel took 1,129 s
      against 760 s for plain C on the same 3 prompts (pshufb and blendv are slow there), and on an AVX2 Xeon D-1541 (SSE forced) 30.6 s
      against 57 s. KINDI_CPU_KERNEL=sse41 forces it anyway. */
-  if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
+  if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2") || !strcmp(want, "avx512")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
 #endif
   rows8_impl = rows8_scalar; kc_kernel = "scalar";
 }
