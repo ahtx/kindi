@@ -11,13 +11,15 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #include <cpuid.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 /* Six build tiers: AVX2/FMA/F16C, AVX2/F16C without FMA, AVX2/FMA without F16C, AVX2, AVX-only, and SSE2 (x86-64
    baseline, for CPUs without AVX such as a Nehalem Xeon). kindi/cpu.py builds the tier the host supports and loads that
    library; kc_isa()/kc_isa_name() report which tier was compiled, so a stale cache entry cannot run instructions the CPU
    lacks. A tier sets the compiler flags of the whole engine; the ternary GEMV kernel is picked at run time by CPUID
-   (kc_kernel_name(): avx2, sse41 or scalar), and a build without F16C uses the software fp16 conversion below. Every
+   (kc_kernel_name(): avx2, sse41, neon or scalar), and a build without F16C uses the software fp16 conversion below. Every
    tier and kernel gives the same tokens. */
 
 #ifdef _WIN32
@@ -63,11 +65,15 @@ static inline void span(long long n, int* a, int* b){
   const int nt = omp_get_num_threads(), id = omp_get_thread_num();
   *a = (int)(n * id / nt); *b = (int)(n * (id + 1) / nt);
 }
-/* fp16 <-> fp32. With F16C (-march=native on a CPU that has it) the hardware instructions; otherwise our own conversion
+/* fp16 <-> fp32. With F16C (-march=native on a CPU that has it) or on AArch64 the hardware instructions; otherwise our own conversion
    with the same results (IEEE binary16, round to nearest even), so a CPU without F16C builds and gives the same bits. */
 #if defined(__F16C__)
 static inline float h2f(uint16_t h){ return _cvtsh_ss(h); }
 static inline uint16_t f2h(float f){ return _cvtss_sh(f, 0); }
+#elif defined(__aarch64__)
+/* AArch64 converts in hardware (fcvt), with the same IEEE round-to-nearest-even results as the software path below */
+static inline float h2f(uint16_t h){ __fp16 x; memcpy(&x, &h, 2); return (float)x; }
+static inline uint16_t f2h(float f){ const __fp16 x = (__fp16)f; uint16_t h; memcpy(&h, &x, 2); return h; }
 #else
 static inline float h2f(uint16_t h){
   const uint32_t sg = (uint32_t)(h & 0x8000u) << 16; uint32_t e = (h >> 10) & 31u, m = h & 1023u, u;
@@ -194,6 +200,43 @@ static __attribute__((target("sse4.1"))) void rows8_sse41(const Mat* A, float* y
   }
 }
 #endif
+#if defined(__aarch64__)
+#define KC_NEON 1
+/* NEON (every AArch64 CPU, Apple M1 and later): the same arithmetic as the AVX2 kernel in two halves of 4 lanes. The
+   8-float pair table is 32 bytes, so one tbl2 does the lookup: lane code c reads bytes 4c..4c+3, and code 8 reads
+   32..35, past the table, which tbl returns as 0 (the zero weight pair). vfmaq_f32 is the fused multiply-add of the
+   other kernels, so every token is the same. */
+static void rows8_neon(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const uint32_t* P = (const uint32_t*)A->W;
+  const int32_t shl[4] = {0, -4, -8, -12}, shh[4] = {-16, -20, -24, -28};
+  const int32x4_t lo = vld1q_s32(shl), hi = vld1q_s32(shh);
+  const uint32x4_t m15 = vdupq_n_u32(15), seq = vdupq_n_u32(0x03020100u);
+#define KC_IDX(W, SH) vreinterpretq_u8_u32(vmlaq_n_u32(seq, vandq_u32(vshlq_u32(W, SH), m15), 0x04040404u))
+  for(int rb = b0; rb < b1; ++rb){
+    float32x4_t acc0 = vdupq_n_f32(0.f), acc1 = acc0;
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      float32x4_t s0a = vdupq_n_f32(0.f), s0b = s0a, s1a = s0a, s1b = s0a;
+      for(int p = 0; p < 64; p += 2){
+        const uint32x4_t w0 = vdupq_n_u32(pw[p]), w1 = vdupq_n_u32(pw[p + 1]);
+        const uint8x16x2_t t0 = vld1q_u8_x2((const uint8_t*)(pt + 8 * p));
+        const uint8x16x2_t t1 = vld1q_u8_x2((const uint8_t*)(pt + 8 * p + 8));
+        s0a = vaddq_f32(s0a, vreinterpretq_f32_u8(vqtbl2q_u8(t0, KC_IDX(w0, lo))));
+        s0b = vaddq_f32(s0b, vreinterpretq_f32_u8(vqtbl2q_u8(t0, KC_IDX(w0, hi))));
+        s1a = vaddq_f32(s1a, vreinterpretq_f32_u8(vqtbl2q_u8(t1, KC_IDX(w1, lo))));
+        s1b = vaddq_f32(s1b, vreinterpretq_f32_u8(vqtbl2q_u8(t1, KC_IDX(w1, hi))));
+      }
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      acc0 = vfmaq_f32(acc0, vaddq_f32(s0a, s1a), vld1q_f32(S));
+      acc1 = vfmaq_f32(acc1, vaddq_f32(s0b, s1b), vld1q_f32(S + 4));
+    }
+    vst1q_f32(y + rb * 8, acc0); vst1q_f32(y + rb * 8 + 4, acc1);
+  }
+#undef KC_IDX
+}
+#endif
 /* the same arithmetic lane by lane in plain C (8 lanes, two partial sums, one fused multiply-add per group): equals the
    vector kernels bit for bit */
 static void rows8_scalar(const Mat* A, float* y, const float* T, int b0, int b1){
@@ -222,7 +265,7 @@ typedef void (*rows8_fn)(const Mat*, float*, const float*, int, int);
 static rows8_fn rows8_impl = rows8_scalar;
 static const char* kc_kernel = "scalar";
 /* The GEMV kernel for this CPU, picked at run time whatever tier was compiled (each kernel carries its own target
-   attribute): AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx2|sse41|scalar picks one, for tests;
+   attribute): AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx2|sse41|neon|scalar picks one, for tests;
    kc_kernel_name() reports it. All three give the same bits (one fused multiply-add per group). */
 #ifdef KC_X86
 /* CPUID and XGETBV directly (not __builtin_cpu_supports, whose __cpu_model needs compiler-rt under clang for MSVC):
@@ -254,6 +297,9 @@ static void kc_pick_kernel(void){
      against 760 s for plain C on the same 3 prompts (pshufb and blendv are slow there), and on an AVX2 Xeon D-1541 (SSE forced) 30.6 s
      against 57 s. KINDI_CPU_KERNEL=sse41 forces it anyway. */
   if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
+#endif
+#ifdef KC_NEON
+  if(!want || !strcmp(want, "neon")){ rows8_impl = rows8_neon; kc_kernel = "neon"; return; }
 #endif
   rows8_impl = rows8_scalar; kc_kernel = "scalar";
 }
@@ -408,13 +454,31 @@ static void attn(Model* m, Layer* L, int pos, int add){
     }
   }
   /* scores sc[head][t] */
+#ifdef KC_NEON
+  /* the 4 query heads of a group in the NEON lanes: each lane is its own dot product in the scalar order (multiply,
+     then add, j = 0..HD-1), so the scores are the scalar ones bit for bit. qT: the queries, 4 heads interleaved per j */
+  const int g4 = (G % 4 == 0) ? G : 0;
+  float qT[g4 ? NH * HD : 1];
+  for(int h = 0; h < (g4 ? NH : 0); ++h)
+    for(int j = 0; j < HD; ++j) qT[((h / 4) * HD + j) * 4 + (h & 3)] = m->qr[(size_t)h * HD + j];
+#endif
   #pragma omp for schedule(static)
   for(int t = 0; t < n; ++t){
     for(int kv = 0; kv < NKV; ++kv){
       const uint16_t* K = L->Kc + ((size_t)t * NKV + kv) * HD;
       float kf[512];
       for(int j = 0; j < HD; ++j) kf[j] = h2f(K[j]);
-      for(int g = 0; g < G; ++g){
+      int g0 = 0;
+#ifdef KC_NEON
+      for(; g0 < g4; g0 += 4){
+        const float* qb = qT + (size_t)((kv * G + g0) / 4) * HD * 4;
+        float32x4_t a = vdupq_n_f32(0.f);
+        for(int j = 0; j < HD; ++j) a = vaddq_f32(a, vmulq_n_f32(vld1q_f32(qb + 4 * j), kf[j]));
+        float out[4]; vst1q_f32(out, vmulq_n_f32(a, 0.0625f));
+        for(int l = 0; l < 4; ++l) m->sc[(size_t)(kv * G + g0 + l) * m->ctx + t] = out[l];
+      }
+#endif
+      for(int g = g0; g < G; ++g){
         const float* q = m->qr + (size_t)(kv * G + g) * HD;
         float a = 0.f;
         for(int j = 0; j < HD; ++j) a += kf[j] * q[j];
@@ -429,8 +493,8 @@ static void attn(Model* m, Layer* L, int pos, int add){
     float mx = -1e30f;
     for(int t = 0; t < n; ++t) mx = fmaxf(mx, s[t]);
     float tot = 0.f;
-    for(int t = 0; t < n; ++t) tot += expf(s[t] - mx);
-    for(int t = 0; t < n; ++t) s[t] = expf(s[t] - mx) / tot;
+    for(int t = 0; t < n; ++t){ s[t] = expf(s[t] - mx); tot += s[t]; }
+    for(int t = 0; t < n; ++t) s[t] /= tot;
   }
   /* weighted V, gated; parallel over (head, 32-dim slice) */
   #pragma omp for schedule(static)

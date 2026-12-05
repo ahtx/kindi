@@ -122,7 +122,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_CONTAINER_PATH` | (unset) | `kindi/container.py:323` (+1 more) |
 | `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:231` (+8 more) |
 | `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:396` |
-| `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:247` |
+| `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:290` |
 | `KINDI_CPU_QUOTA` | `1` | `kindi/cores.py:218` |
 | `KINDI_CUDA_ARCH` | `sm_86` | `kindi/dsv41.py:47` |
 | `KINDI_D1` | `1` or `0` | `kindi/spec.py:720` (+1 more) |
