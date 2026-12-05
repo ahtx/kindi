@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Speeds
+
+- The CPU engine has an AVX kernel for the ternary matrices (`KINDI_CPU_KERNEL=avx`). It is picked at run time on CPUs
+  with AVX but not AVX2 (Sandy Bridge, Ivy Bridge) and gives the same bits as the SSE4.1 kernel.
+
+Bonsai on a Xeon E5-4640 (AVX only), CPU engine, 4 threads, same files. Tokens per second.
+
+- Over the `kindi verify` run: 2B 5.7 (SSE4.1 kernel 3.6), 4B 2.6 (1.6), 9B 1.4 (0.9).
+- Reading a prompt: 2B 6.6 (4.2), 4B 3.0 (1.8), 9B 1.6 (1.0).
+- Writing at position 100: 2B 5.3 (3.7), 4B 2.6 (1.6), 9B 1.4 (0.9).
+
+### Unchanged
+
+- CPUs with AVX2 keep the AVX2 kernel. Bonsai 2B, 4B and 9B also pass `kindi verify` with the AVX kernel forced on a
+  Core i7-9700T.
+
 ## 0.9.6 (2026-12-05)
 
 ### Fixes
