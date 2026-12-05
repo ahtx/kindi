@@ -292,6 +292,32 @@ request.
 - The CPU engine needs gcc with OpenMP and does not build on Windows: use WSL2 for it.
 - Kindi Bridge, the installer and the Docker images are Linux only.
 
+## macOS (Apple silicon, CPU engine)
+
+The CPU engine runs on Apple silicon with Bonsai 2B, 4B and 9B, and `kindi verify` passes for all three (M1 Pro, 16 GB,
+macOS 27). There is no engine for Apple GPUs. The installer and the Docker images are Linux only.
+
+1. Install the Command Line Tools (`xcode-select --install`) and libomp (`brew install libomp`). Apple clang has no
+   OpenMP of its own, so Kindi links the Homebrew one in `/opt/homebrew/opt/libomp` (`KINDI_LIBOMP` names another
+   prefix).
+2. From a clone of this repository, make a virtual environment:
+
+   ```sh
+   python3 -m venv ~/kindi-venv
+   ~/kindi-venv/bin/pip install numpy fastapi uvicorn
+   ```
+
+3. Build the pack, check it and serve:
+
+   ```sh
+   ~/kindi-venv/bin/python -m kindi convert Ternary-Bonsai-2-2B-PTQ1_0.gguf
+   KINDI_DEVICE=cpu ~/kindi-venv/bin/python -m kindi verify
+   KINDI_DEVICE=cpu ~/kindi-venv/bin/python -m kindi serve --port 8093
+   ```
+
+- The first start builds the CPU library, which takes about 10 seconds.
+- The default thread count is the number of performance cores (8 on an M1 Pro).
+
 ## Tested
 
 Each test is a real install, a chat request, a tool-call request and `--uninstall --purge` (Kindi 0.3.0-dev,

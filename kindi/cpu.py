@@ -152,6 +152,12 @@ def _build_cmd(src, so, win=None, native_fma=None, isa=None):
     if isa is not None and isa not in ISA_BUILDS:
         raise ValueError("unknown CPU ISA tier %r" % isa)
     march = list(ISA_BUILDS[isa]) if isa is not None else ["-march=native"]
+    if sys.platform == "darwin":    # Apple clang has no built-in OpenMP: Homebrew libomp (brew install libomp)
+        omp = os.environ.get("KINDI_LIBOMP", "/opt/homebrew/opt/libomp")
+        return [os.environ.get("KINDI_CC", "clang"), "-O3"] + march + [
+            "-Xpreprocessor", "-fopenmp", "-I" + os.path.join(omp, "include"), "-fno-math-errno",
+            "-ffp-contract=off", "-shared", "-fPIC", "-o", so, src,
+            "-L" + os.path.join(omp, "lib"), "-lomp", "-lm"]
     if not win:
         return ["gcc", "-O3"] + march + ["-fopenmp", "-fno-math-errno", "-shared", "-fPIC",
                                           "-o", so, src, "-lm"]
@@ -185,11 +191,12 @@ def _build(src, so, isa=None):
     try:
         result = subprocess.run(cmd)
     except OSError as e:
-        raise SystemExit("kindi: could not run %s (%s); it needs gcc with OpenMP, or clang and libomp on Windows"
+        raise SystemExit("kindi: could not run %s (%s); it needs gcc with OpenMP, or clang and libomp on Windows "
+                         "and macOS (brew install libomp)"
                          % (cmd[0], e))
     if result.returncode:
         raise SystemExit("kindi: could not build the CPU engine for %s (%s); it needs gcc with OpenMP, or "
-                         "clang and libomp on Windows (docs/CPU-SUPPORT.md)"
+                         "clang and libomp on Windows and macOS (brew install libomp; docs/CPU-SUPPORT.md)"
                          % (isa or "native", so))
 
 
