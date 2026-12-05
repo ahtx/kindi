@@ -74,10 +74,24 @@ def sha256(path, bufsize=1 << 22):
     return h.hexdigest()
 
 
+def _refusal_for(g):
+    """The refusal a recognized-but-unconvertible file gets, else None."""
+    from .dory import refusal as dory_refusal
+    return dory_refusal(g)
+
+
+def file_refusal(gguf_path):
+    """The file type decides before a destination or a pack check can answer first."""
+    return _refusal_for(GGUF(gguf_path))
+
+
 def convert(gguf_path, out_dir, log=print):
     t0 = time.time()
     selftest()
     g = GGUF(gguf_path)
+    reason = _refusal_for(g)
+    if reason:
+        raise SystemExit("kindi convert: " + reason)
     from .fingerprint import check_convert
     check_convert(gguf_path, log=log)         # the family and the kernel check: a missing kernel stops here
     if g.kv.get("general.architecture") == "gemma4":
