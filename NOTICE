@@ -112,8 +112,8 @@ llama.cpp (MIT License, the ggml authors) for this model, so that its output can
 reference outputs in kindi/reference*.json were produced with llama.cpp. No llama.cpp source code is included,
 except the GGUF codebook tables listed below, which are file-format data.
 
-GGUF codebook tables (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S grids; IQ4_NL values), used in
-kindi/inkling2_iq2_tables.h, kindi/nbq_grids.h and kindi/gemma4.cu, are file-format data from ggml,
+GGUF codebook tables (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S grids; IQ2 sign tables; IQ4_NL values), used in
+kindi/inkling2_iq2_tables.h, kindi/nbq_grids.h, kindi/gemma4.cu and kindi/inkling2p/ggml_tables.py, are file-format data from ggml,
 MIT License, Copyright (c) 2023-2026 The ggml authors:
 
   MIT License
