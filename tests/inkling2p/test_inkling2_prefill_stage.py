@@ -14,7 +14,7 @@ class PrefillStage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 512}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 512}, log=lambda *a, **kw: None)
         b = cls.K.nanbeige
         cls.eng = b.eng
         cls.ids = [int(t) for t in b.tok.encode("Explain why the sky is blue, in detail, with examples. " * 14)]

@@ -188,8 +188,10 @@ def cmd_convert(cfg, a):
     out = a.out or cfg["pack"]
     if os.path.exists(os.path.join(out, "kindi_pack.json")) and not a.force:
         raise SystemExit("kindi: %s already holds a pack (use --force to rebuild)" % out)
-    manifest = convert(a.gguf, out, log=log)
-    if manifest.get("backend") == "kindi_gemma4":
+    manifest = convert(a.gguf, out, log=log, inkling_engine=cfg["inkling_engine"])
+    if manifest.get("backend") == "kindi_inkling2p":
+        log("recognized Inkling-2-Mini GGUF; p4 engine (the model file is read in place); serve with --inkling-engine p4")
+    elif manifest.get("backend") == "kindi_gemma4":
         log("Gemma 4 model ready for Kindi native CUDA inference")
     else:
         log("next: kindi verify")
@@ -370,6 +372,8 @@ def cmd_info(cfg, a):
             print("backend: Kindi Flash-Next (qwen4exp: card engine, CPU experts, MTP head)")
         elif m.get("backend") == "kindi_lightning":
             print("backend: Kindi Lightning CUDA (Nemotron-H MoE), exact head")
+        elif m.get("backend") == "kindi_inkling2p" or (m.get("backend") == "kindi_inkling2" and cfg["inkling_engine"] == "p4"):
+            print("backend: Inkling-2-Mini p4 engine (kindi/inkling2p: expert slot cache, k8v4 KV, block prefix cache)")
         elif m.get("backend") == "kindi_inkling2":
             print("backend: Kindi Inkling 2 (looped MoE: CPU, hybrid or full-VRAM CUDA)")
         elif m.get("backend") == "kindi_gemma4":
@@ -421,6 +425,10 @@ def main(argv=None):
     p.add_argument("--pack")
     p.add_argument("--state-dir", dest="state_dir")
     p.add_argument("--ctx", type=int)
+    p.add_argument("--inkling-engine", dest="inkling_engine", choices=("upstream", "p4"),
+                   help="Inkling-2-Mini engine: upstream (default) or p4, the small-card engine (docs/INKLING2P.md)")
+    p.add_argument("--exact", action="store_true", default=None,
+                   help="Inkling p4 engine: exact mode, every default that changes the computed function off (f16 KV, all experts, no int8 activations); slower")
     p.add_argument("--lora", action="append",
                    help="LoRA adapter: [name=]FILE[:scale] (a GGUF LoRA, a PEFT folder, or the hash of one converted "
                         "into the pack); repeat for more adapters (A3B / Flash-Next engine: chosen per request by "
@@ -517,12 +525,17 @@ def main(argv=None):
         return run(a)
     if a.cmd == "serve" and getattr(a, "turbo", False):
         os.environ["KINDI_TURBO"] = "1"
-    ov = {k: getattr(a, k, None) for k in ("pack", "state_dir", "ctx", "host", "port", "api_key", "head", "lora")}
+    ov = {k: getattr(a, k, None) for k in ("pack", "state_dir", "ctx", "host", "port", "api_key", "head", "lora", "inkling_engine")}
+    if a.exact:
+        ov["exact"] = "1"
     if getattr(a, "serve_lora", None):
         ov["lora"] = (ov.get("lora") or []) + a.serve_lora
     if isinstance(ov.get("lora"), list):
         ov["lora"] = ",".join(ov["lora"])
     cfg = C.load(a.config, ov)
+    if cfg["inkling_engine"] == "p4":
+        from .inkling2p import exact       # before any engine module reads the environment (they do it at import)
+        exact.apply(cfg["exact"], log=log)
     return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
             "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
             "models": cmd_models, "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,

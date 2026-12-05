@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from kindi.server import Kindi
 
 out = sys.argv[1]
-K = Kindi({"pack": os.path.expanduser(os.environ.get("INK2_TEST_PACK", "~/.kindi/pack-gsq")), "ctx": 4096}, log=lambda *a, **kw: None)
+K = Kindi({"inkling_engine": "p4", "pack": os.path.expanduser(os.environ.get("INK2_TEST_PACK", "~/.kindi/pack-gsq")), "ctx": 4096}, log=lambda *a, **kw: None)
 b = K.nanbeige
 b.cache_on = False
 b.blocks = None

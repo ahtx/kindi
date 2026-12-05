@@ -59,7 +59,7 @@ class _LoadedKindi:
         os.environ.setdefault("INK2_PROFILE_BUDGET_MB", "4400")
         os.environ.setdefault("INK2_BATCH_SLOTS", "1")
         from kindi.server import Kindi
-        cfg = {"pack": PACK, "ctx": int(os.environ.get("INK2_TEST_CTX", str(cls.CTX)))}
+        cfg = {"inkling_engine": "p4", "pack": PACK, "ctx": int(os.environ.get("INK2_TEST_CTX", str(cls.CTX)))}
         cls.K = Kindi(cfg, log=lambda *a, **kw: None)
 
     @classmethod
@@ -541,7 +541,7 @@ class SpeculationPlan(unittest.TestCase):
         script = (
             "import os\n"
             "from kindi.server import Kindi\n"
-            "K = Kindi({'pack': os.environ['INK2_TEST_PACK'], 'ctx': 24576}, log=lambda *a, **kw: None)\n"
+            "K = Kindi({'inkling_engine': 'p4', 'pack': os.environ['INK2_TEST_PACK'], 'ctx': 24576}, log=lambda *a, **kw: None)\n"
             "b = K.nanbeige\n"
             "out = next(v for k, v in b.generate(K, {'messages': [{'role': 'user', "
             "'content': 'The capital of France is'}], 'temperature': 0.0, 'max_tokens': 8, "
@@ -1002,7 +1002,7 @@ class OracleAgreementExact(unittest.TestCase):
             "os.environ.setdefault('INK2_PROFILE_BUDGET_MB', '4400')\n"
             "os.environ.setdefault('INK2_BATCH_SLOTS', '1')\n"
             "from kindi.server import Kindi\n"
-            "K = Kindi({'pack': os.environ['INK2_TEST_PACK'], 'ctx': 1024}, log=lambda *a, **kw: None)\n"
+            "K = Kindi({'inkling_engine': 'p4', 'pack': os.environ['INK2_TEST_PACK'], 'ctx': 1024}, log=lambda *a, **kw: None)\n"
             "ref = json.load(open(os.path.join(os.path.dirname(os.path.dirname(verify.__file__)), verify.INKLING2_REFERENCE)))\n"
             "res = verify.inkling2_agreement(K.nanbeige.eng, ref)\n"
             "print('ORACLE ' + json.dumps({'exact': inkling2_exact.effective(), 'probes': len(ref['probes']), 'results': res}))\n"

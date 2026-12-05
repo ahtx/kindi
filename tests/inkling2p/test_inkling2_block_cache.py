@@ -97,7 +97,7 @@ def shared_kindi():
     headroom (the first class's graphs and pinned memory outlive its tearDownClass), so ResumeExactness / ResumeBigWindows share it"""
     if not _KINDI:
         from kindi.server import Kindi
-        _KINDI.append(Kindi({"pack": PACK, "ctx": 8192}, log=lambda *a, **kw: None))
+        _KINDI.append(Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 8192}, log=lambda *a, **kw: None))
     return _KINDI[0]
 
 

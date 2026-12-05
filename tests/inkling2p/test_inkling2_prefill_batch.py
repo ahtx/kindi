@@ -72,7 +72,7 @@ class PrefillBatch(unittest.TestCase):
     def setUpClass(cls):
         cls._real = _install_counter()
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 512}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 512}, log=lambda *a, **kw: None)
         cls.eng = cls.K.nanbeige.eng
         cls.ids = [int(t) for t in cls.K.nanbeige.tok.encode(
             "Explain why the sky is blue, in detail, with examples. " * 20)]

@@ -86,7 +86,7 @@ class Req4Engine(unittest.TestCase):
     def setUpClass(cls):
         os.environ["INK2_REQ4_EXPERTS"] = "1"
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
         cls.eng = cls.K.nanbeige.eng
 
     @classmethod

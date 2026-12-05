@@ -20,7 +20,7 @@ class Dp4aVerifyEqualsDecode(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
         cls.ids = [int(t) for t in cls.K.nanbeige.tok.encode("Explain why the sky is blue, in detail, with examples. " * 2)]
 
     @classmethod

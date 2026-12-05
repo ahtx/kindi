@@ -37,7 +37,7 @@ class PrefillRows(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
         # Bitwise window-vs-replay oracle: pin the order-preserving GEMV expert path; the tiled
         # GEMM (default) reorders fp32 sums and is covered by tolerance tests in test_inkling2_prefill_stream.
         cls.K.nanbeige.eng.prefill_gemm = False

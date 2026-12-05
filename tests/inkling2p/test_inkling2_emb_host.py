@@ -15,7 +15,7 @@ class EmbHost(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
 
     @classmethod
     def tearDownClass(cls):

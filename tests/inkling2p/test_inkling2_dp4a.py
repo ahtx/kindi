@@ -51,7 +51,7 @@ def lossless_x(rng, k, cols, scale_log2=-4):
 
 def _boot(cls, ctx=256):
     from kindi.server import Kindi
-    cls.K = Kindi({"pack": PACK, "ctx": ctx}, log=lambda *a, **kw: None)
+    cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": ctx}, log=lambda *a, **kw: None)
     cls.eng = cls.K.nanbeige.eng
     cls.eng.dp4a = False
     cls.eng.dp4a_x2 = False

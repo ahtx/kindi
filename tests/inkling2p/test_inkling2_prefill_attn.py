@@ -180,7 +180,7 @@ class PrefillAttnEngine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 1280}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 1280}, log=lambda *a, **kw: None)
         cls.ids = [int(t) for t in cls.K.nanbeige.tok.encode(
             " ".join("Item %d: the quick brown fox number %d jumps over lazy dog %d times." % (i, i * 7, i % 5)
                      for i in range(400)))]

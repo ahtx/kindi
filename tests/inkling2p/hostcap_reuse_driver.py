@@ -18,7 +18,7 @@ os.environ["INK2_CONV_DISK_MB"] = "8192"
 from kindi.server import Kindi
 
 out = sys.argv[1]
-K = Kindi({"pack": os.path.expanduser(os.environ.get("INK2_TEST_PACK", "~/.kindi/pack-gsq")), "ctx": 8192}, log=lambda *a, **kw: None)
+K = Kindi({"inkling_engine": "p4", "pack": os.path.expanduser(os.environ.get("INK2_TEST_PACK", "~/.kindi/pack-gsq")), "ctx": 8192}, log=lambda *a, **kw: None)
 b = K.nanbeige
 e = b.eng
 b.park_max = 0

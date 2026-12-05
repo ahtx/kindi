@@ -203,6 +203,13 @@ class Kindi(object):
             self.variant = "lightning"
             self.nanbeige = LightningBackend(man, cfg, log=log)   # (the same backend interface as Nanbeige's)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_inkling2p" or (man.get("backend") == "kindi_inkling2" and cfg.get("inkling_engine") == "p4"):
+            # the small-card Inkling-2-Mini engine (kindi/inkling2p), chosen by --inkling-engine p4 or a pack that names it;
+            # a pack converted for the upstream Inkling engine runs on it too when asked (the model file is read in place)
+            from .inkling2p.gen import Inkling2Backend
+            self.variant = "inkling2p"
+            self.nanbeige = Inkling2Backend(man, cfg, log=log)   # (the same backend interface)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_inkling2":      # Inkling 2 Mini (looped MoE; kindi/inkling2.py)
             from .inkling2_gen import InklingBackend
             self.variant = "inkling2"

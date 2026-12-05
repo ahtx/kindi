@@ -361,7 +361,7 @@ class KvQuantEngine(unittest.TestCase):
     def setUpClass(cls):
         os.environ["INK2_KV"] = "k8v4"
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 1280}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 1280}, log=lambda *a, **kw: None)
         cls.eng = cls.K.nanbeige.eng
         cls.ids = [int(t) for t in cls.K.nanbeige.tok.encode(
             " ".join("Item %d: the quick brown fox number %d jumps over lazy dog %d times." % (i, i * 7, i % 5)

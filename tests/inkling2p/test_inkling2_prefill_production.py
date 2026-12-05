@@ -53,7 +53,7 @@ class PrefillProduction(unittest.TestCase):
         from kindi.server import Kindi
         import kindi.inkling2p.engine as E
         cls.E = E
-        cls.K = Kindi({"pack": PACK, "ctx": 4096}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 4096}, log=lambda *a, **kw: None)
         cls.b = cls.K.nanbeige
         text = long_text()
         cls.ids = [int(t) for t in cls.b.tok.encode(text[:20000])][:1700]

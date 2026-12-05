@@ -49,7 +49,7 @@ class SlotCacheBehavioral(unittest.TestCase):
         os.environ.setdefault("INK2_SLOT_MB", "1000")      # default split: 1000 slots + 3400 static
         from kindi.server import Kindi
         from kindi.inkling2p.gen import render
-        cls.K = Kindi({"pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 256}, log=lambda *a, **kw: None)
         cls.ids = cls.K.nanbeige.tok.encode(render(MESSAGES, None, None))
 
     @classmethod

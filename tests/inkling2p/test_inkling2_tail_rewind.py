@@ -21,7 +21,7 @@ class TailRewind(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from kindi.server import Kindi
-        cls.K = Kindi({"pack": PACK, "ctx": 8192}, log=lambda *a, **kw: None)
+        cls.K = Kindi({"inkling_engine": "p4", "pack": PACK, "ctx": 8192}, log=lambda *a, **kw: None)
         cls.b = cls.K.nanbeige
         cls.d = tempfile.mkdtemp()
         text = long_text()

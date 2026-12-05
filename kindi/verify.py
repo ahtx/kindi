@@ -132,6 +132,9 @@ def run(cfg, log=print):
     man = json.load(open(os.path.join(pack, "kindi_pack.json")))
     if man.get("backend") == "kindi_gemma4":
         return run_gemma4(cfg, man, log=log)
+    if man.get("backend") == "kindi_inkling2p" or (man.get("backend") == "kindi_inkling2" and cfg.get("inkling_engine") == "p4"):
+        from .inkling2p.verify import run_inkling2
+        return run_inkling2(cfg, man, log=log)
     if man.get("backend") in ("kindi_nanbeige", "kindi_kq"):
         from .nanbeige_cli import verify
         return verify(cfg, man, log=log)
