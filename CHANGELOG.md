@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Platforms
+
+- Qwen3.6-35B-A3B runs on the CPU alone on CPUs with AVX but not AVX2 (Sandy Bridge and Ivy Bridge Xeons). The CPU
+  expert kernels are built from AVX and SSE4.1 there (`kindi/avx2_compat.h`); `KINDI_CPU_ISA=avx-only` builds that form
+  on any x86-64 CPU. On a Xeon E5-4640 (4 cores, 40 GB) `kindi verify` passes with 191 of 194 tokens, the same as with
+  AVX2, and `kindi bench` reads 13.1 and writes 2.42 tokens/s at context 512 (12.9 and 1.88 at 4,096).
+- On a Xeon W-2235 with the AVX-only build forced, `kindi verify` also gives 191 of 194 (the AVX2 build: 191 of 194).
+
 ## 0.9.6 (2026-12-05)
 
 ### Fixes

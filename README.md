@@ -143,7 +143,7 @@ Cards that pass, by model (0.9 models):
 
 | Model | NVIDIA families |
 |---|---|
-| Qwen3.6-35B-A3B | Pascal, Turing, Ampere, Ada, Blackwell; AVX2 CPUs (CPU only) |
+| Qwen3.6-35B-A3B | Pascal, Turing, Ampere, Ada, Blackwell; AVX2 or AVX CPUs (CPU only) |
 | Ornith-1.5-35B-A3B | Pascal, Turing, Ampere, Ada, Blackwell; AVX2 CPUs (CPU only) |
 | Qwen3.8-27B dense (experimental) | Pascal, Ampere, Ada, Blackwell |
 | LFM3-1.7B (experimental) | Pascal, Turing, Ampere, Ada, Blackwell |

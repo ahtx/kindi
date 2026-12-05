@@ -24,6 +24,8 @@
 #define _GNU_SOURCE
 #include <immintrin.h>
 #include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
+#include "avx2_compat.h"                /* AVX2, FMA and F16C built from AVX on CPUs that lack them */
+#include "avx2_compat.h"                /* AVX2, FMA and F16C built from AVX on CPUs that lack them */
 /* GCC before 8 (the container's Ubuntu 18.04 gcc 7.5, which builds this file at first use) has no _mm256_set_m128i /
    _mm256_setr_m128i: the same vector from two halves */
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 8
