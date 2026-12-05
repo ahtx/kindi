@@ -1,0 +1,5 @@
+blas: 6 thread(s)
+kquant device: Intel(R) Arc(TM) A770 Graphics, 288 Q5_K/Q6_K tensors, 2213.4 MiB, upload 7.5 s (Q6 V device)
+goldens: docs/benchmarks/dory-d0/goldens/goldens.json, k=2, 1 prompt(s), Emulation(q8k=True, bf16_head=True, f16_kv=True, flash=True), tokenizer gpt2, model loaded in 14.0 s
+  k2-p2 'Once upon a time, there was a': MISMATCH at token 1 (matched 1/32): got 1044 ',' 13.0343, want 11525 ' village' 12.9448 (rank 2, gap 0.0895), top5 [1044, 11525, 8256, 17453, 38167], 4.1 s
+summary: 0/1 prompts matched all reference tokens at k=2

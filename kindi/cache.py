@@ -160,6 +160,18 @@ def _to_dev(dst, pos, src):
         dst[:pos] = s                        # NumPy (CPU engine) or tp.Dist (copies in place itself)
 
 
+def _state_restored(eng):
+    """Tell an engine that its host state arrays were just replaced from a checkpoint.
+
+    The Arc engine keeps its recurrent M/conv state on the device under the default gates/delta
+    path, so copying the host arrays is not enough: its ``state_restored`` uploads them before the
+    next token. The CPU and CUDA engines have no such hook and are unchanged.
+    """
+    hook = getattr(eng, "state_restored", None)
+    if hook is not None:
+        hook()
+
+
 def _set_host(dst, h):
     """dst[...] = h in place: CuPy .set on the GPU engines, np.copyto on the CPU engine (whose arrays the C code
     holds by address, so they must not be replaced)"""
@@ -362,6 +374,7 @@ class Openings(object):
             _set_host(a, h)
         for a, h in zip(eng.conv, Cs):
             _set_host(a, h)
+        _state_restored(eng)
         for i in range(len(eng.Kc)):
             eng.Kc[i][:p] = z["K%d" % i]
             eng.Vc[i][:p] = z["V%d" % i]
@@ -508,6 +521,7 @@ class Turns(object):
                     job["new_blocks"].setdefault(k, v)
             self.job = job
             self.cv.notify_all()
+        return True
 
     def best(self, T, lo, hi):
         """the longest saved turn with lo < p <= hi that T starts with: (key, p) or None"""
@@ -543,6 +557,7 @@ class Turns(object):
             _set_host(a, h)
         for a, h in zip(eng.conv, Cs):
             _set_host(a, h)
+        _state_restored(eng)
         self.log("loaded a saved turn of %d tokens (%.1fs)" % (p, time.time() - t0))
         return p, Ms, Cs
 
@@ -552,11 +567,12 @@ class Turns(object):
         shutil.rmtree(os.path.join(self.root, "turns", key), ignore_errors=True)
 
     def wait(self, timeout=60.0):
-        """until the queued write is on disk (tests, shutdown)"""
+        """until the queued write is on disk (tests, shutdown); True when the queue drained"""
         end = time.time() + timeout
         with self.cv:
             while (self.job is not None or self.busy) and time.time() < end:
                 self.cv.wait(0.05)
+            return self.job is None and not self.busy
 
     # ---- the writer thread
     def _writer(self):
@@ -955,6 +971,7 @@ class Runner(object):
 
     def _restore(self, st):
         if self.slot is not None and self.slot.restore(st):
+            _state_restored(self.eng)
             return
         self._set_state(*st)
 
@@ -963,6 +980,7 @@ class Runner(object):
             _set_host(a, h)
         for a, h in zip(self.eng.conv, Cs):
             _set_host(a, h)
+        _state_restored(self.eng)
 
     def _park(self):
         n = len(self.tokens)

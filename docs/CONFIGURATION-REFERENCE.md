@@ -105,7 +105,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_BENCH_ATTN` | (unset) | `kindi/dsv41.py:1377` |
 | `KINDI_BLOCKING_SYNC` | `1` | `kindi/chunk.py:530` (+9 more) |
 | `KINDI_BUSY_SHARE` | `0.25` | `kindi/cards.py:218` |
-| `KINDI_CACHE_TIMING` | (unset) | `kindi/cache.py:865` (+1 more) |
+| `KINDI_CACHE_TIMING` | (unset) | `kindi/cache.py:881` (+1 more) |
 | `KINDI_CARDS` | (unset) | `kindi/spec.py:1862` (+3 more) |
 | `KINDI_CC` | `clang` or `"clang" if os.name == "nt" else "gcc"` or `"gcc" if os.name != "nt" else "clang"` | `kindi/caps.py:279` (+4 more) |
 | `KINDI_CHUNK` | `256` or `"512" if all(f16_prompt(s.card) for s in eng.cards) else "256"` or `512` or `"256" if major >= 5 else "128"` | `kindi/chunk.py:118` (+3 more) |
@@ -128,8 +128,8 @@ variables, and are therefore not listed twice here.
 | `KINDI_D1` | `1` or `0` | `kindi/spec.py:720` (+1 more) |
 | `KINDI_DATA` | `/data` | `kindi/container.py:348` (+1 more) |
 | `KINDI_DENSE_FUSE` | `1` | `kindi/engine.py:136` |
-| `KINDI_DENSE_SPACING` | `256` | `kindi/cache.py:831` |
-| `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+9 more) |
+| `KINDI_DENSE_SPACING` | `256` | `kindi/cache.py:847` |
+| `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+11 more) |
 | `KINDI_DOWNLOAD` | `1` | `kindi/container.py:117` |
 | `KINDI_DP4A` | `"1" if rt.is_hip else "0"` | `kindi/tp.py:362` |
 | `KINDI_DSPINE` | (unset) | `kindi/dspine.py:41` (+1 more) |
@@ -260,11 +260,20 @@ variables, and are therefore not listed twice here.
 | `KINDI_INKLING_SPEC` | `1` | `kindi/inkling2_gen.py:158` |
 | `KINDI_INKLING_SPEC_K` | `3` | `kindi/inkling2_gen.py:156` |
 | `KINDI_INKLING_TRACE` | (unset) | `kindi/inkling2_gpu.cu:2647` (+1 more) |
+| `KINDI_INTEL_ARGMAX` | `1` | `kindi/intel_step.py:1098` |
+| `KINDI_INTEL_ATTN` | `0` | `kindi/intel_engine.py:56` (+1 more) |
+| `KINDI_INTEL_ATTN_FUSED` | `0` | `kindi/intel_step.py:1095` |
+| `KINDI_INTEL_DELTA` | `1` | `kindi/intel_step.py:1085` |
+| `KINDI_INTEL_DEVICES` | (empty) | `kindi/intel_engine.py:40` |
+| `KINDI_INTEL_DEVICE_NAME` | (unset) | `kindi/intel_engine.py:93` |
+| `KINDI_INTEL_GATES` | `1` | `kindi/intel_step.py:1084` |
 | `KINDI_K420_MAX_EXPS` | `64` | `kindi/inkling2_gpu.py:277` |
 | `KINDI_K420_SPLIT` | `0.10` | `kindi/inkling2_gpu.py:264` |
 | `KINDI_KEEPALIVE_S` | `10` | `kindi/dsv41_server.py:69` (+1 more) |
 | `KINDI_KEXPF` | (empty) or `0` | `kindi/spec.py:153` (+1 more) |
 | `KINDI_KQ_SELFCHECK` | `1` | `kindi/kq_gen.py:153` |
+| `KINDI_KV` | (empty) | `kindi/intel_engine.py:62` (+1 more) |
+| `KINDI_KV_EXPERIMENTAL` | `0` | `kindi/intel_step.py:257` |
 | `KINDI_LFM_PCHUNK` | `256` | `kindi/lfm3.py:214` |
 | `KINDI_LLVM` | (unset) | `kindi/cpu.py:104` |
 | `KINDI_LOG_RAW` | (unset) | `kindi/lightning_gen.py:335` (+2 more) |
@@ -325,10 +334,12 @@ variables, and are therefore not listed twice here.
 | `KINDI_MTP_CHAIN` | `1` | `kindi/qwen4exp_mtp.py:255` |
 | `KINDI_MTP_COMPACT` | `1` | `kindi/qwen4exp_gpu.py:363` |
 | `KINDI_MTP_FILE` | (unset) | `kindi/qwen35moe_gpu.py:93` (+1 more) |
+| `KINDI_MTP_HEAD_ALLOW_UNREGISTERED` | `0` | `kindi/mtp_heads.py:50` |
 | `KINDI_MTP_HEAD_N` | `0` | `kindi/qwen4exp_gpu.py:455` |
 | `KINDI_MTP_HYST` | `0.10` | `kindi/qwen4exp_mtp.py:146` |
 | `KINDI_MTP_LM_PROMPT` | `1` | `kindi/qwen4exp_mtp.py:180` |
 | `KINDI_MTP_MIN_HOT_GB` | `0` | `kindi/qwen4exp_gen.py:167` (+2 more) |
+| `KINDI_MTP_MODE` | (unset) | `kindi/intel_mtp.py:479` |
 | `KINDI_MTP_PFIRST` | `0` | `kindi/qwen4exp_mtp.py:129` |
 | `KINDI_MTP_PMIN` | `0.5` | `kindi/qwen4exp_mtp.py:123` |
 | `KINDI_MTP_PROBE` | `64` | `kindi/qwen4exp_mtp.py:144` |
@@ -369,12 +380,13 @@ variables, and are therefore not listed twice here.
 | `KINDI_NVCC` | `/usr/local/cuda/bin/nvcc` | `kindi/dsv41.py:53` |
 | `KINDI_NVCC2` | `/usr/local/cuda-12.4/bin/nvcc` | `kindi/dsv41.py:94` |
 | `KINDI_NVRTC` | (unset) | `kindi/qx_gpu.py:34` (+1 more) |
+| `KINDI_ONEAPI_ROOT` | (unset) | `kindi/intel.py:688` (+1 more) |
 | `KINDI_P100_FP16_PROMPT` | (empty) | `kindi/chunk.py:143` |
-| `KINDI_PARK_BRANCH` | `_PARK_DEFAULT` | `kindi/cache.py:1004` (+1 more) |
-| `KINDI_PARK_SHARE` | `1` | `kindi/cache.py:1005` |
+| `KINDI_PARK_BRANCH` | `_PARK_DEFAULT` | `kindi/cache.py:1022` (+1 more) |
+| `KINDI_PARK_SHARE` | `1` | `kindi/cache.py:1023` |
 | `KINDI_PF_MOE` | `1` | `kindi/qwen4exp_gpu.py:50` |
 | `KINDI_PIPE` | `1` | `kindi/dsv41.py:630` |
-| `KINDI_PROMPT_CACHE` | `1` | `kindi/cache.py:845` (+1 more) |
+| `KINDI_PROMPT_CACHE` | `1` | `kindi/cache.py:861` (+1 more) |
 | `KINDI_Q8X2` | `1` | `kindi/chunk.py:330` |
 | `KINDI_QD_CHUNK` | `512` | `kindi/qwen35dense.py:141` |
 | `KINDI_QXG_ADAPT` | `0` | `kindi/qwen4exp_gpu.py:595` |
@@ -488,7 +500,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_SLOTS_ROWS` | `1` | `kindi/spec.py:626` |
 | `KINDI_SLOTS_WAIT_MS` | `2` | `kindi/slots.py:170` |
 | `KINDI_SM2` | (empty) | `kindi/spec.py:740` |
-| `KINDI_SPEC` | `0` | `kindi/dspine.py:41` (+6 more) |
+| `KINDI_SPEC` | `0` | `kindi/dspine.py:41` (+7 more) |
 | `KINDI_SPEC_B0_K2_MAX` | `1024` | `kindi/spec.py:58` |
 | `KINDI_SPEC_B2_MAX` | `0` | `kindi/spec.py:59` |
 | `KINDI_SPEC_CTX` | (unset) | `kindi/spec.py:1865` |
@@ -499,7 +511,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_SPEC_GUARD_FROM` | `32768` | `kindi/spec.py:62` |
 | `KINDI_SPEC_GUARD_LOG` | (unset) | `kindi/spec.py:1135` |
 | `KINDI_SPEC_K` | `"1" if mode == "mtp" else "4"` or `4` | `kindi/spec.py:1347` (+1 more) |
-| `KINDI_SPEC_KNOWN` | `1` | `kindi/cache.py:1122` |
+| `KINDI_SPEC_KNOWN` | `1` | `kindi/cache.py:1140` |
 | `KINDI_SPEC_MTP_K2_MAX` | `8192` | `kindi/spec.py:57` |
 | `KINDI_SPEC_PACK` | (unset) | `kindi/spec.py:1860` (+1 more) |
 | `KINDI_SPEC_SAMPLE` | `1` | `kindi/spec.py:1356` |
@@ -513,13 +525,13 @@ variables, and are therefore not listed twice here.
 | `KINDI_SPLIT_PF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2179` |
 | `KINDI_SPLIT_PF_N` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2181` |
 | `KINDI_SPLIT_STREAM` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1683` |
-| `KINDI_STALL_LOG_S` | `30` | `kindi/cache.py:187` |
+| `KINDI_STALL_LOG_S` | `30` | `kindi/cache.py:199` |
 | `KINDI_TC` | `0` | `kindi/engine.py:597` (+5 more) |
 | `KINDI_TC_B2` | (empty) | `kindi/tc.py:51` |
 | `KINDI_TC_DP4A` | `0` | `kindi/tc.py:74` |
 | `KINDI_TC_DUAL` | `1` | `kindi/spec.py:353` |
 | `KINDI_TC_GRAPHS` | `0` | `kindi/spec.py:331` |
-| `KINDI_TC_HP` | `0` | `kindi/engine.py:648` (+1 more) |
+| `KINDI_TC_HP` | `0` | `kindi/engine.py:675` (+1 more) |
 | `KINDI_TC_INC` | (empty) | `kindi/spec.py:177` |
 | `KINDI_TC_LANE` | (empty) | `kindi/tc.py:83` |
 | `KINDI_TC_MM` | `2` | `kindi/chunk.py:360` |
@@ -531,8 +543,9 @@ variables, and are therefore not listed twice here.
 | `KINDI_TESTED_CC` | (empty) | `kindi/tc.py:39` |
 | `KINDI_THP` | `0` | `kindi/engine.py:71` |
 | `KINDI_THREADS` | (unset) | `kindi/inkling2.py:388` |
-| `KINDI_TP` | (empty) | `kindi/engine.py:631` |
+| `KINDI_TP` | (empty) | `kindi/engine.py:658` |
 | `KINDI_TP_SPLIT` | `auto` | `kindi/tp.py:942` |
+| `KINDI_VCVARS` | (unset) | `kindi/intel_sycl.py:130` |
 | `KINDI_VERIFY_CACHE` | `~/.kindi/verified.json` | `kindi/fingerprint.py:630` |
 | `KINDI_VERIFY_ON_START` | (unset) | `kindi/container.py:360` |
 | `KINDI_XC_ADAPT` | (unset) | `kindi/dsv41_cpu.c:981` (+1 more) |

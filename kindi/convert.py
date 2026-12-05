@@ -49,10 +49,10 @@ def trits_from_raw(raw):
 
 
 def phase_bytes(tr):
-    """(nb, 128) trits -> (nb, 32) bytes, byte s = t0 + 3 t1 + 9 t2 + 27 t3 of elements 4s .. 4s+3."""
-    g = tr.reshape(-1, 32, 4).astype(np.uint8, copy=False)
-    # All terms and their sum (at most 80) fit in uint8.
-    return g[:, :, 0] + 3 * g[:, :, 1] + 9 * g[:, :, 2] + 27 * g[:, :, 3]
+    """(nb, N) trits -> (nb, N/4) bytes, byte s = t0 + 3 t1 + 9 t2 + 27 t3 of elements 4s .. 4s+3."""
+    tr = np.asarray(tr)
+    g = tr.reshape(tr.shape[0], -1, 4).astype(np.int32)
+    return (g[:, :, 0] + 3 * g[:, :, 1] + 9 * g[:, :, 2] + 27 * g[:, :, 3]).astype(np.uint8)
 
 
 def selftest():
@@ -74,10 +74,24 @@ def sha256(path, bufsize=1 << 22):
     return h.hexdigest()
 
 
+def _refusal_for(g):
+    """The refusal a recognized-but-unconvertible file gets, else None."""
+    from .dory import refusal as dory_refusal
+    return dory_refusal(g)
+
+
+def file_refusal(gguf_path):
+    """The file type decides: what this GGUF is worth a refusal, else None."""
+    return _refusal_for(GGUF(gguf_path))
+
+
 def convert(gguf_path, out_dir, log=print):
     t0 = time.time()
     selftest()
     g = GGUF(gguf_path)
+    reason = _refusal_for(g)
+    if reason:
+        raise SystemExit("kindi convert: " + reason)
     from .fingerprint import check_convert
     check_convert(gguf_path, log=log)         # the family and the kernel check: a missing kernel stops here
     if g.kv.get("general.architecture") == "gemma4":
