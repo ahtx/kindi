@@ -1,0 +1,175 @@
+{
+ "ctx": 2048,
+ "device": {
+  "compute_units": 512,
+  "device_version": "OpenCL 3.0 NEO ",
+  "driver_version": "32.0.101.9175",
+  "extensions": "cl_khr_byte_addressable_store cl_khr_device_uuid cl_khr_fp16 cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics cl_khr_icd cl_khr_icd_unloadable cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_intel_command_queue_families cl_intel_subgroups cl_intel_required_subgroup_size cl_intel_subgroups_short cl_intel_accelerator cl_intel_driver_diagnostics cl_khr_priority_hints cl_khr_throttle_hints cl_khr_create_command_queue cl_intel_subgroups_char cl_intel_subgroups_long cl_khr_il_program cl_intel_mem_force_host_memory cl_khr_subgroup_extended_types cl_khr_subgroup_non_uniform_vote cl_khr_subgroup_ballot cl_khr_subgroup_non_uniform_arithmetic cl_khr_subgroup_shuffle cl_khr_subgroup_shuffle_relative cl_khr_subgroup_clustered_reduce cl_khr_subgroup_rotate cl_intel_device_attribute_query cl_khr_expect_assume cl_khr_extended_bit_ops cl_khr_suggested_local_work_size cl_intel_split_work_group_barrier cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_khr_integer_dot_product cl_intel_spirv_subgroups cl_khr_spirv_linkonce_odr cl_khr_spirv_no_integer_wrap_decoration cl_khr_spirv_queries cl_intel_unified_shared_memory cl_ext_float_atomics cl_intel_kernel_allocations_info cl_intel_spirv_media_block_io cl_khr_mipmap_image cl_khr_mipmap_image_writes cl_khr_external_memory cl_intel_planar_yuv cl_intel_packed_yuv cl_khr_image2d_from_buffer cl_khr_depth_images cl_khr_3d_image_writes cl_intel_media_block_io cl_intel_bfloat16_conversions cl_intel_create_buffer_with_properties cl_intel_subgroup_local_block_io cl_intel_subgroup_matrix_multiply_accumulate cl_intel_subgroup_split_matrix_multiply_accumulate cl_khr_gl_sharing cl_khr_gl_depth_images cl_khr_gl_event cl_khr_gl_msaa_sharing cl_intel_dx9_media_sharing cl_khr_dx9_media_sharing cl_khr_d3d10_sharing cl_khr_d3d11_sharing cl_intel_d3d11_nv12_media_sharing cl_intel_sharing_format_query cl_khr_pci_bus_info cl_intel_simultaneous_sharing ",
+  "global_mem_mib": 15932,
+  "max_clock_mhz": 2400,
+  "max_mem_alloc_mib": 4095,
+  "max_work_group_size": 1024,
+  "name": "Intel(R) Arc(TM) A770 Graphics",
+  "opencl_c_version": "OpenCL C 1.2 ",
+  "vendor": "Intel(R) Corporation"
+ },
+ "error": null,
+ "kv": {
+  "bytes": 134217728,
+  "cells": 33554432,
+  "mode": "f16"
+ },
+ "ntokens": 16,
+ "ok": true,
+ "pack": "<PACK>/bonsai-2.5-27b",
+ "prefix": [
+  760,
+  1118,
+  56091,
+  9944,
+  4947,
+  513,
+  220,
+  17,
+  11,
+  220,
+  18,
+  11,
+  220,
+  20,
+  11
+ ],
+ "prompt": "The first sixteen prime numbers are 2, 3, 5,",
+ "steps": [
+  {
+   "enqueues": 1959,
+   "got_tok": 220,
+   "ms": 220.143,
+   "pos": 14,
+   "tok": 11
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 22,
+   "ms": 218.881,
+   "pos": 15,
+   "tok": 220
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 11,
+   "ms": 220.334,
+   "pos": 16,
+   "tok": 22
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 220,
+   "ms": 220.37,
+   "pos": 17,
+   "tok": 11
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 16,
+   "ms": 220.791,
+   "pos": 18,
+   "tok": 220
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 16,
+   "ms": 219.021,
+   "pos": 19,
+   "tok": 16
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 11,
+   "ms": 223.9,
+   "pos": 20,
+   "tok": 16
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 220,
+   "ms": 220.726,
+   "pos": 21,
+   "tok": 11
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 16,
+   "ms": 222.648,
+   "pos": 22,
+   "tok": 220
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 18,
+   "ms": 221.425,
+   "pos": 23,
+   "tok": 16
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 11,
+   "ms": 225.099,
+   "pos": 24,
+   "tok": 18
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 220,
+   "ms": 230.259,
+   "pos": 25,
+   "tok": 11
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 16,
+   "ms": 223.239,
+   "pos": 26,
+   "tok": 220
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 22,
+   "ms": 223.422,
+   "pos": 27,
+   "tok": 16
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 11,
+   "ms": 224.785,
+   "pos": 28,
+   "tok": 22
+  },
+  {
+   "enqueues": 1959,
+   "got_tok": 220,
+   "ms": 234.955,
+   "pos": 29,
+   "tok": 11
+  }
+ ],
+ "tokens": [
+  220,
+  22,
+  11,
+  220,
+  16,
+  16,
+  11,
+  220,
+  16,
+  18,
+  11,
+  220,
+  16,
+  22,
+  11,
+  220
+ ]
+}

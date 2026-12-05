@@ -604,11 +604,38 @@ def tc_hp_for(man):
 
 
 def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
-    """Engine on one GPU, or the two-card tensor parallel engine (kindi.tp) when the weights do not fit one card and
-    two GPUs are present. KINDI_TP=1 / 0 forces the choice."""
+    """Engine on one GPU, the Arc engine on an Intel GPU, or the two-card tensor parallel engine.
+
+    The manifest is read here first so a missing or malformed pack is named as such, and the
+    Intel device choice is checked before the CUDA/ROCm path is entered.
+    """
+    try:
+        man = load_json(os.path.join(pack, "kindi_pack.json"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit("kindi: %s has no readable kindi_pack.json: %s" % (pack, exc)) from None
+    if not isinstance(man, dict):
+        raise SystemExit("kindi: %s/kindi_pack.json is not a JSON object" % (pack,))
+    family = man.get("backend")
+    if (os.environ.get("KINDI_DEVICE", "gpu").strip().lower() == "intel"
+            and family not in (None, "")):
+        raise SystemExit(
+            "kindi: KINDI_DEVICE=intel builds the Arc decode engine for dense Bonsai packs only; "
+            "%s is a %r pack. Unset KINDI_DEVICE for its own backend." % (pack, family))
+    return make_engine_legacy(pack, ctx=ctx, clusters=clusters, log=log, lora=lora, _man=man)
+
+
+def make_engine_legacy(pack, ctx=4096, clusters=None, log=print, lora=None, _man=None):
+    """The engine builder behind :func:`make_engine`; also the direct entry point used by tests."""
+    if os.environ.get("KINDI_DEVICE", "gpu").strip().lower() == "intel":
+        if clusters is not None:
+            log("the fast head is not available on the Arc: exact head")
+        if lora is not None and lora[0]:
+            raise SystemExit("kindi: LoRA adapters need the CUDA/ROCm engine (not the Arc engine yet)")
+        from .intel_engine import ArcEngine
+        return ArcEngine(pack, ctx=ctx, log=log)
     from .packcheck import check, PackError
     try:
-        check(pack, "size")                 # B16: a pack file that changed size after kindi convert stops here
+        check(pack, "size", _man)           # B16: a pack file that changed size after kindi convert stops here
     except PackError as e:
         raise SystemExit("kindi: %s" % e)
     if os.environ.get("KINDI_DEVICE", "gpu") == "cpu" or cp is None:
@@ -627,7 +654,7 @@ def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
         return CPUEngine(pack, ctx=ctx, log=log)
     from .sched import blocking_sync
     blocking_sync(log)                      # before the first CUDA call (KINDI_BLOCKING_SYNC=0: off)
-    man = load_json(os.path.join(pack, "kindi_pack.json"))
+    man = _man if _man is not None else load_json(os.path.join(pack, "kindi_pack.json"))
     force = os.environ.get("KINDI_TP", "")
     weights = int(man.get("bcodes_bytes", 0)) + int(man.get("dpm_bytes", 0))
     two = cp.cuda.runtime.getDeviceCount() >= 2

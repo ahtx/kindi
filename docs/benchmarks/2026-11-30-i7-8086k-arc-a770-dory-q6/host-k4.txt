@@ -1,0 +1,7 @@
+blas: 6 thread(s)
+loaded one block at a time in 8.3 s
+sampler: temp 0 top_p 1 top_k 0 min_p 0 repeat 1 seed 0; loops 4; Emulation(q8k=True, bf16_head=True, f16_kv=True, flash=True)
+step 1/1: token 6993 over 5 ids in 163.1 s
+decode: 5 prompt ids + 1 new in 163.1 s; first token 6993; top5 [6993, 2549, 1957, 1603, 1605]
+blocks dequantized: 192
+peak RSS: 4543 MiB
