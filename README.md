@@ -559,6 +559,9 @@ notices are in [NOTICE](NOTICE).
 
 ## Inkling 2 Mini (experimental)
 
+A second, small-card engine for the same model (Pascal-class 8 GB cards, Q4_K_XL and GSQ-RCO files) is available with
+`--inkling-engine p4`; the default is the engine described below. See [docs/INKLING2P.md](docs/INKLING2P.md).
+
 Kindi runs Thinking Machines Lab's Inkling 2 Mini from the IQ2_M GGUF (about 7.5 GiB). `kindi convert` writes a small
 pack, and `kindi serve` then serves the model with its chat template, streaming, thinking levels, tool calls, the
 sampling values of the GGUF and prompt reuse. All 3,072 experts fit in VRAM on an 8 GB card. The server answers one
