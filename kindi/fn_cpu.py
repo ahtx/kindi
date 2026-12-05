@@ -37,7 +37,13 @@ def lib():
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
         inc = open(os.path.join(HERE, "fncpu.c"), encoding="utf-8").read()
-        tag = hashlib.sha1(("fc1" + VARIANT + grids + inc + "".join(srcs)).encode()).hexdigest()[:12]
+        inc += open(os.path.join(HERE, "avx2_compat.h"), encoding="utf-8").read()
+        inc += open(os.path.join(HERE, "avx2_compat.h"), encoding="utf-8").read()
+        # KINDI_CPU_ISA (kindi/cpu.py's tiers, such as avx-only) replaces -march=native, as for the Bonsai CPU engine
+        from .cpu import ISA_BUILDS
+        isa = os.environ.get("KINDI_CPU_ISA", "auto")
+        march = list(ISA_BUILDS[isa]) if isa in ISA_BUILDS else ["-march=native"]
+        tag = hashlib.sha1(("fc1" + VARIANT + grids + inc + "".join(srcs) + " ".join(march)).encode()).hexdigest()[:12]
         so = os.path.join(cache, "fncpu_%s.so" % tag)
         if not os.path.exists(so):
             objs = []
@@ -45,7 +51,7 @@ def lib():
                 c = os.path.join(cache, "%s_%s.c" % (name[:-2], tag))
                 with open(c, "w", encoding="utf-8", newline="") as f:
                     f.write(src)
-                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-I", HERE, "-c",
+                subprocess.check_call(["gcc", "-O3"] + march + ["-pthread", "-fPIC", "-I", HERE, "-c",
                                        "-o", c + ".o", c])
                 objs.append(c + ".o")
             subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])

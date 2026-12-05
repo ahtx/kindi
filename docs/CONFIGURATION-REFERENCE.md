@@ -121,7 +121,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_CONFIG` | (unset) | `kindi/config.py:78` (+1 more) |
 | `KINDI_CONTAINER_PATH` | (unset) | `kindi/container.py:323` (+1 more) |
 | `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:224` (+8 more) |
-| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:389` |
+| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:389` (+1 more) |
 | `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:247` |
 | `KINDI_CPU_QUOTA` | `1` | `kindi/cores.py:218` |
 | `KINDI_CUDA_ARCH` | `sm_86` | `kindi/dsv41.py:47` |
@@ -186,23 +186,23 @@ variables, and are therefore not listed twice here.
 | `KINDI_FNCPU_ATTN_TILE` | (unset) | `kindi/fnmodel.c:1730` |
 | `KINDI_FNCPU_BARPROF` | (unset) | `kindi/fnmodel.c:1724` |
 | `KINDI_FNCPU_BARRIER` | (unset) | `kindi/fnmodel.c:1728` |
-| `KINDI_FNCPU_BIND` | (unset) | `kindi/fncpu.c:262` |
-| `KINDI_FNCPU_CHUNK` | `1024` | `kindi/fn_cpu.py:204` |
+| `KINDI_FNCPU_BIND` | (unset) | `kindi/fncpu.c:264` |
+| `KINDI_FNCPU_CHUNK` | `1024` | `kindi/fn_cpu.py:210` |
 | `KINDI_FNCPU_DYN` | (unset) | `kindi/fnmodel.c:1722` |
-| `KINDI_FNCPU_EXACT_ROUTER` | `0` | `kindi/fn_cpu.py:203` |
+| `KINDI_FNCPU_EXACT_ROUTER` | `0` | `kindi/fn_cpu.py:209` |
 | `KINDI_FNCPU_GEMM` | (unset) | `kindi/fnmodel.c:1716` |
 | `KINDI_FNCPU_GEMM_2D` | (unset) | `kindi/fnmodel.c:1720` |
 | `KINDI_FNCPU_GEMM_EMIN` | (unset) | `kindi/fnmodel.c:1718` |
-| `KINDI_FNCPU_GEMM_TB` | (unset) | `kindi/fncpu.c:914` |
-| `KINDI_FNCPU_HUGE` | (unset) | `kindi/fncpu.c:249` |
-| `KINDI_FNCPU_K6` | (unset) | `kindi/fncpu.c:288` |
+| `KINDI_FNCPU_GEMM_TB` | (unset) | `kindi/fncpu.c:916` |
+| `KINDI_FNCPU_HUGE` | (unset) | `kindi/fncpu.c:251` |
+| `KINDI_FNCPU_K6` | (unset) | `kindi/fncpu.c:290` |
 | `KINDI_FNCPU_MTP` | (empty) | `kindi/a3b_cpu.py:54` (+2 more) |
 | `KINDI_FNCPU_PACKED_GDN` | (unset) | `kindi/fnmodel.c:1714` |
 | `KINDI_FNCPU_PRIV` | (unset) | `kindi/fnmodel.c:1726` |
 | `KINDI_FNCPU_QUERY_PAIR` | (unset) | `kindi/fnmodel.c:1748` |
 | `KINDI_FNCPU_QUERY_PARALLEL` | (unset) | `kindi/fnmodel.c:1745` |
 | `KINDI_FNCPU_SHORT` | (unset) | `kindi/fnmodel.c:1732` |
-| `KINDI_FNCPU_WARM_PLE` | `bg` | `kindi/fn_cpu.py:362` |
+| `KINDI_FNCPU_WARM_PLE` | `bg` | `kindi/fn_cpu.py:368` |
 | `KINDI_FN_CARDS` | `0` | `kindi/qwen4exp_gen.py:144` |
 | `KINDI_FN_CPUS` | `os.environ.get("KINDI_MOE_CPUS0")` | `kindi/qwen4exp_gen.py:147` (+1 more) |
 | `KINDI_FN_DRAFT` | `auto` | `kindi/qwen4exp_gen.py:165` (+1 more) |
@@ -300,24 +300,24 @@ variables, and are therefore not listed twice here.
 | `KINDI_MOE_CPUS0` | (unset) | `kindi/dsv41.py:126` (+3 more) |
 | `KINDI_MOE_CPUS1` | (unset) | `kindi/dsv41.py:127` (+2 more) |
 | `KINDI_MOE_DROP_CACHE` | `1` | `kindi/dsv41.py:475` |
-| `KINDI_MOE_FASTPF` | (unset) | `kindi/moe_cpu.c:1184` |
-| `KINDI_MOE_GB` | (unset) | `kindi/moe_cpu.c:1158` |
-| `KINDI_MOE_GB1` | (unset) | `kindi/moe_cpu.c:1161` |
-| `KINDI_MOE_GBD` | (unset) | `kindi/moe_cpu.c:1159` |
-| `KINDI_MOE_GBD1` | (unset) | `kindi/moe_cpu.c:1162` |
+| `KINDI_MOE_FASTPF` | (unset) | `kindi/moe_cpu.c:1186` |
+| `KINDI_MOE_GB` | (unset) | `kindi/moe_cpu.c:1160` |
+| `KINDI_MOE_GB1` | (unset) | `kindi/moe_cpu.c:1163` |
+| `KINDI_MOE_GBD` | (unset) | `kindi/moe_cpu.c:1161` |
+| `KINDI_MOE_GBD1` | (unset) | `kindi/moe_cpu.c:1164` |
 | `KINDI_MOE_IDLE` | `1` | `kindi/dsv41.py:432` (+1 more) |
 | `KINDI_MOE_PACK_GB` | (unset) | `kindi/dsv41_cpu.c:900` |
 | `KINDI_MOE_PACK_LIST` | (unset) | `kindi/dsv41_cpu.c:909` |
-| `KINDI_MOE_PFB` | (unset) | `kindi/moe_cpu.c:1163` |
-| `KINDI_MOE_PFD` | (unset) | `kindi/moe_cpu.c:1164` |
-| `KINDI_MOE_PROF` | (unset) | `kindi/moe_cpu.c:1251` |
+| `KINDI_MOE_PFB` | (unset) | `kindi/moe_cpu.c:1165` |
+| `KINDI_MOE_PFD` | (unset) | `kindi/moe_cpu.c:1166` |
+| `KINDI_MOE_PROF` | (unset) | `kindi/moe_cpu.c:1253` |
 | `KINDI_MOE_SHARE0` | `0.667` | `kindi/dsv41.py:435` (+2 more) |
 | `KINDI_MOE_SPIN` | `4000000` | `kindi/dsv41_cpu.c:1422` (+1 more) |
 | `KINDI_MOE_TRACE` | (unset) | `kindi/dsv41_cpu.c:2456` |
-| `KINDI_MOE_U12` | (unset) | `kindi/moe_cpu.c:1186` |
+| `KINDI_MOE_U12` | (unset) | `kindi/moe_cpu.c:1188` |
 | `KINDI_MOE_WEIGHTED` | `1` | `kindi/lightning.py:261` (+1 more) |
-| `KINDI_MOE_XCPUS` | (unset) | `kindi/moe_cpu.c:897` |
-| `KINDI_MOE_XSTEAL` | (unset) | `kindi/moe_cpu.c:1166` |
+| `KINDI_MOE_XCPUS` | (unset) | `kindi/moe_cpu.c:899` |
+| `KINDI_MOE_XSTEAL` | (unset) | `kindi/moe_cpu.c:1168` |
 | `KINDI_MTP` | `1` | `kindi/fingerprint.py:751` (+5 more) |
 | `KINDI_MTP_AMIN` | `0` | `kindi/qwen4exp_mtp.py:130` |
 | `KINDI_MTP_AUTO` | `0` | `kindi/qwen4exp_mtp.py:143` |
