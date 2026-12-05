@@ -107,7 +107,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_BUSY_SHARE` | `0.25` | `kindi/cards.py:218` |
 | `KINDI_CACHE_TIMING` | (unset) | `kindi/cache.py:865` (+1 more) |
 | `KINDI_CARDS` | (unset) | `kindi/spec.py:1862` (+3 more) |
-| `KINDI_CC` | `clang` or `"clang" if os.name == "nt" else "gcc"` or `"gcc" if os.name != "nt" else "clang"` | `kindi/caps.py:279` (+4 more) |
+| `KINDI_CC` | `clang` or `"clang" if os.name == "nt" else "gcc"` or `"gcc" if os.name != "nt" else "clang"` | `kindi/caps.py:279` (+5 more) |
 | `KINDI_CHUNK` | `256` or `"512" if all(f16_prompt(s.card) for s in eng.cards) else "256"` or `512` or `"256" if major >= 5 else "128"` | `kindi/chunk.py:118` (+3 more) |
 | `KINDI_CHUNK_ATT` | `flash` | `kindi/chunk.py:494` |
 | `KINDI_CHUNK_MIN` | `32` | `kindi/chunk.py:556` (+1 more) |
@@ -120,9 +120,9 @@ variables, and are therefore not listed twice here.
 | `KINDI_CKPT_VRAM` | `0` | `kindi/spec.py:576` |
 | `KINDI_CONFIG` | (unset) | `kindi/config.py:78` (+1 more) |
 | `KINDI_CONTAINER_PATH` | (unset) | `kindi/container.py:323` (+1 more) |
-| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:224` (+8 more) |
-| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:389` |
-| `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:247` |
+| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:231` (+8 more) |
+| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:396` |
+| `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:290` |
 | `KINDI_CPU_QUOTA` | `1` | `kindi/cores.py:218` |
 | `KINDI_CUDA_ARCH` | `sm_86` | `kindi/dsv41.py:47` |
 | `KINDI_D1` | `1` or `0` | `kindi/spec.py:720` (+1 more) |
@@ -266,6 +266,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_KEXPF` | (empty) or `0` | `kindi/spec.py:153` (+1 more) |
 | `KINDI_KQ_SELFCHECK` | `1` | `kindi/kq_gen.py:153` |
 | `KINDI_LFM_PCHUNK` | `256` | `kindi/lfm3.py:214` |
+| `KINDI_LIBOMP` | `/opt/homebrew/opt/libomp` | `kindi/cpu.py:156` |
 | `KINDI_LLVM` | (unset) | `kindi/cpu.py:104` |
 | `KINDI_LOG_RAW` | (unset) | `kindi/lightning_gen.py:335` (+2 more) |
 | `KINDI_LOOP_BA` | `ba` | `kindi/loop9b_ref.py:34` |
