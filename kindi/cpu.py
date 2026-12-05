@@ -523,6 +523,48 @@ def paircodes(codes, R, C, chunk=4096):
     return out
 
 
+def _q4_values(blocks):
+    """(n, blocks, 18) Q4_0 blocks -> (n, blocks * 32) float32 values.
+
+    One layout owner for ``q4_gemv`` and the MTP reference (`mtp_cpu.q4_dequant`).
+    Q4_0 stores the 32 values of a block as 16 low nibbles, then the 16 high nibbles.
+    """
+    n, nb = blocks.shape[0], blocks.shape[1]
+    scale = np.frombuffer(np.ascontiguousarray(blocks[:, :, :2]).tobytes(), dtype="<f2")
+    scale = scale.astype(F32).reshape(n, nb)
+    qs = blocks[:, :, 2:]
+    values = np.empty((n, nb, 32), dtype=F32)
+    values[:, :, :16] = (qs & 0x0F).astype(F32) - 8.0
+    values[:, :, 16:] = (qs >> 4).astype(F32) - 8.0
+    values *= scale[:, :, None]
+    return values.reshape(n, nb * 32)
+
+
+def q4_gemv(W, x, R, C):
+    """y = W x for a Q4_0 matrix outside a Model (R rows of C values, 18 bytes per 32 values).
+
+    Used by the 2.5 -mtp draft head, which is stored Q4_0 and is not part of the pack. The
+    dequantise-and-multiply below is the reference path; the CUDA/CPU kernels use the same layout.
+    """
+    W = np.ascontiguousarray(W, dtype=np.uint8)
+    x = np.ascontiguousarray(x, dtype=F32)
+    R, C = int(R), int(C)
+    if C % 32 or W.size != R * (C // 32) * 18:
+        raise ValueError("kindi: Q4_0 matrix is %d bytes, expected %d for %dx%d"
+                         % (W.size, R * (C // 32) * 18, R, C))
+    if x.shape != (C,):
+        raise ValueError("kindi: Q4_0 input has shape %r, expected (%d,)" % (x.shape, C))
+    blocks = W.reshape(R, C // 32, 18)
+    out = np.empty(R, dtype=F32)
+    # Keep the dequantised tile bounded: the 27B MTP FFN is 17,408 wide and a full
+    # float32 matrix would be hundreds of MB for one draft row.
+    rows_per = max(1, (1 << 22) // C)
+    for r0 in range(0, R, rows_per):
+        r1 = min(R, r0 + rows_per)
+        out[r0:r1] = _q4_values(blocks[r0:r1]) @ x
+    return out
+
+
 def _p(a, t: Any = PF) -> Any:
     return a.ctypes.data_as(t)
 

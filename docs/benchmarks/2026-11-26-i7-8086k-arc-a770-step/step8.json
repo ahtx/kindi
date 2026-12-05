@@ -1,0 +1,184 @@
+{
+  "device": {
+    "compute_units": 512,
+    "device_version": "OpenCL 3.0 NEO ",
+    "driver_version": "32.0.101.9175",
+    "global_mem_mib": 15932,
+    "max_clock_mhz": 2400,
+    "max_mem_alloc_mib": 4095,
+    "max_work_group_size": 1024,
+    "name": "Intel(R) Arc(TM) A770 Graphics",
+    "opencl_c_version": "OpenCL C 1.2 ",
+    "vendor": "Intel(R) Corporation"
+  },
+  "enqueues_per_step": 516.0,
+  "fp64": false,
+  "loader": {
+    "available": true
+  },
+  "ms_per_step": 141.724,
+  "nsteps": 8,
+  "ok": true,
+  "pack": {
+    "dir": "~/.kindi/packs/bonsai-2b"
+  },
+  "platform": "Intel(R) OpenCL Graphics (discrete)",
+  "platforms": [
+    {
+      "gpu_devices": 1,
+      "index": 0,
+      "name": "Intel(R) OpenCL Graphics (discrete)",
+      "vendor": "Intel(R) Corporation",
+      "version": "OpenCL 3.0 "
+    },
+    {
+      "gpu_devices": 1,
+      "index": 1,
+      "name": "Intel(R) OpenCL HD Graphics",
+      "vendor": "Intel(R) Corporation",
+      "version": "OpenCL 3.0 "
+    },
+    {
+      "gpu_devices": 0,
+      "index": 2,
+      "name": "Intel(R) OpenCL",
+      "vendor": "Intel(R) Corporation",
+      "version": "OpenCL 3.1 WINDOWS"
+    }
+  ],
+  "prefix": [
+    128,
+    2562,
+    2027,
+    31823
+  ],
+  "returncodes": {
+    "clBuildProgram": "0x00000000",
+    "clCreateBufferCodes": "0x00000000",
+    "clCreateBufferH": "0x00000000",
+    "clCreateBufferNorm": "0x00000000",
+    "clCreateBufferOnes": "0x00000000",
+    "clCreateBufferRes": "0x00000000",
+    "clCreateBufferScales": "0x00000000",
+    "clCreateBufferSig": "0x00000000",
+    "clCreateBufferSign2048": "0x00000000",
+    "clCreateBufferSign6144": "0x00000000",
+    "clCreateBufferXn": "0x00000000",
+    "clCreateBufferXp": "0x00000000",
+    "clCreateBufferY": "0x00000000",
+    "clCreateBufferY2": "0x00000000",
+    "clCreateBufferY3": "0x00000000",
+    "clCreateBufferYGroup": "0x00000000",
+    "clCreateCommandQueue": "0x00000000",
+    "clCreateContext": "0x00000000",
+    "clCreateKernel/concat3": "0x00000000",
+    "clCreateKernel/fold_sign": "0x00000000",
+    "clCreateKernel/pack_gemv4": "0x00000000",
+    "clCreateKernel/rms_sum": "0x00000000",
+    "clCreateKernel/silu_mul": "0x00000000",
+    "clCreateProgramWithSource": "0x00000000",
+    "clEnqueueConcat": "0x00000000",
+    "clEnqueueFoldOnly": "0x00000000",
+    "clEnqueueFoldSign": "0x00000000",
+    "clEnqueueGemv": "0x00000000",
+    "clEnqueueReadY": "0x00000000",
+    "clEnqueueRmsSum": "0x00000000",
+    "clEnqueueSiluMul": "0x00000000",
+    "clEnqueueWriteH": "0x00000000",
+    "clEnqueueWriteSrc": "0x00000000",
+    "clFinish": "0x00000000",
+    "clGetPlatformIDs": "0x00000000",
+    "clGetPlatformIDsHandles": "0x00000000"
+  },
+  "steps": [
+    {
+      "enqueues": 516,
+      "got_tok": 9624,
+      "match": true,
+      "max_abs_diff": 8.559226989746094e-05,
+      "max_rel_diff": 0.14634966850280762,
+      "ms": 142.181,
+      "pos": 3,
+      "ref_tok": 9624,
+      "tok": 31823
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 198,
+      "match": true,
+      "max_abs_diff": 8.219480514526367e-05,
+      "max_rel_diff": 0.2411150187253952,
+      "ms": 140.982,
+      "pos": 4,
+      "ref_tok": 198,
+      "tok": 9624
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 760,
+      "match": true,
+      "max_abs_diff": 8.821487426757812e-05,
+      "max_rel_diff": 1.9074692726135254,
+      "ms": 143.486,
+      "pos": 5,
+      "ref_tok": 760,
+      "tok": 198
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 220,
+      "match": true,
+      "max_abs_diff": 0.00022792816162109375,
+      "max_rel_diff": 0.38949769735336304,
+      "ms": 141.678,
+      "pos": 6,
+      "ref_tok": 220,
+      "tok": 760
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 17,
+      "match": true,
+      "max_abs_diff": 0.000263214111328125,
+      "max_rel_diff": 0.708253026008606,
+      "ms": 141.16,
+      "pos": 7,
+      "ref_tok": 17,
+      "tok": 220
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 15,
+      "match": true,
+      "max_abs_diff": 0.00011038780212402344,
+      "max_rel_diff": 0.9673550128936768,
+      "ms": 141.02,
+      "pos": 8,
+      "ref_tok": 15,
+      "tok": 17
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 17,
+      "match": true,
+      "max_abs_diff": 7.367134094238281e-05,
+      "max_rel_diff": 0.19755373895168304,
+      "ms": 142.182,
+      "pos": 9,
+      "ref_tok": 17,
+      "tok": 15
+    },
+    {
+      "enqueues": 516,
+      "got_tok": 19,
+      "match": true,
+      "max_abs_diff": 5.340576171875e-05,
+      "max_rel_diff": 0.14513523876667023,
+      "ms": 141.1,
+      "pos": 10,
+      "ref_tok": 19,
+      "tok": 17
+    }
+  ],
+  "warnings": []
+}

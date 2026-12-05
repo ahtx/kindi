@@ -106,7 +106,7 @@ def parse_row(line, fields):
     parts = [p.strip() for p in line.split(",")]
     if len(parts) != len(fields) or not re.match(r"^\d+$", parts[0]):
         return None
-    return dict(zip(fields, parts))
+    return dict(zip(fields, parts, strict=False))
 
 
 def _smi(args, runner):
@@ -257,7 +257,7 @@ def amd_cards(root="/sys/class/kfd/kfd/topology/nodes"):
         gfx = "gfx%d%d%x" % (g // 10000, g // 100 % 100, g % 100)
         dv = "/sys/class/drm/renderD%s/device" % props.get("drm_render_minor", "?")
 
-        def mib(f):
+        def mib(f, dv=dv):
             try:
                 return int(open(os.path.join(dv, f)).read()) >> 20
             except (OSError, ValueError):
@@ -273,13 +273,53 @@ def amd_cards(root="/sys/class/kfd/kfd/topology/nodes"):
     return out
 
 
-def inventory(runner=None, driver_bw=None, amd_root="/sys/class/kfd/kfd/topology/nodes"):
+def intel_cards(probe=None):
+    """[card dict] of every Intel GPU the OpenCL probe can see.
+
+    Intel was absent from this inventory, so `kindi cards` printed "no GPU found"
+    on an Arc host while every Intel test in the tree ran on that card.  The probe
+    is the same read-only one as `kindi intel-caps`: no kernel, no model, no
+    support claim.  A missing/unloadable loader is simply no Intel row, not an
+    error for the NVIDIA/AMD inventory.
+    """
+    try:
+        if probe is None:
+            from . import intel_caps as _intel_caps
+            report = _intel_caps.run_probe()
+        else:
+            report = probe()
+    except Exception:  # noqa: BLE001 - the cards table must survive a probe failure
+        return []
+    if not report or report.get("result") != "pass" or not report.get("device"):
+        return []
+    d = report["device"]
+    name = d.get("name") or "Intel GPU"
+    arc = "arc" in name.lower()
+    bw = None       # the caps probe does not report bandwidth; do not invent one
+    return [{
+        "index": report.get("device_index", 0), "uuid": d.get("uuid"),
+        "bus": d.get("pci_bus"), "name": name, "vendor": "intel",
+        "sm": None, "vram_mib": d.get("global_mem_mib"), "used_mib": None,
+        "free_mib": None, "pcie": None, "pcie_max": None,
+        "bandwidth_gbs": bw, "driver": d.get("driver_version"),
+        "verdict": "arc" if arc else "intel",
+        "why": ("OpenCL 3.0 on an Arc: A770-tested Bonsai 2.5 27B server path and "
+                "Dory reference path; Inkling 2 Mini is CPU-only (no OpenCL kernels); "
+                "other Arc cards are unmeasured") if arc else
+               "Intel GPU visible through OpenCL, but not an Arc: no Arc engine or "
+               "support claim is made here",
+        "tested": arc and "A770" in name, "runs": [],
+    }]
+
+
+def inventory(runner=None, driver_bw=None, amd_root="/sys/class/kfd/kfd/topology/nodes", intel_probe=None):
     cards = nvidia_cards(runner, driver_bw)
     wsl = os.path.exists("/dev/dxg")
     if wsl:
         for c in cards:
             c["pcie"] = c["pcie"] or "wsl2"
-    return {"nvidia": cards, "amd": amd_cards(amd_root), "wsl2": wsl}
+    return {"nvidia": cards, "amd": amd_cards(amd_root), "intel": intel_cards(intel_probe),
+            "wsl2": wsl}
 
 
 def table(inv):
@@ -296,6 +336,13 @@ def table(inv):
     for c in inv["amd"]:
         rows.append(("amd%d" % c["index"], c["name"], c["gfx"], "%d MiB" % c["vram_mib"], "-", "-", "-", "-",
                      ("supported: " if c["verdict"] == "amd" else "not supported: ") + c["why"]))
+    for c in inv.get("intel") or []:
+        rows.append(("intel%d" % c["index"], c["name"], "-",
+                     "%s MiB" % c["vram_mib"] if c.get("vram_mib") is not None else "?",
+                     "-", "-", "%s GB/s" % c["bandwidth_gbs"] if c.get("bandwidth_gbs") else "-",
+                     c.get("driver") or "-",
+                     ("supported: " if c.get("verdict") == "arc" else "not supported: ")
+                     + c["why"]))
     if len(rows) == 1:
         return "no GPU found (or no driver): Kindi runs the Bonsai models on the CPU"
     w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]
