@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Platforms
+
+- The CPU engine builds and runs on macOS on Apple silicon, with Apple clang and Homebrew libomp. Bonsai 2B, 4B and
+  9B pass `kindi verify` on an M1 Pro (16 GB). See [docs/INSTALL.md](docs/INSTALL.md#macos-apple-silicon-cpu-engine).
+- The CPU engine has a NEON kernel for the ternary matrices (`KINDI_CPU_KERNEL=neon`, the default on AArch64). It gives
+  the same bits as the plain C kernel.
+- The CPU engine also runs on Ubuntu 26.04 with Python 3.14 and numpy 2.5 (Xeon E5-4640, AVX only); `kindi verify`
+  passes.
+
+### Speeds
+
+Bonsai 2B on an M1 Pro, CPU engine, 8 threads, same file. Tokens per second written.
+
+- Over the `kindi verify` run: 31.8 with the NEON kernel (plain C kernel 8.9). Bonsai 4B 18.1, Bonsai 9B 12.1.
+- With hardware fp16 conversion for the K/V cache and NEON attention scores (24,576 context): 21.7 at position 16,000
+  (12.2 before) and 16.1 at position 24,000 (9.3 before). At position 100 the speed is the same (30.3).
+
+### Unchanged
+
+- x86: the softmax computes each exponential once. Bonsai 2B gives the same logits, bit for bit, as 0.9.5 at positions
+  40 to 24,000, on a Xeon W-2235 (avx2 and plain C kernels) and a Xeon E5-4640 (sse41 kernel).
+
 ## 0.9.6 (2026-12-05)
 
 ### Fixes
