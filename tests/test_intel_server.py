@@ -69,7 +69,6 @@ def test_the_arc_server_path_is_token_exact_and_resumes_a_saved_opening(tmp_path
         np.testing.assert_allclose(eng.ylog, ref.logits, atol=2e-3, rtol=2e-3)
     finally:
         eng.close()
-        ref.close()
 
 
 def test_the_arc_server_branch_restores_the_boundary_checkpoint(tmp_path):
@@ -95,4 +94,3 @@ def test_the_arc_server_branch_restores_the_boundary_checkpoint(tmp_path):
         assert nxt == want, (nxt, want)
     finally:
         eng.close()
-        ref.close()
