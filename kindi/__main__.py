@@ -11,6 +11,7 @@
   kindi sessions                list, triage, tag and export chat sessions as raw markdown
   kindi head exact|fast         choose the output head of a running server (next request, no restart)
   kindi info                    show the configuration, the pack and the GPU
+  kindi intel-info              read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO
 Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N."""
 import argparse
 import json
@@ -239,6 +240,15 @@ def cmd_io(cfg, a):
     return io_probe.run(mib, a.disk_dir, a.skip, a.json)
 
 
+def cmd_intel_info(cfg, a):
+    """Read-only Intel M1 probe; it never loads a backend or enters an engine path."""
+    from . import intel
+    report = intel.probe()
+    if getattr(a, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    print(intel.render(report))
+    return 0
 def cmd_serve(cfg, a):
     from . import turbo
     if getattr(a, "explain", False):
@@ -486,6 +496,8 @@ def main(argv=None):
     sub.add_parser("info", help="show configuration, pack and GPU")
     s = sub.add_parser("caps", help="what each card and this CPU can do, and which Kindi paths that enables")
     s.add_argument("--json", action="store_true", help="machine-readable report")
+    s = sub.add_parser("intel-info", help="read-only Intel M1 probe: CPU, display, NPU, Level Zero and OpenVINO")
+    s.add_argument("--json", action="store_true", help="print the report as JSON")
     s = sub.add_parser("models", help="list the models and what fits this machine")
     s.add_argument("--json", action="store_true", help="one JSON list (id, what, size_gb, fits, downloaded)")
     s = sub.add_parser("cards", help="list every GPU: VRAM, free memory, PCIe link, bandwidth, supported or not")
@@ -524,8 +536,9 @@ def main(argv=None):
         ov["lora"] = ",".join(ov["lora"])
     cfg = C.load(a.config, ov)
     return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
-            "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
-            "models": cmd_models, "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
+            "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat,
+            "head": cmd_head, "info": cmd_info, "intel-info": cmd_intel_info, "models": cmd_models,
+            "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
             "turbo": cmd_turbo}[a.cmd](cfg, a)
 
 

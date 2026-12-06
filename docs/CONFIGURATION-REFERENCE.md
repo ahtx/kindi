@@ -129,7 +129,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_DATA` | `/data` | `kindi/container.py:348` (+1 more) |
 | `KINDI_DENSE_FUSE` | `1` | `kindi/engine.py:136` |
 | `KINDI_DENSE_SPACING` | `256` | `kindi/cache.py:831` |
-| `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+9 more) |
+| `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+10 more) |
 | `KINDI_DOWNLOAD` | `1` | `kindi/container.py:117` |
 | `KINDI_DP4A` | `"1" if rt.is_hip else "0"` | `kindi/tp.py:362` |
 | `KINDI_DSPINE` | (unset) | `kindi/dspine.py:41` (+1 more) |
@@ -519,7 +519,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_TC_DP4A` | `0` | `kindi/tc.py:74` |
 | `KINDI_TC_DUAL` | `1` | `kindi/spec.py:353` |
 | `KINDI_TC_GRAPHS` | `0` | `kindi/spec.py:331` |
-| `KINDI_TC_HP` | `0` | `kindi/engine.py:648` (+1 more) |
+| `KINDI_TC_HP` | `0` | `kindi/engine.py:656` (+1 more) |
 | `KINDI_TC_INC` | (empty) | `kindi/spec.py:177` |
 | `KINDI_TC_LANE` | (empty) | `kindi/tc.py:83` |
 | `KINDI_TC_MM` | `2` | `kindi/chunk.py:360` |
@@ -531,7 +531,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_TESTED_CC` | (empty) | `kindi/tc.py:39` |
 | `KINDI_THP` | `0` | `kindi/engine.py:71` |
 | `KINDI_THREADS` | (unset) | `kindi/inkling2.py:388` |
-| `KINDI_TP` | (empty) | `kindi/engine.py:631` |
+| `KINDI_TP` | (empty) | `kindi/engine.py:639` |
 | `KINDI_TP_SPLIT` | `auto` | `kindi/tp.py:942` |
 | `KINDI_VERIFY_CACHE` | `~/.kindi/verified.json` | `kindi/fingerprint.py:630` |
 | `KINDI_VERIFY_ON_START` | (unset) | `kindi/container.py:360` |
