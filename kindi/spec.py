@@ -1,4 +1,4 @@
-"""Tensor-core decode and speculative decoding for the one-card plan engine (sm_80+, KINDI_TC=1; on Pascal sm_61
+﻿"""Tensor-core decode and speculative decoding for the one-card plan engine (sm_80+, KINDI_TC=1; on Pascal sm_61
 the same plans run the dp4a kernels of tcp.cu, bit-identical products).
 
 One plan per token count T = 1 .. 8: T tokens at positions pos .. pos + T - 1 in one pass, every matrix product an
@@ -181,7 +181,7 @@ class SpecKernels(object):
         pas = not hip and _tc.pascal()
         names = _tc.NAMES_PASCAL if pas else _tc.NAMES + (() if hip else _tc.NAMES_B2)
         if hip and not pas:                      # the biased udot4 family (tc_hip.cu: exact, 1.52x the dot pipe)
-            names = names + ("k_tc_pack13", "k_td_lut13", "k_tc_q8_i4n",
+            names = names + ("k_tc_pack13", "k_td_lut81", "k_tc_q8_i4n",
                              "k_tc_mv_i4_2", "k_tc_mv_i4_4", "k_tc_mv_i4_8",
                              "k_td_seti4", "k_tc_q8_i4", "k_tc_mv16", "k_tc_mv16p", "k_tc_mv16up", "k_tc_mv2u", "k_tc_mv4u", "k_tc_mv8u",
                              "k_tc_mv3_2u", "k_tc_mv3_4u", "k_tc_mv3_8u")
@@ -1946,3 +1946,4 @@ def install(log=print):
     _tp.TPEngine.spec_end = lambda self: spec_end(self) if getattr(self, "tc", False) else None
     _tp.TPEngine.spec_known = lambda self, toks: _known(self, toks) if getattr(self, "tc", False) else None
     _tp.TPEngine.ylog = property(ylog, lambda self, v: None)
+

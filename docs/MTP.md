@@ -910,3 +910,24 @@ re-measure. Until that wins, the int4 path is not wired into any plan, and the d
 Note for the wiring that would follow: the decode plan's activations come from the fused norms
 (`tcq_chunk`), not from `k_tc_q8`, so an int4 profile also needs a nibble-order variant of that quantiser
 in `tcf.cu`; `k_tc_q8_i4n` alone only serves the standalone path.
+
+### The int4 path loses where it was supposed to win
+
+Splitting the 13-bit code as `lo + 81*hi` with two 81-entry nibble tables (324 B, L1-resident, no shared
+fill) replaced the 32 KB table and took the dot8 kernel from 0.268 to 0.146 ms at T=1. The comparison on
+`blk.0.ffn_down`, same tensor, same nw=4:
+
+| | T=1 | T=3 |
+|---|---|---|
+| exact `sdot4` | 0.106 ms (183.9 GB/s) | 0.147 ms (132.9) |
+| int4 `sdot8` | 0.146 ms (133.2) | 0.166 ms (117.4) |
+
+The dots behave exactly as predicted: going from one token to three adds 0.041 ms on the exact kernel and
+only 0.020 on the int4 one, because `sdot8` halves that part. But the int4 **decode** costs about 0.040 ms
+more per tensor - the 13-bit funnel plus `% 81` / `/ 81` plus two lookups per code - which is more than the
+halved dots save. So the int4 path is 38% slower at T=1 and 13% slower at T=3: it loses at the depth where
+it was supposed to win.
+
+That closes T13/int4 on measurement rather than projection: exact dot8 is impossible on this chip, and the
+int4 version is both slower than exact and 15/48 in token agreement. The kernels stay in the tree behind
+`KINDI_TC_I4` (never wired into a plan), and the default stays exact.

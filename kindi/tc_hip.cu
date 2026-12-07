@@ -401,13 +401,13 @@ extern "C" __global__ void k_tc_pack13(unsigned int* __restrict__ W, long long n
   for(int z = 0; z < 7; ++z) b[z] = o[z];
 }
 
-/* the decoder table: code -> 8 signed int4 values, one per nibble */
-extern "C" __global__ void k_td_lut13(unsigned int* __restrict__ lut){
+/* the decoder table, split: 13-bit code = lo + 81 * hi, each half 4 trits in 4 nibbles (324 B, L1) */
+extern "C" __global__ void k_td_lut81(unsigned int* __restrict__ lut){
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if(c >= 8192) return;
+  if(c >= 81) return;
   int v = c; unsigned int w = 0;
 #pragma unroll
-  for(int q = 0; q < 8; ++q){ const int dig = v % 3; v /= 3; w |= (unsigned int)dig << (4 * q); }
+  for(int q = 0; q < 4; ++q){ const int dig = v % 3; v /= 3; w |= (unsigned int)dig << (4 * q); }
   lut[c] = w;
 }
 
@@ -479,7 +479,8 @@ __device__ __forceinline__ void td4_digits(const TDS4<NBD>& S, const unsigned in
     const int bit = bit0 + 13 * i, wi = bit >> 5, sh = bit & 31;
     unsigned int code = b[wi] >> sh;
     if(sh > 19) code |= b[wi + 1] << (32 - sh);
-    w8[i] = lut[code & 0x1FFFu];
+    code &= 0x1FFFu;
+    w8[i] = lut[code % 81u] | (lut[code / 81u] << 16);   /* 4 trits each half, no big table */
   }
   d = (h == 1) ? tc_h2f((unsigned short)(b[6] >> 16)) : 0.f;
   (void)S;
@@ -499,9 +500,6 @@ __device__ __forceinline__ void tc_mv_i4(const unsigned int* __restrict__ W, flo
                                          const unsigned int* __restrict__ XQ, const float* __restrict__ XS,
                                          const int* __restrict__ XA, int ntok, const unsigned int* __restrict__ lut){
   __shared__ TDS4<NBD> S;
-  __shared__ unsigned int ls[8192];
-  for(int t = threadIdx.x; t < 8192; t += blockDim.x) ls[t] = lut[t];
-  __syncthreads();
   const int tid = threadIdx.x, h = tid & 1, r = blockIdx.x * 16 * NW + (tid >> 1), NG = NU * 8;
   const bool valid = r < R;
   const int g_lo = (int)((long long)blockIdx.y * NU / gridDim.y) * 8;
@@ -517,7 +515,7 @@ __device__ __forceinline__ void tc_mv_i4(const unsigned int* __restrict__ W, flo
     for(int G = 0; G < TD_UG; ++G){
       unsigned int w8[8];
       float d = 0.f;
-      if(valid) td4_digits<NBD>(S, W, R, r, h, g0, G, ls, w8, d);
+      if(valid) td4_digits<NBD>(S, W, R, r, h, g0, G, lut, w8, d);
       d = __shfl(d, (threadIdx.x & 31) | 1);
       if(valid){
 #pragma unroll
