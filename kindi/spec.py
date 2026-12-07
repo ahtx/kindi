@@ -181,7 +181,7 @@ class SpecKernels(object):
         pas = not hip and _tc.pascal()
         names = _tc.NAMES_PASCAL if pas else _tc.NAMES + (() if hip else _tc.NAMES_B2)
         if hip and not pas:                      # the biased udot4 family (tc_hip.cu: exact, 1.52x the dot pipe)
-            names = names + ("k_tc_mv16", "k_tc_mv16p", "k_tc_mv16up", "k_tc_mv2u", "k_tc_mv4u", "k_tc_mv8u",
+            names = names + ("k_td_seti4", "k_tc_q8_i4", "k_tc_mv16", "k_tc_mv16p", "k_tc_mv16up", "k_tc_mv2u", "k_tc_mv4u", "k_tc_mv8u",
                              "k_tc_mv3_2u", "k_tc_mv3_4u", "k_tc_mv3_8u")
         if pas:
             # Pascal (sm_61): tcp.cu, the same products with dp4a on the pl layout; tca.cu (k_att_tc_T) is mma.sync
@@ -223,6 +223,7 @@ class SpecKernels(object):
         self.mv3 = {2: self.k_tc_mv3_2, 4: self.k_tc_mv3_4, 8: self.k_tc_mv3_8}
         if hip and not pas:
             self.mv16 = self.k_tc_mv16
+            self.q8_i4 = self.k_tc_q8_i4
             self.mvp = {16: self.k_tc_mv16p}
             self.mvup = {16: self.k_tc_mv16up}
             self.mvu = {2: self.k_tc_mv2u, 4: self.k_tc_mv4u, 8: self.k_tc_mv8u}
@@ -629,6 +630,9 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None, norm=False):
     p<k>, q<k> = the positions its attention reads, w<k> = the GDN write-back flag), and the per-token parts are the
     T = 1 decode launches on that slot's state"""
     tp, K, SK, b = s.tp, s.k, s.sk, s.tcb
+    if os.environ.get("KINDI_TC_I4", "0") == "1" and not getattr(s, "_i4", False):
+        SK.k_td_seti4((1,), (1,), (i32(1),))          # 15-level activations, for the quality measurement
+        s._i4 = True
     D, HB, HK, HD = s.D, s.HB, s.HK, s.HD
     NK, NV, NH, NHKV, NFF, CC = s.NK, s.NV, s.NH, s.NHKV, s.NFF, s.CONV_CH
     work = b["work"]
@@ -687,7 +691,8 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None, norm=False):
             return 1
         nw, sp = tune(s, R, C)
         if quant:
-            P.add(SK.k_tc_q8, (NG, T), (128,), (X, i32(ldx), XQ, XS, XA, i32(NG), TT) +
+            q8 = SK.q8_i4 if (os.environ.get("KINDI_TC_I4", "0") == "1" and getattr(SK, "q8_i4", None) is not None) else SK.k_tc_q8
+            P.add(q8, (NG, T), (128,), (X, i32(ldx), XQ, XS, XA, i32(NG), TT) +
                   (() if cp.cuda.runtime.is_hip or _tc.pascal(s.card) else (hp,)))   # (tcp.cu / tc_hip.cu: no hp)
         gx = (R // 16 + nw - 1) // nw
         mv = SK.mv

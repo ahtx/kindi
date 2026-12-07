@@ -714,3 +714,19 @@ decoder are settled. What remains for `KINDI_TC_I4=1` is the kernel itself: an i
 the dot8 nibble order, the `v_dot8_i32_i4` inner loop over the T13 codes, and the plan wiring — and it changes
 the numerical contract (15 activation levels instead of 127), so it must be measured for token agreement
 against the exact path before it is anything but a flag.
+
+### int4 activations: the quality cost, measured before any kernel work
+
+`KINDI_TC_I4=1` sets a device flag that makes the quantisers the plans actually use (`tcq_chunk` in the fused
+norms, and `ff_q8_row`; the standalone `k_tc_q8` is not in the 27B decode plan at all) quantise to 15 levels
+with `amax/7`. The integers are then exactly what a `v_dot8` kernel would consume, so this measures the
+profile's quality with none of its speed:
+
+| | tok/s | hash | agreement |
+|---|---|---|---|
+| exact q8 | 43.11 | 2422d0d66f5151f7 | — |
+| int4 | 43.10 | 5296cb0603564d40 | **15/48, first divergence at token 14** |
+
+So the 2x dot pipe costs the continuation after 14 tokens and keeps 31% of it. That is a model-quality
+decision, not a performance one, and it is why the int4 profile stays behind a flag: the exact profile and
+its hashes are untouched by default. Anyone who wants the speed can have the numbers above and choose.

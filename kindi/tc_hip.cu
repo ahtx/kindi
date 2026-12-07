@@ -89,6 +89,11 @@ __device__ unsigned long long TD_LUT[243] = {
   0x80202020200ULL, 0x90202020201ULL, 0xa0202020202ULL
 };
 
+/* KINDI_TC_I4: quantise activations to 15 levels (the integers a v_dot8 kernel would use) so the
+   quality cost can be measured on the real engine before any kernel work. */
+__device__ int TD_I4 = 0;
+extern "C" __global__ void k_td_seti4(int v){ TD_I4 = v; }
+
 /* ------------------------------------------------------------------ repack: 5-trit lane layout -> row layout */
 extern "C" __global__ void k_tc_pack(const unsigned char* __restrict__ S, unsigned char* __restrict__ O, int R, int NG){
   /* one thread per output byte: O[(g R + r) 28 + p] = S[((g NT16 + r / 16) 28 + p) 16 + r % 16] */
@@ -131,6 +136,41 @@ extern "C" __global__ void k_tc_q8(const float* __restrict__ X, int ldx, unsigne
   }
   if(e == 0){
     XS[(long long)n * NG + g] = amax / 127.0f;
+    XA[(long long)n * NG + g] = ws[0] + ws[1] + ws[2] + ws[3];
+  }
+}
+
+/* 4-bit activations (KINDI_TC_I4): the same packing and the same digits, quantised to 15 levels so the
+   integers are exactly what a v_dot8 kernel would produce. Used only to measure the quality cost. */
+extern "C" __global__ void k_tc_q8_i4(const float* __restrict__ X, int ldx, unsigned int* __restrict__ XQ,
+                                      float* __restrict__ XS, int* __restrict__ XA, int NG, int ntok){
+  const int g = blockIdx.x, n = blockIdx.y, e = threadIdx.x, lane = e & 31, w = e >> 5;
+  if(n >= ntok) return;
+  __shared__ float wm[4];
+  __shared__ int ws[4];
+  __shared__ unsigned int q[128];
+  const float v = X[(long long)n * ldx + g * 128 + e];
+  float a = fabsf(v);
+  for(int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o));
+  if(lane == 0) wm[w] = a;
+  __syncthreads();
+  const float amax = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+  const float id = amax != 0.0f ? 7.0f / amax : 0.0f;
+  const int qi = __float2int_rn(v * id);
+  q[e] = (unsigned int)qi & 255u;
+  int sum = qi;
+  for(int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o);
+  if(lane == 0) ws[w] = sum;
+  __syncthreads();
+  if(e < 32){
+    unsigned int word;
+    if(e < 24){ const int c = 5 * e; word = q[c] | (q[c + 1] << 8) | (q[c + 2] << 16) | (q[c + 3] << 24); }
+    else if(e < 30){ const int k = 20 * (e - 24); word = q[k + 4] | (q[k + 9] << 8) | (q[k + 14] << 16) | (q[k + 19] << 24); }
+    else { const int c = 120 + 4 * (e - 30); word = q[c] | (q[c + 1] << 8) | (q[c + 2] << 16) | (q[c + 3] << 24); }
+    XQ[((long long)n * NG + g) * 32 + e] = word;
+  }
+  if(e == 0){
+    XS[(long long)n * NG + g] = amax / 7.0f;
     XA[(long long)n * NG + g] = ws[0] + ws[1] + ws[2] + ws[3];
   }
 }

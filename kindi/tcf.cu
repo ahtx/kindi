@@ -21,7 +21,8 @@ __device__ __forceinline__ void tcq_chunk(const float* __restrict__ xrow, int c0
     __syncthreads();
     const int wb = w & ~3;
     const float amax = fmaxf(fmaxf(qm[wb], qm[wb + 1]), fmaxf(qm[wb + 2], qm[wb + 3]));
-    const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+    const float K = TD_I4 ? 7.0f : 127.0f;
+    const float id = amax != 0.0f ? K / amax : 0.0f;
     const int qi = __float2int_rn(v * id);
     int sum = qi;
     for(int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -35,7 +36,7 @@ __device__ __forceinline__ void tcq_chunk(const float* __restrict__ xrow, int c0
     }
     __syncthreads();
     if(on && (w & 3) == 0 && lane == 0){
-      XS[(long long)n * NG + g] = amax / 127.0f;
+      XS[(long long)n * NG + g] = amax / (TD_I4 ? 7.0f : 127.0f);
       XA[(long long)n * NG + g] = qs[wb] + qs[wb + 1] + qs[wb + 2] + qs[wb + 3];
     }
     __syncthreads();
@@ -116,7 +117,8 @@ __device__ __forceinline__ void ff_q8_row(const float* v, int c0, int n, unsigne
 #pragma unroll
   for(int k = 0; k < E; ++k){
     const float amax = fmaxf(fmaxf(qm[k * 16 + wb], qm[k * 16 + wb + 1]), fmaxf(qm[k * 16 + wb + 2], qm[k * 16 + wb + 3]));
-    const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+    const float K = TD_I4 ? 7.0f : 127.0f;
+    const float id = amax != 0.0f ? K / amax : 0.0f;
     const int qi = __float2int_rn(v[k] * id);
     qo[k] = qi;
     ao[k] = amax;
@@ -138,7 +140,7 @@ __device__ __forceinline__ void ff_q8_row(const float* v, int c0, int n, unsigne
     for(int k = 0; k < E; ++k){
       const int g = ((c0 + 512 * k) >> 7) + (w >> 2);
       const float amax = fmaxf(fmaxf(qm[k * 16 + wb], qm[k * 16 + wb + 1]), fmaxf(qm[k * 16 + wb + 2], qm[k * 16 + wb + 3]));
-      XS[(long long)n * NG + g] = amax / 127.0f;
+      XS[(long long)n * NG + g] = amax / (TD_I4 ? 7.0f : 127.0f);
       XA[(long long)n * NG + g] = qs[k * 16 + wb] + qs[k * 16 + wb + 1] + qs[k * 16 + wb + 2] + qs[k * 16 + wb + 3];
     }
   }
