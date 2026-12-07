@@ -730,3 +730,28 @@ profile's quality with none of its speed:
 So the 2x dot pipe costs the continuation after 14 tokens and keeps 31% of it. That is a model-quality
 decision, not a performance one, and it is why the int4 profile stays behind a flag: the exact profile and
 its hashes are untouched by default. Anyone who wants the speed can have the numbers above and choose.
+
+### Why MTP K=2 loses to plain on the 27B, measured
+
+Direct accounting on the real engine (K=2, the shipped verify depth):
+
+| | ms |
+|---|---|
+| verify T=1 (= a plain step) | 23.17 |
+| verify T=2 | 32.58 (+9.4) |
+| verify T=3 | 35.79 (+3.2) |
+| draft, one token | 2.41 |
+| pass (verify 35.8 + 2 drafts 4.8 + 0.8 residual) | **39.1 at 1.60 tokens/pass** |
+| per emitted token | 24.4 against plain 23.17 (43.2 tok/s) |
+
+Break-even needs the pass below `1.60 x 23.17 = 37.1 ms`; it is 39.1, so MTP is 5% short. The split says
+where the 2 ms must come from:
+
+- The verify's dots scale with T (3x) while the weight read does not, so its first token costs a whole plain
+  step and the next two only 12.6 ms together. Nothing exact can shrink that: it is the udot4 pipe.
+- The drafts cost 4.8 ms because the 27B head reads its 425 MB at **176 GB/s** (2.41 ms). At the measured
+  375 GB/s ceiling the same read is 1.13 ms, i.e. **2.4 ms/pass**, which would put the pass at ~36.7 ms and
+  MTP at ~43.6 tok/s, just above plain.
+
+So on this card the MTP break-even is a drafter-bandwidth problem, not a verify-arithmetic one: the drafter
+is at 47% of the achievable stream rate while everything else in the pass is at its measured limit.
