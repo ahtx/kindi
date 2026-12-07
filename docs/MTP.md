@@ -951,3 +951,21 @@ So the concrete fusion that is both possible and exact is a `k_att_pro8`: the sa
 (4 nodes) with 1 per layer - 48 fewer boundaries, about **0.54 ms** of the 8-10 ms drain (2.5% of the
 T=1 pass) - and it does not touch the full-row dependency that defeated the epilogue fusion, because each
 head's norm and rope are 256 values inside one block.
+
+### The attention prologue fusion is exact and slower
+
+`k_att_pro8` was built: `k_att_pro`'s q/k norm + rope prologue ending in `q8_block`'s exact q8 store for Q, K
+and V, one block per head, replacing `k_rmsw_T` + `k_rmsw_s_T` + `k_rope2_T` + `k_store_q8_T` + `k_q8row_T`
+(five nodes -> one per attention layer, 64 fewer boundaries, about 0.7 ms of the drain). It is bit-exact -
+hash `60ebf830c5839e57` and 13/24/12 unchanged - and slower:
+
+| | five kernels | fused |
+|---|---|---|
+| 27B plain | 43.1 | 42.8 |
+| 27B MTP K=2 | 50.4-51.6 | 50.8 |
+
+The reason is the same phenomenon as the resid-epilogue attempt from the other side: the separate kernels
+are *wider* than the fusion can be. `k_store_q8_T` runs 2 blocks of 1024 threads over the whole K/V row and
+`k_q8row_T` 6 blocks of 1024 over Q, while the fused prologue has one 256-thread block per head doing five
+phases in sequence. Trading four 11 us boundaries for a 4x narrower store costs more than it saves. Reverted;
+the kernel and its wiring are gone from the tree.

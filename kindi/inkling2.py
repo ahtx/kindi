@@ -158,11 +158,16 @@ def _compile_cpu():
     h = hashlib.sha256(src + tbl + " ".join(extra).encode()).hexdigest()[:16]
     cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "kindi")
     os.makedirs(cache_dir, exist_ok=True)
-    so_path = os.path.join(cache_dir, "inkling2_cpu_%s.so" % h)
+    win = sys.platform == "win32"
+    so_path = os.path.join(cache_dir, "inkling2_cpu_%s%s" % (h, ".dll" if win else ".so"))
     if not os.path.exists(so_path):
         tmp = so_path + ".tmp.%d" % os.getpid()
-        cmd = [cc, "-O3", "-std=gnu11", arch] + extra + ["-Wall", "-Wextra",
-               "-I" + HERE, "-shared", "-fPIC", src_path, "-o", tmp, "-pthread", "-lm", "-ldl"]
+        cmd = [cc, "-O3", "-std=gnu11", arch] + extra + ["-Wall", "-Wextra", "-I" + HERE, "-shared"]
+        if not win:                      # MinGW links a DLL directly; -fPIC/-pthread/-ldl are Unix-only
+            cmd += ["-fPIC"]
+        cmd += [src_path, "-o", tmp, "-lm"]
+        if not win:
+            cmd += ["-pthread", "-ldl"]
         subprocess.check_call(cmd)
         os.replace(tmp, so_path)
     lib = ctypes.CDLL(so_path)
