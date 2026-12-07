@@ -430,3 +430,36 @@ extern "C" __global__ void k_moe_mv8i(const u8* W, int rows, int cols, const sig
     for (int off = 16; off; off >>= 1) acc += __shfl_down(acc, off, 32);
     if (lane == 0) Y[row] = acc;
 }
+
+/* Prefill GEMM: Y[t][row] = sum_c W[row,c] * X[t][c] for T tokens (T <= 32). The Q8_0 row is read
+ * ONCE per chunk and reused for every token - the weight traffic is amortized over T. */
+extern "C" __global__ void k_moe_gemm8i(const u8* W, int rows, int cols, const signed char* XQ,
+                                        const float* XS, float* Y, int T, int ldy) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const long long rb = (long long)(cols >> 5) * 34;
+    const u8* r = W + (long long)row * rb;
+    const int nb = cols >> 5;
+    const int ns = cols >> 5;
+    float acc[32];
+    for (int t = 0; t < T; t++) acc[t] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        const u8* blk = r + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int wi = q[i];
+            for (int t = 0; t < T; t++) {
+                const int* xq = (const int*)(XQ + (long long)t * cols + ((long long)b << 5));
+                const int s = sdot4(wi, xq[i], 0);
+                acc[t] = __fmaf_rn(d * XS[(long long)t * ns + b], (float)s, acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        float a = acc[t];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)t * ldy + row] = a;
+    }
+}

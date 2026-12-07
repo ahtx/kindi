@@ -348,3 +348,20 @@ is 58.23.
 
 Remaining: prefill (token-by-token; no 4K measurement, 900+ unverified), flow_trace of the 17.2 ms
 token, the other models, and the older 2B MTP/idle/int4 items.
+## Batched prefill GEMM: exact, and the head is the bottleneck
+
+`k_moe_gemm8i` (T <= 32 tokens per weight read, sdot4). Validated: rel 2e-7 against the dequantized
+reference with the same quantized activations. T=32 on the card:
+
+| matrix | time | GB/s | tok/s for that matrix | achieved MAC rate |
+|---|---:|---:|---:|---:|
+| attn_qkv 8192x2048 | 1.181 ms | 15.1 | 27,092 | 928 GMAC/s |
+| ssm_out 2048x4096 | 0.682 ms | 13.1 | 46,919 | 1,604 GMAC/s |
+| output head 248320x2048 | 25.309 ms | 21.3 | 1,264 | 644 GMAC/s |
+
+The head dominates and runs at only 8% of the 7.8 TMAC/s sdot4 peak: the one-row-per-warp form is
+latency-bound at T=32 (32 accumulators, a serial 8-deep sdot4 chain per block). The arithmetic ceilings:
+sdot4 7.8 TMAC/s and udot4 11.9 TMAC/s give ~2,600 and ~3,970 tok/s if the kernels reach 25-40% of
+peak, so 900+ prefill is reachable but needs a tiled GEMM (weight reuse across tokens, more ILP,
+udot4), not this form. The per-token work is constant, so a larger chunk only amortises weight
+traffic, not the MACs.

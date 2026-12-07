@@ -115,3 +115,8 @@ class Kernels(object):
     def mv8i(self, w, rows, cols, xq, xs, y):
         """Q8_0 GEMV by integer dot (xq/xs from q8())."""
         self.fn("k_moe_mv8i")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), xq, xs, y))
+
+    def gemm8i(self, w, rows, cols, xq, xs, y, T, ldy):
+        """Y[T][ldy] = W[rows, cols] @ X[T, cols] by integer dot (T <= 32)."""
+        self.fn("k_moe_gemm8i")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), xq, xs, y,
+                                                     np.int32(T), np.int32(ldy)))
