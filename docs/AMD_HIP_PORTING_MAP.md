@@ -670,3 +670,25 @@ pip install numpy
 6. **Stage 5 (Gemma 4 / Bolt):** `nemotron-bolt-e4b` or `gemma4-e4b-q6_k` → confirm `hipblasGemmEx` v1/v2 enum translation & `verify`.
 7. **Stage 6 (Llama GGUF & Lightning):** `lfm3-1.7b` / `minicpm5-2.6b` (`KINDI_NBQ_SIMT=1`), then `nemotron-lightning-30b` Q2_0 (`KINDI_LT_TC=0`).
 8. **Stage 7 (Secondary GPU — RX 580 `gfx803`):** Repeat Stages 0–4 under HIP SDK 5.7.1 (confirm wave64 both-halves shuffle test PASS & `KINDI_DP4A=0`).
+
+### AMD status on this machine (verified Dec 2026, RX 6700 XT / gfx1031)
+
+What is present and measured: the Bonsai ternary packs (`~/.kindi/pack_bonsai`, `pack_bonsai27mtp`),
+27B plain 43.1 / MTP K=2 51.4-51.6 tok/s, 2B plain 326.7 / MTP K=1 279-303, exact hashes, full_test 9/9.
+
+What is **not** present, checked by file rather than assumed:
+
+- **A3B (`qwen3-30b` pack)**: the directory has `quant.bin`, `f32.bin`, `index.json`, `kindi_pack.json`,
+  `vocab.json`, `merges.txt` and **lacks `bcodes.bin`, `bcodes_index.json` and `dpm.bin`**, which
+  `engine.py:146` and `tp.py:1135` load unconditionally, so the load fails with
+  `FileNotFoundError: bcodes_index.json`. The source GGUF is not on the machine. Needs a complete pack or
+  the `Qwen3-30B-A3B-...i1-Q2_K.gguf`.
+- **Inkling 2 Mini**: the engine is here and complete (`inkling2.py`, `inkling2_gpu.cu` 45 kernels,
+  `inkling2_cpu.c`, `inkling2_iq2_tables.h`), and the IQ2_M checkpoint is 7.95 GB, which would fit (about
+  3.9 GB left). Two things are missing: there is **no Inkling GGUF anywhere on the machine** (the loader is
+  `GGUF(self.model_path)`), and the host wrapper in `inkling2_gpu.py` is built for CUDA - device code via
+  `libnvrtc`, host via `gcc -shared -lcudart -ldl` - so on Windows/ROCm it needs the section 7.2 port
+  (`hipcc -shared ... -lamdhip64`, `LoadLibraryA`/`GetProcAddress` for `dlopen`/`dlsym`, hipRTC for nvrtc).
+- **Tiel Q8_0**: there is **no reference to it anywhere in this tree** - not in the docs, the README, the
+  family list (`kindi/families.json` has 13 families, none Tiel) or the code - and no model data. It is not
+  a Kindi model as shipped; it needs to be identified before it can be scoped.
