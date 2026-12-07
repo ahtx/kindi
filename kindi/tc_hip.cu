@@ -360,6 +360,190 @@ extern "C" __global__ void __launch_bounds__(64) k_tc_mv2u(TC_MV_ARGS){ tc_mv<2,
 extern "C" __global__ void __launch_bounds__(128) k_tc_mv4u(TC_MV_ARGS){ tc_mv<4, true>(W, y, R, NU, XQ, XS, XA, ntok); }
 extern "C" __global__ void __launch_bounds__(256) k_tc_mv8u(TC_MV_ARGS){ tc_mv<8, true>(W, y, R, NU, XQ, XS, XA, ntok); }
 
+/* ------------------------------------------------------------------ T13 / int4 (KINDI_TC_I4) */
+
+/* in place: the 5-trit row (24 five-trit B + 2 four-trit B + fp16 scale) -> 16 x 13-bit codes + the same
+   scale, still 28 B. One thread per (group, row); W and O may be the same buffer. */
+extern "C" __global__ void k_tc_pack13(unsigned int* __restrict__ W, long long nrows){
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if(i >= nrows) return;
+  unsigned int* b = W + i * 7;
+  unsigned int w[7];
+#pragma unroll
+  for(int z = 0; z < 7; ++z) w[z] = b[z];
+  unsigned int d[128];
+#pragma unroll
+  for(int p = 0; p < 24; ++p){
+    unsigned int c = (w[p >> 2] >> (8 * (p & 3))) & 255u;
+#pragma unroll
+    for(int q = 0; q < 5; ++q){ d[5 * p + q] = c % 3u; c /= 3u; }
+  }
+#pragma unroll
+  for(int m = 0; m < 2; ++m){
+    unsigned int c = (w[6] >> (8 * m)) & 255u;
+#pragma unroll
+    for(int q = 0; q < 4; ++q){ d[120 + 4 * m + q] = c % 3u; c /= 3u; }
+  }
+  unsigned int o[7];
+#pragma unroll
+  for(int z = 0; z < 7; ++z) o[z] = 0u;
+#pragma unroll
+  for(int g = 0; g < 16; ++g){
+    unsigned int code = 0, mul = 1u;
+#pragma unroll
+    for(int q = 0; q < 8; ++q){ code += d[8 * g + q] * mul; mul *= 3u; }
+    const int bit = 13 * g, wi = bit >> 5, sh = bit & 31;
+    o[wi] |= code << sh;
+    if(sh > 19) o[wi + 1] |= code >> (32 - sh);
+  }
+  o[6] = (o[6] & 0xFFFFu) | (w[6] & 0xFFFF0000u);      /* bytes 26..27: the fp16 scale, unchanged */
+#pragma unroll
+  for(int z = 0; z < 7; ++z) b[z] = o[z];
+}
+
+/* the decoder table: code -> 8 signed int4 values, one per nibble */
+extern "C" __global__ void k_td_lut13(unsigned int* __restrict__ lut){
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if(c >= 8192) return;
+  int v = c; unsigned int w = 0;
+#pragma unroll
+  for(int q = 0; q < 8; ++q){ const int dig = v % 3; v /= 3; w |= (unsigned int)dig << (4 * q); }
+  lut[c] = w;
+}
+
+/* 4-bit activations in the order the 13-bit codes use: word e holds columns 8e .. 8e+7 */
+extern "C" __global__ void k_tc_q8_i4n(const float* __restrict__ X, int ldx, unsigned int* __restrict__ XQ,
+                                       float* __restrict__ XS, int* __restrict__ XA, int NG, int ntok){
+  const int g = blockIdx.x, n = blockIdx.y, e = threadIdx.x, lane = e & 31, w = e >> 5;
+  if(n >= ntok) return;
+  __shared__ float wm[4];
+  __shared__ int ws[4];
+  __shared__ unsigned char q[128];
+  const float v = X[(long long)n * ldx + g * 128 + e];
+  float a = fabsf(v);
+  for(int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o));
+  if(lane == 0) wm[w] = a;
+  __syncthreads();
+  const float amax = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+  const float id = amax != 0.0f ? 7.0f / amax : 0.0f;
+  const int qi = __float2int_rn(v * id);
+  q[e] = (unsigned char)(qi & 15);
+  int sum = qi;
+  for(int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o);
+  if(lane == 0) ws[w] = sum;
+  __syncthreads();
+  if(e < 16){
+    unsigned int word = 0;
+#pragma unroll
+    for(int i = 0; i < 8; ++i) word |= (unsigned int)q[8 * e + i] << (4 * i);
+    XQ[((long long)n * NG + g) * 16 + e] = word;
+  }
+  if(e == 0){
+    XS[(long long)n * NG + g] = amax / 7.0f;
+    XA[(long long)n * NG + g] = ws[0] + ws[1] + ws[2] + ws[3];
+  }
+}
+
+#define TD4_NB 8
+template <int NBD>
+struct TDS4 {
+  uint4 x[TD_UG][NBD][4];
+  float xs[TD_UG][NBD];
+  int xa[TD_UG][NBD];
+};
+
+template <int NBD>
+__device__ __forceinline__ void td4_stage(TDS4<NBD>& S, const unsigned int* __restrict__ XQ,
+                                          const float* __restrict__ XS, const int* __restrict__ XA,
+                                          int NG, int g0, int n0, int T){
+  const int tid = threadIdx.x;
+  const int ns = (T - n0) < NBD ? (T - n0) : NBD;
+  for(int i = tid; i < TD_UG * ns * 4; i += blockDim.x){
+    const int G = i / (ns * 4), j = (i >> 2) % ns, k = i & 3, n = n0 + j;
+    S.x[G][j][k] = ((const uint4*)(XQ + ((long long)n * NG + g0 + G) * 16))[k];
+  }
+  for(int i = tid; i < TD_UG * ns; i += blockDim.x){
+    const int G = i / ns, j = i % ns, n = n0 + j;
+    S.xs[G][j] = XS[(long long)n * NG + g0 + G];
+    S.xa[G][j] = XA[(long long)n * NG + g0 + G];
+  }
+}
+
+template <int NBD>
+__device__ __forceinline__ void td4_digits(const TDS4<NBD>& S, const unsigned int* __restrict__ W, int R, int r,
+                                           int h, int g0, int G, const unsigned int* __restrict__ lut,
+                                           unsigned int w8[8], float& d){
+  const unsigned int* b = W + ((long long)(g0 + G) * R + r) * 7;
+  const int bit0 = 13 * 8 * h;                          /* this half's first code */
+  for(int i = 0; i < 8; ++i){
+    const int bit = bit0 + 13 * i, wi = bit >> 5, sh = bit & 31;
+    unsigned int code = b[wi] >> sh;
+    if(sh > 19) code |= b[wi + 1] << (32 - sh);
+    w8[i] = lut[code & 0x1FFFu];
+  }
+  d = (h == 1) ? tc_h2f((unsigned short)(b[6] >> 16)) : 0.f;
+  (void)S;
+}
+
+template <int NBD>
+__device__ __forceinline__ int td4_sum(const TDS4<NBD>& S, int G, int j, int h, const unsigned int w8[8]){
+  const unsigned int* xw = (const unsigned int*)S.x[G][j];
+  int s = 0;
+#pragma unroll
+  for(int i = 0; i < 8; ++i) s = __builtin_amdgcn_sdot8((int)w8[i], (int)xw[8 * h + i], s, false);
+  return s + __shfl_xor(s, 1);
+}
+
+template <int NW, int NBD>
+__device__ __forceinline__ void tc_mv_i4(const unsigned int* __restrict__ W, float* __restrict__ y, int R, int NU,
+                                         const unsigned int* __restrict__ XQ, const float* __restrict__ XS,
+                                         const int* __restrict__ XA, int ntok, const unsigned int* __restrict__ lut){
+  __shared__ TDS4<NBD> S;
+  __shared__ unsigned int ls[8192];
+  for(int t = threadIdx.x; t < 8192; t += blockDim.x) ls[t] = lut[t];
+  __syncthreads();
+  const int tid = threadIdx.x, h = tid & 1, r = blockIdx.x * 16 * NW + (tid >> 1), NG = NU * 8;
+  const bool valid = r < R;
+  const int g_lo = (int)((long long)blockIdx.y * NU / gridDim.y) * 8;
+  const int g_hi = (int)((long long)(blockIdx.y + 1) * NU / gridDim.y) * 8;
+  float acc[NBD];
+#pragma unroll
+  for(int j = 0; j < NBD; ++j) acc[j] = 0.f;
+  for(int g0 = g_lo; g0 < g_hi; g0 += TD_UG){
+    __syncthreads();
+    td4_stage<NBD>(S, XQ, XS, XA, NG, g0, 0, ntok);
+    __syncthreads();
+#pragma unroll 1
+    for(int G = 0; G < TD_UG; ++G){
+      unsigned int w8[8];
+      float d = 0.f;
+      if(valid) td4_digits<NBD>(S, W, R, r, h, g0, G, ls, w8, d);
+      d = __shfl(d, (threadIdx.x & 31) | 1);
+      if(valid){
+#pragma unroll
+        for(int j = 0; j < NBD; ++j){
+          if(j < ntok){
+            const int c = td4_sum<NBD>(S, G, j, h, w8);
+            acc[j] += (float)(c - S.xa[G][j]) * (S.xs[G][j] * d);
+          }
+        }
+      }
+    }
+  }
+  if(valid && !h){
+    const int sp = gridDim.y, by = blockIdx.y;
+#pragma unroll
+    for(int j = 0; j < NBD; ++j) if(j < ntok) y[((long long)j * sp + by) * R + r] = acc[j];
+  }
+}
+
+#define TC_MV_I4_ARGS const unsigned int* __restrict__ W, float* __restrict__ y, int R, int NU, \
+  const unsigned int* __restrict__ XQ, const float* __restrict__ XS, const int* __restrict__ XA, int ntok, \
+  const unsigned int* __restrict__ lut
+extern "C" __global__ void __launch_bounds__(64) k_tc_mv_i4_2(TC_MV_I4_ARGS){ tc_mv_i4<2, TD4_NB>(W, y, R, NU, XQ, XS, XA, ntok, lut); }
+extern "C" __global__ void __launch_bounds__(128) k_tc_mv_i4_4(TC_MV_I4_ARGS){ tc_mv_i4<4, TD4_NB>(W, y, R, NU, XQ, XS, XA, ntok, lut); }
+extern "C" __global__ void __launch_bounds__(256) k_tc_mv_i4_8(TC_MV_I4_ARGS){ tc_mv_i4<8, TD4_NB>(W, y, R, NU, XQ, XS, XA, ntok, lut); }
+
 /* ------------------------------------------------------------------ resid epilogue (add + norm + fold + q8) */
 #define TC_EPI_ARGS const float* __restrict__ ex, const float* __restrict__ er, float* __restrict__ exw, \
   const float* __restrict__ ew, const float* __restrict__ esg, float* __restrict__ exn, float* __restrict__ exo, \

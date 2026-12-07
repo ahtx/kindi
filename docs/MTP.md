@@ -880,3 +880,33 @@ justified for 0.4 tok/s of noise, and was not landed. This closes the decode ite
 (+2.5%, kept), 4-byte entries (-9%), two-group prefetch (-3%), double-buffered decode (-10%) and the
 one-token variant (+0.9%) all measured, the exact 5-trit decode is at 43.1 and the 45.8 stub ceiling is not
 reachable by any of them.
+
+### T13/int4 dot8 GEMM: built, numerically verified, and slower than exact
+
+The kernels are in `tc_hip.cu`: `k_tc_pack13` (in-place 28 B row -> 16 x 13-bit codes + the unchanged
+scale), `k_td_lut13` (8192-entry decoder), `k_tc_q8_i4n` (nibble activations, 8 consecutive columns per
+word) and `k_tc_mv_i4_{2,4,8}` (`sdot8` over the codes, LUT in 32 KB of shared memory).
+
+Correctness: on `blk.0.ffn_down` (5120 x 17408), four rows match a Python decode of the 13-bit codes and
+the nibble activations to within 2e-3 (`reference check on 4 rows: OK`).
+
+Speed, same tensor, T=1, nw=4:
+
+| | ms | GB/s |
+|---|---|---|
+| exact `sdot4` | 0.106 | 183.8 |
+| int4 `sdot8` | 0.268 | **72.7** |
+
+So the dot pipe halves and the kernel still loses 2.5x, because the 32 KB table has to be filled into
+shared memory in every block (64 iterations per thread at 128 threads) and is then read with random 4-byte
+accesses - the bank/latency problem the L1 table solved for the exact path. The 328 GB/s in the earlier
+microbenchmark came from one thread per row with 256-thread blocks, which the real 2-threads-per-row
+layout does not reproduce.
+
+What it would take to make it competitive: split the 13-bit code as `lo + 81 * hi` and use two 81-entry
+tables (324 B each, L1-resident, conflict-free) - two lookups and a shift instead of one big lookup - and
+re-measure. Until that wins, the int4 path is not wired into any plan, and the default stays exact.
+
+Note for the wiring that would follow: the decode plan's activations come from the fused norms
+(`tcq_chunk`), not from `k_tc_q8`, so an int4 profile also needs a nibble-order variant of that quantiser
+in `tcf.cu`; `k_tc_q8_i4n` alone only serves the standalone path.
