@@ -816,3 +816,22 @@ GEMM device time is 10.08 / 17.59 / 20.23 ms for T=1/2/3, i.e. a marginal token 
 instruction rate was measured correctly and still did not survive contact with the kernel - the extra work
 that exactness demanded outweighed it. **MTP K=2 at 51.6 is now the fastest 27B configuration, +20% over
 plain**, with the hash and the 13/24/12 counts unchanged.
+
+### 2B MTP K=1: the remaining gap is 0.35 ms of host residual, spread thin
+
+With the current tree the 2B accounting is: verify T=2 **3.20 ms** (only +0.18 over T=1), draft **0.91 ms**
+(the head is 61 MB, so it stays in the 96 MB Infinity Cache across passes), pass **4.80 ms** at 1.45
+tokens/pass, plain **3.07**. Break-even is `1.45 x 3.07 = 4.45`, so the gap is **0.35 ms**. Where it lives:
+
+| per pass | ms |
+|---|---|
+| verify T=2 | 3.20 (of which the plan is 2.881 and the argmax ~0.32) |
+| draft | 0.91 |
+| commit graph (KV/GDN state) | 0.105 |
+| AOUT read | 0.081 |
+| bookkeeping (history, accept loop, flush) | ~0.4 |
+
+No single item is the 0.35 ms; it is spread across four host-side steps, and each is already a graph
+launch or a single int read. Note also that a 24-token cold run reads 279 tok/s where the warmed loop reads
+303 - the first pass pays for plans the 61 MB drafter then keeps in the Infinity Cache - so the fair
+steady-state comparison is 303 against 326, i.e. 7% behind, not 14%.
