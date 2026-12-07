@@ -862,3 +862,21 @@ per byte: the lookups are latency-bound, not L1-bandwidth-bound. That closes the
 L1 instead of LDS (+2.5%), 4-byte entries (-9%), two-group prefetch (-3%), double-buffered decode (-10%) -
 so the 43.1 against the 45.8 stub ceiling is the cost of any 5-trit decode, and the stub was never a
 reachable target.
+
+### The T=1 one-token variant is no longer worth building
+
+With the table still in shared memory, staging one token instead of eight measured +4.4% (31.6 -> 33.0).
+Re-measured now that the table lives in L1:
+
+| | plain |
+|---|---|
+| TD_NB=8 (shipped) | 43.0 |
+| TD_NB=1 (one token staged) | **43.4** |
+
++0.9%, inside the run-to-run spread. The occupancy the smaller staging buffer bought is no longer the
+limit - the decode is bound by the L1 lookups, not by shared memory or registers. A separate T=1 kernel
+family (a template refactor of TDS/td_stage/td_rows/tc_mv plus three entry points) is therefore not
+justified for 0.4 tok/s of noise, and was not landed. This closes the decode items: with L1-instead-of-LDS
+(+2.5%, kept), 4-byte entries (-9%), two-group prefetch (-3%), double-buffered decode (-10%) and the
+one-token variant (+0.9%) all measured, the exact 5-trit decode is at 43.1 and the 45.8 stub ceiling is not
+reachable by any of them.
