@@ -50,10 +50,12 @@ Mapping to this folder:
 
 Source: `6700xt box and ref.txt` (hipcc 7.16, clang 23, `HSA_OVERRIDE_GFX_VERSION=10.3.1`, 5600X + 48 GB DDR4-3000).
 
-- **Signed dots**: `sudot4`/`sudot8` are the *documented* RDNA2 builtins with independent sign
-  selectors (`__builtin_amdgcn_sudot4(true, a, true, b, c, false)` = signed×signed). `sdot4` and
-  `udot4` also work here (measured 7.8 and 11.9 T MAC/s), so the kernels use the fastest one where the
-  operand signs allow it and the identity `sum(u·s) = sdot4(u ^ 0x80, s) + 128·sum(s)` otherwise.
+- **Signed/unsigned dots, measured on this toolchain (hipcc 7.16 / clang 23, gfx1031)**: `udot4`,
+  `sdot4` and `sudot4` all compile and give the right answer (probe: bytes 1..4 · 1,1,1,1 = 10);
+  **`sudot8` does not compile** with the documented signature. Throughput measured in the ternary work:
+  `udot4` 11.9 T MAC/s, `sdot4` 7.8 T MAC/s. So the kernels use **`udot4` with the +128 bias and the
+  digit-sum correction** (`tc_hip.cu`'s `td_dot4u`), and `sdot4` as the fallback. The audit's
+  "`sdot4` not listed" does not apply to this compiler: it works.
 - **Buffer-load-to-LDS (RDNA2 only)**: `__builtin_amdgcn_raw_ptr_buffer_load_lds` /
   `struct_ptr_buffer_load_lds` move global data straight into LDS, skipping VGPR staging. Use it for
   prefill GEMM tiles, Q4/Q8 weight staging and attention K/V; **not** for batch-1 GEMV, where each
