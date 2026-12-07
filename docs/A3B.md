@@ -166,3 +166,21 @@ Not in 0.9.5: image input, the MTP head (drafting), and AMD and Intel cards.
 - Qwen3.6-35B-A3B and its GGUF file: Apache-2.0 (Qwen's release; ggml-org's conversion).
 - Ornith-1.5-35B-A3B and its GGUF file: MIT (ornith-ai).
 - Kindi: AGPL-3.0 (LICENSE).
+
+## AMD / RX 6700 XT (12 GB): status of this model
+
+The size arithmetic says the model should fit at a small context: the pack is 11.25 GB of weights
+(`quant.bin` 10.68 GB + `f32.bin` 0.05 GB) against 11.85-12.1 GB free on the card, leaving ~0.6-0.8 GB for
+KV and activations (at 512 tokens the KV is ~25 MB for 48 layers with grouped heads). It is tight but not
+obviously impossible.
+
+It cannot be measured here yet, because the only A3B-class pack on this machine (`~/.kindi/qwen3-30b`,
+"Qwen3 30B A3B", qwen3moe, 48 layers, n_embd 2048, converted from an i1-Q2_K GGUF) is **incomplete**:
+`engine.py:146` and `tp.py:1135` load `bcodes_index.json` unconditionally, and the directory has only
+`quant.bin`, `f32.bin`, `index.json`, `kindi_pack.json`, `vocab.json` and `merges.txt` - no `bcodes.bin`,
+no `bcodes_index.json`, no `dpm.bin`. The source GGUF is not on the machine either, so the pack cannot be
+regenerated with `kindi convert`.
+
+To start the VRAM-fit investigation the model data has to be provided: either the original
+`Qwen3-30B-A3B-...i1-Q2_K.gguf` (so the current converter can make a complete pack) or a complete pack in
+the current format (a sibling `bonsai2b` pack shows the expected files).

@@ -835,3 +835,13 @@ No single item is the 0.35 ms; it is spread across four host-side steps, and eac
 launch or a single int read. Note also that a 24-token cold run reads 279 tok/s where the warmed loop reads
 303 - the first pass pays for plans the 61 MB drafter then keeps in the Infinity Cache - so the fair
 steady-state comparison is 303 against 326, i.e. 7% behind, not 14%.
+
+### The 2B residual is GPU waits, not host round trips
+
+cProfile over 16 MTP K=1 steps (69 ms total): **51 ms is `copy_to_host`** (42 calls, 2.6 per step) and that
+call blocks until the GPU has finished - it is a wait, not a copy. Everything else Python does in a step
+(replay dispatch, plan set, history, accept loop) totals ~4 ms, and the copy itself is microseconds. So the
+0.69 ms/pass residual outside verify and draft is the tail of the GPU work (the verify's argmax, the draft's
+last kernels, the 0.105 ms commit), and removing the AOUT read would not recover the 0.35 ms that MTP K=1 is
+short. The 2B gap is structural in the same way as the idle: it is GPU time at the end of each dependent
+chain.
