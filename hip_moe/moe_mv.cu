@@ -83,11 +83,37 @@ extern "C" __global__ void k_moe_mv8(const u8* W, int rows, int cols, const floa
 /* One row's dot with the quantized activation XQ/HS/XA, warp-reduced inside. Reused by gate/up/down. */
 static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb, const signed char* xq,
                                                     const float* xs, const int* xa, int lane) {
-    const int bb = (ty == 12) ? 144 : 176;
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const int qoff = (ty == 12) ? 16 : 48;
     float acc = 0.f;
     for (int b = lane; b < nb; b += 32) {
         const u8* sb = r + (long long)(b >> 3) * bb;
+        if (ty == 14) {              /* Q6_K: w = d * sc * (q - 32), sc an int8 per 16 values.
+                                        q - 32 fits signed int8, so the dot needs no correction. */
+            const int n = (b & 7) >> 2, p = b & 3;
+            const u8* ql = sb + 64 * n;
+            const u8* qh = sb + 128 + 32 * n;
+            int S0 = 0, S1 = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                int q4 = 0;
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const int v = 4 * i + k;
+                    const int lo = (p & 1) ? ql[32 + v] : ql[v];
+                    const int q = ((p & 2) ? (lo >> 4) : (lo & 15)) | (((qh[v] >> (2 * p)) & 3) << 4);
+                    q4 |= ((q - 32) & 0xFF) << (8 * k);
+                }
+                const int xq4 = *(const int*)(xq + ((long long)b << 5) + 4 * i);
+                if (i < 4) S0 = sdot4(q4, xq4, S0); else S1 = sdot4(q4, xq4, S1);
+            }
+            const float d = h2f_bits((unsigned short)(sb[208] | (sb[209] << 8)));
+            const int s0 = (int)(signed char)sb[192 + 8 * n + 2 * p];
+            const int s1 = (int)(signed char)sb[192 + 8 * n + 2 * p + 1];
+            const float v = d * ((float)s0 * (float)S0 + (float)s1 * (float)S1);
+            acc = __fmaf_rn(xs[b], v, acc);
+            continue;
+        }
         const int j = b & 7, k = j & 3, u = j >> 2;
         const int x = sb[4 + k], y = sb[4 + k + 4], z = sb[4 + k + 8];
         const int sc = ((u ? z : x) & 15) | ((x >> (2 * u)) & 48);
@@ -267,7 +293,7 @@ extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, c
                                       const float* XS, const int* XA, float* Y) {
     const int row = blockIdx.x, lane = threadIdx.x;
     if (row >= rows) return;
-    const int bb = (ty == 12) ? 144 : 176;
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const long long rb = (long long)(cols >> 8) * bb;
     const float a = moe_row_dot(ty, W + (long long)row * rb, cols >> 5, XQ, XS, XA, lane);
     if (lane == 0) Y[row] = a;
@@ -280,7 +306,7 @@ extern "C" __global__ void k_moe_gate_up(int ty, const u8* Wg, const u8* Wu, con
     const int bid = blockIdx.x, lane = threadIdx.x;
     const int e = bid / Fd, row = bid % Fd;
     if (e >= nu) return;
-    const int bb = (ty == 12) ? 144 : 176;
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const long long rb = (long long)(K >> 8) * bb;
     const long long eb = rb * Fd;
     const u8* rg = Wg + (long long)IDX[e] * eb + (long long)row * rb;
@@ -297,7 +323,7 @@ extern "C" __global__ void k_moe_down(int ty, const u8* Wd, const int* IDX, int 
                                       float* Y) {
     const int row = blockIdx.x, lane = threadIdx.x;
     if (row >= K) return;
-    const int bb = (ty == 12) ? 144 : 176;
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const long long rb = (long long)(Fd >> 8) * bb;
     const long long eb = rb * K;
     const int nb = Fd >> 5;
@@ -310,3 +336,56 @@ extern "C" __global__ void k_moe_down(int ty, const u8* Wd, const int* IDX, int 
     if (lane == 0) Y[row] = total;
 }
 
+
+/* ---- glue: RMS norm, residual add, silu*up, F32 GEMV, softmax+top-k ---- */
+extern "C" __global__ void k_moe_rms(const float* X, const float* W, float* Y, int n, float eps) {
+    __shared__ float s8[8];
+    const int j = threadIdx.x;
+    float v[8];
+    float s = 0.f;
+    for (int i = 0; i < 8; i++) { const int k = j * 8 + i; v[i] = (k < n) ? X[k] : 0.f; s = __fmaf_rn(v[i], v[i], s); }
+    s = block_sum8(s, s8, j);
+    const float r = rsqrtf(s / (float)n + eps);
+    for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < n) Y[k] = v[i] * r * W[k]; }
+}
+
+extern "C" __global__ void k_moe_addscale(const float* A, const float* B, float* Y, int n, float s) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n) Y[k] = __fmaf_rn(s, B[k], A[k]);
+}
+
+extern "C" __global__ void k_moe_silu_mul(const float* G, const float* U, float* Y, int n) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n) { const float g = G[k]; Y[k] = g / (1.f + __expf(-g)) * U[k]; }
+}
+
+extern "C" __global__ void k_moe_f32mv(const float* W, int rows, int cols, const float* X, float* Y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const float* r = W + (long long)row * cols;
+    float a = 0.f;
+    for (int c = lane; c < cols; c += 32) a = __fmaf_rn(r[c], X[c], a);
+    for (int o = 16; o; o >>= 1) a += __shfl_down(a, o, 32);
+    if (lane == 0) Y[row] = a;
+}
+
+/* softmax over n, then the K largest (by value, lowest index on a tie), renormalized */
+extern "C" __global__ void k_moe_topk(const float* L, int n, int K, int* IDX, float* Wt) {
+    __shared__ float s[256];
+    const int j = threadIdx.x;
+    s[j] = L[j];
+    __syncthreads();
+    if (j != 0) return;
+    float mx = s[0];
+    for (int i = 1; i < n; i++) mx = fmaxf(mx, s[i]);
+    float sum = 0.f;
+    for (int i = 0; i < n; i++) { s[i] = __expf(s[i] - mx); sum += s[i]; }
+    for (int i = 0; i < n; i++) s[i] /= sum;
+    float tot = 0.f;
+    for (int t = 0; t < K; t++) {
+        int bi = -1; float bv = -1.f;
+        for (int i = 0; i < n; i++) if (s[i] > bv) { bv = s[i]; bi = i; }
+        IDX[t] = bi; Wt[t] = bv; tot += bv; s[bi] = -1.f;
+    }
+    for (int t = 0; t < K; t++) Wt[t] /= tot;
+}

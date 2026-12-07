@@ -210,3 +210,27 @@ gated output, `rel = 0.0000005` after `attn_output`.
 
 Timing (warm loop, fixed buffers): 23.4 us/launch at pos 4, 72.3 us at pos 128. The score loop is
 per-position, so long contexts need the batched prefill path, not this one-token kernel.
+## The whole 40-layer token runs on the card - first token matches the reference
+
+`hip_moe/test_token.py`: all 40 layers (30 GDN + 10 attention), dense Q8_0 GEMVs, F32 router,
+softmax+top-8, the 8 routed experts (uploaded per layer - only the active ones), the shared expert,
+residuals and RMS norms, the head, greedy argmax. Weights keep the GGUF formats; Q4_K, Q5_K and Q6_K
+are all handled by integer dot (Q6_K: q-32 is signed int8, so sdot4 needs no correction term).
+
+```
+pos 0 tok 760  -> argmax 328
+pos 1 tok 6511 -> argmax 314     (the next prompt id)
+pos 2 tok 314  -> argmax 279
+pos 3 tok 9338 -> argmax 369     (the next prompt id)
+pos 4 tok 369  -> argmax 11751   (reference 11751)
+top5 [11751, 264, 271, 279, 198] vs reference [11751, 264, 279, 271, 198]
+```
+
+Two bugs found by the token test and fixed:
+- the Q6_K branch was decoding through the Q5_K row stride (176 instead of 210 bytes) -> NaNs;
+- Ornith mixes expert types by layer (layer 1: gate/up Q5_K, down Q6_K), so all three K-quants
+  must be handled, not just the model's most common one.
+
+Eager timing: 375.7 ms/token. That is dominated by the per-layer 15 MB expert upload (600 MB/token
+over PCIe) and ~300 launches at the 28 us floor, not by the arithmetic. Graph replay with a resident
+expert set is the next step.

@@ -1,0 +1,195 @@
+"""The whole qwen35moe token on the card, one layer at a time (eager first, then graphed).
+
+Only the routed experts of each layer are uploaded (8 of 256) - the measured requirement.
+Run: python hip_moe/test_token.py
+"""
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import numpy as np
+
+from kindi_hip import install
+install()
+import cupy as cp
+
+from hip_moe.moe import Kernels
+from kindi.qwen35moe_ref import Model
+from kindi import qwen4exp_quant as Q
+
+P = os.environ.get("KINDI_MOE_MODEL", r"E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf")
+PROMPT = [760, 6511, 314, 9338, 369]
+CTX = 512
+
+
+def main():
+    m = Model(P)
+    K = Kernels()
+    H, L = m.H, m.L
+    nh, nkv, hd, rdim = m.nh, m.nkv, m.hd, m.rope_dim
+    nk, nv, dk, dv = m.ssm_groups, m.ssm_heads, m.ssm_state, 128
+    eps, nused, n_exp, fd = m.eps, m.n_used, m.n_exp, 512
+    kw = 4
+    scale = 1.0 / (hd ** 0.5)
+    invf = cp.asarray(m.inv_freq.float().numpy())
+    attn_layers = [l for l in range(L) if (l + 1) % m.interval == 0]
+    print("L=%d attn=%s fd=%d nused=%d" % (L, attn_layers, fd, nused))
+
+    def raw(name, rows=None):
+        mm, base, ne, ty = m.w.t[name]
+        cols = int(ne[0]); rr = int(ne[1]) if len(ne) > 1 else 1
+        n = Q.nbytes(ty, cols) * rr * (int(ne[2]) if len(ne) > 2 else 1)
+        return np.frombuffer(mm, np.uint8, n, base)
+
+    def up(name):                       # a dense matrix into a device tensor
+        mm, base, ne, ty = m.w.t[name]
+        cols, rows = int(ne[0]), int(ne[1])
+        return cp.asarray(np.frombuffer(mm, np.uint8, Q.nbytes(ty, cols) * rows, base)), ty, rows, cols
+
+    def f32(name):
+        return cp.asarray(m.w.get(name).float().numpy().reshape(-1))
+
+    w = {}
+    for l in range(L):
+        pre = "blk.%d." % l
+        d = {"attn_norm": f32(pre + "attn_norm.weight"), "post_norm": f32(pre + "post_attention_norm.weight"),
+             "router": f32(pre + "ffn_gate_inp.weight"), "sh_g": f32(pre + "ffn_gate_inp_shexp.weight")}
+        d["sh_gate"], _, _, _ = up(pre + "ffn_gate_shexp.weight")
+        d["sh_up"], _, _, _ = up(pre + "ffn_up_shexp.weight")
+        d["sh_down"], _, _, _ = up(pre + "ffn_down_shexp.weight")
+        if l in attn_layers:
+            d["q"], _, _, _ = up(pre + "attn_q.weight")
+            d["k"], _, _, _ = up(pre + "attn_k.weight")
+            d["v"], _, _, _ = up(pre + "attn_v.weight")
+            d["o"], _, _, _ = up(pre + "attn_output.weight")
+            d["qn"], d["kn"] = f32(pre + "attn_q_norm.weight"), f32(pre + "attn_k_norm.weight")
+            d["kc"] = cp.zeros((CTX, nkv, hd), dtype=cp.float32)
+            d["vc"] = cp.zeros((CTX, nkv, hd), dtype=cp.float32)
+        else:
+            d["qkv"], _, _, _ = up(pre + "attn_qkv.weight")
+            d["agate"], _, _, _ = up(pre + "attn_gate.weight")
+            d["beta"], d["beta_rows"], _, _ = up(pre + "ssm_beta.weight")
+            d["alpha"], d["alpha_rows"], _, _ = up(pre + "ssm_alpha.weight")
+            d["cw"] = cp.asarray(m.w.get(pre + "ssm_conv1d.weight").float().numpy().reshape(-1))
+            d["ssma"], d["dtb"] = f32(pre + "ssm_a"), f32(pre + "ssm_dt.bias")
+            d["ssm_norm"] = f32(pre + "ssm_norm.weight")
+            d["ssm_out"], _, _, _ = up(pre + "ssm_out.weight")
+            d["prev"] = cp.zeros((kw - 1, 8192), dtype=cp.float32)
+            d["S"] = cp.zeros((nv, dk, dv), dtype=cp.float32)
+        # expert bytes per layer (types and sizes checked once)
+        mm, base, ne, ty = m.w.t[pre + "ffn_gate_exps.weight"]
+        d["ty_g"], d["eb_g"], d["eb_u"], d["eb_d"] = ty, Q.nbytes(ty, ne[0]) * ne[1], 0, 0
+        mm, base, ne, ty = m.w.t[pre + "ffn_down_exps.weight"]
+        d["ty_d"], d["eb_d"] = ty, Q.nbytes(ty, ne[0]) * ne[1]
+        d["eb_u"] = d["eb_g"]
+        w[l] = d
+    out_w, _, out_rows, out_cols = up("output.weight")
+    out_norm = f32("output_norm.weight")
+
+    # fixed per-layer activation buffers
+    buf = dict(h=cp.empty(H, cp.float32), x=cp.empty(H, cp.float32), y=cp.empty(H, cp.float32),
+               o=cp.empty(nh * hd, cp.float32), qg=cp.empty(2 * nh * hd, cp.float32),
+               kk=cp.empty(nkv * hd, cp.float32), vv=cp.empty(nkv * hd, cp.float32),
+               qkv=cp.empty(8192, cp.float32), z=cp.empty(nv * dv, cp.float32),
+               b=cp.empty(32, cp.float32), a=cp.empty(32, cp.float32),
+               r=cp.empty(256, cp.float32), idx=cp.empty(nused, cp.int32), wt=cp.empty(nused, cp.float32),
+               xq=cp.empty(H, cp.int8), xs=cp.empty(H // 32, cp.float32), xa=cp.empty(H // 32, cp.int32),
+               he=cp.empty(nused * fd, cp.float32), hq=cp.empty(nused * fd, cp.int8),
+               hs=cp.empty(nused * fd // 32, cp.float32), ha=cp.empty(nused * fd // 32, cp.int32),
+               yexp=cp.empty(H, cp.float32), shg=cp.empty(fd, cp.float32), shu=cp.empty(fd, cp.float32),
+               shh=cp.empty(fd, cp.float32), ysh=cp.empty(H, cp.float32), sg=cp.empty(1, cp.float32),
+               logits=cp.empty(out_rows, cp.float32))
+    idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
+
+    def set_experts(l, ids):
+        d = w[l]
+        for key, name in (("wg", "ffn_gate_exps.weight"), ("wu", "ffn_up_exps.weight"), ("wd", "ffn_down_exps.weight")):
+            mm, base, ne, ty = m.w.t["blk.%d.%s" % (l, name)]
+            eb = Q.nbytes(ty, ne[0]) * ne[1]
+            b_ = np.empty(eb * nused, np.uint8)
+            for s, e in enumerate(ids):
+                b_[s * eb:(s + 1) * eb] = np.frombuffer(mm, np.uint8, eb, base + int(e) * eb)
+            d[key] = cp.asarray(b_)
+
+    def step(h, pos):
+        for l in range(L):
+            d = w[l]
+            K.rms(buf["h"], d["attn_norm"], buf["x"], H, eps)
+            if l in attn_layers:
+                K.mv8_into(d["q"], 2 * nh * hd, H, buf["x"], buf["qg"])
+                K.mv8_into(d["k"], nkv * hd, H, buf["x"], buf["kk"])
+                K.mv8_into(d["v"], nkv * hd, H, buf["x"], buf["vv"])
+                K.attn(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, pos, d["kc"], d["vc"],
+                       buf["o"], nh, nkv, hd, rdim, eps, scale)
+                K.mv8_into(d["o"], H, nh * hd, buf["o"], buf["y"])
+            else:
+                K.mv8_into(d["qkv"], 8192, H, buf["x"], buf["qkv"])
+                K.mv8_into(d["agate"], nv * dv, H, buf["x"], buf["z"])
+                K.f32mv(d["beta"], 32, H, buf["x"], buf["b"])
+                K.f32mv(d["alpha"], 32, H, buf["x"], buf["a"])
+                if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
+                    cp.cuda.runtime.deviceSynchronize()
+                    print("    gdn l%d: |qkv| %.3f |z| %.3f |b| %.3f |a| %.3f |cw| %.3f" % (
+                        l, float(cp.linalg.norm(buf["qkv"])), float(cp.linalg.norm(buf["z"])),
+                        float(cp.linalg.norm(buf["b"])), float(cp.linalg.norm(buf["a"])),
+                        float(cp.linalg.norm(d["cw"]))))
+                K.gdn(buf["qkv"], buf["z"], buf["b"], buf["a"], d["cw"], d["prev"], kw, d["ssma"], d["dtb"],
+                      d["ssm_norm"], d["S"], buf["o"], nk, nv, dk, dv, 8192, eps)
+                if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
+                    cp.cuda.runtime.deviceSynchronize()
+                    print("    gdn l%d: |o| %.3f |S| %.3f" % (l, float(cp.linalg.norm(buf["o"])), float(cp.linalg.norm(d["S"]))))
+                K.mv8_into(d["ssm_out"], H, nv * dv, buf["o"], buf["y"])
+                if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
+                    cp.cuda.runtime.deviceSynchronize(); print("    l%d ssm_out |y| %.3f" % (l, float(cp.linalg.norm(buf["y"]))))
+            K.addscale(buf["h"], buf["y"], buf["x"], H, 1.0)
+            K.rms(buf["x"], d["post_norm"], buf["h"], H, eps)
+            K.f32mv(d["router"], 256, H, buf["h"], buf["r"])
+            K.topk(buf["r"], 256, nused, buf["idx"], buf["wt"])
+            ids = cp.asnumpy(buf["idx"])
+            set_experts(l, ids)
+            K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
+            K.gate_up_into(d["ty_g"], d["wg"], d["wu"], idx8, nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
+            K.q8_into(buf["he"], nused * fd, buf["hq"], buf["hs"], buf["ha"])
+            if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
+                cp.cuda.runtime.deviceSynchronize(); print("    l%d he |%.3f| types %d/%d" % (
+                    l, float(cp.linalg.norm(buf["he"])), d["ty_g"], d["ty_d"]))
+            K.down_into(d["ty_d"], d["wd"], idx8, nused, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["wt"], buf["yexp"])
+            if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
+                cp.cuda.runtime.deviceSynchronize(); print("    l%d after down |yexp| %.3f" % (l, float(cp.linalg.norm(buf["yexp"]))))
+            K.mv8_into(d["sh_gate"], fd, H, buf["h"], buf["shg"])
+            K.mv8_into(d["sh_up"], fd, H, buf["h"], buf["shu"])
+            K.silu_mul(buf["shg"], buf["shu"], buf["shh"], fd)
+            K.mv8_into(d["sh_down"], H, fd, buf["shh"], buf["ysh"])
+            K.f32mv(d["sh_g"], 1, H, buf["h"], buf["sg"])
+            sgh = 1.0 / (1.0 + np.exp(-float(cp.asnumpy(buf["sg"])[0])))
+            K.addscale(buf["yexp"], buf["ysh"], buf["y"], H, sgh)
+            K.addscale(buf["x"], buf["y"], buf["h"], H, 1.0)
+            if os.environ.get("KINDI_MOE_DEBUG") and (l < 3 or l == L - 1):
+                cp.cuda.runtime.deviceSynchronize()
+                print("  layer %2d: |x_pre| %.3f |y_attn| %.3f |h| %.3f |y_exp| %.3f" % (
+                    l, float(cp.linalg.norm(buf["x"])), float(cp.linalg.norm(buf["y"])),
+                    float(cp.linalg.norm(buf["h"])), float(cp.linalg.norm(buf["yexp"]))))
+        K.rms(buf["h"], out_norm, buf["x"], H, eps)
+        K.mv8_into(out_w, out_rows, out_cols, buf["x"], buf["logits"])
+        return buf["logits"]
+
+    # prompt: read the embedding rows and step through the 5 ids
+    t0 = time.perf_counter()
+    nxt = None
+    for pos, tok in enumerate(PROMPT):
+        h = cp.asarray(m.w.rows("token_embd.weight", [tok]).float().numpy()[0])
+        buf["h"][...] = h
+        lg = step(buf["h"], pos)
+        lg_h = cp.asnumpy(lg)
+        nxt = int(np.argmax(lg_h))
+        print("pos %d tok %d -> argmax %d  (top5 %s)" % (pos, tok, nxt, np.argsort(-lg_h)[:5].tolist()))
+    dt = time.perf_counter() - t0
+    print("5-token prompt eager: %.1f ms/token" % (1000 * dt / len(PROMPT)))
+    print("first generated token: %d (reference 11751)" % nxt)
+
+
+if __name__ == "__main__":
+    main()

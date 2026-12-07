@@ -86,3 +86,20 @@ class Kernels(object):
                                hq, hs, ha, top, y))
         return y
 
+    def mv8_into(self, w, rows, cols, x, y):
+        self.fn("k_moe_mv8")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
+
+    def rms(self, x, w, y, n, eps):
+        self.fn("k_moe_rms")((1,), (256,), (x, w, y, np.int32(n), np.float32(eps)))
+
+    def addscale(self, a, b, y, n, s):
+        self.fn("k_moe_addscale")(((int(n) + 255) // 256,), (256,), (a, b, y, np.int32(n), np.float32(s)))
+
+    def silu_mul(self, g, u, y, n):
+        self.fn("k_moe_silu_mul")(((int(n) + 255) // 256,), (256,), (g, u, y, np.int32(n)))
+
+    def f32mv(self, w, rows, cols, x, y):
+        self.fn("k_moe_f32mv")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
+
+    def topk(self, logits, n, k, idx, wt):
+        self.fn("k_moe_topk")((1,), (256,), (logits, np.int32(n), np.int32(k), idx, wt))
