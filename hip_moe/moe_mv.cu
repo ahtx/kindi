@@ -140,6 +140,75 @@ static __device__ __forceinline__ float block_sum(float v, float* red, int j) {
     return red[0] + red[1] + red[2] + red[3];
 }
 
+static __device__ __forceinline__ float block_sum8(float v, float* red, int j) {
+    for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o);
+    __syncthreads();
+    if ((j & 31) == 0) red[j >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int w = 0; w < 8; w++) t += red[w];
+    return t;
+}
+
+/* Full attention for one token (10 of the 40 layers). QG/KX/VX are the projections (q and its gate
+ * interleaved per head, "head" layout); QN/KN the q/k RMS norms; INVF the RoPE frequencies; KC/VC the
+ * KV cache ([cap][nkv][hd]); O the gated attention output (nh*hd, before attn_output). One block
+ * (hd threads) per q head; KV heads are shared by nh/nkv q heads, and only the first writes the cache. */
+extern "C" __global__ void k_moe_attn(const float* QG, const float* KX, const float* VX,
+                                      const float* QN, const float* KN, const float* INVF, int pos,
+                                      float* KC, float* VC, float* O, int nh, int nkv, int hd, int rdim,
+                                      float eps, float scale) {
+    const int h = blockIdx.x, j = threadIdx.x;
+    const int rep = nh / nkv, kv = h / rep;
+    __shared__ float sq[256], skv[256], sc[512], s8[8];
+    const float gate = QG[(long long)h * 2 * hd + hd + j];
+    float q = QG[(long long)h * 2 * hd + j];
+    float k = KX[kv * hd + j], v = VX[kv * hd + j];
+    q *= rsqrtf(block_sum8(q * q, s8, j) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum8(k * k, s8, j) / (float)hd + eps) * KN[j];
+    sq[j] = q; skv[j] = k;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), s = __sinf(ang);
+        if (j < half) {
+            nq = sq[j] * c - sq[j + half] * s;
+            nk = skv[j] * c - skv[j + half] * s;
+        } else {
+            nq = sq[j] * c + sq[j - half] * s;
+            nk = skv[j] * c + skv[j - half] * s;
+        }
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    const long long base = (long long)pos * nkv * hd + (long long)kv * hd;
+    if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
+    for (int t = 0; t <= pos; t++) {
+        const float* kt = KC + (long long)t * nkv * hd + (long long)kv * hd;
+        const float s = block_sum8(sq[j] * kt[j], s8, j);
+        if (j == 0) sc[t] = s * scale;
+    }
+    __syncthreads();
+    if (j == 0) {                       /* softmax over 0..pos */
+        float mx = sc[0];
+        for (int t = 1; t <= pos; t++) mx = fmaxf(mx, sc[t]);
+        float sum = 0.f;
+        for (int t = 0; t <= pos; t++) { sc[t] = __expf(sc[t] - mx); sum += sc[t]; }
+        const float r = 1.f / sum;
+        for (int t = 0; t <= pos; t++) sc[t] *= r;
+    }
+    __syncthreads();
+    float acc = 0.f;
+    for (int t = 0; t <= pos; t++) {
+        const float* vt = VC + (long long)t * nkv * hd + (long long)kv * hd;
+        acc = __fmaf_rn(sc[t], vt[j], acc);
+    }
+    O[h * hd + j] = acc / (1.f + __expf(-gate));
+}
+
 extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
                                      const float* CW, float* PREV, int kw, const float* SSMA,
                                      const float* DTB, const float* NORM, float* S, float* O,

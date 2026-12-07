@@ -63,6 +63,13 @@ class Kernels(object):
                              (qkv, z, b, a, cw, prev, np.int32(kw), ssma, dtb, norm, s, o,
                               np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c), np.float32(eps)))
 
+    def attn(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
+        """one token's full attention (grid = nh, block = hd)."""
+        self.fn("k_moe_attn")((int(nh),), (int(hd),),
+                              (qg, kx, vx, qn, kn, invf, np.int32(pos), kc, vc, o,
+                               np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
+                               np.float32(eps), np.float32(scale)))
+
     def gate_up(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa):
         """H[nu*fd] = silu(gate) * up for the nu routed experts, one launch."""
         h = self.cp.empty(int(nu) * int(fd), dtype=self.cp.float32)

@@ -198,3 +198,15 @@ step 1: rel = 0.0000002  max |d| 0
 
 Timing: 41.1 us per eager launch (about 13 us of work plus the 28 us launch floor). 30 layers eager
 = 1.23 ms/token; under graph replay that is roughly 0.4 ms.
+## Attention kernel (10 of 40 layers) - exact
+
+`k_moe_attn`: one 256-thread block per q head (16 heads, 2 KV heads, hd 256, RoPE 64 dims at base
+1e7, q layout "head" with the gate in the second half of each head). Block reductions for the q/k
+norms over all 256 threads, NeoX RoPE, KV cache writes once per KV group, per-position score by a
+block reduction, softmax, the weighted V sum and the sigmoid output gate.
+
+Validated against the reference over 5 positions (cache grows): `rel = 0.0000002`, max abs 0 on the
+gated output, `rel = 0.0000005` after `attn_output`.
+
+Timing (warm loop, fixed buffers): 23.4 us/launch at pos 4, 72.3 us at pos 128. The score loop is
+per-position, so long contexts need the batched prefill path, not this one-token kernel.
