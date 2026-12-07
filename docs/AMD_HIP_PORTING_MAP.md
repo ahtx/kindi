@@ -692,3 +692,28 @@ What is **not** present, checked by file rather than assumed:
 - **Tiel Q8_0**: there is **no reference to it anywhere in this tree** - not in the docs, the README, the
   family list (`kindi/families.json` has 13 families, none Tiel) or the code - and no model data. It is not
   a Kindi model as shipped; it needs to be identified before it can be scoped.
+
+### MoE residency: how Kindi does it (verified in code)
+
+The user-facing rule is right, and the engine already implements it: **only the routed experts are hot; the rest
+are demand-paged or served from an NVMe store.** Each family names the mode explicitly:
+
+| family | variable / planner | modes |
+|---|---|---|
+| qwen35moe (**A3B**, **Ornith**) | `KINDI_A3B_EXPERTS` (`a3b_cpu.py:39`) | `ram` (repacked into RAM), `file` (read **in place from the mapped file**, page cache), `nvme` (expert store with a RAM budget, `KINDI_XS_GB`); default `ram` when RAM has room |
+| DeepSeek V4.1 | `KINDI_DSV_EXPERTS` (`dsv41.py:437`) | `mmap` (in place) or `stream` (reads only the routed experts) |
+| Inkling 2 | `inkling2_gpu.py` planner | `hetero_k420`, `hybrid_multi`, `gpu_pinned`, `gpu_full` - "N/M experts in VRAM", "pinned cold" experts in host memory |
+
+VRAM holds the dense layers, the head and the hot experts; the rest live in the mapped file or the expert store.
+That is the design the AMD port should keep, not change.
+
+### What each still needs on Windows / ROCm here
+
+- **A3B / Ornith (qwen35moe)**: the model data (the `qwen3-30b` pack here lacks `bcodes.bin`,
+  `bcodes_index.json`, `dpm.bin`; no GGUF), and `qx_cpu.c` needs the Win32 port the porting map already lists
+  (it is the CPU expert kernel used when experts are off-card).
+- **Inkling 2 Mini**: the IQ2_M GGUF **and** a larger port than section 7.2 said:
+  `inkling2_cpu.c:19` includes `sys/mman.h`, so the 158 KB CPU library is POSIX (mmap/pthreads/dl) and needs
+  Win32 `CreateFileMapping`/`MapViewOfFile` and threading before it will even compile with MinGW; the GPU host
+  wrapper separately needs hipRTC + `LoadLibraryA` (section 7.2).
+- **Tiel**: still no reference anywhere in the tree.
