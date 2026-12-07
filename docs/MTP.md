@@ -931,3 +931,23 @@ it was supposed to win.
 That closes T13/int4 on measurement rather than projection: exact dot8 is impossible on this chip, and the
 int4 version is both slower than exact and 15/48 in token agreement. The kernels stay in the tree behind
 `KINDI_TC_I4` (never wired into a plan), and the default stays exact.
+
+### The attention chain: what can fuse and what cannot
+
+The 27B plan emits eight kernels per attention layer (16 layers, 128 of the 724 nodes): `k_rmsw_T`,
+`k_rmsw_s_T`, `k_rope2_T`, `k_store_q8_T`, `k_q8row_T`, `k_fd_q8_6`, `k_fd_comb`, `k_fold_fwht_qT`.
+They cannot all become one launch: `k_fd_comb` merges parts that `k_fd_q8_6`'s blocks wrote, so the
+combine needs a grid-wide dependency - the same wall the resid-epilogue fusion hit. That part of the
+proposal is not achievable without a cooperative launch.
+
+The prefix, however, is already fused **in the engine**: `k_att_pro` (kindi.cu:2514) does
+q-head norm + k-head norm + rope + the K/V store in one launch, grid `NH + NHKV`, block 256, with the
+same arithmetic as the three kernels the TC plan emits. It cannot be reused verbatim because it writes
+the K/V cache as **fp16** (`unsigned short`), while the TC path stores **q8 with per-block scales**
+(`k_store_q8_T`) - a different cache format and therefore different numerics.
+
+So the concrete fusion that is both possible and exact is a `k_att_pro8`: the same prologue but ending in
+`k_store_q8_T`'s q8 write. That replaces `k_rmsw_T` + `k_rmsw_s_T` + `k_rope2_T` + `k_store_q8_T`
+(4 nodes) with 1 per layer - 48 fewer boundaries, about **0.54 ms** of the 8-10 ms drain (2.5% of the
+T=1 pass) - and it does not touch the full-row dependency that defeated the epilogue fusion, because each
+head's norm and rope are 256 values inside one block.
