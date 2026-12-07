@@ -365,3 +365,33 @@ sdot4 7.8 TMAC/s and udot4 11.9 TMAC/s give ~2,600 and ~3,970 tok/s if the kerne
 peak, so 900+ prefill is reachable but needs a tiled GEMM (weight reuse across tokens, more ILP,
 udot4), not this form. The per-token work is constant, so a larger chunk only amortises weight
 traffic, not the MACs.
+## Decode cost decomposition: the token is DRAM-bound, not launch-bound
+
+Measured HIP graph node dispatch (N trivial addscale nodes, same buffers):
+
+```
+nodes    1: 0.008 ms  (8.13 us/node)
+nodes   10: 0.021 ms  (2.08 us/node)
+nodes  100: 0.158 ms  (1.58 us/node)
+nodes  400: 0.649 ms  (1.62 us/node)
+nodes  800: 1.353 ms  (1.69 us/node)
+slope: 1.68 us per node
+```
+
+So the ~400-node token graph spends ~0.67 ms in node dispatch, not the ~7 ms that the cache-warm per-kernel
+sums did not explain. The remainder is DRAM traffic: the per-matrix rates measured cache-warm (658 GB/s on
+a 17.8 MB matrix held in the 96 MB Infinity Cache) do not apply when each token streams ~3 GB of weights:
+
+| traffic per token | bytes |
+|---|---:|
+| dense projections (qkv/agate/ssm_out, 30 layers) | 1.04 GB |
+| attention q/k/v/o (10 layers) | 0.28 GB |
+| shared expert gate/up/down (40 layers) | 0.50 GB |
+| output head | 0.54 GB |
+| routed experts (8/layer, 95.5% resident) | 0.61 GB |
+| **total** | **~2.97 GB** |
+
+At an effective ~175 GB/s that is ~17 ms, which is the measured 17.2 ms/token. The decode is therefore
+bandwidth-bound; the levers left are fewer bytes (fusing the q/k/v read, a smaller head representation) or
+a higher effective rate, not launch reduction. 58.23 tok/s already meets the 55-60 target, so decode work
+stops here; prefill (where each weight read serves T tokens) is where the remaining target is.
