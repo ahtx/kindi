@@ -747,3 +747,32 @@ Progress on that path, verified today:
   `KINDI_A3B_EXPERTS=nvme` expert store (RAM budget `KINDI_XS_GB`) with the experts streamed from `E:`, and
   the engine port above before any of that can be measured. The 20.8 GB Ornith-35B-A3B is the right first
   target (47.9 GB RAM, 11.85 GB VRAM).
+
+### The MoE models run on this machine (first measurement)
+
+`E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` loads and generates through the CPU qwen35moe
+engine (`kindi/a3b_cpu.py`) with the in-file MTP head (`qwen35moe-mtp.gguf`):
+
+```
+A3B CPU: routed experts read in place from the mapped file
+A3B CPU: MTP head (qwen35moe-mtp.gguf), draft vocabulary 40960 tokens
+A3B CPU: 40 layers repacked, 13.9 GB, 12 threads (19 s)      LOADED in 20.8 s
+```
+
+| `KINDI_A3B_EXPERTS` | where the routed experts are | load | tok/s |
+|---|---|---|---|
+| `file` | streamed from the GGUF, page cache | 20.8 s | **1.07** |
+| `ram` | repacked into RAM, 27.5 GB | 22.7 s | **3.17** |
+
+That is the residency trade measured on the real model: 3x from keeping the experts resident, with the
+file mode working when RAM is short (the 73.9 GB Ornith-122B only fits that way, and would need `nvme`).
+
+The GPU side is closer than the earlier note claimed: `kindi_hip/patches.py` and `kindi_hip/qx_bridge.py`
+already port `qx_gpu.py` to hipRTC, and on this machine the patched `Kernels` compiles `qx_gpu.cu` for
+gfx1031 and loads **92 of 92 kernels** in 0.1 s from cache; ROCm PyTorch 2.15 sees the card
+(`hip 7.16`, "AMD Radeon RX 6700 XT"); and `qx_cpu.c` compiles with MinGW. The next step is the documented
+A3B split - dense layers on the GPU through `qx_gpu`, the routed experts on the CPU - which is now
+unblocked on this machine for the first time.
+
+Tiel is a 35B-A3B coder (`Tiel-Coder-35B-A3B-MTP-APEX.gguf`, 24.8 GB), i.e. the same qwen35moe family, so
+it takes the same engine with an MTP block.
