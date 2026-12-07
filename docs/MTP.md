@@ -845,3 +845,20 @@ call blocks until the GPU has finished - it is a wait, not a copy. Everything el
 last kernels, the 0.105 ms commit), and removing the AOUT read would not recover the 0.35 ms that MTP K=1 is
 short. The 2B gap is structural in the same way as the idle: it is GPU time at the end of each dependent
 chain.
+
+### 4-byte table: measured, slower, reverted
+
+The exact path's 12 lookups per group read 8-byte entries, of which only the low 4 are used (the fifth trit
+and the digit sum are extra). Halving the entry and deriving the fifth trit arithmetically -
+`d4 = (c >= 81) + (c >= 162)` - was measured on the full model:
+
+| | 8-byte entries | 4-byte + arithmetic d4 |
+|---|---|---|
+| 27B plain | **43.1** | 39.2 |
+| 27B MTP K=2 | **51.5** | 46.2 |
+
+Both exact (hash unchanged). The narrower load does not pay for the two compares and the extra dependency
+per byte: the lookups are latency-bound, not L1-bandwidth-bound. That closes the decode-gap experiments -
+L1 instead of LDS (+2.5%), 4-byte entries (-9%), two-group prefetch (-3%), double-buffered decode (-10%) -
+so the 43.1 against the 45.8 stub ceiling is the cost of any 5-trit decode, and the stub was never a
+reachable target.
