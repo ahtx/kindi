@@ -717,3 +717,33 @@ That is the design the AMD port should keep, not change.
   Win32 `CreateFileMapping`/`MapViewOfFile` and threading before it will even compile with MinGW; the GPU host
   wrapper separately needs hipRTC + `LoadLibraryA` (section 7.2).
 - **Tiel**: still no reference anywhere in the tree.
+
+### Correction: the MoE models are on this machine (E:)
+
+The earlier "model data missing" note checked only `~/.kindi`. The GGUFs are on `E:`:
+
+| size | file |
+|---|---|
+| 73.9 GB | `Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf` |
+| 35.9 GB | `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf` |
+| 24.8 GB | `Tiel-Coder-35B-A3B-MTP-APEX.gguf` (and `...-UD-Q5_K_XL.gguf`) |
+| 20.8 GB | `Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` |
+| 10.6 / 8.5 GB | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` / `Inkling-2-Mini-UD-Q2_K_XL.gguf` |
+| 0.5 GB | `qwen35moe-mtp.gguf` (the A3B/Ornith MTP head) |
+
+So **Tiel is a 35B-A3B coder** (qwen35moe family), and A3B/Ornith/Tiel/Inkling are data-ready. The blocker is
+the engine path, not the models.
+
+Progress on that path, verified today:
+
+- **`qx_cpu.c` (the CPU expert kernels) compiles on Windows/MinGW.** `gcc -O2 -std=gnu11 -march=native
+  -mavx2 -mfma -Ikindi -c kindi/qx_cpu.c` exits 0 and produces a 137 KB object; it includes
+  `kindi/windows_port.h`, which supplies the POSIX pieces MinGW lacks. So the half that runs the off-card
+  experts is no longer a port.
+- **The remaining port is `qx_gpu.py`**: it compiles `qx_gpu.cu` with NVRTC and loads PTX through the CUDA
+  driver API. On ROCm that must become hipRTC to a code object plus `hipModuleLoadData`, the same shape as
+  section 7.2 for Inkling.
+- **`Ornith-1.5-122B` is 73.9 GB against 47.9 GB of RAM.** It cannot be resident; it would need the
+  `KINDI_A3B_EXPERTS=nvme` expert store (RAM budget `KINDI_XS_GB`) with the experts streamed from `E:`, and
+  the engine port above before any of that can be measured. The 20.8 GB Ornith-35B-A3B is the right first
+  target (47.9 GB RAM, 11.85 GB VRAM).
