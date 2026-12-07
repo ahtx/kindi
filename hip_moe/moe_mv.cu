@@ -181,10 +181,11 @@ static __device__ __forceinline__ float block_sum8(float v, float* red, int j) {
  * KV cache ([cap][nkv][hd]); O the gated attention output (nh*hd, before attn_output). One block
  * (hd threads) per q head; KV heads are shared by nh/nkv q heads, and only the first writes the cache. */
 extern "C" __global__ void k_moe_attn(const float* QG, const float* KX, const float* VX,
-                                      const float* QN, const float* KN, const float* INVF, int pos,
+                                      const float* QN, const float* KN, const float* INVF, const int* POS,
                                       float* KC, float* VC, float* O, int nh, int nkv, int hd, int rdim,
                                       float eps, float scale) {
     const int h = blockIdx.x, j = threadIdx.x;
+    const int pos = *POS;
     const int rep = nh / nkv, kv = h / rep;
     __shared__ float sq[256], skv[256], sc[512], s8[8];
     const float gate = QG[(long long)h * 2 * hd + hd + j];
@@ -388,4 +389,9 @@ extern "C" __global__ void k_moe_topk(const float* L, int n, int K, int* IDX, fl
         IDX[t] = bi; Wt[t] = bv; tot += bv; s[bi] = -1.f;
     }
     for (int t = 0; t < K; t++) Wt[t] /= tot;
+}
+
+extern "C" __global__ void k_moe_addgated(const float* A, const float* B, const float* SG, float* Y, int n) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n) Y[k] = __fmaf_rn(1.f / (1.f + __expf(-SG[0])), B[k], A[k]);
 }

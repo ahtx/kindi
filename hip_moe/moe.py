@@ -64,11 +64,12 @@ class Kernels(object):
                               np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c), np.float32(eps)))
 
     def attn(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
-        """one token's full attention (grid = nh, block = hd)."""
+        """one token's full attention (grid = nh, block = hd); pos is a device int32 scalar."""
         self.fn("k_moe_attn")((int(nh),), (int(hd),),
-                              (qg, kx, vx, qn, kn, invf, np.int32(pos), kc, vc, o,
+                              (qg, kx, vx, qn, kn, invf, pos, kc, vc, o,
                                np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
                                np.float32(eps), np.float32(scale)))
+
 
     def gate_up(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa):
         """H[nu*fd] = silu(gate) * up for the nu routed experts, one launch."""
@@ -103,3 +104,6 @@ class Kernels(object):
 
     def topk(self, logits, n, k, idx, wt):
         self.fn("k_moe_topk")((1,), (256,), (logits, np.int32(n), np.int32(k), idx, wt))
+
+    def addgated(self, a, b, sg, y, n):
+        self.fn("k_moe_addgated")(((int(n) + 255) // 256,), (256,), (a, b, sg, y, np.int32(n)))

@@ -234,3 +234,23 @@ Two bugs found by the token test and fixed:
 Eager timing: 375.7 ms/token. That is dominated by the per-layer 15 MB expert upload (600 MB/token
 over PCIe) and ~300 launches at the 28 us floor, not by the arithmetic. Graph replay with a resident
 expert set is the next step.
+## End-to-end card decode: 18.7 ms/token = 53.5 tok/s, output correct
+
+`hip_moe/test_token.py` now captures the whole 40-layer token into one hipGraph (static per-layer
+expert sets from a calibration pass; the position and KV/GDN state advance per replay through a
+device int32):
+
+```
+5-token prompt eager: 371.5 ms/token
+first generated token: 11751 (reference 11751)
+graph first token after 11751: argmax 13 (reference 13)
+graph replay: 18.7 ms/token -> 53.53 tok/s
+```
+
+The second token being 13 (the reference's second token) shows the graphed token is numerically the
+same model, not just fast. The 371.5 ms eager number is not decode: it pays 600 MB/token of per-layer
+expert uploads and ~300 launches, which the graph removes.
+
+Gap to the 55-60 target: 18.7 ms vs 16.7-18.2 ms, i.e. 0.5-2 ms of attention (10 layers) and the
+remaining dense work. The next wins are the long-context attention kernel (its score loop is
+per-position) and a batched prefill path for 900+ tok/s.

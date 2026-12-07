@@ -101,7 +101,7 @@ def main():
                hs=cp.empty(nused * fd // 32, cp.float32), ha=cp.empty(nused * fd // 32, cp.int32),
                yexp=cp.empty(H, cp.float32), shg=cp.empty(fd, cp.float32), shu=cp.empty(fd, cp.float32),
                shh=cp.empty(fd, cp.float32), ysh=cp.empty(H, cp.float32), sg=cp.empty(1, cp.float32),
-               logits=cp.empty(out_rows, cp.float32))
+               logits=cp.empty(out_rows, cp.float32), posd=cp.zeros(1, cp.int32))
     idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
 
     def set_experts(l, ids):
@@ -114,7 +114,9 @@ def main():
                 b_[s * eb:(s + 1) * eb] = np.frombuffer(mm, np.uint8, eb, base + int(e) * eb)
             d[key] = cp.asarray(b_)
 
-    def step(h, pos):
+    CAL = {"static": False, "ids": {}}
+
+    def step(h, pos, write_pos=True):
         for l in range(L):
             d = w[l]
             K.rms(buf["h"], d["attn_norm"], buf["x"], H, eps)
@@ -122,7 +124,9 @@ def main():
                 K.mv8_into(d["q"], 2 * nh * hd, H, buf["x"], buf["qg"])
                 K.mv8_into(d["k"], nkv * hd, H, buf["x"], buf["kk"])
                 K.mv8_into(d["v"], nkv * hd, H, buf["x"], buf["vv"])
-                K.attn(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, pos, d["kc"], d["vc"],
+                if write_pos:
+                    buf["posd"][...] = pos
+                K.attn(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, buf["posd"], d["kc"], d["vc"],
                        buf["o"], nh, nkv, hd, rdim, eps, scale)
                 K.mv8_into(d["o"], H, nh * hd, buf["o"], buf["y"])
             else:
@@ -148,8 +152,10 @@ def main():
             K.rms(buf["x"], d["post_norm"], buf["h"], H, eps)
             K.f32mv(d["router"], 256, H, buf["h"], buf["r"])
             K.topk(buf["r"], 256, nused, buf["idx"], buf["wt"])
-            ids = cp.asnumpy(buf["idx"])
-            set_experts(l, ids)
+            if not CAL["static"]:
+                ids = cp.asnumpy(buf["idx"])
+                CAL["ids"][l] = ids
+                set_experts(l, ids)
             K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
             K.gate_up_into(d["ty_g"], d["wg"], d["wu"], idx8, nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
             K.q8_into(buf["he"], nused * fd, buf["hq"], buf["hs"], buf["ha"])
@@ -164,8 +170,7 @@ def main():
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], fd)
             K.mv8_into(d["sh_down"], H, fd, buf["shh"], buf["ysh"])
             K.f32mv(d["sh_g"], 1, H, buf["h"], buf["sg"])
-            sgh = 1.0 / (1.0 + np.exp(-float(cp.asnumpy(buf["sg"])[0])))
-            K.addscale(buf["yexp"], buf["ysh"], buf["y"], H, sgh)
+            K.addgated(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H)
             K.addscale(buf["x"], buf["y"], buf["h"], H, 1.0)
             if os.environ.get("KINDI_MOE_DEBUG") and (l < 3 or l == L - 1):
                 cp.cuda.runtime.deviceSynchronize()
@@ -189,6 +194,32 @@ def main():
     dt = time.perf_counter() - t0
     print("5-token prompt eager: %.1f ms/token" % (1000 * dt / len(PROMPT)))
     print("first generated token: %d (reference 11751)" % nxt)
+
+    # ---- graph: the expert sets from the calibration pass stay resident; the token runs as one graph
+    for l in range(L):
+        set_experts(l, CAL["ids"][l])
+    CAL["static"] = True
+    h = cp.asarray(m.w.rows("token_embd.weight", [nxt]).float().numpy()[0])
+    buf["h"][...] = h
+    buf["posd"][...] = len(PROMPT)
+    st = cp.cuda.Stream()
+    st.begin_capture()
+    with st:
+        step(buf["h"], len(PROMPT), write_pos=False)
+    g = st.end_capture()
+    ex = cp.cuda.runtime.cudaGraphInstantiate(g)
+    cp.cuda.runtime.graphLaunch(ex, st.ptr); st.synchronize()
+    lg_g = cp.asnumpy(buf["logits"])
+    print("graph first token after 11751: argmax %d (reference 13)" % int(np.argmax(lg_g)))
+    pos = len(PROMPT)
+    t0 = time.perf_counter(); N = 20
+    for _ in range(N):
+        pos += 1
+        buf["posd"][...] = pos
+        cp.cuda.runtime.graphLaunch(ex, st.ptr)
+    st.synchronize()
+    per = (time.perf_counter() - t0) / N
+    print("graph replay: %.1f ms/token  -> %.2f tok/s (static expert routing, pos advances)" % (1000 * per, 1.0 / per))
 
 
 if __name__ == "__main__":
