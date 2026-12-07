@@ -319,3 +319,32 @@ so the exact path is eager per layer by construction.
 Next for the exact path's speed: batch the router read (one D2H per token is impossible because the
 router depends on each layer's output), or keep the CPU part off the critical path as Kindi does with
 more CPU cores. On this 6-core box the fast path is the one to optimise toward 55-60.
+## Decode target hit: 58.23 tok/s, tokens 11751 then 13
+
+The dense side moved to the integer Q8_0 GEMV (`k_moe_mv8i`: the activation quantized per 32 values,
+`sdot4` on the weights, one fp32 scale per block), the same arithmetic the expert kernels use. Measured
+per matrix on the card:
+
+| matrix | fp32 GEMV | integer GEMV |
+|---|---:|---:|
+| attn_qkv 8192x2048 | 271 GB/s | **658 GB/s** (cache-warm) |
+| ssm_out 2048x4096 | 225 GB/s | **410 GB/s** |
+| output head 248320x2048 | 304 GB/s | **372 GB/s** (1.78 -> 1.45 ms) |
+
+Wired in (quantize each layer's input once, reuse it for every matrix that reads it):
+
+```
+pos 4 tok 369 -> argmax 11751 (reference 11751)
+graph first token after 11751: argmax 13 (reference 13)
+graph replay: 17.2 ms/token -> 58.23 tok/s
+```
+
+That is inside the 55-60 tok/s decode target, with the reference sequence.
+
+A bug found on the way: the activation quantizer's per-block sum buffer was aliased onto the scale
+buffer for the 4096-wide GDN/attention outputs, so each scale was overwritten by the integer sum; the
+first run showed 61.80 tok/s with flat logits. With separate buffers the output is correct and the rate
+is 58.23.
+
+Remaining: prefill (token-by-token; no 4K measurement, 900+ unverified), flow_trace of the 17.2 ms
+token, the other models, and the older 2B MTP/idle/int4 items.

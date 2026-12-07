@@ -406,3 +406,27 @@ extern "C" __global__ void k_moe_lookup(const int* IDX, const int* SLOT, int n, 
     OUT[i] = (s >= 0) ? s : 0;
     WOUT[i] = (s >= 0) ? W[i] : 0.f;
 }
+
+/* Q8_0 GEMV by integer dot: Y[r] = sum_c W[r,c] X[c], X quantized per 32 values (k_moe_q8).
+ * w_i = d * q_i; sum(w x) = d * sum(q . q_x) * dx, the inner sum a single sdot4 chain. */
+extern "C" __global__ void k_moe_mv8i(const u8* W, int rows, int cols, const signed char* XQ,
+                                      const float* XS, float* Y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const long long rb = (long long)(cols >> 5) * 34;
+    const u8* r = W + (long long)row * rb;
+    const int nb = cols >> 5;
+    int S = 0;
+    float acc = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        const u8* blk = r + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const int* xq = (const int*)(XQ + ((long long)b << 5));
+        int t = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) t = sdot4(q[i], xq[i], t);
+        acc = __fmaf_rn(h2f_bits((unsigned short)(blk[0] | (blk[1] << 8))) * XS[b], (float)t, acc);
+    }
+    for (int off = 16; off; off >>= 1) acc += __shfl_down(acc, off, 32);
+    if (lane == 0) Y[row] = acc;
+}

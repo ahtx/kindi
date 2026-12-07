@@ -138,7 +138,11 @@ def main():
                shh=cp.empty(fd, cp.float32), ysh=cp.empty(H, cp.float32), sg=cp.empty(1, cp.float32),
                logits=cp.empty(out_rows, cp.float32), posd=cp.zeros(1, cp.int32),
                slot=cp.empty(nused, cp.int32), wte=cp.empty(nused, cp.float32),
-               cpu_part=cp.empty(H, cp.float32))
+               cpu_part=cp.empty(H, cp.float32),
+               oq=cp.empty(nv * dv, cp.int8), os=cp.empty(nv * dv // 32, cp.float32),
+               oa=cp.empty(nv * dv // 32, cp.int32),
+               shq=cp.empty(fd, cp.int8), shs=cp.empty(fd // 32, cp.float32),
+               sha=cp.empty(fd // 32, cp.int32))
     idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
 
     def set_experts(l, ids):
@@ -159,18 +163,20 @@ def main():
         for l in range(L):
             d = w[l]
             K.rms(buf["h"], d["attn_norm"], buf["x"], H, eps)
+            K.q8_into(buf["x"], H, buf["xq"], buf["xs"], buf["xa"])
             if l in attn_layers:
-                K.mv8_into(d["q"], 2 * nh * hd, H, buf["x"], buf["qg"])
-                K.mv8_into(d["k"], nkv * hd, H, buf["x"], buf["kk"])
-                K.mv8_into(d["v"], nkv * hd, H, buf["x"], buf["vv"])
+                K.mv8i(d["q"], 2 * nh * hd, H, buf["xq"], buf["xs"], buf["qg"])
+                K.mv8i(d["k"], nkv * hd, H, buf["xq"], buf["xs"], buf["kk"])
+                K.mv8i(d["v"], nkv * hd, H, buf["xq"], buf["xs"], buf["vv"])
                 if write_pos:
                     buf["posd"][...] = pos
                 K.attn(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, buf["posd"], d["kc"], d["vc"],
                        buf["o"], nh, nkv, hd, rdim, eps, scale)
-                K.mv8_into(d["o"], H, nh * hd, buf["o"], buf["y"])
+                K.q8_into(buf["o"], nh * hd, buf["oq"], buf["os"], buf["oa"])
+                K.mv8i(d["o"], H, nh * hd, buf["oq"], buf["os"], buf["y"])
             else:
-                K.mv8_into(d["qkv"], 8192, H, buf["x"], buf["qkv"])
-                K.mv8_into(d["agate"], nv * dv, H, buf["x"], buf["z"])
+                K.mv8i(d["qkv"], 8192, H, buf["xq"], buf["xs"], buf["qkv"])
+                K.mv8i(d["agate"], nv * dv, H, buf["xq"], buf["xs"], buf["z"])
                 K.f32mv(d["beta"], 32, H, buf["x"], buf["b"])
                 K.f32mv(d["alpha"], 32, H, buf["x"], buf["a"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
@@ -184,7 +190,8 @@ def main():
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
                     cp.cuda.runtime.deviceSynchronize()
                     print("    gdn l%d: |o| %.3f |S| %.3f" % (l, float(cp.linalg.norm(buf["o"])), float(cp.linalg.norm(d["S"]))))
-                K.mv8_into(d["ssm_out"], H, nv * dv, buf["o"], buf["y"])
+                K.q8_into(buf["o"], nv * dv, buf["oq"], buf["os"], buf["oa"])
+                K.mv8i(d["ssm_out"], H, nv * dv, buf["oq"], buf["os"], buf["y"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                     cp.cuda.runtime.deviceSynchronize(); print("    l%d ssm_out |y| %.3f" % (l, float(cp.linalg.norm(buf["y"]))))
             K.addscale(buf["h"], buf["y"], buf["x"], H, 1.0)
@@ -215,10 +222,11 @@ def main():
             K.down_into(d["ty_d"], d["wd"], buf["slot"], nused, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["wte"], buf["yexp"])
             if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                 cp.cuda.runtime.deviceSynchronize(); print("    l%d after down |yexp| %.3f" % (l, float(cp.linalg.norm(buf["yexp"]))))
-            K.mv8_into(d["sh_gate"], fd, H, buf["h"], buf["shg"])
-            K.mv8_into(d["sh_up"], fd, H, buf["h"], buf["shu"])
+            K.mv8i(d["sh_gate"], fd, H, buf["xq"], buf["xs"], buf["shg"])
+            K.mv8i(d["sh_up"], fd, H, buf["xq"], buf["xs"], buf["shu"])
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], fd)
-            K.mv8_into(d["sh_down"], H, fd, buf["shh"], buf["ysh"])
+            K.q8_into(buf["shh"], fd, buf["shq"], buf["shs"], buf["sha"])
+            K.mv8i(d["sh_down"], H, fd, buf["shq"], buf["shs"], buf["ysh"])
             K.f32mv(d["sh_g"], 1, H, buf["h"], buf["sg"])
             K.addgated(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H)
             K.addscale(buf["x"], buf["y"], buf["h"], H, 1.0)
@@ -228,7 +236,8 @@ def main():
                     l, float(cp.linalg.norm(buf["x"])), float(cp.linalg.norm(buf["y"])),
                     float(cp.linalg.norm(buf["h"])), float(cp.linalg.norm(buf["yexp"]))))
         K.rms(buf["h"], out_norm, buf["x"], H, eps)
-        K.mv8_into(out_w, out_rows, out_cols, buf["x"], buf["logits"])
+        K.q8_into(buf["x"], H, buf["xq"], buf["xs"], buf["xa"])
+        K.mv8i(out_w, out_rows, out_cols, buf["xq"], buf["xs"], buf["logits"])
         return buf["logits"]
 
     # prompt: read the embedding rows and step through the 5 ids
