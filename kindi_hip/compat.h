@@ -80,16 +80,30 @@ struct __kindi_half2 {
 };
 #endif
 
+/* fp16 bits -> float by integer arithmetic. hipRTC on gfx1031 compiles both the
+ * `union { unsigned short; _Float16 }` pun and the ROCm header's __half2float to
+ * 0.0 (measured: every Q8_0/Q4_K scale decoded as 0). This form is exact for
+ * normals, subnormals, inf and NaN and cannot be miscompiled. */
 static __device__ __forceinline__ float __kindi_h2f_u16(unsigned short h) {
-  union { unsigned short u; __fp16 f; } cv;
-  cv.u = h;
-  return (float)cv.f;
+  unsigned int s = (unsigned int)(h & 0x8000u) << 16;
+  unsigned int e = (h >> 10) & 0x1Fu;
+  unsigned int m = h & 0x3FFu;
+  if (e == 0) {
+    if (m == 0) return __int_as_float((int)s);
+    int sh = 0;
+    while ((m & 0x400u) == 0) { m <<= 1; sh++; }
+    m &= 0x3FFu;
+    return __int_as_float((int)(s | ((unsigned int)(113 - sh) << 23) | (m << 13)));
+  }
+  if (e == 31) return __int_as_float((int)(s | 0x7F800000u | (m << 13)));
+  return __int_as_float((int)(s | ((e + 112) << 23) | (m << 13)));
 }
 
 static __device__ __forceinline__ unsigned short __kindi_f2h_u16(float x) {
-  union { unsigned short u; __fp16 f; } cv;
-  cv.f = (__fp16)x;
-  return cv.u;
+  _Float16 f = (_Float16)x;                    /* round to nearest even */
+  unsigned short h;
+  __builtin_memcpy(&h, &f, sizeof(h));
+  return h;
 }
 
 static __device__ __forceinline__ unsigned int __kindi_f2h2_u32(float hi, float lo) {
@@ -128,11 +142,27 @@ static __device__ __forceinline__ float __high2float(__half2 v) { return (float)
 #endif
 #else
 #include <hip/hip_fp16.h>
+/* The header's __half2float is a union pun of _Float16 (amd_hip_fp16.h:485) that
+ * hipRTC compiles to zero on gfx1031; decode the bits by integer arithmetic. */
 static __device__ __forceinline__ float __kindi_h2f_u16(unsigned short h) {
-  return __half2float(__ushort_as_half(h));
+  unsigned int s = (unsigned int)(h & 0x8000u) << 16;
+  unsigned int e = (h >> 10) & 0x1Fu;
+  unsigned int m = h & 0x3FFu;
+  if (e == 0) {
+    if (m == 0) return __int_as_float((int)s);
+    int sh = 0;
+    while ((m & 0x400u) == 0) { m <<= 1; sh++; }
+    m &= 0x3FFu;
+    return __int_as_float((int)(s | ((unsigned int)(113 - sh) << 23) | (m << 13)));
+  }
+  if (e == 31) return __int_as_float((int)(s | 0x7F800000u | (m << 13)));
+  return __int_as_float((int)(s | ((e + 112) << 23) | (m << 13)));
 }
 static __device__ __forceinline__ unsigned short __kindi_f2h_u16(float x) {
-  return __half_as_ushort(__float2half(x));
+  _Float16 f = (_Float16)x;
+  unsigned short h;
+  __builtin_memcpy(&h, &f, sizeof(h));
+  return h;
 }
 static __device__ __forceinline__ unsigned int __kindi_f2h2_u32(float hi, float lo) {
   return ((unsigned int)__kindi_f2h_u16(hi) << 16) | (unsigned int)__kindi_f2h_u16(lo);

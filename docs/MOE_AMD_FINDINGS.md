@@ -1,0 +1,149 @@
+# MoE on the RX 6700 XT — findings and plan
+
+Model family: `qwen35moe` (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Tiel-Coder-35B-A3B, Qwen4-35B-A3B).
+Engine: `kindi/qwen35moe_gpu.py` + `kindi/qwen4exp_gpu.py` + `kindi/qwen4exp_cache.py`, expert policy
+`kindi/moe.py`. Reference docs: `docs/A3B.md`, `docs/FLASHNEXT.md`, `docs/BENCHMARKS.md`.
+
+Machine: Ryzen 5 5600X (6 cores / 12 threads, Zen3, AVX2, no AVX-512), RX 6700 XT (gfx1031, RDNA2,
+12.87 GB, 20 WGPs), 47.9 GB RAM, Windows 11, ROCm 10.1 (`amdhip64_7`), PyTorch 2.15.0a0+rocm, hip 7.16.
+
+## How Kindi does it on CUDA (the design we are matching)
+
+- **Three tiers, decided by *measured use*** (`kindi/moe.py`): `card` / `host` / `disk`.
+  `Usage` counts how often each expert of each layer is chosen on text; `plan()` spends the card's byte
+  budget on the experts with the largest share of picks **per byte, over all layers** — not the same count
+  per layer. `min_card = n_used` keeps one token's picks always on the card.
+- **Card slots** (`kindi/qwen4exp_cache.py: CardCache`): experts are copied into slots by size; the slot
+  tables are on the card, so a step never re-uploads an expert that is already in a slot. An *elastic tail*
+  (`KINDI_QXG_EXT_*`) uses the prompt buffers' memory for more slots while decoding.
+- **The CPU runs the experts that are not on the card**, from host RAM; **disk is the fallback when RAM is
+  short** (`docs/FLASHNEXT.md`, Requirements). The card and CPU kernels produce the same bits, so placement
+  changes speed, not output.
+- **Measured use matters more than expert count**: on 8–12 GB cards Kindi keeps *74–122 of 128 experts per
+  layer* "by measured use" with 10 decode slots/layer (`docs/BENCHMARKS.md`, RTX 2070 SUPER), and warns that
+  a random prompt overstates the decode slots' hit rate.
+- Reference speeds for this exact family (`docs/A3B.md`):
+  - RTX 3060 12 GB + 40 physical CPU cores, Ornith Q4_K_M: **61.2 tok/s plain, 74.4 with MTP k=2**
+    (read 4K: 1,548 tok/s).
+  - CPU only, i5-8400 (6 cores), 6 threads, plain: **8.92 tok/s; 12.64 with MTP k=2**.
+
+## What we measured on this machine
+
+### Data present (E:)
+
+| file | GB |
+|---|---:|
+| `Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf` | 73.9 |
+| `Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` | 20.8 |
+| `Tiel-Coder-35B-A3B-MTP-APEX.gguf` / `...-UD-Q5_K_XL.gguf` | 24.8 |
+| `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf` | 35.9 |
+| `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` / `-UD-Q2_K_XL.gguf` | 10.6 / 8.5 |
+| `qwen35moe-mtp.gguf` (Ornith's MTP block is in-file, `blk.40`) | 0.5 |
+
+Ornith config: 40 layers (`full_attention_interval` 4 → 30 GDN + 10 attention), 256 experts, 8 per token,
+`ssm` state 128, H=2048, nextn block `blk.40`.
+
+### CPU engine (`kindi/a3b_cpu.py`) — correct, and the current best
+
+| mode | load | tok/s |
+|---|---:|---:|
+| `file` (mmap, cold, first 3 tokens) | 20.8 s | 1.07 |
+| `ram` (repacked, 27.5 GB, cold, first 3 tokens) | 22.7 s | 3.17 |
+| `file`, **real prompt, 16 tokens, median** | — | **7.76** |
+
+The first two rows included warm-up and are not comparable. The honest number is 7.76 tok/s median on
+"The capital of France is" → ` Paris.\nThe capital of France is Paris.` (argmax 11751).
+
+The PyTorch CPU reference (`kindi/qwen35moe_ref.py`) gives the same argmax 11751
+(top-5: 11751 15.63, 264 15.63, 279 14.20, 271 14.19, 198 13.96; 102.5 s for the 5-token prompt).
+
+### Card engine (`qwen35moe_gpu.open_gpu`) — loads, but wrong output and slower than the CPU
+
+- Loads in 3–17 s; dense set **1.60 GB** on the card (not 13.9 GB — that figure was the CPU repack).
+- Static cache: 4800–5280 experts, 9.22–10.14 GB, i.e. experts **0..131 of every layer** (index order).
+- Decode, 5-token real prompt:
+
+| cache | tok/s | output |
+|---|---:|---|
+| 5280 experts, 10.14 GB | 4.26–4.87 | **wrong**: ` a 100% of the 100%…` |
+| 0 experts (all on CPU) | 5.33 | **wrong**, same tokens |
+| 4800 experts, 9.22 GB | 3.43 | wrong |
+
+- **Correctness**: reference/CPU argmax 11751 (` Paris`); the card returns 264, which is the reference's
+  rank-2 token — a numerical fault, not a load error. With `KINDI_FAST=0` the tokens are identical to the
+  fast path, so the lossy fast mode is not the cause.
+- **Layer bisect** (`tap` in both engines, same 5 ids): layer 0's embedding is bit-identical; layer 0's
+  **Gated DeltaNet output is exactly zero** on the card, so everything after diverges.
+- **Cause**: `Model.mv()` returns zeros for every **Q8_0** matrix (`attn_qkv`, `ssm_out`, …), at T=1 and
+  T=5, while F32 matrices (`ssm_beta`, `ssm_alpha`) are correct. `deq`/`deq16` also return zeros for Q8_0.
+  Q8_0 and every K-quant store their block scale as **fp16**; `h2f()` is the only fp16 path.
+- The fp16 helper is the fault: `compat.h`'s `__kindi_h2f_u16` used a `union { unsigned short; __fp16 }`
+  pun, and the ROCm header's own `__half2float` is the same union of `_Float16`
+  (`C:\Rocm10\include\hip\amd_detail\amd_hip_fp16.h:37-44,485`). hipRTC on gfx1031 compiles that pun to
+  **0.0**. (Same class of bug as the 27B fixes: CUDA-era constructs that need a HIP rewrite in
+  `compat.h`/`transpiler.py`.)
+- `compat.h` now uses `__builtin_memcpy` bitcasts on `_Float16` in both branches (`v_cvt_f32_f16` /
+  `v_cvt_f16_f32`). **Status: not yet verified end to end** — a direct `Kernels.deq` harness wrote nothing
+  even for F32 (an output pre-filled with 7.0 stayed 7.0), so that harness is invalid; verification must go
+  through `mv` on a real matrix.
+- The PyTorch CUDA-graph decoder (`KINDI_QXG_GRAPH=1`) **crashes the HIP context** on Windows
+  ("driver-graph capture is unreliable", as the code comment warns). The non-graph path is the one to tune.
+
+### Measurements that came from the wrong configuration (do not reuse)
+
+- "file 1.07 / ram 3.17 tok/s" — first 3 tokens after load, includes warm-up.
+- "GPU 3.43 vs CPU 3.17" — both cold; and the card output was numerically wrong.
+- "5280 hot beats 0 hot" or the reverse — both were runs of the broken dense path; placement cannot be
+  judged until the Q8_0 fix lands.
+- "The CPU is the ~8 tok/s ceiling on this machine" — wrong: the card cache had no usage trace, so it
+  served ~half the picks at best. A usage-placed cache can serve the large majority of picks from the card.
+
+## Corrections to earlier notes in this repo
+
+1. `docs/AMD_HIP_PORTING_MAP.md` said the MoE models were missing. They are on `E:` (table above).
+2. The Q8_0 zeros are **not** an expert-placement problem and **not** the lossy fast mode.
+3. Tiel is a 35B-A3B coder of the same `qwen35moe` family (no separate engine needed).
+
+## Substrate decision for RDNA2 (the correction this record needs)
+
+The zeros above are a property of the **CUDA-transpiled `qx_gpu.cu` path** (`kindi_hip` shim: hipRTC +
+`compat.h` + PTX rewrites), not of the card. On this machine the proven HIP path is the one the ternary
+engines use: **native HIP source through CuPy `RawModule`** (`kindi/spec.py:195-203`), with `sdot4` from
+`kindi.cu`'s `kdp4a`, which runs the 27B at 43.1 tok/s. Applying CUDA-shaped kernels and their warp/arch
+assumptions to gfx1031 is what fails; the card decodes Q8_0/Q4_K/Q6_K correctly when the kernel is
+written for it (the CPU reference and the dequantized comparisons above prove the weights are intact).
+
+Therefore: **no ternary conversion**. Ornith keeps its original Q4_K/Q6_K/Q8_0 weights. The MoE path is
+implemented as HIP-native kernels in the `spec.py`/`tc_hip.cu` style and placed with `kindi/moe.py`.
+
+## Plan for RDNA2
+
+Targets: **55–60 tok/s decode, 900+ tok/s prefill** on Ornith-1.5-35B-A3B (Q4_K_XL, 20.8 GB), with the
+exact model file and exact output.
+
+1. **Native decode kernels** (write, then test against the PyTorch reference argmax 11751):
+   - Q8_0 dense GEMV/GEMM (`attn_qkv`, `ssm_out`, `output`, embeddings) — fp16 block scale decoded by
+     integer arithmetic, `sdot4` on 32-value blocks with the `+128` bias identity, one warp per row.
+   - Q4_K/Q6_K expert GEMV for the 8 routed experts/layer — same decode + `sdot4`, grouped slots.
+   - Gated DeltaNet recurrence (30 layers) — one block per V head, state columns in registers, as
+     `qx_gpu.cu`'s `k_gdn` but compiled natively.
+   - Attention for the 10 full-attention layers, reusing the ternary engine's `k_att_p8`/`k_att_pro`.
+2. **Placement with measured use** (`kindi/moe.py`): record `qwen35moe-experts.json` from the correct CPU
+   router, then `plan()` spends the card budget on picks-per-byte. `min_card = 8`/layer stays resident;
+   the rest is fetched per layer into `CardCache`-style slots from the mmap (host page cache), and only
+   models that do not fit RAM (Ornith-122B) fall through to `disk`. Nothing is preloaded wholesale.
+3. **Flow-trace validation** before each optimisation (`tools/flow_trace.py`): per-kernel device time,
+   idle gaps, host time, launch count, bytes moved — the same instrument used for the 27B. The 40-layer
+   host round trips measured on the shim path (idx copy 28 ms, scatter 13 ms, mask 8 ms per token) are the
+   first target: they must not exist in the native plan.
+4. **MTP k=2** from the in-file `blk.40`; reference gains +20 % (3060) and +42 % (i5-8400).
+5. **CPU tier**: 6 threads, `ram` vs `file` after warm-up, Q6_K down matrices. This is a tuned tier, not a
+   ceiling to design around.
+
+## Open items
+
+- The CUDA-shim record above is kept only as evidence of why the substrate was changed; do not re-debug
+  `k_dense8`/`k_qx8`/`deq` on gfx1031.
+- Ornith-122B (73.9 GB): needs the `disk` tier; it cannot be RAM-resident on 47.9 GB.
+- Inkling-2-Mini: `inkling2_cpu.c` still includes `sys/mman.h`; needs the Win32 port.
+

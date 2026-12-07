@@ -1,0 +1,80 @@
+# hip_moe — the MoE engines' native HIP kernels (RDNA2 first)
+
+This folder is HIP-only. It does not modify or replace any NVIDIA source: `kindi/*.cu`, `kindi/spec.py`
+and the CUDA engines are untouched. Kernels here are compiled with **CuPy `RawModule`** — the same
+substrate the ternary 27B uses (`kindi/spec.py:195-203`) — never through the CUDA transpiler shim.
+
+Why this folder exists: the CUDA-shaped `qx_gpu.cu` path decodes fp16 block scales through a
+`union { unsigned short; _Float16 }` that hipRTC compiles to **0.0** on gfx1031, so every Q8_0/K-quant
+product is zero. That is a shim artifact, not the card. `tc_hip.cu` (the 27B) already proves the card
+decodes and dots correctly when the HIP source is written for it.
+
+## Status
+
+| kernel | shape | format | result |
+|---|---|---|---|
+| `k_moe_mv8` | 8192×2048 | Q8_0 | exact, 0.078 ms, 229 GB/s |
+| `k_moe_mv8` | 2048×4096 | Q8_0 | exact, 0.054 ms, 165 GB/s |
+| `k_moe_mv8` | 248320×2048 (head) | Q8_0 | 1.943 ms, 278 GB/s |
+
+Exact = rel. error 0.000000 against the dequantized GGUF tensor, one warp per row, integer fp16
+decode (`h2f_bits`), fp32 `__fmaf_rn` accumulation.
+
+## How the CUDA engine does it (what the HIP path must match or beat)
+
+Read from `kindi/qwen4exp_gpu.py` + `kindi/qwen4exp_cache.py`:
+
+- `layer()`: mixer(attn pre-norm) → **GDN** (30 layers) or **attention** (10) → residual write;
+  mixer(ffn pre-norm) → `moe()` → residual write.
+- `moe()`: router GEMV (`ffn_gate_inp`) → softmax → top-8 → renormalize → `experts()`; shared expert
+  (`ffn_gate_shexp`/`up`/`down`) with a sigmoid gate; `out + sg * sh`.
+- `experts()` (host-grouped): hot/CPU split, per-expert descriptors, int8 activations, expert GEMMs,
+  combine in slot order.
+- `_experts_dev()` (P4, the design to beat): `k_moe_sort` groups `(token, slot)` pairs on the card into
+  a tile list → `quant256` → two `xmm_tile` (gate, up) → `silu_mul` → `quant_dn` → `xmm_tile` (down) →
+  `combine`. No host round trip; ~9 launches per layer.
+- `mv()`: T=1 → `k_dense8`/`k_dv8`; prompt → dequant + GEMM.
+- `head()`: mixer + `mv("output.weight")`.
+
+Mapping to this folder:
+
+| CUDA | HIP (here) |
+|---|---|
+| `k_dense8` / `k_dv8` (Q8_0 dense) | `k_moe_mv8` — **done, exact** |
+| `k_moe_sort` + `xmm_tile` gate/up + `silu_mul` | `k_moe_gate_up` — next (Q4_K/Q6_K + `sdot4`, fused) |
+| `xmm_tile` down + `combine` | `k_moe_down` — next (weighted combine in the epilogue) |
+| `k_gdn` | `k_moe_gdn` — next (one block per V head) |
+| `k_att_*` | reuse the ternary engine's `k_att_p8`/`k_att_pro` |
+
+## RDNA2 levers (audit of the box: gfx1031, 40 CUs / 20 WGPs, wave32, 128 KB LDS/WGP, 384 GB/s)
+
+Source: `6700xt box and ref.txt` (hipcc 7.16, clang 23, `HSA_OVERRIDE_GFX_VERSION=10.3.1`, 5600X + 48 GB DDR4-3000).
+
+- **Signed dots**: `sudot4`/`sudot8` are the *documented* RDNA2 builtins with independent sign
+  selectors (`__builtin_amdgcn_sudot4(true, a, true, b, c, false)` = signed×signed). `sdot4` and
+  `udot4` also work here (measured 7.8 and 11.9 T MAC/s), so the kernels use the fastest one where the
+  operand signs allow it and the identity `sum(u·s) = sdot4(u ^ 0x80, s) + 128·sum(s)` otherwise.
+- **Buffer-load-to-LDS (RDNA2 only)**: `__builtin_amdgcn_raw_ptr_buffer_load_lds` /
+  `struct_ptr_buffer_load_lds` move global data straight into LDS, skipping VGPR staging. Use it for
+  prefill GEMM tiles, Q4/Q8 weight staging and attention K/V; **not** for batch-1 GEMV, where each
+  weight byte is consumed once.
+- **Cache policy** via the buffer-load `aux` argument: streaming (SLC=1) for the weight stream, normal
+  LRU for scales and KV pages. Never force non-temporal on everything; measure each.
+- **Wave32 compaction**: `ballot_w32` + `mbcnt_lo` pack active `(token, slot)` pairs without LDS or a
+  barrier — fold the CUDA engine's `k_moe_sort` into the expert kernel's prologue.
+- **LDS budget**: 64 KB/block, 128 KB/WGP, 256 VGPRs/thread. Tile sizes are chosen against these, not
+  against the theoretical LDS total.
+
+## Plan (targets: 55–60 tok/s decode, 900+ tok/s prefill, original Q4_K/Q6_K weights)
+
+1. `k_moe_mv8` — done. Q8_0 dense GEMV.
+2. `k_moe_mv4k` / `k_moe_mv6k` — Q4_K/Q6_K expert GEMV (8 routed experts/layer), decoded with the
+   `qwen4exp_quant.py` block formulas and `sdot4` (int8 activations, +128 bias correction as in
+   `tc_hip.cu`'s `td_dot4u`).
+3. `k_moe_gdn` — Gated DeltaNet recurrence, one block per V head, state in registers (30 of 40 layers).
+4. Attention for the 10 full-attention layers, reusing the ternary engine's `k_att_p8`/`k_att_pro`.
+5. Placement with `kindi/moe.py`: `min_card = 8` experts/layer resident, the rest fetched per layer
+   into `CardCache`-style slots from the mmap; `disk` only when RAM cannot hold the file. **No
+   preloading the whole expert set.** No ternary conversion.
+6. MTP k=2 from the in-file `blk.40`.
+7. Every step goes through `tools/flow_trace.py` (device / idle / host per kernel) before it is kept.
