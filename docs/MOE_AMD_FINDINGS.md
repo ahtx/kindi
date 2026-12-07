@@ -298,3 +298,24 @@ graph replay: 18.5 ms/token -> 54.17 tok/s
 So the routing is dynamic and the resident set is usage-placed; the 4.5% of picks not resident are
 dropped (Kindi fast-mode semantics) and the two reference tokens still match. The exact path needs the
 CPU/stream fallback for those picks, which is the next step. 54.17 vs the 55-60 target: ~0.8-1.5 ms.
+## Exact path: every pick computed (CPU fallback), 9.14 tok/s; fast path 54.17
+
+`KINDI_MOE_EXACT=1` in `hip_moe/test_token.py` computes the routed experts outside the 8 GB resident set
+on the CPU with `kindi.qx_cpu.Experts.forward` (the same integer arithmetic), adding their contribution
+to the layer output. Verified: first generated token 11751 (reference), prompt 5 tokens.
+
+| mode | ms/token | tok/s | every pick computed |
+|---|---:|---:|---|
+| fast (hipGraph, 95.5% resident) | 18.5 | 54.17 | no - 4.5% dropped |
+| exact (CPU fallback) | 109.4 | 9.14 | yes |
+
+The exact path costs 91 ms/token over the fast one: 40 per-layer device-to-host round trips of the
+router ids (about 0.7 ms each, the same `tm_idx_cpu` cost measured on the CUDA engine) plus the CPU
+expert compute on 6 cores. It is the correctness reference; the fast path is the default.
+
+The graph cannot contain the fallback: a host copy inside a capture is illegal (hipMemcpy D2H error 906),
+so the exact path is eager per layer by construction.
+
+Next for the exact path's speed: batch the router read (one D2H per token is impossible because the
+router depends on each layer's output), or keep the CPU part off the critical path as Kindi does with
+more CPU cores. On this 6-core box the fast path is the one to optimise toward 55-60.

@@ -113,6 +113,13 @@ def main():
             sm[int(e_)] = s_
         slotmap[l] = cp.asarray(sm)
     n_res = sum(len(pl.on(l, "card")) for l in range(L))
+    slotmap_host = [cp.asnumpy(slotmap[l]) for l in range(L)]
+    cpu = None
+    if os.environ.get("KINDI_MOE_EXACT") == "1":
+        from kindi import qx_cpu
+        t_cpu = time.perf_counter()
+        cpu = qx_cpu.Experts(P, cpu_list=os.environ.get("KINDI_MOE_CPUS", "0-11"))
+        print("CPU expert tier ready in %.1f s" % (time.perf_counter() - t_cpu))
     print("resident: %d experts, %.2f GB, uploaded in %.1f s" % (
         n_res, sum(len(pl.on(l, "card")) * (w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"]) for l in range(L)) / 1e9,
         time.perf_counter() - t_up))
@@ -130,7 +137,8 @@ def main():
                yexp=cp.empty(H, cp.float32), shg=cp.empty(fd, cp.float32), shu=cp.empty(fd, cp.float32),
                shh=cp.empty(fd, cp.float32), ysh=cp.empty(H, cp.float32), sg=cp.empty(1, cp.float32),
                logits=cp.empty(out_rows, cp.float32), posd=cp.zeros(1, cp.int32),
-               slot=cp.empty(nused, cp.int32), wte=cp.empty(nused, cp.float32))
+               slot=cp.empty(nused, cp.int32), wte=cp.empty(nused, cp.float32),
+               cpu_part=cp.empty(H, cp.float32))
     idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
 
     def set_experts(l, ids):
@@ -188,6 +196,16 @@ def main():
                 for e in ids:
                     TRACE["counts"][l][int(e)] += 1
             K.lookup(buf["idx"], slotmap[l], nused, buf["slot"], buf["wt"], buf["wte"])
+            if cpu is not None:
+                ids_h = cp.asnumpy(buf["idx"]); wt_h = cp.asnumpy(buf["wt"])
+                sm = slotmap_host[l]
+                miss = [(int(e), float(w)) for e, w in zip(ids_h, wt_h) if sm[int(e)] < 0]
+                if miss:
+                    mi = np.array([m[0] for m in miss], np.int32)[None]
+                    mw = np.array([m[1] for m in miss], np.float32)[None]
+                    part = cpu.forward(l, cp.asnumpy(buf["h"])[None], mi, mw)
+                    buf["cpu_part"][...] = cp.asarray(part[0])
+                    K.addscale(buf["yexp"], buf["cpu_part"], buf["yexp"], H, 1.0)
             K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
             K.gate_up_into(d["ty_g"], d["wg"], d["wu"], buf["slot"], nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
             K.q8_into(buf["he"], nused * fd, buf["hq"], buf["hs"], buf["ha"])
@@ -254,6 +272,10 @@ def main():
         return
 
     # ---- graph: the expert sets from the calibration pass stay resident; the token runs as one graph
+    if cpu is not None:
+        print("exact path (every pick computed, CPU fallback for the misses): %.1f ms/token -> %.2f tok/s" % (
+            1000 * dt / len(PROMPT), len(PROMPT) / dt))
+        return
     # (the plan's resident sets are already uploaded; nothing per token is uploaded)
     h = cp.asarray(m.w.rows("token_embd.weight", [nxt]).float().numpy()[0])
     buf["h"][...] = h
