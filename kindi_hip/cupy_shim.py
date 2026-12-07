@@ -401,6 +401,12 @@ class MemoryPool:
                 return sum(self._total.values())
             return self._total.get(dev_id, 0)
 
+    def free_bytes(self, dev_id: Optional[int] = None) -> int:
+        """Bytes held in cached free blocks (cupy.MemoryPool.free_bytes API)."""
+        with self._lock:
+            return sum(sz * len(ptrs) for (d, sz), ptrs in self._free.items()
+                       if dev_id is None or d == dev_id)
+
     def n_free_blocks(self) -> int:
         with self._lock:
             return sum(len(v) for v in self._free.values())
@@ -889,6 +895,8 @@ class _HipFunction:
         self._mod = mod  # prevent hipModuleUnload while function is alive
         self.name = name
         self.ptr = int(ptr)
+        # `kindi/tp.py` reads `kern.kernel.ptr` (cupy.Function handle) for its launch plans
+        self.kernel = self
 
     def __call__(
         self,
@@ -1010,6 +1018,15 @@ class RawModule:
                 pass
 
 
+class FunctionHandle:
+    """The subset of `cupy.cuda.Function` that Kindi's launch plans read: `.ptr` (the CUfunction)."""
+    __slots__ = ("ptr", "name")
+
+    def __init__(self, ptr: int, name: str = ""):
+        self.ptr = int(ptr)
+        self.name = name
+
+
 class RawKernel:
     """Drop-in for `cupy.RawKernel`."""
 
@@ -1018,6 +1035,8 @@ class RawKernel:
         self._fn = self._mod.get_function(name)
         self.name = name
         self.ptr = self._fn.ptr
+        # `kindi/tp.py` builds launch plans from `kern.kernel.ptr` (cupy's Function handle)
+        self.kernel = FunctionHandle(self._fn.ptr, name)
 
     def __call__(self, grid, block, args, shared_mem: int = 0, stream: Optional[Stream] = None) -> None:
         self._fn(grid, block, args, shared_mem=shared_mem, stream=stream)

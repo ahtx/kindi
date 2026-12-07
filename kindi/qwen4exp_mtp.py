@@ -111,6 +111,60 @@ class Drafter(object):
         return out[:n], stats
 
 
+    def stream(self, ids, n, cancel=None, stop=(), stats=None, sampler=None, prompt_cache=None):
+        """greedy drafting WITHOUT graphs, yielding one token at a time (the same loop as generate, but the
+        caller sees each accepted token as it is made, and stop/cancel are honoured)."""
+        g, k = self.g, self.k
+        ids = list(ids)
+        st = g.new_state()
+        st_d = stats if stats is not None else {}
+        st_d.setdefault("passes", 0); st_d.setdefault("drafted", 0); st_d.setdefault("accepted", 0)
+        t0 = time.time()
+        lg, hs = self._main(ids, st)
+        nxt = int(lg[-1].argmax())
+        hst = g.new_state()
+        hst["pos"] = self.offset
+        if len(ids) > 1:
+            g.mtp_logits(hs[:-1], ids[1:], hst)
+        h_last = hs[-1:]
+        yield nxt
+        produced = 1
+        stop = tuple(stop or ())
+        while produced < n:
+            if cancel is not None and cancel():
+                return
+            base = hst["pos"]
+            drafts, hc, tk = [], h_last, nxt
+            for _ in range(k):
+                dl, hc = g.mtp_logits(hc, [tk], hst)
+                tk = int(dl[-1].argmax())
+                drafts.append(tk)
+            _trim_attn(hst, base + 1)
+            saved = _clone(st)
+            seq = [nxt] + drafts
+            lg, hs = self._main(seq, st)
+            pred = lg.argmax(-1).tolist()
+            j = 0
+            while j < k and pred[j] == drafts[j]:
+                j += 1
+            st_d["passes"] += 1; st_d["drafted"] += k; st_d["accepted"] += j
+            new = drafts[:j] + [pred[j]]
+            if j < k:
+                st = saved
+                lg2, hs = self._main(seq[:j + 1], st)
+            hs = hs[:j + 1]
+            if j:
+                g.mtp_logits(hs[:j], seq[1:j + 1], hst)
+            h_last = hs[-1:]
+            for t in new[:max(0, n - produced)]:
+                yield t
+                produced += 1
+                if t in stop:
+                    return
+            nxt = new[-1] if new else nxt
+        st_d["tokens"] = produced
+        return
+
 class GraphDrafter(Drafter):
     """the drafter on the fast path: the head drafts k tokens (on the card), the main model checks the k + 1 tokens
     in one multi-token window graph (GraphDecoder.window: each token with the bits of a one-token step), and the

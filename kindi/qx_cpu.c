@@ -28,6 +28,11 @@
    pairs. Step 1: gate and up rows of each expert for all its pairs (the codes of a block are decoded once for up
    to 8 pairs), h = silu(gate) * up. Step 2: h quantized per pair. Step 3: down rows, one value per pair and row.
    Step 4: out[t] = sum over the token's slots in order of weight * value (acc = acc + w * v from 0). */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include "windows_port.h"
+#include <immintrin.h>
+#include <x86intrin.h>
+#else
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <immintrin.h>
@@ -48,6 +53,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #define __device__
 #include "nbq_grids.h"
@@ -773,7 +779,7 @@ typedef struct {
 static qx_layer QL[QX_MAXL];
 static int nql;
 
-const void* qx_map(const char* path, long* size) {
+const void* qx_map(const char* path, long long* size) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
@@ -781,7 +787,7 @@ const void* qx_map(const char* path, long* size) {
     void* p = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return NULL;
-    *size = st.st_size;
+    *size = (long long)st.st_size;
     return p;
 }
 
@@ -1375,4 +1381,126 @@ double qx_read_bw(int mb, int reps) {
     const double s = (qx_ns() - t0) * 1e-9;
     for (int nd = 0; nd < nodes; nd++) munmap(QB.buf[nd], (QB.n + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1));
     return (double)nodes * QB.n * reps / s / 1e9;
+}
+
+
+/* qx_g5_pack: the 4-trit pack bytes (bcodes.bin) to the 5-trit cache layout used by the ternary
+   engine, on the CPU. B is (NG*32, R) uint8 (byte = trits of columns 4s..4s+3), S is (NG, R) fp16
+   bits; O gets NG*R*28 bytes: per 128-column group and row, 24 bytes of 5 trits, 2 bytes of 4 trits,
+   then the scale. lane=1 writes the 16-row tile layout (byte position major) the chunked prompt
+   GEMM reads. Called from Python through ctypes, so callers can run it from several threads. */
+typedef struct { const unsigned char *B, *S; unsigned char *O; int R, NG, lane, r0, r1; } qx_g5_job;
+
+static void qx_g5_pack_rows(qx_g5_job* J) {
+    const unsigned char* B = J->B; const unsigned char* S = J->S; unsigned char* O = J->O;
+    const int R = J->R, NG = J->NG, lane = J->lane, r0 = J->r0, r1 = J->r1;
+    for (int g = 0; g < NG; g++) {
+        const unsigned char* bg = B + (size_t)(g * 32) * R;
+        for (int r = r0; r < r1; r++) {
+            unsigned char tr[128];
+            for (int k = 0; k < 32; k++) {
+                unsigned v = bg[(size_t)k * R + r];
+                tr[4 * k + 0] = (unsigned char)(v % 3);
+                tr[4 * k + 1] = (unsigned char)((v / 3) % 3);
+                tr[4 * k + 2] = (unsigned char)((v / 9) % 3);
+                tr[4 * k + 3] = (unsigned char)(v / 27);
+            }
+            unsigned char o[28];
+            for (int j = 0; j < 24; j++) {
+                unsigned s = 0, m3 = 1;
+                for (int m = 0; m < 5; m++) { s += (unsigned)tr[5 * j + m] * m3; m3 *= 3; }
+                o[j] = (unsigned char)s;
+            }
+            o[24] = (unsigned char)(tr[120] + 3 * tr[121] + 9 * tr[122] + 27 * tr[123]);
+            o[25] = (unsigned char)(tr[124] + 3 * tr[125] + 9 * tr[126] + 27 * tr[127]);
+            o[26] = S[((size_t)g * R + r) * 2 + 0];
+            o[27] = S[((size_t)g * R + r) * 2 + 1];
+            if (!lane) {
+                unsigned char* d = O + (size_t)(g * R + r) * 28;
+                for (int j = 0; j < 28; j++) d[j] = o[j];
+            } else {
+                int m = r >> 4, i = r & 15;
+                unsigned char* d = O + (size_t)(g * (R / 16) + m) * 28 * 16;
+                for (int j = 0; j < 28; j++) d[j * 16 + i] = o[j];
+            }
+        }
+    }
+}
+
+static int qx_g5_phys_cores(void) {
+#ifdef _WIN32
+    DWORD len = 0;
+    GetLogicalProcessorInformation(NULL, &len);
+    if (!len) return 4;
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION* b =
+        (SYSTEM_LOGICAL_PROCESSOR_INFORMATION*)malloc(len);
+    if (!b) return 4;
+    int n = 0;
+    if (GetLogicalProcessorInformation(b, &len)) {
+        DWORD cnt = len / (DWORD)sizeof(*b);
+        for (DWORD i = 0; i < cnt; i++) if (b[i].Relationship == RelationProcessorCore) n++;
+    }
+    free(b);
+    return n > 0 ? n : 4;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 4;
+#endif
+}
+
+#ifdef _WIN32
+static DWORD WINAPI qx_g5_thread(LPVOID p) { qx_g5_pack_rows((qx_g5_job*)p); return 0; }
+#endif
+
+void qx_g5_pack(const unsigned char* B, const unsigned char* S, unsigned char* O, int R, int NG, int lane) {
+#ifdef _WIN32
+    int nc = qx_g5_phys_cores();
+    if (nc > 2 && R >= 2048) {
+        if (nc > 8) nc = 8;
+        HANDLE th[8]; qx_g5_job jobs[8];
+        for (int t = 0; t < nc; t++) {
+            jobs[t].B = B; jobs[t].S = S; jobs[t].O = O; jobs[t].R = R; jobs[t].NG = NG; jobs[t].lane = lane;
+            jobs[t].r0 = (int)((long long)R * t / nc); jobs[t].r1 = (int)((long long)R * (t + 1) / nc);
+            th[t] = CreateThread(NULL, 0, qx_g5_thread, &jobs[t], 0, NULL);
+        }
+        for (int t = 0; t < nc; t++) { if (th[t]) WaitForSingleObject(th[t], INFINITE), CloseHandle(th[t]); }
+        return;
+    }
+#endif
+    qx_g5_job J = {B, S, O, R, NG, lane, 0, R};
+    qx_g5_pack_rows(&J);
+}
+
+static void qx_g5_pack_old(const unsigned char* B, const unsigned char* S, unsigned char* O, int R, int NG, int lane) {
+    for (int g = 0; g < NG; g++) {
+        const unsigned char* bg = B + (size_t)(g * 32) * R;
+        for (int r = 0; r < R; r++) {
+            unsigned char tr[128];
+            for (int k = 0; k < 32; k++) {
+                unsigned v = bg[(size_t)k * R + r];
+                tr[4 * k + 0] = (unsigned char)(v % 3);
+                tr[4 * k + 1] = (unsigned char)((v / 3) % 3);
+                tr[4 * k + 2] = (unsigned char)((v / 9) % 3);
+                tr[4 * k + 3] = (unsigned char)(v / 27);
+            }
+            unsigned char o[28];
+            for (int j = 0; j < 24; j++) {
+                unsigned s = 0, m3 = 1;
+                for (int m = 0; m < 5; m++) { s += (unsigned)tr[5 * j + m] * m3; m3 *= 3; }
+                o[j] = (unsigned char)s;
+            }
+            o[24] = (unsigned char)(tr[120] + 3 * tr[121] + 9 * tr[122] + 27 * tr[123]);
+            o[25] = (unsigned char)(tr[124] + 3 * tr[125] + 9 * tr[126] + 27 * tr[127]);
+            o[26] = S[((size_t)g * R + r) * 2 + 0];
+            o[27] = S[((size_t)g * R + r) * 2 + 1];
+            if (!lane) {
+                unsigned char* d = O + (size_t)(g * R + r) * 28;
+                for (int j = 0; j < 28; j++) d[j] = o[j];
+            } else {
+                int m = r >> 4, i = r & 15;
+                unsigned char* d = O + (size_t)(g * (R / 16) + m) * 28 * 16;
+                for (int j = 0; j < 28; j++) d[j * 16 + i] = o[j];
+            }
+        }
+    }
 }

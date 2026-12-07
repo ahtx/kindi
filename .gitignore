@@ -11,6 +11,9 @@ kindi.conf
 *.local.*
 .env
 # python / tooling
+*.dll
+*.lib
+*.exe
 __pycache__/
 *.pyc
 *.log

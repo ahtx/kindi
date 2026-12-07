@@ -20,6 +20,7 @@ from . import __version__
 from .gguf import GGUF
 
 PTQ1_0, F32, BF16 = 143, 0, 30
+PQ2_0 = 142                     # Prism PQ2_0: per 128 weights, fp16 scale d | 32 bytes = 128 two-bit trits
 BONSAI25_27B = "bonsai25-27b"
 BONSAI25_27B_NAME = "Ternary-Bonsai-2.5-27B"
 POW3 = np.array([1, 3, 9, 27, 81, 243], dtype=np.uint32)
@@ -28,6 +29,7 @@ PROFILES = {
     (32, 2560, 9216, 16, 4, 16): "Ternary-Bonsai-2-4B",
     (32, 4096, 12288, 16, 4, 16): "Ternary-Bonsai-2-9B",
     (64, 5120, 17408, 24, 4, 16): "Ternary-Bonsai-2-27B",
+    (65, 5120, 17408, 24, 4, 16): "Ternary-Bonsai-2-27B + MTP (blk.64)",
 }
 PACK_FORMAT = 1
 
@@ -46,6 +48,22 @@ def trits_from_raw(raw):
         q = (raw[:, 24:26].astype(np.uint32) * POW3[n]) & 0xFF
         out[:, 120 + n * 2:122 + n * 2] = (q * 3) >> 8
     return out
+
+
+def trits_from_pq2(raw):
+    """raw (nb, 34) uint8 PQ2_0 blocks -> ((nb, 128) trits in {0,1,2}, (nb,) fp16 scale bits).
+
+    PQ2_0 keeps each trit in a 2-bit slot, so the element order is the plain column order (no staged
+    permutation): byte b holds elements 4b .. 4b+3 in bits 0-1, 2-3, 4-5, 6-7. The fp16 scale comes
+    first in the block. The values carry the same (t - 1) * d meaning as PTQ1_0."""
+    d = np.frombuffer(np.ascontiguousarray(raw[:, :2]).tobytes(), dtype="<u2").reshape(raw.shape[0])
+    c = raw[:, 2:34]
+    tr = np.empty((raw.shape[0], 128), dtype=np.uint8)
+    tr[:, 0::4] = c & 3
+    tr[:, 1::4] = (c >> 2) & 3
+    tr[:, 2::4] = (c >> 4) & 3
+    tr[:, 3::4] = (c >> 6) & 3
+    return tr, d
 
 
 def phase_bytes(tr):
@@ -113,9 +131,11 @@ def convert(gguf_path, out_dir, log=print):
                g.kv.get("qwen35.attention.head_count_kv"), g.kv.get("qwen35.ssm.group_count"))
     if profile not in PROFILES:
         raise SystemExit("kindi convert: unsupported Ternary-Bonsai dimensions %r" % (profile,))
-    types = {t[2] for t in g.tensors}
-    if not types <= {PTQ1_0, F32, BF16}:
-        raise SystemExit("kindi convert: needs the PTQ1_0 GGUF (found tensor types %s)" % sorted(types))
+    # the MTP head (blk.64) is not part of the main pack: kindi.bonsai25_mtp converts it into
+    # bonsai25-mtp.npz (int8 codes + fp32 scales), which is the format the engine's head reads.
+    types = {t[2] for t in g.tensors if not t[0].startswith("blk.64.")}
+    if not types <= {PTQ1_0, PQ2_0, F32, BF16}:
+        raise SystemExit("kindi convert: needs a PTQ1_0 or PQ2_0 GGUF (found tensor types %s)" % sorted(types))
     hd = {k.split("prism.hadamard.")[-1]: v for k, v in g.kv.items() if k.startswith("prism.hadamard.")}
     sv = np.array(hd["sign_values"], dtype=np.float32)
     signs, off = {}, 0
@@ -144,13 +164,32 @@ def convert(gguf_path, out_dir, log=print):
     bc_off = dpm_off = f32_off = 0
     n_t = 0
     for name, ne, ty, toff in g.tensors:
+        if name.startswith("blk.64."):
+            continue                      # the MTP head: bonsai25-mtp.npz, not the main pack
         ne0 = ne[0]
         rows = 1
         for x in ne[1:]:
             rows *= x
         rec = {"dims": list(reversed(ne)), "type": ty, "folded": name in folded, "rows": rows, "ne0": ne0}
         src.seek(g.data_start + toff)
-        if ty == PTQ1_0:
+        if ty == PQ2_0:
+            bpr = ne0 // 128
+            out = np.empty((rows, bpr * 32), dtype=np.uint8)
+            dm = np.empty((rows, bpr), dtype=np.uint16)
+            RC = 16384
+            for c0 in range(0, rows, RC):
+                c1 = min(rows, c0 + RC)
+                raw = np.frombuffer(src.read(34 * (c1 - c0) * bpr), dtype=np.uint8).reshape((c1 - c0) * bpr, 34)
+                tr, dv = trits_from_pq2(raw)
+                dm[c0:c1] = dv.reshape(c1 - c0, bpr)
+                out[c0:c1] = phase_bytes(tr).reshape(c1 - c0, bpr * 32)
+            fb.write(np.ascontiguousarray(out.T).tobytes())
+            fd.write(np.ascontiguousarray(dm.T).tobytes())
+            rec.update({"bc_off": bc_off, "dpm_off": dpm_off})
+            bindex["tensors"][name] = {"bc_off": bc_off, "dpm_off": dpm_off, "rows": rows, "ne0": ne0}
+            bc_off += rows * bpr * 32
+            dpm_off += rows * bpr * 2
+        elif ty == PTQ1_0:
             bpr = ne0 // 128
             out = np.empty((rows, bpr * 32), dtype=np.uint8)
             dm = np.empty((rows, bpr), dtype=np.uint16)
@@ -190,7 +229,8 @@ def convert(gguf_path, out_dir, log=print):
                 "source_file": os.path.basename(gguf_path), "source_sha256": sha256(gguf_path),
                 "tensors": n_t, "bcodes_bytes": bc_off, "dpm_bytes": dpm_off, "f32_bytes": f32_off,
                 "vocab": len(g.kv["tokenizer.ggml.tokens"]), "context_length": g.kv.get("qwen35.context_length"),
-                "dimensions": {"layers": profile[0], "width": profile[1], "ffn": profile[2],
+                "dimensions": {"layers": profile[0] - int(g.kv.get("qwen35.nextn_predict_layers", 0) or 0),
+                               "width": profile[1], "ffn": profile[2],
                                "heads": profile[3], "kv_heads": profile[4], "groups": profile[5],
                                "head_dim": g.kv["qwen35.attention.key_length"],
                                "rope_dim": g.kv["qwen35.rope.dimension_count"],

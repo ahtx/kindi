@@ -75,6 +75,7 @@ _RE_BYTE_PERM = re.compile(r'\b__byte_perm\s*\(')
 _RE_NANOSLEEP = re.compile(r'\b__nanosleep\s*\(')
 _RE_LDCV_CALL = re.compile(r'\b__ldcv\s*\(')
 _RE_DP4A_CALL = re.compile(r'(?<!int\s)\b__dp4a\s*\(')
+_RE_VSUB4_CALL = re.compile(r'\b__vsub4\s*\(')
 _RE_LOCAL_DP4A_GUARD = re.compile(
     r'(#if\s+__CUDA_ARCH__\s*>=\s*610\s*\r?\n)(\s*int\s+p\s*=\s*part\[j\]\s*;\s*\r?\n\s*p\s*=\s*kdp4a\()'
 )
@@ -85,6 +86,16 @@ _RE_SUDOT4_US = re.compile(
     r'__builtin_amdgcn_sudot4\s*\(\s*false\s*,\s*\(int\)\s*([^,]+?)\s*,\s*true\s*,\s*\(int\)\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*false\s*\)'
 )
 _RE_UNSUPPORTED_PTX = re.compile(r'\b(mma\.sync|ldmatrix\.sync|cp\.async)\b')
+
+# PTX inline asm patterns
+_RE_PTX_CVT_F16X2_F32 = re.compile(r'\basm\s*\(\s*"cvt\.rn\.f16x2\.f32\s+%0,\s*%1,\s*%2;"\s*:\s*"=r"\s*\(\s*(\w+)\s*\)\s*:\s*"f"\s*\(\s*(\w+)\s*\)\s*,\s*"f"\s*\(\s*(\w+)\s*\)')
+# cvta.to.shared.u64: matches "uint64_t a; asm(...) : "=l"(a) : "l"(p));" -> replace with "uint32_t a = (uint32_t)(size_t)(p);"
+_RE_PTX_CVTA_SHARED = re.compile(r'(\w+\s+\w+\s*;\s*)?asm\s*\(\s*"cvta\.to\.shared\.u64\s+%0,\s*%1;"\s*:\s*"=l"\s*\(\s*(\w+)\s*\)\s*:\s*"l"\s*\(\s*(\w+)\s*\)\s*\)\s*;')
+# cp.async.cg/shared.global: dst is uint32_t (shared mem offset), src is const void*, n is int
+_RE_PTX_CP_ASYNC_CG = re.compile(r'\basm\s+volatile\s*\(\s*"cp\.async\.cg\.shared\.global\s+\[%0\],\s*\[%1\],\s*(\d+),\s*%2;"\s*::\s*"r"\s*\(\s*(\w+)\s*\)\s*,\s*"l"\s*\(\s*(\w+)\s*\)\s*,\s*"r"\s*\(\s*(\w+)\s*\)\s*\)\s*;')
+_RE_PTX_CP_ASYNC_CA = re.compile(r'\basm\s+volatile\s*\(\s*"cp\.async\.ca\.shared\.global\s+\[%0\],\s*\[%1\],\s*(\d+),\s*%2;"\s*::\s*"r"\s*\(\s*(\w+)\s*\)\s*,\s*"l"\s*\(\s*(\w+)\s*\)\s*,\s*"r"\s*\(\s*(\w+)\s*\)\s*\)\s*;')
+_RE_PTX_CP_COMMIT = re.compile(r'\basm\s+volatile\s*\(\s*"cp\.async\.commit_group\s*;"\s*:::\s*"memory"\s*\)\s*;')
+_RE_PTX_CP_WAIT = re.compile(r'\basm\s+volatile\s*\(\s*"cp\.async\.wait_group\s+(\d+)\s*;"\s*:::\s*"memory"\s*\)\s*;')
 
 
 _RE_ASM_HEAD = re.compile(r'\basm(?:\s+volatile)?\s*\(')
@@ -236,6 +247,7 @@ def transpile_cuda_to_hip(
     arch: str = "gfx1031",
     use_system_fp16: Optional[bool] = None,
     wrap_byte_perm: bool = True,
+    include_dir: Optional[str] = None,
 ) -> TranspileReport:
     """Rewrite CUDA/mixed Kindi kernel source in memory for hipRTC on `arch`."""
     prof = classify_arch(arch)
@@ -244,7 +256,13 @@ def transpile_cuda_to_hip(
     s = source
 
     if use_system_fp16 is None:
+        # Auto-detect: use system ROCm FP16 headers when include_dir is provided and contains hip_fp16.h
         use_system_fp16 = os.environ.get("KINDI_HIP_USE_SYSTEM_FP16", "0") == "1"
+        if not use_system_fp16 and include_dir:
+            hip_fp16 = os.path.join(include_dir, "hip", "hip_fp16.h")
+            if os.path.isfile(hip_fp16):
+                use_system_fp16 = True
+                patches.append("auto-detect-system-fp16")
 
     # 1. Strip CUDA-only headers
     def _hdr_repl(m: re.Match) -> str:
@@ -264,6 +282,57 @@ def transpile_cuda_to_hip(
     if not prof.has_sudot4:
         s = _apply_sub(s, _RE_SUDOT4_SS, r"__kindi_dp4a_ss(\1, \2, \3)", "guard-sudot4-ss", patches)
         s = _apply_sub(s, _RE_SUDOT4_US, r"__kindi_dp4a_u7s(\1, (int)(\2), \3)", "guard-sudot4-us", patches)
+
+    # 3b. Disable tensor core PTX (mma.sync, ldmatrix.sync) for architectures without tensor cores (gfx1031, gfx803, etc.)
+    # These are guarded by #if __CUDA_ARCH__ >= 800 in the source. Under HIP, __CUDA_ARCH__ is undefined.
+    # Replace with #if KINDI_ARCH_RDNA3_PLUS (which has WMMA) or #if 0 for RDNA2/Polaris.
+    if not prof.has_wmma:
+        # Match #if __CUDA_ARCH__ >= 800 ... #endif blocks and disable them
+        # Simple approach: replace the condition with 0
+        s = re.sub(r'#if\s+__CUDA_ARCH__\s*>=\s*800\b', '#if 0  /* [kindi_hip] no WMMA on this arch */', s)
+        s = re.sub(r'#if\s+defined\(__CUDA_ARCH__\)\s*&&\s*__CUDA_ARCH__\s*>=\s*800\b', '#if 0  /* [kindi_hip] no WMMA on this arch */', s)
+        
+        # Also guard tensor core helper functions (fq_pack, fq_mma, xg_ldm4, xg_mma) that aren't inside #if blocks
+        # These are used only by guarded kernels but defined at file scope
+        tc_helpers = [
+            r'static __device__ __forceinline__ uint32_t fq_pack\s*\(',
+            r'static __device__ __forceinline__ void fq_mma\s*\(',
+            r'static __device__ __forceinline__ void xg_ldm4\s*\(',
+            r'static __device__ __forceinline__ void xg_mma\s*\(',
+        ]
+        for helper in tc_helpers:
+            # Find the function and wrap it in #if KINDI_ARCH_RDNA3_PLUS ... #endif
+            # This is a simple line-based approach
+            lines = s.split('\n')
+            in_tc_func = False
+            brace_count = 0
+            func_start = -1
+            new_lines = []
+            i = 0
+            while i < len(lines):
+                line = lines[i]
+                if not in_tc_func and re.search(helper, line):
+                    # Found start of tensor core helper function
+                    in_tc_func = True
+                    func_start = i
+                    new_lines.append('#if KINDI_ARCH_RDNA3_PLUS')
+                    new_lines.append(line)
+                    # Count braces in this line
+                    brace_count += line.count('{') - line.count('}')
+                elif in_tc_func:
+                    new_lines.append(line)
+                    brace_count += line.count('{') - line.count('}')
+                    if brace_count <= 0:
+                        # End of function
+                        new_lines.append('#endif  /* KINDI_ARCH_RDNA3_PLUS */')
+                        in_tc_func = False
+                        brace_count = 0
+                else:
+                    new_lines.append(line)
+                i += 1
+            s = '\n'.join(new_lines)
+        
+        patches.append("disable-tensor-core-ptx")
 
     # 4. Enforce explicit width=32 in Kindi's HIP shuffle macros (critical on wave64 gfx803, no-op on wave32)
     repl_pairs = [
@@ -293,8 +362,53 @@ def transpile_cuda_to_hip(
     s = _apply_sub(s, _RE_NANOSLEEP, "__kindi_nanosleep(", "intrinsic-nanosleep", patches)
     s = _apply_sub(s, _RE_LDCV_CALL, "__kindi_ldcv(", "intrinsic-ldcv", patches)
     s = _apply_sub(s, _RE_DP4A_CALL, "__kindi_dp4a_ss(", "intrinsic-dp4a", patches)
+    s = _apply_sub(s, _RE_VSUB4_CALL, "__kindi_vsub4(", "intrinsic-vsub4", patches)
 
-    # 7. Flag NVIDIA tensor-core/async-copy PTX if present (caller should choose tc_hip / NBQ_SIMT / scalar)
+    # 7. Inline PTX replacements for specific patterns not handled by balanced parser
+    # cvt.rn.f16x2.f32 -> __kindi_f2h2_u32
+    def _repl_cvt_f16x2(m):
+        return f"{m.group(1)} = __kindi_f2h2_u32({m.group(2)}, {m.group(3)});"
+    s, cnt = _RE_PTX_CVT_F16X2_F32.subn(_repl_cvt_f16x2, s)
+    if cnt:
+        patches.append(f"ptx-cvt-f16x2-f32 ({cnt}x)")
+
+    # cvta.to.shared.u64 -> on AMD shared memory is 32-bit, just cast
+    # Groups: 1=optional prefix (type + var), 2=output var, 3=input ptr
+    def _repl_cvta_shared(m):
+        prefix = m.group(1) or ""
+        return f"{prefix}{m.group(2)} = (uint32_t)(size_t)({m.group(3)});"
+    s, cnt = _RE_PTX_CVTA_SHARED.subn(_repl_cvta_shared, s)
+    if cnt:
+        patches.append(f"ptx-cvta-shared ({cnt}x)")
+
+    # cp.async.cg.shared.global -> synchronous memcpy (no async copy on gfx1031)
+    # Groups: 1=size, 2=dst (uint32_t shared offset), 3=src (const void*), 4=n
+    def _repl_cp_async_cg(m):
+        return f"__kindi_cp_async_cg((void*)(size_t){m.group(2)}, {m.group(3)}, {m.group(1)});"
+    s, cnt = _RE_PTX_CP_ASYNC_CG.subn(_repl_cp_async_cg, s)
+    if cnt:
+        patches.append(f"ptx-cp-async-cg ({cnt}x)")
+
+    # cp.async.ca.shared.global -> synchronous memcpy
+    def _repl_cp_async_ca(m):
+        return f"__kindi_cp_async_ca((void*)(size_t){m.group(2)}, {m.group(3)}, {m.group(1)});"
+    s, cnt = _RE_PTX_CP_ASYNC_CA.subn(_repl_cp_async_ca, s)
+    if cnt:
+        patches.append(f"ptx-cp-async-ca ({cnt}x)")
+
+    # cp.async.commit_group -> no-op (synchronous)
+    s, cnt = _RE_PTX_CP_COMMIT.subn("/* cp.async.commit_group */;", s)
+    if cnt:
+        patches.append(f"ptx-cp-commit ({cnt}x)")
+
+    # cp.async.wait_group -> no-op (synchronous)
+    def _repl_cp_wait(m):
+        return f"/* cp.async.wait_group {m.group(1)} */;"
+    s, cnt = _RE_PTX_CP_WAIT.subn(_repl_cp_wait, s)
+    if cnt:
+        patches.append(f"ptx-cp-wait ({cnt}x)")
+
+    # 8. Flag NVIDIA tensor-core/async-copy PTX if present (caller should choose tc_hip / NBQ_SIMT / scalar)
     found_tc = sorted(set(_RE_UNSUPPORTED_PTX.findall(s)))
     if found_tc:
         warnings.append(
@@ -386,6 +500,7 @@ def compile_cached(
     options: Tuple[str, ...] = (),
     headers: Optional[Dict[str, str]] = None,
     use_cache: Optional[bool] = None,
+    include_dir: Optional[str] = None,
 ) -> Tuple[bytes, bool, TranspileReport]:
     """Transpile and compile CUDA/HIP source to HSACO with persistent atomic disk cache.
 
@@ -394,14 +509,28 @@ def compile_cached(
     if use_cache is None:
         use_cache = os.environ.get("KINDI_HIP_CACHE", "1") != "0"
 
-    report = transpile_cuda_to_hip(source, arch=arch)
+    report = transpile_cuda_to_hip(source, arch=arch, include_dir=include_dir or rt.paths.include_dir)
+    
+    # Also transpile headers
+    transpiled_headers: Optional[Dict[str, str]] = None
+    if headers:
+        transpiled_headers = {}
+        for hdr_name, hdr_source in headers.items():
+            hdr_report = transpile_cuda_to_hip(hdr_source, arch=arch, include_dir=include_dir or rt.paths.include_dir)
+            transpiled_headers[hdr_name] = hdr_report.source
+            # Merge patches and warnings from headers
+            report.patches.extend(hdr_report.patches)
+            report.warnings.extend(hdr_report.warnings)
+
     hip_opts = filter_nvrtc_options(
         options,
         arch=report.arch,
-        include_dir=rt.paths.include_dir if os.environ.get("KINDI_HIP_USE_SYSTEM_FP16", "0") == "1" else None,
+        include_dir=rt.paths.include_dir if report.source.find("#define KINDI_HIP_HAS_FP16_HEADER 1") >= 0 else None,
     )
     rtc_ver = rt.hiprtc_version()
-    key = cache_key(report.arch, rtc_ver, hip_opts, report.source)
+    # Cache key includes transpiled headers
+    key_src = report.source + "".join(sorted(transpiled_headers.values())) if transpiled_headers else report.source
+    key = cache_key(report.arch, rtc_ver, hip_opts, key_src)
     cdir = default_cache_dir()
     cpath = os.path.join(cdir, report.arch, f"{key}.hsaco")
 
@@ -414,7 +543,7 @@ def compile_cached(
         except OSError:
             pass
 
-    hsaco = rt.compile_hsaco(report.source, name=name, options=hip_opts, headers=headers)
+    hsaco = rt.compile_hsaco(report.source, name=name, options=hip_opts, headers=transpiled_headers)
 
     if use_cache and hsaco:
         try:

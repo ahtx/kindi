@@ -1,4 +1,4 @@
-"""kindi_hip.rocm — Zero-CuPy ROCm/HIP discovery and ABI-stable ctypes bindings (Windows + Linux).
+"""kindi_hip.rocm â€” Zero-CuPy ROCm/HIP discovery and ABI-stable ctypes bindings (Windows + Linux).
 
 Supports:
   - Windows native ROCm (C:\\Rocm10\\bin, ROCM_PATH, HIP_PATH, C:\\Program Files\\AMD\\ROCm\\*, PATH)
@@ -498,7 +498,7 @@ def check_rocblas_tensile_support(arch: str, paths: RocmPaths) -> TensileStatus:
             total_tensile_files=len(tensile_files), safe_to_call=False,
             reason=f"0 {base} Tensile files in {tdir} ({len(tensile_files)} other-arch"
                    + (f", {sibling} {sib_arch}" if sibling else "")
-                   + f") — {hint}",
+                   + f") â€” {hint}",
         )
     return TensileStatus(
         arch=base, library_dir=tdir, sibling_arch=sib_arch,
@@ -567,7 +567,7 @@ def discover_rocm() -> RocmPaths:
             search_dirs.append(sys32)
         hip_patterns = ["amdhip64_1*.dll", "amdhip64_7*.dll", "amdhip64_6*.dll", "amdhip64_*.dll", "amdhip64.dll"]
         rtc_patterns = ["hiprtc1*.dll", "hiprtc0*.dll", "hiprtc_*.dll", "hiprtc.dll"]
-        # Direct rocBLAS (preferred on AMD — avoids hipblas wrapper & v1/v2 enum drift)
+        # Direct rocBLAS (preferred on AMD â€” avoids hipblas wrapper & v1/v2 enum drift)
         rocblas_patterns = ["rocblas.dll", "rocblas*.dll", "librocblas*.dll"]
         # ROCm 7.1+/TheRock ships `libhipblas.dll` as well as `hipblas.dll` (exclude hipblaslt!)
         blas_patterns = ["hipblas.dll", "libhipblas.dll", "hipblas_*.dll", "libhipblas_*.dll"]
@@ -763,6 +763,7 @@ class HipRuntime:
         self._opt_bind(h, "hipModuleLaunchKernel", [P, U, U, U, U, U, U, U, P, P, P])
         self._opt_bind(h, "hipFuncSetAttribute", [P, I, I])
         self._opt_bind(h, "hipGraphCreate", [PP, U])
+        self._opt_bind(h, "hipGraphAddKernelNode", [PP, P, P, Z, P])
         self._opt_bind(h, "hipGraphDestroy", [P])
         self._opt_bind(h, "hipDrvGraphAddKernelNode", [PP, P, P, Z, P])
         self._opt_bind(h, "hipGraphInstantiate", [PP, P, P, CP, Z])
@@ -908,7 +909,7 @@ class HipRuntime:
             return override
 
         # Try hipGetDevicePropertiesR0600 first (ROCm 6+/7+/10+), then hipGetDeviceProperties (HIP 5.7)
-        # Allocate generous zeroed buffer (4096B > sizeof(hipDeviceProp_tR0600) ≈ 1472B) to avoid overflow
+        # Allocate generous zeroed buffer (4096B > sizeof(hipDeviceProp_tR0600) â‰ˆ 1472B) to avoid overflow
         # even if future ROCm adds trailing fields, then scan past name[256] for `gfx[0-9a-f]+`.
         for fn_name in ("hipGetDevicePropertiesR0600", "hipGetDeviceProperties"):
             fn = getattr(self.hip, fn_name, None)
@@ -934,6 +935,46 @@ class HipRuntime:
             except (OSError, subprocess.SubprocessError):
                 pass
         return ""
+
+    def _detect_large_bar(self, dev: int = 0) -> bool:
+        # HIP attribute 10011 is unreliable on Windows/ROCm 10 (returns 0 even when ReBAR is on).
+        if bool(self._get_attr(HIP_ATTR_IS_LARGE_BAR, dev, 0)):
+            return True
+        if IS_WIN:
+            try:
+                import winreg
+                base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
+                    for i in range(32):
+                        try:
+                            name = winreg.EnumKey(k, i)
+                        except OSError:
+                            break
+                        try:
+                            with winreg.OpenKey(k, name) as sk:
+                                try:
+                                    desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                                except OSError:
+                                    continue
+                                if "AMD" not in str(desc) and "Radeon" not in str(desc):
+                                    continue
+                                try:
+                                    rebar, _ = winreg.QueryValueEx(sk, "KMD_RebarControlMode")
+                                    if int(rebar) == 1:
+                                        return True
+                                except OSError:
+                                    pass
+                                try:
+                                    mem, _ = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")
+                                    if int(mem) > 1024*1024*1024:
+                                        return True
+                                except OSError:
+                                    pass
+                        except OSError:
+                            continue
+            except Exception:
+                pass
+        return False
 
     def query_device(self, dev: int = 0, refresh: bool = False) -> DeviceInfo:
         """Query full GPU telemetry using ABI-stable attribute calls."""
@@ -1008,7 +1049,7 @@ class HipRuntime:
             ),
             regs_per_block=self._get_attr(HIP_ATTR_MAX_REGISTERS_PER_BLOCK, dev, 65536),
             is_integrated=bool(self._get_attr(HIP_ATTR_INTEGRATED, dev, 0)),
-            is_large_bar=bool(self._get_attr(HIP_ATTR_IS_LARGE_BAR, dev, 0)),
+            is_large_bar=self._detect_large_bar(dev),
             can_map_host_memory=bool(self._get_attr(HIP_ATTR_CAN_MAP_HOST_MEMORY, dev, 1)),
             concurrent_kernels=bool(self._get_attr(HIP_ATTR_CONCURRENT_KERNELS, dev, 1)),
             cooperative_launch=bool(self._get_attr(HIP_ATTR_COOPERATIVE_LAUNCH, dev, 0)),

@@ -45,6 +45,55 @@ class HipDriverShim:
         self.cuGraphExecDestroy = getattr(h, "hipGraphExecDestroy", None)
         self.cuGraphExecKernelNodeSetParams = getattr(h, "hipGraphExecKernelNodeSetParams", None)
         self.cuGraphLaunch = getattr(h, "hipGraphLaunch", None)
+        # Memory ops
+        self.cuMemAlloc_v2 = h.hipMalloc
+        self.cuMemFree_v2 = h.hipFree
+        self.cuMemcpyDtoD_v2 = getattr(h, "hipMemcpyDtoD", None) or h.hipMemcpy
+        self.cuMemcpyDtoDAsync_v2 = getattr(h, "hipMemcpyDtoDAsync", None)
+        self.cuMemsetD8_v2 = getattr(h, "hipMemsetD8", None)
+        self.cuMemsetD32_v2 = getattr(h, "hipMemsetD32", None)
+        self.cuMemGetInfo_v2 = h.hipMemGetInfo
+        self.cuPointerGetAttribute = getattr(h, "hipPointerGetAttribute", None)
+
+    def cuDeviceGet(self, pdev, ordinal):
+        # CUDA: returns device handle in *pdev; we use ordinal as the handle
+        pdev._obj.value = int(ordinal)
+        return 0
+
+    def cuDevicePrimaryCtxRetain(self, pctx, dev):
+        # Return a non-zero sentinel context handle
+        v = dev.value if hasattr(dev, 'value') else int(dev)
+        pctx._obj.value = v + 1
+        return 0
+
+    def cuDeviceGetAttribute(self, pi, attrib, dev):
+        # Best-effort: map a few common CUDA attributes; otherwise return 0
+        v = dev.value if hasattr(dev, 'value') else int(dev)
+        a = attrib.value if hasattr(attrib, 'value') else int(attrib)
+        # 75=MAJOR, 76=MINOR
+        if a == 75:
+            # get arch from runtime
+            try:
+                info = self.rt.query_device(v)
+                major = int(info.gcn_arch.replace("gfx","")[:2]) if info.gcn_arch.startswith("gfx") else 10
+            except Exception:
+                major = 10
+            pi._obj.value = major
+            return 0
+        if a == 76:
+            pi._obj.value = 0
+            return 0
+        # fallback
+        try:
+            val = ctypes.c_int(0)
+            rc = self.rt.hip.hipDeviceGetAttribute(ctypes.byref(val), a, v)
+            if rc == 0:
+                pi._obj.value = val.value
+                return 0
+        except Exception:
+            pass
+        pi._obj.value = 0
+        return 0
 
     def cuCtxGetCurrent(self, pctx) -> int:
         d = ctypes.c_int(0)
@@ -80,10 +129,30 @@ class HipDriverShim:
     def cuMemHostGetDevicePointer_v2(self, pdptr, hptr, flags) -> int:
         return self.rt.hip.hipHostGetDevicePointer(pdptr, hptr, flags)
 
+    def cuMemHostRegister_v2(self, p, nbytes, flags) -> int:
+        # CUDA cuMemHostRegister_v2 -> HIP hipHostRegister (the names differ; the generic
+        # cu->hip fallback would look for hipMemHostRegister, which does not exist).
+        return self.rt.hip.hipHostRegister(p, nbytes, flags)
+
+    def cuMemHostUnregister(self, p) -> int:
+        return self.rt.hip.hipHostUnregister(p)
+
     def cuGetErrorString(self, err, pstr) -> int:
         raw = self.rt.error_string(int(err)).encode("utf-8")
         pstr._obj.value = raw
         return 0
+
+    def __getattr__(self, name):
+        # Generic fallback: map cuXxx to hipXxx where possible
+        h = self.rt.hip
+        if name.startswith("cu"):
+            hip_name = "hip" + name[2:]
+            # strip _v2/_v3 suffixes for lookup
+            for cand in (hip_name, hip_name.replace("_v2","").replace("_v3",""), hip_name):
+                fn = getattr(h, cand, None)
+                if fn is not None:
+                    return fn
+        raise AttributeError(name)
 
 
 def compile_qx_source(

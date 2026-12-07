@@ -10,19 +10,24 @@ from pathlib import Path
 
 import numpy as np
 
-from .catalog import MODELS
+from .convert import sha256
 from .gguf import GGUF
 
 
 def convert(source, destination):
     g = GGUF(source)
     kv = g.kv
-    if (kv.get("general.name") != "Ternary-Bonsai-2.5-27B" or kv.get("general.architecture") != "qwen35"
-            or kv.get("qwen35.nextn_predict_layers") != 1):
-        raise ValueError("expected a Ternary Bonsai 2.5 27B checkpoint with one NextN block")
+    # any 27B qwen35 checkpoint that carries one NextN block (blk.64, Q4_0): Bonsai 2.5 and
+    # the Bonsai 2 fine-tunes (e.g. Abliterated) share this layout. The name is not a reliable
+    # discriminator (fine-tunes ship general.name = "Hf"), so the shape and the block are checked.
+    if (kv.get("general.architecture") != "qwen35" or kv.get("qwen35.nextn_predict_layers") != 1
+            or kv.get("qwen35.block_count") != 65 or kv.get("qwen35.embedding_length") != 5120):
+        raise ValueError("expected a 27B qwen35 checkpoint with one NextN block (blk.64)")
     meta = dict(D=5120, NH=24, NHKV=4, HD=256, NFF=17408, W=64,
                 rope_dim=kv["qwen35.rope.dimension_count"], rope_theta=kv["qwen35.rope.freq_base"],
-                base_sha256=MODELS["bonsai25-27b"]["sha"])
+                # the file this head was read from, hashed exactly as convert.py hashes a pack's source: the head is
+                # only valid with a pack made from the same checkpoint (a fine-tune's name is not a discriminator)
+                base_sha256=sha256(source))
     mats = {"fc": ("nextn.eh_proj", 5120, 10240), "q": ("attn_q", 12288, 5120),
             "k": ("attn_k", 1024, 5120), "v": ("attn_v", 1024, 5120),
             "o": ("attn_output", 5120, 6144), "gate": ("ffn_gate", 17408, 5120),

@@ -1,0 +1,14 @@
+sdot4	OK	v_dot4
+sudot4	FAIL	)
+udot4	FAIL	)
+sdot8	OK	v_dot8
+udot8	FAIL	)
+fdot2	OK	v_dot2
+fdot2_f32	FAIL	)
+ds_swizzle	OK	ds_swizzle
+ds_bpermute	OK	ds_bpermute
+permlane16	OK	v_permlane16
+wave_reduce	OK	wave_reduce
+ballot_w32	OK	v_cmp
+mbcnt_lo	OK	v_mbcnt
+readfirstlane	OK	none

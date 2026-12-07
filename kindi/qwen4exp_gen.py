@@ -12,7 +12,7 @@ graph decoder), so the reply's tokens are not in the kept state: the next turn r
 anyway. A second copy is kept at the last assistant header of each prompt (a new turn of the same chat starts
 there), as the Lightning backend does. The CPU engine reuses its live state for an exact extension of the tokens
 it has processed and rereads edited prompts."""
-import os
+import os, sys
 import time
 
 import numpy as np
@@ -269,11 +269,20 @@ class Engine(object):
         """reply of ids with MTP drafts (kindi.qwen4exp_mtp.GraphDrafter.stream; greedy, or sampled with a
         DraftSampler): returns the first token; each step() then gives the next accepted token. The drafter reads the
         prompt itself and holds its own optional paired target and head states."""
-        from .qwen4exp_mtp import GraphDrafter
         self.dstats = {}
-        self._gen = GraphDrafter(self.gm, k=int(os.environ.get("KINDI_FN_DRAFT_K", "2"))).stream(
-            list(ids), n, cancel=cancel, stop=tuple(stop), stats=self.dstats, sampler=sampler,
-            prompt_cache=self.draft_prompt_cache)
+        # GraphDrafter is built on torch CUDA graphs, which cannot capture this port's hipRTC module
+        # launches (hipModuleLaunchKernel on a torch stream returns 709 on Windows/ROCm 10). The base
+        # Drafter is the same algorithm without graphs: g.logits + g.mtp_logits eagerly.
+        eager = os.environ.get("KINDI_MTP_EAGER", "0") == "1" or sys.platform == "win32"
+        if eager and sampler is None:
+            from .qwen4exp_mtp import Drafter
+            self._gen = Drafter(self.gm, k=int(os.environ.get("KINDI_FN_DRAFT_K", "3"))).stream(
+                list(ids), n, cancel=cancel, stop=tuple(stop), stats=self.dstats)
+        else:
+            from .qwen4exp_mtp import GraphDrafter
+            self._gen = GraphDrafter(self.gm, k=int(os.environ.get("KINDI_FN_DRAFT_K", "2"))).stream(
+                list(ids), n, cancel=cancel, stop=tuple(stop), stats=self.dstats, sampler=sampler,
+                prompt_cache=self.draft_prompt_cache)
         self.st, self._snap, self.live, self.pos = None, None, False, len(ids)
         first = int(next(self._gen))
         self._dhist = list(ids) + [first]             # the prompt and the tokens handed out
@@ -302,6 +311,16 @@ class Engine(object):
                 return int(tok)
             self._dhist.append(t)
             return t
+        # Non-graph fallback (needed on Windows/HIP where driver-graph capture is unreliable).
+        use_graph = os.environ.get("KINDI_QXG_GRAPH", "0" if sys.platform == "win32" else "1") != "0"
+        if not use_graph:
+            if self.st is None:
+                raise RuntimeError("Flash-Next: step() with no state")
+            lg = self.gm.logits([int(tok)], last_n=1, state=self.st)
+            self.row = lg[-1].float()
+            self.pos = self.st["pos"]
+            self.live = False
+            return int(self.row.argmax())
         if not self.live:
             if self.dec is None:
                 self.dec = self.gm.decoder(self.ctx)

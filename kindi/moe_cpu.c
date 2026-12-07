@@ -29,6 +29,11 @@
    Threads: one persistent pool, each thread pinned to one core; the steps are separated by spin barriers. Between
    calls the workers spin briefly and then sleep on a futex, so they do not take cores from other thread pools.
    Built on first use with gcc -O3 -march=native (moe_cpu.py, dsv41.py) or by tools/moe_cpu_bench.c. */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include "windows_port.h"
+#include <immintrin.h>
+#include <x86intrin.h>
+#else
 #define _GNU_SOURCE
 #include <immintrin.h>
 #include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
@@ -45,6 +50,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <linux/futex.h>
+#endif
 
 #define MOE_MAXNODE 2
 #define MOE_MAXTHR 128

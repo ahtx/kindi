@@ -23,6 +23,9 @@
 
    Threads: the engine's calls (acquire, release, prefetch) come from one thread at a time per store, or from a
    predictor thread (prefetch only); everything is under one mutex. The I/O threads never hold it during a read. */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include "windows_port.h"
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -35,6 +38,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #define XS_ALIGN 4096
 #define XS_MAXF 64

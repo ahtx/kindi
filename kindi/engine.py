@@ -51,18 +51,7 @@ DEFAULT_DIMS = {"layers": 24, "width": 2048, "ffn": 6144, "heads": 8, "kv_heads"
 EOS = (248044, 248046)
 FIRST_SPECIAL = 248044                 # Qwen3.5 vocabulary: ids 248044.. are the special / control tokens
 CU = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kindi.cu")
-KERNELS = ("k_g4", "k_g4l", "k_fold_fwht", "k_rmsfold", "k_smfold", "k_l2w", "k_rmsw", "k_gdn_gates",
-           "k_gdn_conv", "k_gdn_delta", "k_rope", "k_deq_emb3", "k_attn_s4w", "k_softmax_rows", "k_attn_v4p",
-           "k_attn_comb", "k_argmax", "k_sumparts", "k_fwht_hi", "k_expand", "k_mask_neg", "k_band", "k_topk",
-           "k_attn_sg", "k_attn_vg", "k_xchg",
-           "k_xchg2", "k_attn_vgn", "k_attn_combn", "k_store_h", "k_cpq", "k_xchg3",
-           "k_xrms", "k_gdn_pre", "k_gdn_deltan", "k_rmsw_s", "k_rope2", "k_store_q8", "k_q8row",
-           "k_attn_sq8", "k_attn_vq8",
-           "k_attn_sq8f", "k_attn_vq8f", "k_deq_emb4",
-           "k_attn_sq8t", "k_attn_vq8u", "k_attn_vq8g", "k_xrmsN", "k_attn_vq8w", "k_g5r4", "k_g5r8", "k_attn_sq8d", "k_g5r1", "k_g5r2", "k_g5n4",
-           "k_g5r1s", "k_g5r2s", "k_g5r4s", "k_g5r8s",
-           "k_g5a1", "k_g5a2", "k_g5a4", "k_g5a8",
-           "k_g5a1s", "k_g5a2s", "k_g5a4s", "k_g5a8s", "k_lora", "k_lora2", "k_gdn_pro", "k_gdn_epi", "k_att_pro")
+KERNELS = ("k_g4", "k_g4l", "k_fold_fwht", "k_rmsfold", "k_smfold", "k_l2w", "k_rmsw", "k_gdn_gates", "k_gdn_conv", "k_gdn_delta", "k_rope", "k_deq_emb3", "k_attn_s4w", "k_softmax_rows", "k_attn_v4p", "k_attn_comb", "k_argmax", "k_sumparts", "k_fwht_hi", "k_expand", "k_mask_neg", "k_band", "k_topk", "k_attn_sg", "k_attn_vg", "k_xchg", "k_xchg2", "k_attn_vgn", "k_attn_combn", "k_store_h", "k_cpq", "k_xchg3", "k_xrms", "k_gdn_pre", "k_gdn_deltan", "k_rmsw_s", "k_rope2", "k_store_q8", "k_q8row", "k_attn_sq8", "k_attn_vq8", "k_attn_sq8f", "k_attn_vq8f", "k_deq_emb4", "k_attn_sq8t", "k_attn_vq8u", "k_attn_vq8g", "k_xrmsN", "k_attn_vq8w", "k_g5r4", "k_g5r8", "k_attn_sq8d", "k_g5r1", "k_g5r2", "k_g5n4", "k_g5r1s", "k_g5r2s", "k_g5r4s", "k_g5r8s", "k_g5a1", "k_g5a2", "k_g5a4", "k_g5a8", "k_g5a1s", "k_g5a2s", "k_g5a4s", "k_g5a8s", "k_lora", "k_lora2", "k_gdn_pro", "k_gdn_epi", "k_att_pro", "k_g5n2", "k_g5n8",)
 
 
 

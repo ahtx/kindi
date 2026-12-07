@@ -44,6 +44,7 @@ TYPES = {
     24: ("I8", 1, 1), 25: ("I16", 1, 2), 26: ("I32", 1, 4), 27: ("I64", 1, 8), 28: ("F64", 1, 8),
     29: ("IQ1_M", 256, 56), 30: ("BF16", 1, 2), 34: ("TQ1_0", 256, 54), 35: ("TQ2_0", 256, 66),
     39: ("MXFP4", 32, 17), 40: ("NVFP4", 64, 36), 41: ("Q1_0", 0, 0), 42: ("Q2_0", 64, 18), 43: ("F8_E4M3", 1, 1), 44: ("F8_E5M2", 1, 1),
+    142: ("PQ2_0", 128, 34),
     143: ("PTQ1_0", 128, 28),
 }
 
@@ -398,7 +399,7 @@ def _qwen_dense_types():
 QX_EXPERTS = {12, 13, 14, 18, 20, 21, 22, 23, 42}                   # kindi/qx_cpu.c QX_TYPES, kindi/qx_gpu.cu
 ENGINES = {
     "ternary": {"what": "Kindi ternary engine (kindi.cu; CPU engine cpu/)",
-                "card": {"*": {143, 0, 30}}, "cpu": {"*": {143, 0, 30}}},
+                "card": {"*": {142, 143, 0, 30}}, "cpu": {"*": {142, 143, 0, 30}}},
     "qwen": {"what": "Kindi Flash-Next / qwen MoE engine (qwen4exp_gpu, qx_gpu card experts, qx_cpu CPU experts)",
              "card": {"experts": QX_EXPERTS, "*": _qwen_dense_types()},
              "cpu": {"experts": QX_EXPERTS, "*": _qwen_dense_types()}},
@@ -460,12 +461,12 @@ def core_missing(miss):
 # id: name, engine, how the file is recognized (arch and a test), the coverage rows (from the release gates:
 # coverage09 MATRIX.md, docs/CARDS.md), and the verify route
 FAMILIES = [
-    dict(id="bonsai-ternary", name="Ternary Bonsai (Prism ML, PTQ1_0)", engine="ternary", arch="qwen35",
-         test=lambda fp: "PTQ1_0" in fp["types"],
+    dict(id="bonsai-ternary", name="Ternary Bonsai (Prism ML, PTQ1_0/PQ2_0)", engine="ternary", arch="qwen35",
+         test=lambda fp: "PTQ1_0" in fp["types"] or "PQ2_0" in fp["types"],
          cards=["Kepler to Blackwell (K420 1-2 GB: 2B/4B; 8 GB: 27B), AMD RDNA 3/3.5 (kindi-rocm images)",
                 "CPU (AVX2): up to the 9B"]),
     dict(id="qwen38-27b", name="Qwen3.8-27B dense (qwen35, K-quants)", engine="qwen", arch="qwen35",
-         test=lambda fp: "PTQ1_0" not in fp["types"],
+         test=lambda fp: "PTQ1_0" not in fp["types"] and "PQ2_0" not in fp["types"],
          cards=["PASS 2x P100 16 GB, 2x RTX 3080 10 GB, 2x RTX 4060 Ti 16 GB, 2x RTX 5060 Ti 16 GB (204/206)",
                 "two cards: the Q4_K_M file is 16.8 GB; a GTX 1080 (8 GB) alone is too small"]),
     dict(id="qwen35moe-a3b", name="Qwen3.6-35B-A3B family (qwen35moe: Qwen3.6, Ornith-1.5, fine-tunes)",

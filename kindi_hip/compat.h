@@ -96,55 +96,36 @@ static __device__ __forceinline__ unsigned int __kindi_f2h2_u32(float hi, float 
   return ((unsigned int)__kindi_f2h_u16(hi) << 16) | (unsigned int)__kindi_f2h_u16(lo);
 }
 
+/* Under hipRTC (ROCm 6+/7+/10) the runtime header already provides __half/__half2 and the
+ * conversion intrinsics. Redefining them causes conflicts (ROCm 10 hiprtc_runtime.h).
+ * Only define our own minimal types when compiling standalone without hiprtc runtime. */
+#if !defined(__HIPCC_RTC__)
 #ifndef KINDI_NO_HALF_TYPEDEF
 typedef __fp16 __half;
 typedef __fp16 half;
 typedef __fp16 __half2 __attribute__((ext_vector_type(2)));
 typedef __half2 half2;
-
 static __device__ __forceinline__ float __half2float(__half h) { return (float)h; }
 static __device__ __forceinline__ __half __float2half(float f) { return (__half)f; }
 static __device__ __forceinline__ __half __float2half_rn(float f) { return (__half)f; }
-static __device__ __forceinline__ __half __ushort_as_half(unsigned short u) {
-  union { unsigned short u; __half h; } cv;
-  cv.u = u;
-  return cv.h;
-}
-static __device__ __forceinline__ unsigned short __half_as_ushort(__half h) {
-  union { unsigned short u; __half h; } cv;
-  cv.h = h;
-  return cv.u;
-}
-static __device__ __forceinline__ short __half_as_short(__half h) {
-  return (short)__half_as_ushort(h);
-}
-static __device__ __forceinline__ __half __short_as_half(short s) {
-  return __ushort_as_half((unsigned short)s);
-}
-static __device__ __forceinline__ int __half2int_rn(__half h) {
-  return (int)rintf((float)h);
-}
-static __device__ __forceinline__ __half __int2half_rn(int v) {
-  return (__half)(float)v;
-}
-static __device__ __forceinline__ __half2 __halves2half2(__half a, __half b) {
-  __half2 r; r[0] = a; r[1] = b; return r;
-}
-static __device__ __forceinline__ __half2 __float2half2_rn(float f) {
-  __half h = (__half)f;
-  __half2 r; r[0] = h; r[1] = h; return r;
-}
-static __device__ __forceinline__ __half2 __floats2half2_rn(float a, float b) {
-  __half2 r; r[0] = (__half)a; r[1] = (__half)b; return r;
-}
-static __device__ __forceinline__ float2 __half22float2(__half2 v) {
-  return make_float2((float)v[0], (float)v[1]);
-}
+static __device__ __forceinline__ __half __ushort_as_half(unsigned short u) { union { unsigned short u; __half h; } cv; cv.u = u; return cv.h; }
+static __device__ __forceinline__ unsigned short __half_as_ushort(__half h) { union { unsigned short u; __half h; } cv; cv.h = h; return cv.u; }
+static __device__ __forceinline__ short __half_as_short(__half h) { return (short)__half_as_ushort(h); }
+static __device__ __forceinline__ __half __short_as_half(short s) { return __ushort_as_half((unsigned short)s); }
+static __device__ __forceinline__ int __half2int_rn(__half h) { return (int)rintf((float)h); }
+static __device__ __forceinline__ __half __int2half_rn(int v) { return (__half)(float)v; }
+static __device__ __forceinline__ __half2 __halves2half2(__half a, __half b) { __half2 r; r[0]=a; r[1]=b; return r; }
+static __device__ __forceinline__ __half2 __float2half2_rn(float f) { __half h=(__half)f; __half2 r; r[0]=h; r[1]=h; return r; }
+static __device__ __forceinline__ __half2 __floats2half2_rn(float a, float b) { __half2 r; r[0]=(__half)a; r[1]=(__half)b; return r; }
+static __device__ __forceinline__ float2 __half22float2(__half2 v) { return make_float2((float)v[0], (float)v[1]); }
 static __device__ __forceinline__ __half __low2half(__half2 v) { return v[0]; }
 static __device__ __forceinline__ __half __high2half(__half2 v) { return v[1]; }
 static __device__ __forceinline__ float __low2float(__half2 v) { return (float)v[0]; }
 static __device__ __forceinline__ float __high2float(__half2 v) { return (float)v[1]; }
 #endif /* KINDI_NO_HALF_TYPEDEF */
+#else
+/* hipRTC runtime provides __half/__half2 and conversions. Nothing to do. */
+#endif
 #else
 #include <hip/hip_fp16.h>
 static __device__ __forceinline__ float __kindi_h2f_u16(unsigned short h) {
@@ -259,11 +240,9 @@ static __device__ __forceinline__ unsigned int __kindi_fshl(unsigned int lo, uns
 /* -------------------------------------------------------------------- Uncached / streaming load */
 template <typename T>
 static __device__ __forceinline__ T __kindi_ldcv(const T* p) {
-#if __has_builtin(__builtin_nontemporal_load)
-  return __builtin_nontemporal_load(const_cast<T*>(p));
-#else
-  return *(const volatile T*)p;
-#endif
+  T val;
+  __builtin_memcpy(&val, p, sizeof(T));
+  return val;
 }
 
 /* -------------------------------------------------------------------- Sleep & global timer */
@@ -341,4 +320,25 @@ static __device__ __forceinline__ T __kindi_ldg(const T* p) { return *p; }
 /* Signed 32-bit exact IEEE arithmetic aliases (ROCm provides __fmul_rn/__fadd_rn/__fdiv_rn/__fmaf_rn) */
 
 #endif /* __HIPCC_RTC__ || __HIP_DEVICE_COMPILE__ || __HIP_PLATFORM_AMD__ */
+
+/* ---- Windows/ROCm-10 extras: vsub4, cp.async ---- */
+static __device__ __forceinline__ unsigned int __kindi_vsub4(unsigned int a, unsigned int b) {
+  unsigned int r = 0;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    unsigned int ai = (a >> (8 * i)) & 0xffu;
+    unsigned int bi = (b >> (8 * i)) & 0xffu;
+    r |= ((ai - bi) & 0xffu) << (8 * i);
+  }
+  return r;
+}
+
+static __device__ __forceinline__ void __kindi_cp_async_cg(void* dst, const void* src, unsigned int n) {
+  __builtin_memcpy(dst, src, n);
+}
+static __device__ __forceinline__ void __kindi_cp_async_ca(void* dst, const void* src, unsigned int n) {
+  __builtin_memcpy(dst, src, n);
+}
+static __device__ __forceinline__ void __kindi_cp_async_commit(void) { }
+static __device__ __forceinline__ void __kindi_cp_async_wait0(void) { }
 #endif /* KINDI_HIP_COMPAT_H */

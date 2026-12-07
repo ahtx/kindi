@@ -110,6 +110,51 @@ Two more results:
   E5-2673 v4 CPUs with the model in RAM, Kindi writes 18.7 tokens/s with its built-in DSpark drafter
   ([docs/DEEPSEEK.md](docs/DEEPSEEK.md)).
 
+### AMD Radeon RX 6700 XT (RDNA2)
+
+Kindi runs the same 5-trit packs on gfx1031 on ROCm 10 for Windows, and produces the same hashes as the
+CUDA path. Greedy, one request, context 1024:
+
+| Model | Measure | RX 6700 XT 12 GB |
+|---|---|---:|
+| Ternary Bonsai 2B | Read | 5,242 tok/s |
+| | Write, plain | **326.7** tok/s |
+| | Write, MTP head, 1 drafted token | 268.6 |
+| | `kindi verify` against llama.cpp | token-exact, 277.6 tok/s |
+| Ternary Bonsai 27B | Read | 489 |
+| | Write, plain | **43.1** |
+| | Write, MTP head, 2 drafted tokens | 42.2 |
+| | Write, row path (`KINDI_TC=0`) | ~35 |
+
+The hashes match the CUDA path exactly (2B `6c9d6ed0cffe9370`, 27B `60ebf830c5839e57`) and the 27B MTP
+output is token-identical to plain decoding. On this card MTP does not yet pay for the 27B: the verify
+repeats the dots three times while the decode it saves is already cheap, so K=2 lands a little below plain.
+
+What is specific to RDNA2, all measured on the card:
+
+- **The 243-entry 5-trit table lives in L1, not in shared memory.** Its 12 lookups per group were 45% of the
+  decode (removing them took 27B plain from 31.6 to 45.8 tok/s). Moving it to a module constant, deleting the
+  shared copy and its barrier, took the real 27B from 32.3 to 33.2 and MTP K=2 from 38.0 to 39.1.
+- **`udot4` (`v_dot4_u32_u8`) runs every T>=2 product.** On RDNA2 it is a different and faster instruction
+  than the signed `v_dot4c_i32_i8`: 2974 against 1947 G inst/s, 11.9 T MAC/s. It stays exact: the activations
+  are XORed with `0x80` and the row's digit sum, carried in the table's spare byte, replaces the bias, so the
+  integer result is identical.
+- **The output head runs 8 warps per block.** It is the tallest product in the model (248,320 rows) and the
+  tuner gave it the small-matvec width: 182 to 240 GB/s, 2B plain 271 to 283 tok/s.
+- **The MTP head layer is one HIP graph.** On Windows a launch costs about 49 us of host time, so the layer
+  (27 launches around 70 us of work) was submission-bound: the draft fell from 2.24 to 1.21 ms and k=7 from
+  16.04 to 8.51 ms.
+- **The prompt GEMM uses 128 x BT tiles** (`k_mm_g5q8/4/2`) with a three-deep prefetch: T=8 223.2 to 72.5 ms,
+  T=2 211.3 to 46.5 ms, bit-exact over 72 arrays.
+
+Measured limits on this card: DRAM 373-376 GB/s (a 28-byte-row stream reaches 371), exact int8 dot
+11.9 T MAC/s. There is no WMMA or MFMA on gfx1031 (the compiler rejects `wmma_*` with "needs target feature
+wmma-256b-insts"), so `dot8` is the only wider multiply and it needs int4 operands on both sides; the exact
+split costs two `dot8` per eight weights, the same two instructions as today's `udot4`, so it cannot win
+without changing the activation precision. [docs/MTP.md](docs/MTP.md) keeps the engineering log, including the
+rejected experiments (2-bit repack at +21% bytes, the table left in shared memory, and a lane-tile bandwidth
+probe that turned out to under-read its buffer).
+
 ### Supported cards and models
 
 Run `kindi use bonsai25-27b` to download and select Prism ML's Bonsai 2.5 27B PTQ1_0 text

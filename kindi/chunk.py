@@ -26,7 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 i32 = np.int32
 WRAP = ("k_rmsfold", "k_smfold", "k_rmsw", "k_rmsw_s", "k_rope2", "k_store_q8", "k_q8row", "k_fold_fwht")
 OWN = ("k_gdn_pre_T", "k_gdn_deltan_T", "k_sumsplits", "k_mm_g5n", "k_att_qk_T", "k_att_softmax_T", "k_att_pv_T",
-       "k_att_comb_T", "k_att_flash_T", "k_att_merge_T", "k_q8x_T", "k_q8x_T2", "k_mm_g5q", "k_mm_g4", "k_mm_g4s", "k_mm_g4k", "k_add2")
+       "k_att_comb_T", "k_att_flash_T", "k_att_merge_T", "k_q8x_T", "k_q8x_T2", "k_mm_g5q", "k_mm_g5q8", "k_mm_g5q4",
+       "k_mm_g5q2", "k_mm_g4", "k_mm_g4s", "k_mm_g4k", "k_add2")
 
 
 def _kernel_text(src, name):
@@ -282,17 +283,27 @@ def _set(P, pos, T, toks):
             h.value = d.a + d.b * toks[int(d.var[3:])]
 
 
+def _mtp_catchup_wanted():
+    """the MTP head is requested (the plan engine attaches it after this): its prompt catch-up needs the
+    chunk's h_nextn rows, which only the capture variant of the plan computes"""
+    return (os.environ.get("KINDI_SPEC", "0") in ("mtp", "auto") and bool(os.environ.get("KINDI_MTP_HEAD"))
+            and os.environ.get("KINDI_MTP_CATCHUP", "1") != "0")
+
+
 def build(eng):
     if not enabled(eng):
         return
+    cap = _mtp_catchup_wanted() and eng.W == 1
     for s in eng.cards:
         with cp.cuda.Device(s.card):
             s.plan_chunk = _build(s)
+            if cap:
+                s.plan_chunk_cap = _build(s, capture=True)
     eng.chunk_ok = True
     eng.batch_max = eng.cards[0].chunk["T"]     # the server may hand over whole chunks
 
 
-def _build(s):
+def _build(s, capture=False):
     tp, K, CK, c = s.tp, s.k, s.ck, s.chunk
     T, work = c["T"], c["work"]
     D, HB, HK, HD = s.D, s.HB, s.HK, s.HD
@@ -331,7 +342,11 @@ def _build(s):
                     P.add(CK.k_q8x_T2, (NG, (T + 63) // 64), (256,), (X, i32(ldx), c["XQ"], c["XS"], i32(T), TT))
                 else:
                     P.add(CK.k_q8x_T, (NG, T), (128,), (X, i32(ldx), c["XQ"], c["XS"], i32(T), TT))
-            P.add(CK.k_mm_g5q, (gx, gy), (256,), (W5, i32(R), i32(NG), c["XQ"], c["XS"], i32(T), Yb, i32(ldy), TT))
+            if T <= 8 and os.environ.get("KINDI_MM_T8", "1") == "1":   # a verify-sized chunk: BT is the capacity
+                f = CK.k_mm_g5q8 if T > 4 else (CK.k_mm_g5q4 if T > 2 else CK.k_mm_g5q2)
+                P.add(f, (gx, 1), (256,), (W5, i32(R), i32(NG), c["XQ"], c["XS"], i32(T), Yb, i32(ldy), TT))
+            else:
+                P.add(CK.k_mm_g5q, (gx, gy), (256,), (W5, i32(R), i32(NG), c["XQ"], c["XS"], i32(T), Yb, i32(ldy), TT))
             return
         sp = _g5_split(R, NG, T)
         if sp == 1:
@@ -470,7 +485,7 @@ def _build(s):
                                                  _tp.DynT(k), i32(D), i32(HB)))
     kvi = 0
     for il in range(s.NL):
-        last = il == s.NL - 1
+        last = il == s.NL - 1 and not capture
         if (il + 1) % s.dims["full_attention_interval"] == 0:
             attn(il, kvi, last)
             kvi += 1
@@ -484,6 +499,9 @@ def _build(s):
                     from .spec import _Fn
                     tadd(_Fn(_dsp.feat_kernel()), (D + 255) // 256, (256,),
                          (st["h"], Y, c["FEAT"], i32(D), i32(1), i32(_dsp.LAYERS.index(il)), i32(_dsp.NSLOT)), (D, D))
+    if capture:
+        # the final h after output_norm (t_h_nextn), rows 0 .. n-1: the MTP head's prompt catch-up reads it
+        mixin("output_norm.weight")
     return P
 
 
@@ -570,16 +588,22 @@ def feed(eng, toks, pos):
     # context is the other card's restores THAT card on exit, and the caller's CuPy work (the sampler's buffers on
     # card 0) then ran on card 1: cudaErrorInvalidValue after a chunked read on two cards
     dev0 = cp.cuda.runtime.getDevice()
+    # the MTP head's prompt catch-up: the last chunk(s) within the head's window use the capture plan,
+    # whose rows 0 .. n-1 are the h_nextn the head decodes as its own history
+    mt = getattr(eng, "mtp", None)
+    capw = getattr(mt, "W", 0) if (mt is not None and getattr(mt, "catchup", False)) else 0
     try:
         while len(toks) - i >= mn and pos + i + T <= eng.ctx:
             n = min(T, len(toks) - i)
+            use_cap = capw > 0 and all(hasattr(s, "plan_chunk_cap") for s in cs) and                 pos + i + n + capw > pos + len(toks)
+            plans = {s.card: (s.plan_chunk_cap if use_cap else s.plan_chunk) for s in cs}
             for s in cs:
-                _set(s.plan_chunk, pos + i, n, list(toks[i:i + n]) + [0] * (T - n))
-            P0 = cs[0].plan_chunk
+                _set(plans[s.card], pos + i, n, list(toks[i:i + n]) + [0] * (T - n))
+            P0 = plans[cs[0].card]
             for j in range(len(P0.segs)):
                 for s in cs:
                     ctx_set(s.ctxh)
-                    for e in s.plan_chunk.segs[j]:
+                    for e in plans[s.card].segs[j]:
                         if e[0] == "call":                     # a host step (the fp16 path: cuBLAS)
                             e[1](n)
                             ctx_set(s.ctxh)
@@ -592,7 +616,11 @@ def feed(eng, toks, pos):
                 if j in P0.cores:
                     for s in cs:
                         with cp.cuda.Device(s.card):
-                            run_core(s, s.plan_chunk.cores[j], pos + i, n)
+                            run_core(s, plans[s.card].cores[j], pos + i, n)
+            if use_cap:
+                ctx_set(cs[0].ctxh)
+                with cp.cuda.Device(cs[0].card):
+                    mt.stage_rows(pos + i, toks[i:i + n], cs[0].chunk["XN"], n)
             dsp = getattr(eng, "dspine", None)
             if dsp is not None:
                 ctx_set(cs[0].ctxh)
