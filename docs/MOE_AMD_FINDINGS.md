@@ -254,3 +254,27 @@ expert uploads and ~300 launches, which the graph removes.
 Gap to the 55-60 target: 18.7 ms vs 16.7-18.2 ms, i.e. 0.5-2 ms of attention (10 layers) and the
 remaining dense work. The next wins are the long-context attention kernel (its score loop is
 per-position) and a batched prefill path for 900+ tok/s.
+## Usage trace recorded; moe.plan puts 97.3% of the measured picks on the card
+
+`kindi/qwen35moe-experts.json` (57.4 KB) holds the router counts of 120 tokens of `docs/A3B.md`,
+recorded by the card engine's own exact routing (`hip_moe/test_token.py` with `KINDI_MOE_TRACE`).
+`kindi.moe.plan` with 9 GB for experts and `min_card=8`:
+
+```
+79 to 222 of 256 experts per layer on the card (97.3% of the measured picks)
+```
+
+Per-layer usage measured:
+
+| layer | top-8 share | distinct experts chosen | max count |
+|---|---:|---:|---:|
+| 0 | 0.124 | 222/256 | 19 |
+| 1 | 0.181 | 203/256 | 38 |
+| 2 | 0.142 | 216/256 | 23 |
+| 20 | 0.495 | 125/256 | 112 |
+| 39 | 0.265 | 144/256 | 65 |
+
+This is the quantity the earlier static 8-expert calibration could not see: 8 experts per layer served
+only 12-50% of the picks, while the usage-placed set serves 97.3% and leaves 2.7% for the CPU/stream
+tier. The engine must therefore use the plan's per-layer set (79-222 experts) with a CPU/stream
+fallback for the rest, not 8 static slots.

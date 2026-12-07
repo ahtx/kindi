@@ -115,6 +115,8 @@ def main():
             d[key] = cp.asarray(b_)
 
     CAL = {"static": False, "ids": {}}
+    TRACE = {"on": bool(os.environ.get("KINDI_MOE_TRACE")),
+             "counts": {l: np.zeros(n_exp, np.int64) for l in range(L)}}
 
     def step(h, pos, write_pos=True):
         for l in range(L):
@@ -155,6 +157,9 @@ def main():
             if not CAL["static"]:
                 ids = cp.asnumpy(buf["idx"])
                 CAL["ids"][l] = ids
+                if TRACE["on"]:
+                    for e in ids:
+                        TRACE["counts"][l][int(e)] += 1
                 set_experts(l, ids)
             K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
             K.gate_up_into(d["ty_g"], d["wg"], d["wu"], idx8, nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
@@ -194,6 +199,32 @@ def main():
     dt = time.perf_counter() - t0
     print("5-token prompt eager: %.1f ms/token" % (1000 * dt / len(PROMPT)))
     print("first generated token: %d (reference 11751)" % nxt)
+
+    if TRACE["on"]:
+        from kindi.gguf import GGUF
+        from kindi.lightning_tokenizer import LightningTokenizer
+        from kindi.moe import MoESpec, Usage, plan
+        tok = LightningTokenizer(GGUF(P).kv, user_defined=True)
+        text = open(os.path.join(ROOT, "docs", "A3B.md"), encoding="utf-8").read()
+        tids = tok.encode(text, special=True)[:int(os.environ.get("KINDI_MOE_TRACE_N", "120"))]
+        print("usage trace: %d tokens of docs/A3B.md" % len(tids))
+        for pos, t in enumerate(tids):
+            buf["h"][...] = cp.asarray(m.w.rows("token_embd.weight", [t]).float().numpy()[0])
+            step(buf["h"], pos % CTX)
+        eb = w[0]["eb_g"] + w[0]["eb_u"] + w[0]["eb_d"]
+        spec = MoESpec(range(L), n_exp, nused, eb)
+        u = Usage(spec)
+        u.counts = {l: [float(c) for c in TRACE["counts"][l]] for l in range(L)}
+        u.save(os.environ["KINDI_MOE_TRACE"])
+        for l in (0, 1, 2, 20, 39):
+            c = TRACE["counts"][l]
+            tot = max(float(c.sum()), 1.0)
+            print("layer %2d: top8 share %.3f  distinct experts chosen %d/256  max count %d" % (
+                l, float(np.sort(c)[-8:].sum()) / tot, int((c > 0).sum()), int(c.max())))
+        pl = plan(spec, u, int(9.0e9), min_card=8)
+        print("plan (9 GB for experts, min 8/layer): %s" % pl.describe())
+        print("saved:", os.environ["KINDI_MOE_TRACE"], "%.1f KB" % (os.path.getsize(os.environ["KINDI_MOE_TRACE"]) / 1024))
+        return
 
     # ---- graph: the expert sets from the calibration pass stay resident; the token runs as one graph
     for l in range(L):
