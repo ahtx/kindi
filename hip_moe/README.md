@@ -29,6 +29,20 @@ over 15.20 MB (the 300 GB/s budget is 0.051 ms) → 7.82 ms/token over 40 layers
 196 µs. The fix is the one the 27B already uses: **capture the per-token decode into a HIP graph and
 replay it** (the CUDA-graph decoder is what crashes on Windows; hipGraph is not).
 
+Measured with `hip_moe/test_graph.py` (fixed buffers, `hipStreamBeginCapture` → `hipGraphInstantiate`
+→ `hipGraphLaunch`):
+
+```
+eager layer : 0.126 ms
+graph layer : 0.091 ms   (1.4x faster; 167.2 GB/s over 15.20 MB)
+graph output vs eager: rel = 0.000000000
+40 layers   : eager 5.05 ms/token, graph 3.64 ms/token
+```
+
+The graph also removes the eager path's run-to-run variance (0.196 → 0.126 ms between runs). Expert
+work is now 3.64 ms/token; the remaining budget for dense + GDN + attention + head at 55–60 tok/s is
+~13–14 ms.
+
 Exact = `rel(quant-x) = 0.000000` against the dequantized GGUF tensor dotted with the same
 quantized activations; the 0.005 rel against float x is the int8 activation quantization itself.
 One expert matrix is only 0.59 MB over 512 warps, so these single-matrix timings are launch/latency

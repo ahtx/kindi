@@ -166,3 +166,18 @@ exact model file and exact output.
 - Ornith-122B (73.9 GB): needs the `disk` tier; it cannot be RAM-resident on 47.9 GB.
 - Inkling-2-Mini: `inkling2_cpu.c` still includes `sys/mman.h`; needs the Win32 port.
 
+## Per-token HIP-graph replay (measured)
+
+`hip_moe/test_graph.py`: the 4-kernel expert layer captured with `hipStreamBeginCapture`, instantiated
+with `hipGraphInstantiate`, replayed with `hipGraphLaunch` (fixed buffers; allocations are illegal
+inside a capture).
+
+```
+eager layer : 0.126 ms
+graph layer : 0.091 ms   (1.4x faster; 167.2 GB/s over 15.20 MB)
+graph output vs eager: rel = 0.000000000
+40 layers   : eager 5.05 ms/token, graph 3.64 ms/token
+```
+
+Expert work is 3.64 ms/token under graph replay; the dense+GDN+attention+head budget at 55-60 tok/s
+is then ~13-14 ms. The graph also removes the eager path's run-to-run variance.

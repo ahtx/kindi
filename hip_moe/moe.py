@@ -41,6 +41,22 @@ class Kernels(object):
         self.fn("k_moe_mv4k")((int(rows),), (32,),
                               (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, y))
 
+    def q8_into(self, x, n, xq, xs, xa):
+        """q8() with caller-owned buffers (for graph capture)."""
+        self.fn("k_moe_q8")((int(n) // 32,), (32,), (x, np.int32(n), xq, xs, xa))
+
+    def gate_up_into(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa, h):
+        """gate_up() with a caller-owned output buffer."""
+        self.fn("k_moe_gate_up")((int(nu) * int(fd),), (32,),
+                                 (np.int32(ty), wg, wu, idx, np.int32(nu), np.int32(fd), np.int32(k),
+                                  xq, xs, xa, h))
+
+    def down_into(self, ty, wd, idx, nu, k, fd, hq, hs, ha, top, y):
+        """down() with a caller-owned output buffer."""
+        self.fn("k_moe_down")((int(k),), (32,),
+                              (np.int32(ty), wd, idx, np.int32(nu), np.int32(k), np.int32(fd),
+                               hq, hs, ha, top, y))
+
     def gate_up(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa):
         """H[nu*fd] = silu(gate) * up for the nu routed experts, one launch."""
         h = self.cp.empty(int(nu) * int(fd), dtype=self.cp.float32)
