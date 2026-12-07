@@ -36,6 +36,7 @@ extern "C" __global__ void m_gemv8(const signed char* __restrict__ W, const floa
     #pragma unroll
     for(int t = 0; t < 8; ++t) acc[r][t] = 0.f;
   }
+  #pragma unroll 2
   for(int c = lane * 16; c < C; c += 512){
     int4 q[4];
     #pragma unroll

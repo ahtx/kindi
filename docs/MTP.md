@@ -755,3 +755,27 @@ where the 2 ms must come from:
 
 So on this card the MTP break-even is a drafter-bandwidth problem, not a verify-arithmetic one: the drafter
 is at 47% of the achievable stream rate while everything else in the pass is at its measured limit.
+
+### Correction: the drafter is at 82% of the bandwidth ceiling, and a free drafter still only ties plain
+
+The "176 GB/s" figure above compared the whole draft (2.41 ms) with the 425 MB it reads, which credits every
+other kernel's time to bandwidth. Measured per kernel instead:
+
+| | ms | rate |
+|---|---|---|
+| `m_gemv8` over all drafter tensors, cold (a full 425 MB pass) | **1.38** | **307 GB/s** |
+| the same, per tensor with the tensor hot in the 96 MB Infinity Cache | 0.73 | 584 GB/s |
+| whole draft | 2.36 | - |
+
+So the GEMMs are at 82% of the 375 GB/s ceiling, and the remaining ~1.0 ms of a draft is the shared LM head
+(~0.3) plus attention, norms, rope, kv-store, top-2 and the graph's node boundaries (~0.7). Recovering the
+GEMMs to the ceiling is worth 0.25 ms/draft, not 2.4.
+
+The arithmetic that this closes: a K=2 pass is verify 35.8 + 2 drafts + 0.8 residual. **Even with a free
+drafter the pass would be 36.6 ms against the 37.1 ms break-even** - MTP K=2 could at best tie plain on this
+card. The binding constraint is the verify (35.8 ms for 3 tokens against 23.2 for one), whose 10.2 ms of idle
+is the per-kernel drain and whose extra tokens cost the exact `udot4` pipe. So MTP K=2 is closed for exact
+arithmetic on the 27B; the only lever left there is int4 activations, measured at 15/48 agreement.
+
+`m_gemv8` now unrolls its column loop by two (draft 2.41 -> 2.36 ms, K=2 42.0 -> 42.2, hashes and 13/24/12
+unchanged) - the 2% that was left in it.
