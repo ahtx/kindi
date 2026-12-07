@@ -122,13 +122,14 @@ CUDA path. Greedy, one request, context 1024:
 | | Write, MTP head, 1 drafted token | 268.6 |
 | | `kindi verify` against llama.cpp | token-exact, 277.6 tok/s |
 | Ternary Bonsai 27B | Read | 489 |
-| | Write, plain | **43.1** |
-| | Write, MTP head, 2 drafted tokens | 42.2 |
+| | Write, plain | 43.1 |
+| | Write, MTP head, 1 drafted token | 48.7 |
+| | **Write, MTP head, 2 drafted tokens** | **51.6** |
 | | Write, row path (`KINDI_TC=0`) | ~35 |
 
-The hashes match the CUDA path exactly (2B `6c9d6ed0cffe9370`, 27B `60ebf830c5839e57`) and the 27B MTP
-output is token-identical to plain decoding. On this card MTP does not yet pay for the 27B: the verify
-repeats the dots three times while the decode it saves is already cheap, so K=2 lands a little below plain.
+The hashes match the CUDA path exactly (2B `6c9d6ed0cffe9370`, 27B `60ebf830c5839e57`) and the MTP output is
+token-identical to plain decoding. On the 27B, two drafted tokens are worth **+20%** over plain; on the 2B the
+draft costs more than it returns (279 against 323), so plain is the faster default there.
 
 What is specific to RDNA2, all measured on the card:
 

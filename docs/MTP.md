@@ -779,3 +779,40 @@ arithmetic on the 27B; the only lever left there is int4 activations, measured a
 
 `m_gemv8` now unrolls its column loop by two (draft 2.41 -> 2.36 ms, K=2 42.0 -> 42.2, hashes and 13/24/12
 unchanged) - the 2% that was left in it.
+p = "README.md"
+s = open(p, encoding="utf-8").read()
+old = """- **`udot4` (`v_dot4_u32_u8`) runs every T>=2 product.** On RDNA2 it is a different and faster instruction
+  than the signed `v_dot4c_i32_i8`: 2974 against 1947 G inst/s, 11.9 T MAC/s. It stays exact: the activations
+  are XORed with `0x80` and the row's digit sum, carried in the table's spare byte, replaces the bias, so the
+  integer result is identical."""
+new = """- **`udot4` is faster per instruction but was a net loss, and is opt-in.** On RDNA2 `v_dot4_u32_u8` is a
+  different instruction from the signed `v_dot4c_i32_i8` (2974 against 1947 G inst/s), and it can be kept
+  exact with a +128 activation bias and the row's digit sum. But the digit-sum extraction and the XOR
+  staging cost about 5 ms per pass, more than the dots they speed up: MTP K=2 measured 42.2 with it and
+  **51.6** without. It stays behind `KINDI_TC_UDOT4=1` for the record."""
+assert s.count(old) == 1
+s = s.replace(old, new, 1)
+open(p, "w", encoding="utf-8", newline="\n").write(s)
+
+@'
+
+### The udot4 bias path was a regression, not a win
+
+`udot4` is 1.52x the signed dot's instruction rate, and the +128 activation bias with the digit-sum correction
+keeps it exact. It also costs a **fixed ~4.9 ms per pass**: 12 digit-sum extractions per group per half, a
+shuffle, and the XOR applied to every staged activation word. flow_trace showed it before the A/B did: the
+GEMM device time is 10.08 / 17.59 / 20.23 ms for T=1/2/3, i.e. a marginal token of 2.64 ms plus a constant
+4.9 ms that only appears on the T>=2 path.
+
+| | udot4 for T>=2 | sdot4 everywhere |
+|---|---|---|
+| 27B plain | 43.0 | 43.1 |
+| 27B MTP K=1 | 38.2 | **48.7** |
+| **27B MTP K=2** | 42.2 | **51.6** |
+| 27B MTP K=3 | 37.4 | 43.7 |
+| 2B MTP K=1 | 268.6 | **279.4** |
+
+`udot4` is now opt-in (`KINDI_TC_UDOT4=1`). The lesson is the one this project keeps repeating: the
+instruction rate was measured correctly and still did not survive contact with the kernel - the extra work
+that exactness demanded outweighed it. **MTP K=2 at 51.6 is now the fastest 27B configuration, +20% over
+plain**, with the hash and the 13/24/12 counts unchanged.

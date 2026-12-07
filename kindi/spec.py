@@ -698,8 +698,11 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None, norm=False):
         mv = SK.mv
         if getattr(s, "w2", None):                 # the b2 layout: the same products, bit for bit
             Wt, mv = s.w2[name], SK.mvb
-        elif T >= 2 and getattr(SK, "mvu", None) is not None:
-            mv = SK.mvu                              # udot4 with the +128 activation bias (exact, 1.52x dots)
+        elif (T >= 2 and os.environ.get("KINDI_TC_UDOT4", "0") == "1"
+              and getattr(SK, "mvu", None) is not None):
+            # opt-in only: measured a net loss as the default - the digit-sum extraction and the XOR staging
+            # cost ~5 ms per pass while the dots it speeds up are worth less (K=2 51.1 sdot4 vs 42.2 udot4)
+            mv = SK.mvu
         if sp == 1:
             P.add(mv[nw], (gx, 1), (32 * nw,), (Wt, Yo, i32(R), i32(nug(C) | HPB), XQ, XS, XA, TQ))
             return 1
@@ -722,7 +725,8 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None, norm=False):
         mv3 = SK.mv3
         if getattr(s, "w2", None):
             ws, mv3 = [s.w2[n] for n in names], SK.mv3b
-        elif T >= 2 and getattr(SK, "mv3u", None) is not None:
+        elif (T >= 2 and os.environ.get("KINDI_TC_UDOT4", "0") == "1"
+              and getattr(SK, "mv3u", None) is not None):
             mv3 = SK.mv3u
         P.add(mv3[nw], (sum(R // 16 for R in Rs) // nw + 1,), (32 * nw,), mv3_args(ws, outs, Rs, nug(C) | HPB, XQ, XS, XA,
                                                                                   2 * T if HP else T))
