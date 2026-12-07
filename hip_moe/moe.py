@@ -26,3 +26,17 @@ class Kernels(object):
     def mv8(self, w, rows, cols, x, y):
         """y[rows] = W_q8[rows, cols] @ x[cols], one warp per row."""
         self.fn("k_moe_mv8")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
+
+    def q8(self, x, n):
+        """quantize x[n] per 32 values: int8 q, per-block scale dx, per-block sum of q."""
+        nb = int(n) // 32
+        xq = self.cp.empty(nb * 32, dtype=self.cp.int8)
+        xs = self.cp.empty(nb, dtype=self.cp.float32)
+        xa = self.cp.empty(nb, dtype=self.cp.int32)
+        self.fn("k_moe_q8")((nb,), (32,), (x, np.int32(n), xq, xs, xa))
+        return xq, xs, xa
+
+    def mv4k(self, ty, w, rows, cols, xq, xs, xa, y):
+        """y[rows] = W[rows, cols] @ x by integer dot (ty 12 = Q4_K, 13 = Q5_K)."""
+        self.fn("k_moe_mv4k")((int(rows),), (32,),
+                              (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, y))

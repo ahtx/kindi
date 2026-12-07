@@ -16,9 +16,14 @@ decodes and dots correctly when the HIP source is written for it.
 | `k_moe_mv8` | 8192×2048 | Q8_0 | exact, 0.078 ms, 229 GB/s |
 | `k_moe_mv8` | 2048×4096 | Q8_0 | exact, 0.054 ms, 165 GB/s |
 | `k_moe_mv8` | 248320×2048 (head) | Q8_0 | 1.943 ms, 278 GB/s |
+| `k_moe_q8` + `k_moe_mv4k` | 512×2048 expert | Q4_K | **integer dot, exact with quantized x**, 0.035 ms |
+| `k_moe_q8` + `k_moe_mv4k` | 2048×512 expert | Q5_K | **integer dot, exact with quantized x**, 0.038 ms |
 
-Exact = rel. error 0.000000 against the dequantized GGUF tensor, one warp per row, integer fp16
-decode (`h2f_bits`), fp32 `__fmaf_rn` accumulation.
+Exact = `rel(quant-x) = 0.000000` against the dequantized GGUF tensor dotted with the same
+quantized activations; the 0.005 rel against float x is the int8 activation quantization itself.
+One expert matrix is only 0.59 MB over 512 warps, so these single-matrix timings are launch/latency
+bound — the fused all-experts launch is the next step. Q6_K (type 14) needs a per-16 activation sum;
+it is not used by this file's experts.
 
 ## How the CUDA engine does it (what the HIP path must match or beat)
 
