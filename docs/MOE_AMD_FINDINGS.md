@@ -278,3 +278,23 @@ This is the quantity the earlier static 8-expert calibration could not see: 8 ex
 only 12-50% of the picks, while the usage-placed set serves 97.3% and leaves 2.7% for the CPU/stream
 tier. The engine must therefore use the plan's per-layer set (79-222 experts) with a CPU/stream
 fallback for the rest, not 8 static slots.
+## Usage-placed resident experts wired in: per-token routing, 95.5% served, 54.17 tok/s
+
+The engine now loads `kindi/qwen35moe-experts.json`, calls `kindi.moe.plan` for the card budget, and
+uploads each layer's measured set (slot = position in the usage order). Per token the router's picks
+are resolved on the device (`k_moe_lookup`: id -> slot, a miss gets slot 0 and weight 0, so its
+contribution vanishes without a branch in the hot kernels). Nothing is uploaded per token.
+
+With `KINDI_MOE_CARD_GB=8.0`:
+
+```
+plan: 79 to 183 of 256 experts per layer on the card (95.5% of the measured picks)
+resident: 4160 experts, 8.00 GB, uploaded in 4.6 s
+pos 4 tok 369 -> argmax 11751 (reference 11751)
+graph first token after 11751: argmax 13 (reference 13)
+graph replay: 18.5 ms/token -> 54.17 tok/s
+```
+
+So the routing is dynamic and the resident set is usage-placed; the 4.5% of picks not resident are
+dropped (Kindi fast-mode semantics) and the two reference tokens still match. The exact path needs the
+CPU/stream fallback for those picks, which is the next step. 54.17 vs the 55-60 target: ~0.8-1.5 ms.

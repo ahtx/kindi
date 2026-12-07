@@ -89,6 +89,34 @@ def main():
     out_w, _, out_rows, out_cols = up("output.weight")
     out_norm = f32("output_norm.weight")
 
+    # the usage-placed per-layer resident set (kindi/moe.plan): slot = position in the usage order
+    from kindi.moe import MoESpec, Usage, plan
+    spec = MoESpec(range(L), n_exp, nused, {l: w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"] for l in range(L)})
+    upath = os.environ.get("KINDI_QXG_USAGE") or os.path.join(ROOT, "kindi", "qwen35moe-experts.json")
+    use = Usage.load(spec, upath)
+    n_card = int(float(os.environ.get("KINDI_MOE_CARD_GB", "8.0")) * 1e9)
+    pl = plan(spec, use, n_card, min_card=nused)
+    print("plan: %s" % pl.describe())
+    slotmap = cp.full((L, n_exp), -1, dtype=cp.int32)
+    t_up = time.perf_counter()
+    for l in range(L):
+        sets = pl.on(l, "card")
+        for key, name in (("wg", "ffn_gate_exps.weight"), ("wu", "ffn_up_exps.weight"), ("wd", "ffn_down_exps.weight")):
+            mm, base, ne, ty = m.w.t["blk.%d.%s" % (l, name)]
+            eb = Q.nbytes(ty, ne[0]) * ne[1]
+            raw = np.empty(eb * len(sets), np.uint8)
+            for s_, e_ in enumerate(sets):
+                raw[s_ * eb:(s_ + 1) * eb] = np.frombuffer(mm, np.uint8, eb, base + int(e_) * eb)
+            w[l][key] = cp.asarray(raw)
+        sm = np.full(n_exp, -1, np.int32)
+        for s_, e_ in enumerate(sets):
+            sm[int(e_)] = s_
+        slotmap[l] = cp.asarray(sm)
+    n_res = sum(len(pl.on(l, "card")) for l in range(L))
+    print("resident: %d experts, %.2f GB, uploaded in %.1f s" % (
+        n_res, sum(len(pl.on(l, "card")) * (w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"]) for l in range(L)) / 1e9,
+        time.perf_counter() - t_up))
+
     # fixed per-layer activation buffers
     buf = dict(h=cp.empty(H, cp.float32), x=cp.empty(H, cp.float32), y=cp.empty(H, cp.float32),
                o=cp.empty(nh * hd, cp.float32), qg=cp.empty(2 * nh * hd, cp.float32),
@@ -101,7 +129,8 @@ def main():
                hs=cp.empty(nused * fd // 32, cp.float32), ha=cp.empty(nused * fd // 32, cp.int32),
                yexp=cp.empty(H, cp.float32), shg=cp.empty(fd, cp.float32), shu=cp.empty(fd, cp.float32),
                shh=cp.empty(fd, cp.float32), ysh=cp.empty(H, cp.float32), sg=cp.empty(1, cp.float32),
-               logits=cp.empty(out_rows, cp.float32), posd=cp.zeros(1, cp.int32))
+               logits=cp.empty(out_rows, cp.float32), posd=cp.zeros(1, cp.int32),
+               slot=cp.empty(nused, cp.int32), wte=cp.empty(nused, cp.float32))
     idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
 
     def set_experts(l, ids):
@@ -154,20 +183,18 @@ def main():
             K.rms(buf["x"], d["post_norm"], buf["h"], H, eps)
             K.f32mv(d["router"], 256, H, buf["h"], buf["r"])
             K.topk(buf["r"], 256, nused, buf["idx"], buf["wt"])
-            if not CAL["static"]:
+            if TRACE["on"]:
                 ids = cp.asnumpy(buf["idx"])
-                CAL["ids"][l] = ids
-                if TRACE["on"]:
-                    for e in ids:
-                        TRACE["counts"][l][int(e)] += 1
-                set_experts(l, ids)
+                for e in ids:
+                    TRACE["counts"][l][int(e)] += 1
+            K.lookup(buf["idx"], slotmap[l], nused, buf["slot"], buf["wt"], buf["wte"])
             K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
-            K.gate_up_into(d["ty_g"], d["wg"], d["wu"], idx8, nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
+            K.gate_up_into(d["ty_g"], d["wg"], d["wu"], buf["slot"], nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
             K.q8_into(buf["he"], nused * fd, buf["hq"], buf["hs"], buf["ha"])
             if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                 cp.cuda.runtime.deviceSynchronize(); print("    l%d he |%.3f| types %d/%d" % (
                     l, float(cp.linalg.norm(buf["he"])), d["ty_g"], d["ty_d"]))
-            K.down_into(d["ty_d"], d["wd"], idx8, nused, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["wt"], buf["yexp"])
+            K.down_into(d["ty_d"], d["wd"], buf["slot"], nused, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["wte"], buf["yexp"])
             if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                 cp.cuda.runtime.deviceSynchronize(); print("    l%d after down |yexp| %.3f" % (l, float(cp.linalg.norm(buf["yexp"]))))
             K.mv8_into(d["sh_gate"], fd, H, buf["h"], buf["shg"])
@@ -227,9 +254,7 @@ def main():
         return
 
     # ---- graph: the expert sets from the calibration pass stay resident; the token runs as one graph
-    for l in range(L):
-        set_experts(l, CAL["ids"][l])
-    CAL["static"] = True
+    # (the plan's resident sets are already uploaded; nothing per token is uploaded)
     h = cp.asarray(m.w.rows("token_embd.weight", [nxt]).float().numpy()[0])
     buf["h"][...] = h
     buf["posd"][...] = len(PROMPT)
@@ -250,7 +275,7 @@ def main():
         cp.cuda.runtime.graphLaunch(ex, st.ptr)
     st.synchronize()
     per = (time.perf_counter() - t0) / N
-    print("graph replay: %.1f ms/token  -> %.2f tok/s (static expert routing, pos advances)" % (1000 * per, 1.0 / per))
+    print("graph replay: %.1f ms/token  -> %.2f tok/s (per-token routing over the 8 GB resident set, pos advances)" % (1000 * per, 1.0 / per))
 
 
 if __name__ == "__main__":

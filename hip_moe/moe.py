@@ -107,3 +107,7 @@ class Kernels(object):
 
     def addgated(self, a, b, sg, y, n):
         self.fn("k_moe_addgated")(((int(n) + 255) // 256,), (256,), (a, b, sg, y, np.int32(n)))
+
+    def lookup(self, idx, slotmap, n, out, w, wout):
+        """expert ids -> resident slots; a miss gets slot 0 and weight 0."""
+        self.fn("k_moe_lookup")((1,), (int(n),), (idx, slotmap, np.int32(n), out, w, wout))

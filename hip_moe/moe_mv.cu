@@ -395,3 +395,14 @@ extern "C" __global__ void k_moe_addgated(const float* A, const float* B, const 
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < n) Y[k] = __fmaf_rn(1.f / (1.f + __expf(-SG[0])), B[k], A[k]);
 }
+
+/* routed expert id -> its slot in the layer's resident set (-1: not resident). A miss gets slot 0
+ * (a harmless read) and weight 0, so its contribution vanishes without a branch in the hot kernels. */
+extern "C" __global__ void k_moe_lookup(const int* IDX, const int* SLOT, int n, int* OUT,
+                                        const float* W, float* WOUT) {
+    const int i = threadIdx.x;
+    if (i >= n) return;
+    const int s = SLOT[IDX[i]];
+    OUT[i] = (s >= 0) ? s : 0;
+    WOUT[i] = (s >= 0) ? W[i] : 0.f;
+}
