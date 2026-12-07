@@ -694,3 +694,23 @@ stale read between the writing and the reading blocks. The wiring was therefore 
 What this closes: the 8.1 ms of idle is the drain of each kernel's last waves, not launch overhead, and it
 cannot be removed by folding a producer into its consumer at these node sizes. The remaining lever there is
 fewer, larger kernels (a fused attention/norm block), not fusion of adjacent 8-20 us stages.
+
+### T13 codec: validated on real weights
+
+`tools/t13_codec.py` implements and checks the codec this port would use for an int4/dot8 profile:
+128 ternary weights as **16 x 13-bit codes** (`3^8 = 6561 < 8192`) plus the fp16 scale = 26 + 2 = **the same 28-byte
+row** as the 5-trit layout, so the weight stream does not grow. It packs from the engine's own row layout,
+decodes each code through an 8192-entry LUT held in shared memory, and compares the digits:
+
+```
+blk.0.ffn_down.weight: 5120 rows x 136 groups = 696320 row-groups, 19.5 MB
+round-trip over 20000 row-groups: EXACT
+pack13 over the whole tensor: 0.26 ms (one-time, at load)
+```
+
+Together with the decode benchmark (14.92 ms / **328 GB/s** for T13 with the LUT in shared memory, against
+18.39 ms / 266 GB/s for T5 with its 1.9 KB LUT in L1; the L1 variant of T13 was 78 GB/s), the storage and the
+decoder are settled. What remains for `KINDI_TC_I4=1` is the kernel itself: an int4 activation quantiser in
+the dot8 nibble order, the `v_dot8_i32_i4` inner loop over the T13 codes, and the plan wiring — and it changes
+the numerical contract (15 activation levels instead of 127), so it must be measured for token agreement
+against the exact path before it is anything but a flag.
