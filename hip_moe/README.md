@@ -20,6 +20,7 @@ decodes and dots correctly when the HIP source is written for it.
 | `k_moe_q8` + `k_moe_mv4k` | 2048×512 expert | Q5_K | **integer dot, exact with quantized x**, 0.038 ms |
 | `k_moe_gate_up` (8 experts, one launch) | 8×(512×2048) + silu·up | Q4_K | **rel 0.000000, max abs 0** |
 | `k_moe_down` (8 experts + combine) | 8×(2048×512) | Q5_K | **rel 0.000000, max abs 0** |
+| `k_moe_gdn` | 30 GDN layers, one block per V head | fp32 | **rel 0.0000002 over two stateful steps (conv history + recurrent state)**, 41 µs eager launch |
 
 A full routed-expert layer (gate+up → q8(h) → down+combine, 4 launches): **0.196 ms, 77.8 GB/s**
 over 15.20 MB (the 300 GB/s budget is 0.051 ms) → 7.82 ms/token over 40 layers.

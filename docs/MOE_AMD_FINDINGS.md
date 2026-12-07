@@ -181,3 +181,20 @@ graph output vs eager: rel = 0.000000000
 
 Expert work is 3.64 ms/token under graph replay; the dense+GDN+attention+head budget at 55-60 tok/s
 is then ~13-14 ms. The graph also removes the eager path's run-to-run variance.
+## Gated DeltaNet kernel (30 of 40 layers) - exact
+
+`k_moe_gdn` (`hip_moe/moe_mv.cu`): one block of 128 threads per V head; conv + SiLU, q/k norms by
+block reduction (the first version used warp-only shuffles and was wrong over 128 threads - fixed),
+beta/g, the recurrence `S = S*exp(g) + k*((v - S*exp(g).k)*beta)`, the gated output norm, and the
+conv history shift (q/k channels shifted by one V head only, to avoid a double update).
+
+Validated against the reference recurrence over **two stateful steps**, so both the conv history and
+the recurrent state are exercised:
+
+```
+step 0: rel = 0.0000002  max |d| 0
+step 1: rel = 0.0000002  max |d| 0
+```
+
+Timing: 41.1 us per eager launch (about 13 us of work plus the 28 us launch floor). 30 layers eager
+= 1.23 ms/token; under graph replay that is roughly 0.4 ms.

@@ -120,6 +120,78 @@ static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb,
     return acc;
 }
 
+/* Gated DeltaNet for one token (30 of the 40 layers). One block (128 threads = dk = dv) per V head.
+ * QKV/Z/B/A are this token's projections; CW (C,kw) the conv weights; PREV ((kw-1),C) the previous
+ * rows (zeroed at a fresh state, updated here); S (nv,dk,dv) the recurrent state; O (nv,dv) the
+ * gated-norm output (before the ssm_out matrix). V head h reads QK head h % nk (tile order). */
+static __device__ __forceinline__ float gdn_conv(const float* prev, const float* cur, const float* cw,
+                                                 int kw, int c, int C) {
+    float s = 0.f;
+    for (int t = 0; t < kw - 1; t++) s = __fmaf_rn(prev[t * C + c], cw[c * kw + t], s);
+    s = __fmaf_rn(cur[c], cw[c * kw + kw - 1], s);
+    return s / (1.f + __expf(-s));
+}
+
+static __device__ __forceinline__ float block_sum(float v, float* red, int j) {
+    for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o);
+    __syncthreads();
+    if ((j & 31) == 0) red[j >> 5] = v;
+    __syncthreads();
+    return red[0] + red[1] + red[2] + red[3];
+}
+
+extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
+                                     const float* CW, float* PREV, int kw, const float* SSMA,
+                                     const float* DTB, const float* NORM, float* S, float* O,
+                                     int nk, int nv, int dk, int dv, int C, float eps) {
+    const int h = blockIdx.x, j = threadIdx.x;
+    const int gk = h % nk;
+    __shared__ float sq[128], sk[128], sv[128], s2[2], s3[4];
+    const int cq = gk * dk + j, ck = nk * dk + gk * dk + j, cv = 2 * nk * dk + h * dv + j;
+    float q = gdn_conv(PREV, QKV, CW, kw, cq, C);
+    float k = gdn_conv(PREV, QKV, CW, kw, ck, C);
+    float v = gdn_conv(PREV, QKV, CW, kw, cv, C);
+    if (j == 0) {
+        const float b = B[h];
+        const float x = A[h] + DTB[h];
+        const float sp = x > 20.f ? x : log1pf(__expf(x));
+        s2[0] = 1.f / (1.f + __expf(-b));           /* beta */
+        s2[1] = SSMA[h] * sp;                       /* g = ssm_a * softplus(a + dt_bias) */
+    }
+    const float qn = block_sum(q * q, s3, j), kn = block_sum(k * k, s3, j);
+    q *= rsqrtf(qn + 1e-6f) / sqrtf((float)dk);
+    k *= rsqrtf(kn + 1e-6f);
+    sq[j] = q; sk[j] = k; sv[j] = v;
+    __syncthreads();
+    const float beta = s2[0], g = s2[1];
+    const float gexp = __expf(g);
+    float* Sh = S + (long long)h * dk * dv;
+    float mem = 0.f;
+    for (int r = 0; r < dk; r++) mem = __fmaf_rn(Sh[r * dv + j] * gexp, sk[r], mem);
+    const float dlt = (sv[j] - mem) * beta;
+    float out = 0.f;
+    for (int r = 0; r < dk; r++) {
+        const float s = __fmaf_rn(Sh[r * dv + j], gexp, sk[r] * dlt);
+        Sh[r * dv + j] = s;
+        out = __fmaf_rn(s, sq[r], out);
+    }
+    const float on = block_sum(out * out, s3, j);
+    const float z = Z[h * dv + j];
+    out = out * rsqrtf(on / (float)dv + eps) * NORM[j] * (z / (1.f + __expf(-z)));
+    O[h * dv + j] = out;
+    /* the previous rows: shift, append this token's channels. q/k channels are shared by two V
+       heads, so only the first (h == gk) shifts them; v channels belong to one head. */
+    float* p = PREV;
+    if (h == gk) {
+        for (int t = 0; t < kw - 2; t++) p[t * C + cq] = p[(t + 1) * C + cq];
+        if (kw > 1) p[(kw - 2) * C + cq] = QKV[cq];
+        for (int t = 0; t < kw - 2; t++) p[t * C + ck] = p[(t + 1) * C + ck];
+        if (kw > 1) p[(kw - 2) * C + ck] = QKV[ck];
+    }
+    for (int t = 0; t < kw - 2; t++) p[t * C + cv] = p[(t + 1) * C + cv];
+    if (kw > 1) p[(kw - 2) * C + cv] = QKV[cv];
+}
+
 /* Q4_K / Q5_K row x int8 activation by integer dot: Y[r] = sum_c W[r, c] X[c].
  * ty: 12 = Q4_K (144-byte superblock, q 0..15), 13 = Q5_K (176 bytes, q 0..31). */
 extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, const signed char* XQ,

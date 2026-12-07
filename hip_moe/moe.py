@@ -57,6 +57,12 @@ class Kernels(object):
                               (np.int32(ty), wd, idx, np.int32(nu), np.int32(k), np.int32(fd),
                                hq, hs, ha, top, y))
 
+    def gdn(self, qkv, z, b, a, cw, prev, kw, ssma, dtb, norm, s, o, nk, nv, dk, dv, c, eps):
+        """one Gated DeltaNet token: conv + q/k norms + beta/g + recurrence + gated norm."""
+        self.fn("k_moe_gdn")((int(nv),), (int(dk),),
+                             (qkv, z, b, a, cw, prev, np.int32(kw), ssma, dtb, norm, s, o,
+                              np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c), np.float32(eps)))
+
     def gate_up(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa):
         """H[nu*fd] = silu(gate) * up for the nu routed experts, one launch."""
         h = self.cp.empty(int(nu) * int(fd), dtype=self.cp.float32)
