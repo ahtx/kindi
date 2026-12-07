@@ -18,6 +18,16 @@ decodes and dots correctly when the HIP source is written for it.
 | `k_moe_mv8` | 248320×2048 (head) | Q8_0 | 1.943 ms, 278 GB/s |
 | `k_moe_q8` + `k_moe_mv4k` | 512×2048 expert | Q4_K | **integer dot, exact with quantized x**, 0.035 ms |
 | `k_moe_q8` + `k_moe_mv4k` | 2048×512 expert | Q5_K | **integer dot, exact with quantized x**, 0.038 ms |
+| `k_moe_gate_up` (8 experts, one launch) | 8×(512×2048) + silu·up | Q4_K | **rel 0.000000, max abs 0** |
+| `k_moe_down` (8 experts + combine) | 8×(2048×512) | Q5_K | **rel 0.000000, max abs 0** |
+
+A full routed-expert layer (gate+up → q8(h) → down+combine, 4 launches): **0.196 ms, 77.8 GB/s**
+over 15.20 MB (the 300 GB/s budget is 0.051 ms) → 7.82 ms/token over 40 layers.
+
+**The gap is launch overhead, measured: 28–31 µs per kernel launch, independent of payload**
+(`k_moe_q8` on 8 KB and on 1 KB: 28.0 and 30.9 µs). Four launches per expert layer is ~120 µs of the
+196 µs. The fix is the one the 27B already uses: **capture the per-token decode into a HIP graph and
+replay it** (the CUDA-graph decoder is what crashes on Windows; hipGraph is not).
 
 Exact = `rel(quant-x) = 0.000000` against the dequantized GGUF tensor dotted with the same
 quantized activations; the 0.005 rel against float x is the int8 activation quantization itself.

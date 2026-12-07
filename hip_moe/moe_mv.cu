@@ -80,18 +80,11 @@ extern "C" __global__ void k_moe_mv8(const u8* W, int rows, int cols, const floa
     if (lane == 0) Y[row] = acc;
 }
 
-/* Q4_K / Q5_K row x int8 activation, integer dot: Y[r] = sum_c W[r, c] X[c].
- * ty: 12 = Q4_K (144-byte superblock, q 0..15), 13 = Q5_K (176 bytes, q 0..31).
- * W: rows * (cols/256) superblocks. X/xs/xa from k_moe_q8. One warp per row. */
-extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, const signed char* XQ,
-                                      const float* XS, const int* XA, float* Y) {
-    const int row = blockIdx.x, lane = threadIdx.x;
-    if (row >= rows) return;
+/* One row's dot with the quantized activation XQ/HS/XA, warp-reduced inside. Reused by gate/up/down. */
+static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb, const signed char* xq,
+                                                    const float* xs, const int* xa, int lane) {
     const int bb = (ty == 12) ? 144 : 176;
     const int qoff = (ty == 12) ? 16 : 48;
-    const long long rb = (long long)(cols >> 8) * bb;
-    const u8* r = W + (long long)row * rb;
-    const int nb = cols >> 5;
     float acc = 0.f;
     for (int b = lane; b < nb; b += 32) {
         const u8* sb = r + (long long)(b >> 3) * bb;
@@ -116,14 +109,63 @@ extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, c
                              : (((qs[n] & 15) | (h0 << 4)) | (((qs[n + 1] & 15) | (h1 << 4)) << 8) |
                                 (((qs[n + 2] & 15) | (h2 << 4)) << 16) | (((qs[n + 3] & 15) | (h3 << 4)) << 24));
             }
-            const int xq = *(const int*)(XQ + ((long long)b << 5) + n);
-            S = sdot4(q4, xq, S);
+            S = sdot4(q4, *(const int*)(xq + ((long long)b << 5) + n), S);
         }
         const float d = h2f_bits((unsigned short)(sb[0] | (sb[1] << 8)));
         const float dmin = h2f_bits((unsigned short)(sb[2] | (sb[3] << 8)));
-        const float v = d * (float)sc * (float)S - dmin * (float)mn * (float)XA[b];
-        acc = __fmaf_rn(XS[b], v, acc);
+        const float v = d * (float)sc * (float)S - dmin * (float)mn * (float)xa[b];
+        acc = __fmaf_rn(xs[b], v, acc);
     }
     for (int off = 16; off; off >>= 1) acc += __shfl_down(acc, off, 32);
-    if (lane == 0) Y[row] = acc;
+    return acc;
 }
+
+/* Q4_K / Q5_K row x int8 activation by integer dot: Y[r] = sum_c W[r, c] X[c].
+ * ty: 12 = Q4_K (144-byte superblock, q 0..15), 13 = Q5_K (176 bytes, q 0..31). */
+extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, const signed char* XQ,
+                                      const float* XS, const int* XA, float* Y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const int bb = (ty == 12) ? 144 : 176;
+    const long long rb = (long long)(cols >> 8) * bb;
+    const float a = moe_row_dot(ty, W + (long long)row * rb, cols >> 5, XQ, XS, XA, lane);
+    if (lane == 0) Y[row] = a;
+}
+
+/* Routed experts' gate and up for one token, all in one launch: H[e*Fd + r] = silu(gate) * up.
+ * IDX: the n_used expert indices; gate and up share the type and the column count K. */
+extern "C" __global__ void k_moe_gate_up(int ty, const u8* Wg, const u8* Wu, const int* IDX, int nu, int Fd, int K,
+                                         const signed char* XQ, const float* XS, const int* XA, float* H) {
+    const int bid = blockIdx.x, lane = threadIdx.x;
+    const int e = bid / Fd, row = bid % Fd;
+    if (e >= nu) return;
+    const int bb = (ty == 12) ? 144 : 176;
+    const long long rb = (long long)(K >> 8) * bb;
+    const long long eb = rb * Fd;
+    const u8* rg = Wg + (long long)IDX[e] * eb + (long long)row * rb;
+    const u8* ru = Wu + (long long)IDX[e] * eb + (long long)row * rb;
+    const float g = moe_row_dot(ty, rg, K >> 5, XQ, XS, XA, lane);
+    const float u = moe_row_dot(ty, ru, K >> 5, XQ, XS, XA, lane);
+    if (lane == 0) H[bid] = (g / (1.f + expf(-g))) * u;
+}
+
+/* Routed experts' down for one token, combined: Y[r] = sum_e TOP[e] * (Wd[IDX[e]] row r) . h_e.
+ * HQ/HS/HA: h_e quantized per 32 values (Fd/32 blocks per expert). */
+extern "C" __global__ void k_moe_down(int ty, const u8* Wd, const int* IDX, int nu, int K, int Fd,
+                                      const signed char* HQ, const float* HS, const int* HA, const float* TOP,
+                                      float* Y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= K) return;
+    const int bb = (ty == 12) ? 144 : 176;
+    const long long rb = (long long)(Fd >> 8) * bb;
+    const long long eb = rb * K;
+    const int nb = Fd >> 5;
+    float total = 0.f;
+    for (int e = 0; e < nu; e++) {
+        const u8* r = Wd + (long long)IDX[e] * eb + (long long)row * rb;
+        const float a = moe_row_dot(ty, r, nb, HQ + (long long)e * Fd, HS + e * nb, HA + e * nb, lane);
+        total = __fmaf_rn(TOP[e], a, total);
+    }
+    if (lane == 0) Y[row] = total;
+}
+

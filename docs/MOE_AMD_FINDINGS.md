@@ -116,6 +116,25 @@ written for it (the CPU reference and the dequantized comparisons above prove th
 Therefore: **no ternary conversion**. Ornith keeps its original Q4_K/Q6_K/Q8_0 weights. The MoE path is
 implemented as HIP-native kernels in the `spec.py`/`tc_hip.cu` style and placed with `kindi/moe.py`.
 
+## Native kernels measured (hip_moe/, all exact)
+
+| kernel | work | result |
+|---|---|---|
+| `k_moe_mv8` | Q8_0 dense/head GEMV | exact; 229 GB/s (8192×2048), 278–292 GB/s (head 248320×2048, 1.85–1.94 ms) |
+| `k_moe_q8` + `k_moe_mv4k` | Q4_K/Q5_K expert GEMV, integer dot | rel(quant-x) 0.000000; 0.035/0.038 ms per 0.59 MB matrix |
+| `k_moe_gate_up` | 8 experts × (gate+up) + silu·up, one launch | **rel 0.000000, max abs 0** |
+| `k_moe_down` | 8 experts × down + top-weight combine, one launch | **rel 0.000000, max abs 0** |
+| one expert layer | 4 launches, 15.20 MB | 0.196 ms (77.8 GB/s); 7.82 ms over 40 layers |
+
+**Launch floor on this card: 28–31 µs per kernel launch, independent of payload** (measured with
+`k_moe_q8` on 8 KB and 1 KB: 28.0 / 30.9 µs). This is the same wall the ternary engine hit; there a
+HIP graph (one per MTP head layer) removed it. The A3B decode must do the same: capture the per-token
+sequence (q8, gate_up, q8(h), down, dense mvs, GDN, attention, head) into hipGraphs and replay.
+
+Budget check for 55–60 tok/s (16.7–18.2 ms/token): dense ~10 ms + experts (7.8 ms at the measured
+launch floor, ~2 ms of pure bandwidth) + head 1.9 ms. With graph replay the expert work should fall to
+its bandwidth time, putting the target in reach; without it, ~160 launches/token alone cost 4.5–5 ms.
+
 ## Plan for RDNA2
 
 Targets: **55–60 tok/s decode, 900+ tok/s prefill** on Ornith-1.5-35B-A3B (Q4_K_XL, 20.8 GB), with the
