@@ -24,6 +24,8 @@
 
 __device__ __forceinline__ float tc_h2f(unsigned short h){ return __half2float(*(const __half*)&h); }
 /* tcf.cu is concatenated after this file in the module: declare the epilogue it owns */
+__device__ __forceinline__ void tcq_chunk(const float* __restrict__ xrow, int c0, int nc, unsigned int* __restrict__ XQ,
+                                          float* __restrict__ XS, int* __restrict__ XA, int NG, int n);
 template <int E, int NM, int HBE, bool RAW>
 __device__ __forceinline__ void ff_rmsfold(const float* __restrict__ x, const float* __restrict__ r, float* __restrict__ xw,
     const float* __restrict__ w, const float* __restrict__ sg, float* __restrict__ xn, float* __restrict__ xo, int C,
@@ -326,37 +328,41 @@ extern "C" __global__ void __launch_bounds__(256) k_tc_mv8u(TC_MV_ARGS){ tc_mv<8
 /* one chunk of the token's row with tcf.cu's own ff_rmsfold, so the reduction order and the bits are k_rmsfold_qT's */
 template <int E, int NM>
 __device__ __forceinline__ void tc_epi(TC_EPI_ARGS, unsigned int* __restrict__ XQ, float* __restrict__ XS,
-                                       int* __restrict__ XA, int ntok, int total, int last, int q){
-  for(int n = 0; n < ntok; ++n){
-    const long long st = (long long)n * EC;
-    const long long sr = (long long)n * (eadd > 1 ? eadd : 1) * EC;
-    ff_rmsfold<E, NM>(ex + st, er + sr, exw + st, ew, esg, exn + st, exo + st, EC, eadd, n, XQ, XS, XA, 0, q * 512 * E, 1);
-  }
-  (void)total; (void)last;
+                                       int* __restrict__ XA, int n, int q){
+  const long long st = (long long)n * EC;
+  const long long sr = (long long)n * (eadd > 1 ? eadd : 1) * EC;
+  ff_rmsfold<E, NM>(ex + st, er + sr, exw + st, ew, esg, exn + st, exo + st, EC, eadd, n, XQ, XS, XA, 0, q * 512 * E, 1);
+  tcq_chunk(exo + st, q * 512 * E, 512 * E, XQ, XS, XA, EC >> 7, n);   /* k_rmsfold_qT's own quantiser */
 }
 
+#define TC_MV_ARGS_NC const unsigned int* __restrict__ W, float* __restrict__ y, int R, int NU, \
+  unsigned int* __restrict__ XQ, float* __restrict__ XS, int* __restrict__ XA, int ntok
+
 template <int NW, bool BIAS>
-__device__ __forceinline__ void tc_mv_epi(TC_MV_ARGS, TC_EPI_ARGS){
+__device__ __forceinline__ void tc_mv_epi(TC_MV_ARGS_NC, TC_EPI_ARGS){
   tc_mv<NW, BIAS>(W, y, R, NU, XQ, XS, XA, ntok);
   __shared__ int sold;
   __threadfence();                                  /* this block's rows are in memory before it counts itself */
   __syncthreads();
   const int total = gridDim.x * gridDim.y;
   const int nch = EC == 5120 ? 5 : (EC == 4096 ? 1 : (EC == 2560 ? 5 : 4));
+  const int work = nch * ntok;                      /* one (token, chunk) each, as k_rmsfold_qT's grid */
+  const int first = total > work ? total - work : 0; /* the last `work` blocks, or all of them if fewer */
   if(threadIdx.x == 0) sold = atomicAdd(ecnt, 1);
   __syncthreads();
-  if(sold < total - nch){ if(sold == total - 1 && threadIdx.x == 0) *ecnt = 0; return; }
+  if(sold < first){ if(sold == total - 1 && threadIdx.x == 0) *ecnt = 0; return; }
   __threadfence();                                  /* every other block's rows are visible now */
-  const int q = sold - (total - nch);
-  if(EC == 5120) tc_epi<2, 10>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, const_cast<unsigned int*>(XQ), const_cast<float*>(XS), const_cast<int*>(XA), ntok, total, sold, q);
-  else if(EC == 2048) tc_epi<1, 4>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, const_cast<unsigned int*>(XQ), const_cast<float*>(XS), const_cast<int*>(XA), ntok, total, sold, q);
-  else if(EC == 2560) tc_epi<1, 5>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, const_cast<unsigned int*>(XQ), const_cast<float*>(XS), const_cast<int*>(XA), ntok, total, sold, q);
-  else if(EC == 4096) tc_epi<8, 8>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, const_cast<unsigned int*>(XQ), const_cast<float*>(XS), const_cast<int*>(XA), ntok, total, sold, q);
+  const int nb = total - first;
+  for(int idx = sold - first; idx < work; idx += nb){
+    const int n = idx / nch, q = idx - n * nch;
+    if(EC == 5120) tc_epi<2, 10>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, XQ, XS, XA, n, q);
+    else if(EC == 2048) tc_epi<1, 4>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, XQ, XS, XA, n, q);
+    else if(EC == 2560) tc_epi<1, 5>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, XQ, XS, XA, n, q);
+    else if(EC == 4096) tc_epi<8, 8>(ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt, XQ, XS, XA, n, q);
+  }
   if(sold == total - 1 && threadIdx.x == 0) *ecnt = 0;
 }
 
-#define TC_MV_ARGS_NC const unsigned int* __restrict__ W, float* __restrict__ y, int R, int NU, \
-  unsigned int* __restrict__ XQ, float* __restrict__ XS, int* __restrict__ XA, int ntok
 extern "C" __global__ void __launch_bounds__(512) k_tc_mv16p(TC_MV_ARGS_NC, TC_EPI_ARGS){
   tc_mv_epi<16, false>(W, y, R, NU, XQ, XS, XA, ntok, ex, er, exw, ew, esg, exn, exo, EC, eadd, ecnt);
 }

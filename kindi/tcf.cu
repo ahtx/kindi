@@ -266,10 +266,8 @@ __device__ __forceinline__ void ff_rmsfold(const float* __restrict__ x, const fl
     return;
   }
   ff_scale_store<E, HBE>(v, xo, c0, j);
-  if(rq){                                        /* the fused epilogue quantises the row as stored */
-#pragma unroll
-    for(int k = 0; k < E; ++k) v[k] = xo[c0 + j + 512 * k];
-  }
+  if(rq) return;                                 /* the fused epilogue quantises with tcq_chunk (the 5-column order
+                                                    this path's consumer uses), not with ff_q8_row */
   ff_q8<E>(v, c0, n, XQ, XS, XA, C >> 7, hp);
 }
 

@@ -662,3 +662,35 @@ needs 2 `sdot8` per 8 weights, cancelling the rate (measured earlier at 1.33x sl
 So the next real step is a **decode-free pack**: either 4 trits/byte (base 81, +14% bytes, one u32 LUT
 entry per dot and no fifth-digit assembly) or 2 bits/weight (shift/mask, +14-23% bytes). The measured
 ceiling for "no decode at all" is 45.8 tok/s, so that is what a format change is playing for.
+
+### The epilogue fusion: completed, bit-identical, and still not worth it
+
+The earlier XQ mismatch is solved, and the answer was not an index bug. `k_rmsfold_qT` takes tcf.cu's
+**fallback** path (`d_k_rmsfold` + `tcq_chunk`), whose quantiser writes the **5-column order** (word e < 24
+holds columns 5e..5e+3), while `ff_rmsfold` ends in `ff_q8_row`, which groups 4-column quads. Reconstructing
+`qi` from the identical `XO`/`XS` and asking which columns each word holds made it explicit: in the separate
+launch word 4 holds columns 20..23, in the fused one word 4 holds 16..19. Putting `tcq_chunk` in the fused
+epilogue (after `ff_rmsfold` with its q8 skipped, `rq=1`) makes **every** output identical: Y, XQ, XS, XA, XN,
+XO and xw, at T=1 and at T=3, with `add=0` and `add=1`.
+
+Wired as: the GEMM's last `chunks x tokens` blocks run the norm, fold and quantise after an atomic completion
+counter (the `k_g5r*s` idiom), each doing one (token, chunk) so the work stays parallel. Measured:
+
+| T=1 plan | before | fused |
+|---|---|---|
+| nodes | 724 | **596** |
+| norms/rope/fold ops | 305 | 177 |
+| device | 13.28 ms | 12.22 |
+| **idle** | 9.64 ms | **9.44** |
+| idle per boundary | 11.2 us | 15.8 |
+| plain decode | 43.1 | 43.3 |
+
+The 128 saved launches did not remove the idle: the boundary cost rose from 11.2 to 15.8 us because the
+epilogue's own drain replaced the launch it saved. At T=3 it is a clear loss (41.0 against 42.2 tok/s: 15
+chunk-token tails cost more than one 11 us boundary), and three repeats produced one **wrong hash** from a
+stale read between the writing and the reading blocks. The wiring was therefore reverted; the kernel
+(`k_tc_mv16p/up`, `tcq_chunk` path, completion counter) and the `rq` flag stay in the tree, inert.
+
+What this closes: the 8.1 ms of idle is the drain of each kernel's last waves, not launch overhead, and it
+cannot be removed by folding a producer into its consumer at these node sizes. The remaining lever there is
+fewer, larger kernels (a fused attention/norm block), not fusion of adjacent 8-20 us stages.
