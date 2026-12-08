@@ -601,7 +601,7 @@ extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const flo
  * ty: 12 = Q4_K (144-byte superblock, q 0..15), 13 = Q5_K (176 bytes, q 0..31). */
 extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, const signed char* XQ,
                                       const float* XS, const int* XA, float* Y) {
-    const int row = blockIdx.x, lane = threadIdx.x;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= rows) return;
     const long long rb = moe_rb(ty, cols);
     const float a = moe_row_dot(ty, W + (long long)row * rb, cols >> 5, XQ, XS, XA, lane);
@@ -1105,9 +1105,10 @@ extern "C" __global__ void k_moe_gemm8c(const u8* W, int rows, int cols, const s
 extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
         const signed char* XQ, const float* XS, const int* XA, const int* PSLOT, const int* PTOK,
         int np, float* H) {
-    const long long bid = blockIdx.x;
-    const int p = (int)(bid / Fd), r = (int)(bid % Fd), lane = threadIdx.x;
-    if (p >= np) return;
+    const int nr = (Fd + 7) >> 3;
+    const int p = (int)(blockIdx.x / nr), r = (int)(blockIdx.x % nr) * 8 + (int)(threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (p >= np || r >= Fd) return;
     const long long rb = moe_rb(ty, K), eb = rb * Fd;
     const long long base = (long long)PSLOT[p] * eb + (long long)r * rb;
     const int t = PTOK[p], nb = K >> 5;
@@ -1121,9 +1122,10 @@ extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, in
 
 extern "C" __global__ void k_moe_downT(int ty, const u8* Wd, int K, int Fd,
         const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np, float* PARTS) {
-    const long long bid = blockIdx.x;
-    const int p = (int)(bid / K), r = (int)(bid % K), lane = threadIdx.x;
-    if (p >= np) return;
+    const int nr = (K + 7) >> 3;
+    const int p = (int)(blockIdx.x / nr), r = (int)(blockIdx.x % nr) * 8 + (int)(threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (p >= np || r >= K) return;
     const long long rb = moe_rb(ty, Fd), eb = rb * K;
     const u8* row = Wd + (long long)PSLOT[p] * eb + (long long)r * rb;
     const float a = moe_row_dot(ty, row, Fd >> 5, HQ + (long long)p * Fd,

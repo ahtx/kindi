@@ -75,7 +75,7 @@ class Kernels(object):
         fence.matrix(w, ty, rows, cols, "mv4k W")
         fence.need(xq, 0, cols, "mv4k xq"); fence.need(xs, 0, 4 * (cols // 32), "mv4k xs")
         fence.need(y, 0, 4 * rows, "mv4k y")
-        self.fn("k_moe_mv4k")((int(rows),), (32,),
+        self.fn("k_moe_mv4k")(((int(rows) + 7) // 8,), (256,),
                               (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, y))
 
     def q8_into(self, x, n, xq, xs, xa):
@@ -194,7 +194,7 @@ class Kernels(object):
 
     def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h):
         """gate/up for the chunk's (token, slot) pairs: one warp per (pair, row), lane per block."""
-        self.fn("k_moe_gate_upT")((int(np_) * int(fd),), (32,),
+        self.fn("k_moe_gate_upT")((int(np_) * ((int(fd) + 7) // 8),), (256,),
                                   (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa,
                                    pslot, ptok, np.int32(np_), h))
 
@@ -205,7 +205,7 @@ class Kernels(object):
                                      (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
                                       pslot, np.int32(np_), parts))
             return
-        self.fn("k_moe_downT")((int(np_) * int(k),), (32,),
+        self.fn("k_moe_downT")((int(np_) * ((int(k) + 7) // 8),), (256,),
                                (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
                                 pslot, np.int32(np_), parts))
 
