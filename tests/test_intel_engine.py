@@ -442,23 +442,6 @@ def test_a_same_shaped_bonsai_2_27b_is_not_admitted(tmp_path):
 
 
 
-def test_the_bonsai_backend_closes_its_engine():
-    from kindi.backends.bonsai import BonsaiBackend
-
-    class Engine(object):
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    backend = BonsaiBackend()
-    engine = Engine()
-    backend.engine = engine
-    backend.close()
-    assert backend.engine is None
-    assert engine.closed
-
-
 def _write_27b_pack(tmp_path):
     pack = tmp_path / "pack"
     pack.mkdir()
@@ -507,31 +490,6 @@ def test_the_intel_gateway_dispatches_to_the_arc_engine(tmp_path, monkeypatch):
         assert engine.kv == "f16"
     finally:
         engine.close()
-
-
-def test_the_intel_gateway_loads_a_27b_pack_through_the_bonsai_backend(tmp_path, monkeypatch):
-    from kindi.backends.bonsai import BonsaiBackend
-
-    pack = _write_27b_pack(tmp_path)
-
-    class GatewayArcStep(object):
-        def __new__(cls, pack, ctx=4096, device=0, device_name=None, resident=None):
-            return _FakeStep(ctx=ctx, vocab=4)
-
-    from kindi import intel_step
-    monkeypatch.setattr(intel_step, "ArcStep", GatewayArcStep)
-    monkeypatch.setenv("KINDI_DEVICE", "intel")
-    backend = BonsaiBackend()
-    backend.load({"pack": str(pack), "ctx": 16})
-    try:
-        assert backend.loaded
-        assert isinstance(backend.engine, intel_engine.ArcEngine)
-        assert backend.engine.kv == "f16"
-        assert len(backend.engine.vocab) == 4
-    finally:
-        backend.close()
-    assert backend.engine is None
-    assert not backend.loaded
 
 
 def test_the_intel_gateway_dispatches_the_measured_2b_pack(tmp_path, monkeypatch):

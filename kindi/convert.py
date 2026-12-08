@@ -183,8 +183,11 @@ def sha256(path, bufsize=1 << 22):
 
 def _refusal_for(g):
     """The refusal a recognized-but-unconvertible file gets, else None (looped first)."""
-    from .looped import refusal as looped_refusal
-    reason = looped_refusal(g)
+    try:
+        from .looped import refusal as looped_refusal
+    except ImportError:                     # 0.9.6 has no looped-transformer refusal module
+        looped_refusal = None
+    reason = looped_refusal(g) if looped_refusal is not None else None
     if reason:
         return reason
     from .dory import refusal as dory_refusal
@@ -214,7 +217,10 @@ def convert(gguf_path, out_dir, log=print, trit_pack=4):
     reason = _refusal_for(g)
     if reason:
         raise SystemExit("kindi convert: " + reason)
-    from .moe_compat import unsupported_reason
+    try:
+        from .moe_compat import unsupported_reason
+    except ImportError:                     # 0.9.6 has no small-MoE refusal module
+        unsupported_reason = lambda _g: None
     if arch == "gemma4":
         from .gemma4 import inspect_model
         try:
