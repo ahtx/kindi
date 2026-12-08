@@ -1478,3 +1478,31 @@ So the POSIX dependency is gone. What still stops an Inkling run is model suppor
 
 Next for Inkling: add IQ1_S (256-value block, 50 bytes) to the Python block table and a C decode/dot path,
 or supply an inkling2_loop GGUF whose experts are IQ2/IQ3/Q4/Q8.
+## Tiel-Coder-35B-A3B-MTP-APEX runs: F16/BF16 row kernels added, oracle-verified
+
+The blocker was two F16 tensors (`blk.0.ssm_beta.weight`, `blk.0.ssm_alpha.weight`; the rest of the file is
+F32/Q8_0/Q5_K/Q6_K). Added:
+
+- `k_moe_f16mv` / `k_moe_bf16mv`: one warp per row, fp32 activation, exact half/bfloat16 conversion
+  (`h2f_bits` reused; bf16 is a 16-bit shift). Unit-checked against a float64 reference:
+  `f16 rel 4.1e-7`, `bf16 rel 2.9e-7` (pure summation order).
+- `moe_rb` and `hip_moe/fence.py` BLOCK now know types 1 and 30 (2 bytes per value, no blocks).
+- dispatch: `dmv` in `test_token.py` and `gmv` in `test_prefill.py` route ty 1 -> f16mv, ty 30 -> bf16mv
+  (ty 30 is only `blk.40`, the MTP drafter's routers - supported ahead of the drafter wiring).
+
+### Verification
+
+```
+decode engine:  first token 11751 (reference 11751), next token 13 (reference 13)
+                graph replay 15.5 ms/token -> 64.69 tok/s over the 8 GB resident set
+prefill engine: 5 ids -> 11751, top5 [11751, 264, 198, 271, 279]
+                32 tokens in 32-token chunks: 101.0 tok/s
+CPU oracle:     kindi/qwen35moe_ref.Model.logits(5 ids, last_n=1) -> argmax 11751
+                top5 [11751, 264, 198, 271, 279]  (138 s, fp32 on 12 threads)
+```
+
+The prefill top5 is identical to the oracle's, in the same order, so the F16 projection path is verified
+independently of the GPU code (both tokens of the reference chain also match).
+
+Tiel-APEX is now the fourth model decoding on the card. Its MTP layer is no longer blocked on a kernel
+(BF16 routers already dispatch); what remains is the drafter wiring itself.

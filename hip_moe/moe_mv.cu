@@ -83,6 +83,7 @@ extern "C" __global__ void k_moe_mv8(const u8* W, int rows, int cols, const floa
 /* One row's dot with the quantized activation XQ/HS/XA, warp-reduced inside. Reused by gate/up/down. */
 /* row bytes of one matrix row: Q8_0 34/32, MXFP4 17/32, K-quants 144/176/210 per 256. */
 static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
+    if (ty == 1 || ty == 30) return (long long)cols * 2;      /* F16 / BF16: no blocks */
     if (ty == 8) return (long long)(cols >> 5) * 34;
     if (ty == 39) return (long long)(cols >> 5) * 17;
     return (long long)(cols >> 8) * ((ty == 12) ? 144 : (ty == 13) ? 176 : 210);
@@ -419,6 +420,30 @@ extern "C" __global__ void k_moe_f32mv(const float* W, int rows, int cols, const
     const float* r = W + (long long)row * cols;
     float a = 0.f;
     for (int c = lane; c < cols; c += 32) a = __fmaf_rn(r[c], X[c], a);
+    for (int o = 16; o; o >>= 1) a += __shfl_down(a, o, 32);
+    if (lane == 0) Y[row] = a;
+}
+
+/* F16 (type 1) and BF16 (type 30) GEMV, one warp per row: Y[r] = sum_c W[r,c] * X[c] with the weights in
+ * half / bfloat16 and the activation in float. Used by files whose ssm_beta/alpha (and the MTP routers)
+ * are not quantized. Every conversion is exact, so the result is the fp32 dot of the exact weights. */
+extern "C" __global__ void k_moe_f16mv(const u8* W, int rows, int cols, const float* X, float* Y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const unsigned short* r = (const unsigned short*)(W + (long long)row * ((long long)cols * 2));
+    float a = 0.f;
+    for (int c = lane; c < cols; c += 32) a = __fmaf_rn(h2f_bits(r[c]), X[c], a);
+    for (int o = 16; o; o >>= 1) a += __shfl_down(a, o, 32);
+    if (lane == 0) Y[row] = a;
+}
+
+extern "C" __global__ void k_moe_bf16mv(const u8* W, int rows, int cols, const float* X, float* Y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const unsigned short* r = (const unsigned short*)(W + (long long)row * ((long long)cols * 2));
+    float a = 0.f;
+    for (int c = lane; c < cols; c += 32)
+        a = __fmaf_rn(__int_as_float((int)((unsigned int)r[c] << 16)), X[c], a);
     for (int o = 16; o; o >>= 1) a += __shfl_down(a, o, 32);
     if (lane == 0) Y[row] = a;
 }

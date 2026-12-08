@@ -257,6 +257,16 @@ class Kernels(object):
         fence.need(sg, 0, 4 * int(T), "addgatedT sg")
         self.fn("k_moe_addgatedT")(((int(n) + 255) // 256,), (256,), (a, b, sg, y, np.int32(n), np.int32(T)))
 
+    def f16mv(self, w, rows, cols, x, y):
+        """F16 row dot: one warp per row, fp32 activation."""
+        fence.need(w, 0, 2 * int(rows) * int(cols), "f16mv W"); fence.need(x, 0, 4 * int(cols), "f16mv x")
+        self.fn("k_moe_f16mv")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
+
+    def bf16mv(self, w, rows, cols, x, y):
+        """BF16 row dot: one warp per row, fp32 activation."""
+        fence.need(w, 0, 2 * int(rows) * int(cols), "bf16mv W"); fence.need(x, 0, 4 * int(cols), "bf16mv x")
+        self.fn("k_moe_bf16mv")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
+
     def gemmT8(self, w, rows, cols, xq, xs, y, T, ldy):
         """batched Q8_0 GEMM, bit-equal to mv8i; the weight block is read once for all T tokens."""
         fence.matrix(w, 8, rows, cols, "gemmT8 W"); fence.need(xq, 0, int(T) * int(cols), "gemmT8 xq")

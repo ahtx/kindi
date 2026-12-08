@@ -154,6 +154,10 @@ def main():
             elif ty == 8:
                 K.mv8i(wt_, rows, cols, cp.ascontiguousarray(xq[t * cols:(t + 1) * cols]),
                        cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]), yr)
+            elif ty == 1:
+                K.f16mv(wt_, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
+            elif ty == 30:
+                K.bf16mv(wt_, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
             else:
                 K.mv4k(ty, wt_, rows, cols, cp.ascontiguousarray(xq[t * cols:(t + 1) * cols]),
                        cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]),

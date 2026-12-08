@@ -163,6 +163,10 @@ def main():
             K.mv8i(d[key], rows, cols, xq, xs, y)
         elif ty == 0:                     # F32: 4 bytes per value, a different kernel entirely
             K.f32mv(d[key], rows, cols, xf, y)
+        elif ty == 1:                     # F16 (Tiel-APEX ssm_beta/alpha)
+            K.f16mv(d[key], rows, cols, xf, y)
+        elif ty == 30:                    # BF16 (the MTP block's routers)
+            K.bf16mv(d[key], rows, cols, xf, y)
         else:
             K.mv4k(ty, d[key], rows, cols, xq, xs, xa, y)
 
