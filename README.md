@@ -31,6 +31,26 @@ Every comparison uses the same hardware, the same model file and the same contex
 second, one request at a time. Kindi numbers use the defaults of the version named in each table. The method and every run:
 [docs/SPEED.md](docs/SPEED.md) (0.8 and 0.9) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (all cards).
 
+### kindi-AMDx on AMD: RX 6700 XT (12 GB), Ryzen 5 5600X, 48 GB, Windows
+
+Native HIP port (`kindi-hip` + `hip_moe`), ROCm 10.1, gfx1031. Prefill for qwen35moe is the exact
+layer-major pass (every routed expert computed); decode is greedy. Full method, conditions and the
+recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
+
+| model | quant / size | prefill | decode | mode |
+|---|---|---:|---:|---|
+| Ornith-1.5-122B | IQ2_XXS, 42.0 GB | **25.0 tok/s** | **14–16 tok/s** | 7.4 GB card + 9.9 GB pinned host, 0 disk bytes |
+| Ornith-1.5-122B | Q4_K_M, 79.4 GB | 15.9 tok/s | 20–25 tok/s | plan + device routing, calibrated prompt |
+| Ornith-1.5-35B | Q4_K/Q5_K, 22.4 GB | 176.9 tok/s | 58.7 tok/s | plan + graph |
+| Qwen3.5-35B | MXFP4, 19.7 GB | 106.7 tok/s | 68.5 tok/s | plan + graph |
+| Tiel-Coder-35B | Q5_K, 26.6 GB | 152.0 tok/s | 57.9 tok/s | plan + graph |
+| Qwen4-35B-A3B | Q4_K_M, 38.6 GB | token-by-token | 52.6 tok/s | plan + graph |
+| Qwen3-Coder-53B | Q4_K_M, 32.1 GB | token-by-token | 9.8–11.8 tok/s | plan + device routing |
+
+The 122B IQ2 prefill is disk-bound: 35.6 GB of experts per 512-token pass at 1.74 GB/s. The decode
+row is the exact stream path (host tier covers the active union); generation is 8–10 tok/s because
+generated routing drifts outside the calibrated card set.
+
 **Kindi 0.9: Qwen3.6-35B-A3B.** Same Q4_K_M file and a context of 20,480 tokens for both engines. Write: 8 chats of 200
 tokens, greedy. Reads ran without the MTP head. llama.cpp (ec92815) used its fastest setting that fits (`--n-cpu-moe 21`, 40 threads).
 
