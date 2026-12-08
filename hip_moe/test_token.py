@@ -94,13 +94,16 @@ def main():
     spec = MoESpec(range(L), n_exp, nused, {l: w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"] for l in range(L)})
     upath = os.environ.get("KINDI_QXG_USAGE") or os.path.join(ROOT, "kindi", "qwen35moe-experts.json")
     use = Usage.load(spec, upath)
+    SLOTS = int(os.environ.get("KINDI_MOE_SLOTS", "0"))
     n_card = int(float(os.environ.get("KINDI_MOE_CARD_GB", "8.0")) * 1e9)
+    if SLOTS:
+        n_card = SLOTS * (sum(w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"] for l in [0])) * L
     pl = plan(spec, use, n_card, min_card=nused)
     print("plan: %s" % pl.describe())
     slotmap = cp.full((L, n_exp), -1, dtype=cp.int32)
     t_up = time.perf_counter()
     for l in range(L):
-        sets = pl.on(l, "card")
+        sets = pl.on(l, "card")[:SLOTS] if SLOTS else pl.on(l, "card")
         for key, name in (("wg", "ffn_gate_exps.weight"), ("wu", "ffn_up_exps.weight"), ("wd", "ffn_down_exps.weight")):
             mm, base, ne, ty = m.w.t["blk.%d.%s" % (l, name)]
             eb = Q.nbytes(ty, ne[0]) * ne[1]
@@ -114,6 +117,8 @@ def main():
         slotmap[l] = cp.asarray(sm)
     n_res = sum(len(pl.on(l, "card")) for l in range(L))
     slotmap_host = [cp.asnumpy(slotmap[l]) for l in range(L)]
+    slot_count = {l: len(pl.on(l, "card")[:SLOTS]) if SLOTS else 0 for l in range(L)}
+    stream_next = {l: slot_count[l] for l in range(L)}
     cpu = None
     if os.environ.get("KINDI_MOE_EXACT") == "1":
         from kindi import qx_cpu
@@ -202,6 +207,28 @@ def main():
                 ids = cp.asnumpy(buf["idx"])
                 for e in ids:
                     TRACE["counts"][l][int(e)] += 1
+            if SLOTS:
+                ids_h = cp.asnumpy(buf["idx"])
+                sm = slotmap_host[l]
+                changed = False
+                for e in ids_h:
+                    e = int(e)
+                    if sm[e] < 0:
+                        sl_ = stream_next[l] % max(slot_count[l], 1)
+                        stream_next[l] += 1
+                        for key, nm in (("wg", "ffn_gate_exps.weight"), ("wu", "ffn_up_exps.weight"),
+                                        ("wd", "ffn_down_exps.weight")):
+                            mm, base, ne, ty = m.w.t["blk.%d.%s" % (l, nm)]
+                            eb = Q.nbytes(ty, ne[0]) * ne[1]
+                            raw = np.frombuffer(mm, np.uint8, eb, base + e * eb)
+                            w[l][key][sl_ * eb:(sl_ + 1) * eb] = cp.asarray(raw)
+                        old = np.where(sm == sl_)[0]
+                        if len(old):
+                            sm[int(old[0])] = -1
+                        sm[e] = sl_
+                        changed = True
+                if changed:
+                    slotmap[l] = cp.asarray(sm)
             K.lookup(buf["idx"], slotmap[l], nused, buf["slot"], buf["wt"], buf["wte"])
             if cpu is not None:
                 ids_h = cp.asnumpy(buf["idx"]); wt_h = cp.asnumpy(buf["wt"])
@@ -281,6 +308,11 @@ def main():
         return
 
     # ---- graph: the expert sets from the calibration pass stay resident; the token runs as one graph
+    if SLOTS:
+        print("streaming: %d slots/layer (%.2f GB resident), on-demand uploads: %.1f ms/token -> %.2f tok/s" % (
+            SLOTS, sum(w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"] for l in range(L)) * SLOTS / 1e9,
+            1000 * dt / len(PROMPT), len(PROMPT) / dt))
+        return
     if cpu is not None:
         print("exact path (every pick computed, CPU fallback for the misses): %.1f ms/token -> %.2f tok/s" % (
             1000 * dt / len(PROMPT), len(PROMPT) / dt))
@@ -298,6 +330,23 @@ def main():
     cp.cuda.runtime.graphLaunch(ex, st.ptr); st.synchronize()
     lg_g = cp.asnumpy(buf["logits"])
     print("graph first token after 11751: argmax %d (reference 13)" % int(np.argmax(lg_g)))
+    if os.environ.get("KINDI_MOE_PREFILL"):
+        from kindi.gguf import GGUF
+        from kindi.lightning_tokenizer import LightningTokenizer
+        tok = LightningTokenizer(GGUF(P).kv, user_defined=True)
+        text = open(os.path.join(ROOT, "docs", "A3B.md"), encoding="utf-8").read()
+        n = int(os.environ["KINDI_MOE_PREFILL"])
+        ids = tok.encode(text, special=True)[:n]
+        print("prefill: %d tokens through the token graph (position advances)" % len(ids))
+        t0 = time.perf_counter()
+        for i, tk in enumerate(ids):
+            buf["h"][...] = cp.asarray(m.w.rows("token_embd.weight", [tk]).float().numpy()[0])
+            buf["posd"][...] = 5 + i
+            cp.cuda.runtime.graphLaunch(ex, st.ptr)
+        st.synchronize()
+        dt = time.perf_counter() - t0
+        print("prefill read: %.1f tok/s (%.2f ms/token, token-by-token baseline)" % (len(ids) / dt, 1000 * dt / len(ids)))
+        return
     pos = len(PROMPT)
     t0 = time.perf_counter(); N = 20
     for _ in range(N):

@@ -489,3 +489,28 @@ Inspected `E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf`:
 So the 122B needs: parameterised H/layers/Fd/nv/heads, the **sectional RoPE** (a different rotation
 than the NeoX one implemented), and the disk tier (73.9 GB against 48 GB RAM). It is not a drop-in and
 has not been run. The 35B engine is hard-coded to the 35B shape in `hip_moe/test_token.py`.
+## MoE streaming: only active experts in VRAM (exact, 1.23 GB, 1.93 tok/s today)
+
+`KINDI_MOE_SLOTS=16` keeps 16 expert slots per layer (635 experts, 1.22 GB) and uploads every routed
+expert that is not in a slot on demand, evicting the oldest. Verified exact: first generated token 11751
+(reference), with the whole routed set computed.
+
+```
+resident: 635 experts, 1.22 GB
+pos 4 tok 369 -> argmax 11751 (reference 11751)
+streaming: 16 slots/layer (1.23 GB resident), on-demand uploads: 517.2 ms/token -> 1.93 tok/s
+```
+
+Cost: ~590 MB/token of uploads (40 layers x 7.76 experts x 1.9 MB), 40 device-to-host router reads and
+the host-side copies from the mmap. At 517 ms the dominant term is pageable H2D (`cp.asarray` of each
+expert matrix, ~3 GB/s): 590 MB / 3 GB/s = 197 ms, plus ~28 ms of syncs and the host copies.
+
+The three fixes, in measured order:
+1. **Pinned staging + async copies**: page-locked buffers and `hipMemcpyAsync` on a side stream, so the
+   next layer's experts transfer while the current layer computes (~10-12 GB/s instead of ~3).
+2. **A larger resident set + stream only misses** (the measured 95.5% at 8 GB): at 4 GB resident the
+   upload traffic falls to ~4.5% of 590 MB = 27 MB/token (~3 ms at PCIe), at the cost of 4 GB of VRAM.
+3. Batch the router read: one D2H per layer is unavoidable while routing is sequential, but the copy
+   can overlap the previous layer's expert compute.
+
+The 8 GB whole-set preload is gone; the shape is now residency + streaming, as required.
