@@ -2703,4 +2703,6 @@ Compared with token-by-token exact streaming (1.5-1.9 s/token, ~0.5-0.65 tok/s),
 is **25-30x faster**, while the old 86-90 tok/s plan is not a correct reference. The 35B plan is much closer to
 exact (95.5% coverage) and matches the exact argmax here, so it remains the fast path for the 35B.
 
-Decode is unchanged: exact 122B decode is still the streaming token engine at 1.5-1.9 s/token.
+Decode is unchanged: exact 122B decode is still the streaming token engine. An 8-token exact run after the
+same 5-token prompt measures 2.28, 2.49, 2.37, 2.02, 1.66, 1.34, 1.14, 1.25 s/token (mean 1.82 s/token,
+0.55 tok/s) and reproduces `11751, 13, 198, 760, 6511, ...` - the same chain as the exact prefill.
