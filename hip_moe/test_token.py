@@ -57,26 +57,26 @@ def main():
         pre = "blk.%d." % l
         d = {"attn_norm": f32(pre + "attn_norm.weight"), "post_norm": f32(pre + "post_attention_norm.weight"),
              "router": f32(pre + "ffn_gate_inp.weight"), "sh_g": f32(pre + "ffn_gate_inp_shexp.weight")}
-        d["sh_gate"], _, _, _ = up(pre + "ffn_gate_shexp.weight")
-        d["sh_up"], _, _, _ = up(pre + "ffn_up_shexp.weight")
-        d["sh_down"], _, _, _ = up(pre + "ffn_down_shexp.weight")
+        d["sh_gate"], d["ty_sh_gate"], _, _ = up(pre + "ffn_gate_shexp.weight")
+        d["sh_up"], d["ty_sh_up"], _, _ = up(pre + "ffn_up_shexp.weight")
+        d["sh_down"], d["ty_sh_down"], _, _ = up(pre + "ffn_down_shexp.weight")
         if l in attn_layers:
-            d["q"], _, _, _ = up(pre + "attn_q.weight")
-            d["k"], _, _, _ = up(pre + "attn_k.weight")
-            d["v"], _, _, _ = up(pre + "attn_v.weight")
-            d["o"], _, _, _ = up(pre + "attn_output.weight")
+            d["q"], d["ty_q"], _, _ = up(pre + "attn_q.weight")
+            d["k"], d["ty_k"], _, _ = up(pre + "attn_k.weight")
+            d["v"], d["ty_v"], _, _ = up(pre + "attn_v.weight")
+            d["o"], d["ty_o"], _, _ = up(pre + "attn_output.weight")
             d["qn"], d["kn"] = f32(pre + "attn_q_norm.weight"), f32(pre + "attn_k_norm.weight")
             d["kc"] = cp.zeros((CTX, nkv, hd), dtype=cp.float32)
             d["vc"] = cp.zeros((CTX, nkv, hd), dtype=cp.float32)
         else:
-            d["qkv"], _, _, _ = up(pre + "attn_qkv.weight")
-            d["agate"], _, _, _ = up(pre + "attn_gate.weight")
+            d["qkv"], d["ty_qkv"], _, _ = up(pre + "attn_qkv.weight")
+            d["agate"], d["ty_agate"], _, _ = up(pre + "attn_gate.weight")
             d["beta"], d["beta_rows"], _, _ = up(pre + "ssm_beta.weight")
             d["alpha"], d["alpha_rows"], _, _ = up(pre + "ssm_alpha.weight")
             d["cw"] = cp.asarray(m.w.get(pre + "ssm_conv1d.weight").float().numpy().reshape(-1))
             d["ssma"], d["dtb"] = f32(pre + "ssm_a"), f32(pre + "ssm_dt.bias")
             d["ssm_norm"] = f32(pre + "ssm_norm.weight")
-            d["ssm_out"], _, _, _ = up(pre + "ssm_out.weight")
+            d["ssm_out"], d["ty_ssm_out"], _, _ = up(pre + "ssm_out.weight")
             d["prev"] = cp.zeros((kw - 1, 8192), dtype=cp.float32)
             d["S"] = cp.zeros((nv, dk, dv), dtype=cp.float32)
         # expert bytes per layer (types and sizes checked once)
@@ -86,7 +86,7 @@ def main():
         d["ty_d"], d["eb_d"] = ty, Q.nbytes(ty, ne[0]) * ne[1]
         d["eb_u"] = d["eb_g"]
         w[l] = d
-    out_w, _, out_rows, out_cols = up("output.weight")
+    out_w, out_ty, out_rows, out_cols = up("output.weight")
     out_norm = f32("output_norm.weight")
 
     # the usage-placed per-layer resident set (kindi/moe.plan): slot = position in the usage order
@@ -150,6 +150,12 @@ def main():
                sha=cp.empty(fd // 32, cp.int32))
     idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
 
+    def dmv(d, key, rows, cols, xq, xs, xa, y):
+        if d["ty_" + key] == 8:
+            K.mv8i(d[key], rows, cols, xq, xs, y)
+        else:
+            K.mv4k(d["ty_" + key], d[key], rows, cols, xq, xs, xa, y)
+
     def set_experts(l, ids):
         d = w[l]
         for key, name in (("wg", "ffn_gate_exps.weight"), ("wu", "ffn_up_exps.weight"), ("wd", "ffn_down_exps.weight")):
@@ -170,18 +176,18 @@ def main():
             K.rms(buf["h"], d["attn_norm"], buf["x"], H, eps)
             K.q8_into(buf["x"], H, buf["xq"], buf["xs"], buf["xa"])
             if l in attn_layers:
-                K.mv8i(d["q"], 2 * nh * hd, H, buf["xq"], buf["xs"], buf["qg"])
-                K.mv8i(d["k"], nkv * hd, H, buf["xq"], buf["xs"], buf["kk"])
-                K.mv8i(d["v"], nkv * hd, H, buf["xq"], buf["xs"], buf["vv"])
+                dmv(d, "q", 2 * nh * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["qg"])
+                dmv(d, "k", nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["kk"])
+                dmv(d, "v", nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["vv"])
                 if write_pos:
                     buf["posd"][...] = pos
                 K.attn(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, buf["posd"], d["kc"], d["vc"],
                        buf["o"], nh, nkv, hd, rdim, eps, scale)
                 K.q8_into(buf["o"], nh * hd, buf["oq"], buf["os"], buf["oa"])
-                K.mv8i(d["o"], H, nh * hd, buf["oq"], buf["os"], buf["y"])
+                dmv(d, "o", H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["y"])
             else:
-                K.mv8i(d["qkv"], 8192, H, buf["xq"], buf["xs"], buf["qkv"])
-                K.mv8i(d["agate"], nv * dv, H, buf["xq"], buf["xs"], buf["z"])
+                dmv(d, "qkv", 8192, H, buf["xq"], buf["xs"], buf["xa"], buf["qkv"])
+                dmv(d, "agate", nv * dv, H, buf["xq"], buf["xs"], buf["xa"], buf["z"])
                 K.f32mv(d["beta"], 32, H, buf["x"], buf["b"])
                 K.f32mv(d["alpha"], 32, H, buf["x"], buf["a"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
@@ -196,7 +202,7 @@ def main():
                     cp.cuda.runtime.deviceSynchronize()
                     print("    gdn l%d: |o| %.3f |S| %.3f" % (l, float(cp.linalg.norm(buf["o"])), float(cp.linalg.norm(d["S"]))))
                 K.q8_into(buf["o"], nv * dv, buf["oq"], buf["os"], buf["oa"])
-                K.mv8i(d["ssm_out"], H, nv * dv, buf["oq"], buf["os"], buf["y"])
+                dmv(d, "ssm_out", H, nv * dv, buf["oq"], buf["os"], buf["oa"], buf["y"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                     cp.cuda.runtime.deviceSynchronize(); print("    l%d ssm_out |y| %.3f" % (l, float(cp.linalg.norm(buf["y"]))))
             K.addscale(buf["h"], buf["y"], buf["x"], H, 1.0)
@@ -249,11 +255,11 @@ def main():
             K.down_into(d["ty_d"], d["wd"], buf["slot"], nused, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["wte"], buf["yexp"])
             if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                 cp.cuda.runtime.deviceSynchronize(); print("    l%d after down |yexp| %.3f" % (l, float(cp.linalg.norm(buf["yexp"]))))
-            K.mv8i(d["sh_gate"], fd, H, buf["xq"], buf["xs"], buf["shg"])
-            K.mv8i(d["sh_up"], fd, H, buf["xq"], buf["xs"], buf["shu"])
+            dmv(d, "sh_gate", fd, H, buf["xq"], buf["xs"], buf["xa"], buf["shg"])
+            dmv(d, "sh_up", fd, H, buf["xq"], buf["xs"], buf["xa"], buf["shu"])
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], fd)
             K.q8_into(buf["shh"], fd, buf["shq"], buf["shs"], buf["sha"])
-            K.mv8i(d["sh_down"], H, fd, buf["shq"], buf["shs"], buf["ysh"])
+            dmv(d, "sh_down", H, fd, buf["shq"], buf["shs"], buf["sha"], buf["ysh"])
             K.f32mv(d["sh_g"], 1, H, buf["h"], buf["sg"])
             K.addgated(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H)
             K.addscale(buf["x"], buf["y"], buf["h"], H, 1.0)
@@ -264,7 +270,10 @@ def main():
                     float(cp.linalg.norm(buf["h"])), float(cp.linalg.norm(buf["yexp"]))))
         K.rms(buf["h"], out_norm, buf["x"], H, eps)
         K.q8_into(buf["x"], H, buf["xq"], buf["xs"], buf["xa"])
-        K.mv8i(out_w, out_rows, out_cols, buf["xq"], buf["xs"], buf["logits"])
+        if out_ty == 8:
+            K.mv8i(out_w, out_rows, out_cols, buf["xq"], buf["xs"], buf["logits"])
+        else:
+            K.mv4k(out_ty, out_w, out_rows, out_cols, buf["xq"], buf["xs"], buf["xa"], buf["logits"])
         return buf["logits"]
 
     # prompt: read the embedding rows and step through the 5 ids

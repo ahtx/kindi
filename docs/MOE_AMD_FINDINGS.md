@@ -856,3 +856,29 @@ Ornith : (12, 12, 13) x36, (13, 13, 14) x1, (12, 12, 14) x3
 Our `k_moe_down` handles 12/13/14 only; Tiel's four layers with **down = Q8_0 (8)** are decoded with the
 Q6_K/Q5_K layout, which produces garbage and flattens the logits (the measured 60.11 tok/s is real, the
 output is not). Ornith never exercises that case. Fix: dispatch `k_moe_down` by type (8 -> Q8_0 branch).
+## GPU down again: a 719 in the MXFP4 dispatch is fatal on this setup; cause identified
+
+Sequence: with the MXFP4 kernel branch and the type-aware row bytes in place, `test_token.py` on
+Qwen3.5 faulted with `hipError 719` during the prompt loop, and the device then disappeared
+(`torch: No CUDA GPUs are available`). So on this Windows/ROCm install an illegal access does **not**
+recover (no usable TDR path): any 719 means reboot. Rule: never run a newly changed kernel on the 12 GB
+card without first proving its indexing on a tiny shape, and treat 719 as "device gone".
+
+The likely cause is the engine dispatch, not the MXFP4 math itself:
+
+```
+def dmv(d, key, rows, cols, xq, xs, xa, y):
+    if d["ty_" + key] == 8: mv8i(...)
+    else: mv4k(ty, ...)          # <- ty 0 (F32) also lands here
+```
+
+Qwen3.5 has 301 F32 tensors. Any **dense matrix** with ty 0 routed to `mv4k` is decoded with the
+K-quant stride (`moe_rb(0) = 210 per 256 values`) instead of 4 bytes per value, so it reads far past the
+tensor -> illegal access. Fix before any further Qwen run:
+- `dmv`: ty 0 -> `f32mv` (needs the fp32 x, which the engine already has as buf["x"]/buf["h"]);
+- everything else (8, 12, 13, 14, 39) -> `mv4k`;
+- and validate each branch on a **tiny matrix** (e.g. 32x64) in a separate process with a device check
+  after, before the full model.
+
+Qwen3.5 loads and plans correctly with MXFP4 support (79-222 experts/layer, 96.8% of picks, 8 GB), so
+only this dispatch gap and the validation order stand between it and a first measurement.

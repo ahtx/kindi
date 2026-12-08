@@ -81,12 +81,51 @@ extern "C" __global__ void k_moe_mv8(const u8* W, int rows, int cols, const floa
 }
 
 /* One row's dot with the quantized activation XQ/HS/XA, warp-reduced inside. Reused by gate/up/down. */
+/* row bytes of one matrix row: Q8_0 34/32, MXFP4 17/32, K-quants 144/176/210 per 256. */
+static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
+    if (ty == 8) return (long long)(cols >> 5) * 34;
+    if (ty == 39) return (long long)(cols >> 5) * 17;
+    return (long long)(cols >> 8) * ((ty == 12) ? 144 : (ty == 13) ? 176 : 210);
+}
+
+/* MXFP4 (type 39): 2 x the E2M1 code is an integer 0..12, exact in int8 for sdot4. */
+__device__ __constant__ signed char E2M1_2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
 static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb, const signed char* xq,
                                                     const float* xs, const int* xa, int lane) {
     const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const int qoff = (ty == 12) ? 16 : 48;
     float acc = 0.f;
     for (int b = lane; b < nb; b += 32) {
+        if (ty == 8) {               /* Q8_0: fp16 scale + 32 int8, exact sdot4 (also the expert down=8 case) */
+            const u8* qb = r + (long long)b * 34;
+            const float d = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
+            int S = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                S = sdot4(*(const int*)(qb + 2 + 4 * i), *(const int*)(xq + ((long long)b << 5) + 4 * i), S);
+            acc = __fmaf_rn(d * xs[b], (float)S, acc);
+            continue;
+        }
+        if (ty == 39) {              /* MXFP4: 17 bytes per 32 values, E8M0 scale + 16 E2M1 nibbles */
+            const u8* mb = r + (long long)b * 17;
+            const float d = exp2f((float)((int)mb[0] - 127));
+            int S = 0;
+            #pragma unroll
+            for (int g = 0; g < 8; g++) {
+                const int v = 4 * g;
+                int c4 = 0;
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const int jj = v + k;
+                    const int code = (mb[1 + (jj & 15)] >> (4 * (jj >> 4))) & 15;
+                    c4 |= (((int)E2M1_2[code]) & 0xFF) << (8 * k);
+                }
+                S = sdot4(c4, *(const int*)(xq + ((long long)b << 5) + v), S);
+            }
+            acc = __fmaf_rn(0.5f * d * xs[b], (float)S, acc);
+            continue;
+        }
         const u8* sb = r + (long long)(b >> 3) * bb;
         if (ty == 14) {              /* Q6_K: w = d * sc * (q - 32), sc an int8 per 16 values.
                                         q - 32 fits signed int8, so the dot needs no correction. */
@@ -294,8 +333,7 @@ extern "C" __global__ void k_moe_mv4k(int ty, const u8* W, int rows, int cols, c
                                       const float* XS, const int* XA, float* Y) {
     const int row = blockIdx.x, lane = threadIdx.x;
     if (row >= rows) return;
-    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
-    const long long rb = (long long)(cols >> 8) * bb;
+    const long long rb = moe_rb(ty, cols);
     const float a = moe_row_dot(ty, W + (long long)row * rb, cols >> 5, XQ, XS, XA, lane);
     if (lane == 0) Y[row] = a;
 }
@@ -307,8 +345,7 @@ extern "C" __global__ void k_moe_gate_up(int ty, const u8* Wg, const u8* Wu, con
     const int bid = blockIdx.x, lane = threadIdx.x;
     const int e = bid / Fd, row = bid % Fd;
     if (e >= nu) return;
-    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
-    const long long rb = (long long)(K >> 8) * bb;
+    const long long rb = moe_rb(ty, K);
     const long long eb = rb * Fd;
     const u8* rg = Wg + (long long)IDX[e] * eb + (long long)row * rb;
     const u8* ru = Wu + (long long)IDX[e] * eb + (long long)row * rb;
@@ -324,8 +361,7 @@ extern "C" __global__ void k_moe_down(int ty, const u8* Wd, const int* IDX, int 
                                       float* Y) {
     const int row = blockIdx.x, lane = threadIdx.x;
     if (row >= K) return;
-    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
-    const long long rb = (long long)(Fd >> 8) * bb;
+    const long long rb = moe_rb(ty, Fd);
     const long long eb = rb * K;
     const int nb = Fd >> 5;
     float total = 0.f;

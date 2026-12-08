@@ -10,8 +10,8 @@ import re
 
 import numpy as np
 
-F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0 = (
-    0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42)
+F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0, MXFP4 = (
+    0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42, 39)
 
 # type -> (values per block, bytes per block)
 BLOCK = {
@@ -20,9 +20,11 @@ BLOCK = {
     Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
     108: (32, 34),        # Q8R: Q8_0 regrouped on the card (kindi/qwen4exp_gpu.py q8r_regroup), not a file type
+    MXFP4: (32, 17),      # OCP MXFP4: one E8M0 shared scale + 16 packed E2M1 nibbles per 32 values
 }
 NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
-         IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0"}
+         IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0",
+         MXFP4: "MXFP4"}
 
 # the 16 levels of IQ4_NL / IQ4_XS (a non-uniform 4-bit code)
 IQ4_LEVELS = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
@@ -189,8 +191,21 @@ def _iq2s(b):
     return (d[:, None, None] * (0.5 + s) * 0.25 * vals * sign).reshape(-1, 256)
 
 
+# MXFP4 (OCP): one E8M0 scale per 32 values (2^(e-127)) and a 4-bit E2M1 code; byte j holds element j
+# (low nibble) and element j + 16 (high nibble). The values are 0, +-0.5, 1, 1.5, 2, 3, 4, 6 times the scale.
+E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
+
+
+def _mxfp4(b):
+    scale = np.exp2((b[:, 0].astype(np.int32) - 127).astype(np.float32))
+    qs = b[:, 1:17]
+    codes = np.concatenate([qs & 15, qs >> 4], axis=1)
+    return E2M1[codes] * scale[:, None]
+
+
 _DEC = {Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
-        IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s}
+        IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, MXFP4: _mxfp4}
 
 
 def decode(ty, raw, n):
