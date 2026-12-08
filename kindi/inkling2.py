@@ -436,6 +436,15 @@ class DFlashEngine(object):
             g_offs, g_tys, l_offs, l_tys,
             ctx, None, 0, 0
         )
+        if r == 0:
+            # Pass the actual file bytes, not just the path
+            with open(path, "rb") as f:
+                file_data = f.read()
+            file_data_buf = ctypes.create_string_buffer(file_data)
+            r = self.lib.ik_dflash_load_weights(
+                file_data_buf, len(file_data),
+                g_offs, g_tys, l_offs, l_tys
+            )
         if r != 0:
             raise RuntimeError("dflash init failed: %d" % r)
         self.log("dflash drafter loaded: %d layers, %d vocab" % (self.spec.n_layer, self.spec.vocab))
@@ -491,6 +500,13 @@ def _compile_dflash():
             except (AttributeError, OSError):
                 pass
     lib = ctypes.CDLL(so_path)
+    # weight loading signature
+    lib.ik_dflash_load_weights.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.ik_dflash_load_weights.restype = ctypes.c_int
     return lib
 
 

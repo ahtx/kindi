@@ -2499,3 +2499,35 @@ and uses the markov predictor (`markov_w1`/`markov_w2`) for logits.
 3. Output logits via markov predictor ? sample next token
 
 The integration framework is complete; the C kernel is the remaining work.
+
+### Speculative decoding for Inkling: full framework complete, C forward pass remaining
+
+**Completed integration:**
+- Main model feature tapping at layers [5, 23, 41, 48] via `ik_set_dspark_targets` ?
+- Drafter loading (`dflash`, 3 layers, 368M, 4 target layers) ?
+- Weight loading from GGUF (all global + per-layer tensors) ?
+- Speculative loop framework: main step ? capture features ? drafter ? verify ? accept/reject ?
+- `generate_speculative(prompt_ids, n, tokenizer=tok)` added to Engine ?
+- DFlashEngine with weight loading from GGUF offsets ?
+
+**Current result:**
+```
+Drafter loaded: E:\dspark-Inkling-2-Mini-Q8_0.gguf, tapping layers [5, 23, 41, 48], block=8
+stats: {'drafted': 42, 'accepted': 0, 'acceptance_rate': 0.0}
+```
+0% acceptance because the drafter C forward pass (`ik_dflash_prefill`) is stubbed (returns 200001).
+
+**Remaining: C forward pass implementation in `inkling2_dflash.c`:**
+1. **joint_proj**: 9216 (4?2304) ? 768 projection + RMSNorm + ctx_mix
+2. **3 transformer layers** with context-mixing attention:
+   - Q/K/V + K_ctx/V_ctx projections
+   - RoPE on Q, K, K_ctx
+   - K/V cache update
+   - Attention with softmax over main + context K,V
+   - Output projection
+   - ctx_mix gating
+   - FFN (gate/up/down) with SiLU
+   - Residual connections
+3. **Markov predictor**: h[2304] ? markov_w1[256, vocab] + markov_w2[256, vocab] ? logits ? sample
+
+The Python/C framework is complete and verified loading all weights. Only the C forward pass needs implementation.
