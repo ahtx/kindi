@@ -1,0 +1,231 @@
+"""Ornith-1.5-122B on the card: dense resident (5.14 GB), head 0.81 GB, experts streamed per layer.
+
+The 122B is the same architecture as the running 35B (attention every 4th layer, Gated DeltaNet
+otherwise, 256 experts x top-8, shared expert), with H=3072, C = 2*nk*dk + nv*dv = 12288, Fd=1024.
+What does not fit is the 72.8 GB of experts, so each layer's eight picks are uploaded into a small ring
+before its MoE - every pick is computed, so the output is exact, not the plan's zero-weight fast path.
+
+Run: python hip_moe/test_ornith122.py
+"""
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import numpy as np
+
+from kindi_hip import install
+install()
+import torch
+torch.ones(1, device="cuda")
+import cupy as cp
+
+from hip_moe.moe import Kernels
+from kindi.qwen35moe_ref import Model
+from kindi import qwen4exp_quant as Q
+
+P = os.environ.get("KINDI_MOE_MODEL", r"E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf")
+PROMPT = [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")]
+K = Kernels()
+m = Model(P)
+W = m.w
+H, L, nh, nkv, hd, rdim = m.H, m.L, m.nh, m.nkv, m.hd, m.rope_dim
+nv, nk, dk, dv = m.ssm_heads, m.ssm_groups, m.ssm_state, 128
+C = 2 * nk * dk + nv * dv
+n_exp, nused, kw, eps = m.n_exp, m.n_used, 4, m.eps
+fd = int(W.t["blk.0.ffn_gate_exps.weight"][2][1])
+SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
+DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
+CTX = int(os.environ.get("KINDI_CTX", "256"))
+scale = 1.0 / hd ** 0.5
+invf = cp.asarray(m.inv_freq.float().numpy())
+posd = cp.zeros(1, cp.int32)
+attn_layers = set(l for l in range(L) if (l + 1) % m.interval == 0)
+print("H=%d L=%d nh=%d nkv=%d hd=%d | C=%d nk=%d dk=%d nv=%d dv=%d | nexp=%d nused=%d fd=%d | attn %d layers" % (
+    H, L, nh, nkv, hd, C, nk, dk, nv, dv, n_exp, nused, fd, len(attn_layers)), flush=True)
+
+
+def tens(name, nsl=None):
+    mm, base, ne, ty = W.t[name]
+    cols = int(ne[0])
+    rows = int(ne[1]) if len(ne) > 1 else 1
+    n = nsl if nsl else 1
+    return cp.asarray(np.frombuffer(mm, np.uint8, Q.nbytes(ty, cols) * rows * n, base)), ty, rows, cols
+
+
+def vec(name):
+    return cp.asarray(W.get(name).float().numpy().reshape(-1))
+
+
+t0 = time.perf_counter()
+layers = []
+for l in range(L):
+    p = "blk.%d." % l
+    d = {"an": vec(p + "attn_norm.weight"), "pn": vec(p + "post_attention_norm.weight"),
+         "router": tens(p + "ffn_gate_inp.weight"), "shg": tens(p + "ffn_gate_shexp.weight"),
+         "shu": tens(p + "ffn_up_shexp.weight"), "shd": tens(p + "ffn_down_shexp.weight"),
+         "sh_g": tens(p + "ffn_gate_inp_shexp.weight")}
+    if l in attn_layers:
+        for k, nm in (("q", "attn_q.weight"), ("k", "attn_k.weight"), ("v", "attn_v.weight"),
+                      ("o", "attn_output.weight")):
+            d[k] = tens(p + nm)
+        d["qn"] = vec(p + "attn_q_norm.weight"); d["kn"] = vec(p + "attn_k_norm.weight")
+        d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32); d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
+    else:
+        for k, nm in (("qkv", "attn_qkv.weight"), ("ag", "attn_gate.weight"), ("be", "ssm_beta.weight"),
+                      ("al", "ssm_alpha.weight"), ("so", "ssm_out.weight")):
+            d[k] = tens(p + nm)
+        d["cw"] = vec(p + "ssm_conv1d.weight"); d["ssma"] = vec(p + "ssm_a")
+        d["dtb"] = vec(p + "ssm_dt.bias"); d["sn"] = vec(p + "ssm_norm.weight")
+        d["prev"] = cp.zeros((kw - 1, C), cp.float32); d["S"] = cp.zeros((nv, dk, dv), cp.float32)
+    mmg, baseg, neg, tyg = W.t[p + "ffn_gate_exps.weight"]
+    d["ty_g"], d["ebg"] = tyg, Q.nbytes(tyg, int(neg[0])) * int(neg[1])
+    mmu, baseu = W.t[p + "ffn_up_exps.weight"][:2]
+    mmd, based, ned, tyd = W.t[p + "ffn_down_exps.weight"]
+    d["ty_d"], d["ebd"] = tyd, Q.nbytes(tyd, int(ned[0])) * int(ned[1])
+    d["gg"] = (mmg, baseg)        # each tensor keeps its own mmap/offset for the ring uploads
+    d["ggu"] = (mmu, baseu)
+    d["ggd"] = (mmd, based)
+    d["wg"] = cp.zeros(d["ebg"] * SLOTS, np.uint8)
+    d["wu"] = cp.zeros(d["ebg"] * SLOTS, np.uint8)
+    d["wd"] = cp.zeros(d["ebd"] * SLOTS, np.uint8)
+    d["map"] = {}; d["slot_of"] = {}; d["next"] = 0
+    layers.append(d)
+out_w, out_ty, out_rows, out_cols = tens("output.weight")
+out_norm = vec("output_norm.weight")
+cp.cuda.runtime.deviceSynchronize()
+print("dense resident in %.1f s, free %.1f GB" % (time.perf_counter() - t0, torch.cuda.mem_get_info()[0] / 1e9), flush=True)
+
+xq = cp.zeros(C, cp.int8); xs = cp.zeros(C // 32, cp.float32); xa = cp.zeros(C // 32, cp.int32)
+hq8 = cp.zeros(H, cp.int8); hs8 = cp.zeros(H // 32, cp.float32); ha8 = cp.zeros(H // 32, cp.int32)
+oq = cp.zeros(nv * dv, cp.int8); os_ = cp.zeros(nv * dv // 32, cp.float32); oa = cp.zeros(nv * dv // 32, cp.int32)
+qkv = cp.zeros(C, cp.float32); z = cp.zeros(nv * dv, cp.float32)
+b = cp.zeros(nv, cp.float32); a = cp.zeros(nv, cp.float32); o = cp.zeros(nv * dv, cp.float32)
+qg = cp.zeros(2 * nh * hd, cp.float32); kk = cp.zeros(nkv * hd, cp.float32); vv = cp.zeros(nkv * hd, cp.float32)
+oa2 = cp.zeros(nh * hd, cp.float32)
+aq = cp.zeros(nh * hd, cp.int8); as_ = cp.zeros(nh * hd // 32, cp.float32); aa = cp.zeros(nh * hd // 32, cp.int32)
+h = cp.zeros(H, cp.float32); x = cp.zeros(H, cp.float32); y = cp.zeros(H, cp.float32)
+r = cp.zeros(n_exp, cp.float32); idx = cp.zeros(nused, cp.int32); wt = cp.zeros(nused, cp.float32)
+pslot = cp.zeros(nused, cp.int32); ptok = cp.zeros(nused, cp.int32); pwt = cp.zeros(nused, cp.float32)
+he = cp.zeros(nused * fd, cp.float32); hq = cp.zeros(nused * fd, cp.int8)
+hs = cp.zeros(nused * fd // 32, cp.float32); ha = cp.zeros(nused * fd // 32, cp.int32)
+parts = cp.zeros(nused * H, cp.float32); yexp = cp.zeros(H, cp.float32)
+shg = cp.zeros(fd, cp.float32); shu = cp.zeros(fd, cp.float32); shh = cp.zeros(fd, cp.float32)
+shq = cp.zeros(fd, cp.int8); shs = cp.zeros(fd // 32, cp.float32); sha = cp.zeros(fd // 32, cp.int32)
+ysh = cp.zeros(H, cp.float32); sg = cp.zeros(1, cp.float32)
+logits = cp.zeros(out_rows, cp.float32)
+uploads = [0]
+
+
+def ensure(l, e, pinned):
+    d = layers[l]
+    s = d["map"].get(e)
+    if s is not None:
+        pinned.add(s); return s
+    for _ in range(SLOTS):
+        s = d["next"]; d["next"] = (d["next"] + 1) % SLOTS
+        if s not in pinned: break
+    old = d["slot_of"].get(s)
+    if old is not None:
+        del d["map"][old]
+    mm, base = d["gg"]; d["wg"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
+        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
+    mm, base = d["ggu"]; d["wu"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
+        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
+    mm, base = d["ggd"]; d["wd"][s * d["ebd"]:(s + 1) * d["ebd"]] = cp.asarray(
+        np.frombuffer(mm, np.uint8, d["ebd"], base + e * d["ebd"]))
+    d["slot_of"][s] = e; d["map"][e] = s; pinned.add(s); uploads[0] += 1
+    return s
+
+
+def gmv(w, ty, rows, cols, xq_, xs_, xa_, xf, out, ldy):
+    nb = cols // 32
+    if ty == 8:
+        K.gemmT8(w, rows, cols, xq_, xs_, out, 1, ldy); return
+    if ty == 0:
+        K.f32mvT(w, rows, cols, xf, out, 1, ldy); return
+    K.mv4k(ty, w, rows, cols, xq_, xs_, xa_, out)
+
+
+def step(tok, pos):
+    h[...] = cp.asarray(W.rows("token_embd.weight", [tok]).float().numpy()[0])
+    posd[...] = pos
+    NL = int(os.environ.get("KINDI_ONLY_L", "0")) or L
+    for l in range(NL):
+        d = layers[l]
+        K.rms(h, d["an"], x, H, eps)
+        K.q8_into(x, H, hq8, hs8, ha8)
+        if l in attn_layers:
+            gmv(d["q"][0], d["q"][1], 2 * nh * hd, H, hq8, hs8, ha8, x, qg, 2 * nh * hd)
+            gmv(d["k"][0], d["k"][1], nkv * hd, H, hq8, hs8, ha8, x, kk, nkv * hd)
+            gmv(d["v"][0], d["v"][1], nkv * hd, H, hq8, hs8, ha8, x, vv, nkv * hd)
+            K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2, nh, nkv, hd, rdim, eps, scale)
+            K.q8_into(oa2, nh * hd, aq, as_, aa)
+            gmv(d["o"][0], d["o"][1], H, nh * hd, aq, as_, aa, oa2, y, H)
+        else:
+            gmv(d["qkv"][0], d["qkv"][1], C, H, hq8, hs8, ha8, x, qkv, C)
+            gmv(d["ag"][0], d["ag"][1], nv * dv, H, hq8, hs8, ha8, x, z, nv * dv)
+            gmv(d["be"][0], d["be"][1], nv, H, hq8, hs8, ha8, x, b, nv)
+            gmv(d["al"][0], d["al"][1], nv, H, hq8, hs8, ha8, x, a, nv)
+            K.gdnT(qkv, z, b, a, d["cw"], d["prev"], kw, d["ssma"], d["dtb"], d["sn"], d["S"], o,
+                   nk, nv, dk, dv, C, eps, 1)
+            K.q8_into(o, nv * dv, oq, os_, oa)
+            gmv(d["so"][0], d["so"][1], H, nv * dv, oq, os_, oa, o, y, H)
+        K.addscale(h, y, x, H, 1.0)
+        K.rms(x, d["pn"], h, H, eps)
+        K.q8_into(h, H, hq8, hs8, ha8)
+        gmv(d["router"][0], d["router"][1], n_exp, H, hq8, hs8, ha8, h, r, n_exp)
+        K.topk(r, n_exp, nused, idx, wt)
+        ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
+        pinned = set()
+        slots = [ensure(l, e, pinned) for e in ids]
+        for i in range(nused):
+            pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
+        if DEBUG and l == 0:
+            torch.cuda.synchronize()
+            print("      L0 picks %s slots %s |h| %.4f" % (ids, slots, float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
+        K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
+        K.q8_into(he, nused * fd, hq, hs, ha)
+        K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
+        K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
+        gmv(d["shg"][0], d["shg"][1], fd, H, hq8, hs8, ha8, h, shg, fd)
+        gmv(d["shu"][0], d["shu"][1], fd, H, hq8, hs8, ha8, h, shu, fd)
+        K.silu_mul(shg, shu, shh, fd)
+        K.q8_into(shh, fd, shq, shs, sha)
+        gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
+        gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, h, sg, 1)
+        K.addgatedT(yexp, ysh, sg, y, H, 1)
+        K.addscale(x, y, h, H, 1.0)
+        if DEBUG:
+            torch.cuda.synchronize()
+            print("   L%02d %s |h| %.4f |y| %.4f |attn/mix| %.4f" % (
+                l, "attn" if l in attn_layers else "gdn ", float(np.linalg.norm(cp.asnumpy(h))),
+                float(np.linalg.norm(cp.asnumpy(y))), float(np.linalg.norm(cp.asnumpy(x)))), flush=True)
+    K.rms(h, out_norm, x, H, eps)
+    K.q8_into(x, H, hq8, hs8, ha8)
+    K.mv4k(out_ty, out_w, out_rows, H, hq8, hs8, ha8, logits)
+    return cp.asnumpy(logits)
+
+
+if __name__ == "__main__":
+    lg = None
+    for pos, tk in enumerate(PROMPT):
+        t0 = time.perf_counter()
+        lg = step(tk, pos)
+        dt = time.perf_counter() - t0
+        print("pos %d tok %d -> argmax %d  %.2f s/token, %d uploads" % (
+            pos, tk, int(np.argmax(lg)), dt, uploads[0]), flush=True)
+    print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
+    toks = []
+    for i in range(int(os.environ.get("KINDI_GEN", "2"))):
+        tk = int(np.argmax(lg)); toks.append(tk)
+        t0 = time.perf_counter()
+        lg = step(tk, len(PROMPT) + i)
+        print("gen %d -> %d  %.2f s/token" % (i, tk, time.perf_counter() - t0), flush=True)
+    if os.environ.get("KINDI_REF"):
+        t0 = time.perf_counter()
+        rl = m.logits(PROMPT, last_n=1).numpy()[-1]
+        print("ref argmax %d top5 %s in %.0f s" % (int(np.argmax(rl)), np.argsort(-rl)[:5].tolist(),
+                                                   time.perf_counter() - t0), flush=True)

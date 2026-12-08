@@ -2013,3 +2013,33 @@ This was the prerequisite for the 122B: its kernels now handle the dims. What st
 layer test and the model is capacity, not arithmetic - the dense weights alone are ~9.3 GB against a 12 GB
 card, so the whole-model design is a CPU-dense (or layer-streamed) split with the expert plan decoder, and
 that is the next piece of work rather than a dim parameterisation.
+## Ornith-1.5-122B runs end-to-end on the card, verified against its reference
+
+The premise that the dense had to go to the CPU was wrong: the 122B's **dense is 5.14 GB and the head
+0.81 GB** (the 72.8 GB is all experts), so the whole dense fits in the 12 GB card. `hip_moe/test_ornith122.py`
+keeps it resident and streams each layer's eight picks into a 16-slot ring before its MoE (every pick
+computed, so the output is exact - not the plan's zero-weight fast path).
+
+```
+prompt "def fibonacci"-style ids [760, 6511, 314]
+card top5 [279, 411, 9338, 264, 1587]
+ref  top5 [279, 411, 9338, 264, 1587]        identical, argmax 279
+4.8 / 4.1 / 3.2 s per prompt token (989 expert uploads by the third), generation ~2 s/token
+dense resident in 4.3 s, free 1.8 GB
+```
+
+That is the whole 122B model, at its real dimensions (H=3072, C=12288, nv=64, Fd=1024, 48 layers, 256
+experts x top-8, attention every 4th layer), matching the CPU reference exactly - the first time the model
+has run at all.
+
+### The bug in the driver this exposed
+
+The layer setup captured `mm, base` for the gate tensor, then reassigned them for the down tensor before
+storing them, so the gate and up uploads read the *down* tensor's bytes: the ring's fp16 scales came back
+zero for most slots, `gate_up` returned NaN and the residual exploded to 4.5e5 at layer 0. With each
+tensor keeping its own mmap/offset the layer matches the earlier layer-0 verification (|h| 1.1280 vs
+1.1279) and the full model matches the reference.
+
+Speed is upload-bound (384 picks/token x 6.1 MB = 2.3 GB, ~2-4 s). The 6.9 GB left on the card holds
+~1100 experts, so a usage-plan resident set (~90% of picks) plus the existing device routing should bring
+that to ~0.1 s/token; that needs a calibration pass over the 122B (about 8 minutes at the current rate).
