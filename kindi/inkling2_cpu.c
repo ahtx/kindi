@@ -1145,6 +1145,12 @@ static inline __m128i ik_iq3s16v(const uint8_t* qs, int qhb, uint8_t s0, uint8_t
     return ik_bias16(_mm_sign_epi8(q, ik_sign_oraw(s0, s1)));
 }
 
+static inline float hsum256(__m256 v) {
+    float r[8];
+    _mm256_storeu_ps(r, v);
+    return (r[0] + r[1] + r[2] + r[3]) + (r[4] + r[5] + r[6] + r[7]);
+}
+
 static inline float x_dot16(__m128i q, const int8_t* x, int sx) {
     __m128i p = _mm_maddubs_epi16(q, _mm_loadu_si128((const __m128i*)x));
     p = _mm_madd_epi16(p, _mm_set1_epi16(1));
@@ -1155,8 +1161,9 @@ static inline float x_dot16(__m128i q, const int8_t* x, int sx) {
 
 /* Expand one 16-value group (group index g = 0..15 within a 256-value superblock). Returns 0 when the
  * type is not a grid format here. */
-static inline int ik_group16(int ty, const uint8_t* blk, int g, __m128i* qv, float* sc, float* bi) {
-    const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
+static inline float ik_block_d(const uint8_t* blk) { return ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8))); }
+
+static inline int ik_group16(int ty, float d, const uint8_t* blk, int g, __m128i* qv, float* sc, float* bi) {
     const int half = g & 1, s32 = g >> 1;
     *bi = 0.f;
     if (ty == 16) {                                   /* IQ2_XXS */
@@ -1242,9 +1249,10 @@ static inline float ik_q20_dot64(const uint8_t* blk, const int8_t* xq, const int
  */
 static int ik_expand_block(int ty, const uint8_t* blk, uint8_t* qb, float* sc, float* bi) {
 #if IK_AVX2
+    const float d = ik_block_d(blk);
     for (int g = 0; g < 16; g++) {
         __m128i qv;
-        if (!ik_group16(ty, blk, g, &qv, &sc[g], &bi[g])) return 0;
+        if (!ik_group16(ty, d, blk, g, &qv, &sc[g], &bi[g])) return 0;
         _mm_storeu_si128((__m128i*)(qb + 16 * g), qv);
     }
     return 1;
@@ -1272,7 +1280,7 @@ double ik_bench_group(int ty, const uint8_t* row, int cols, int iters) {
             for (int g = 0; g < 16; g++) {
                 __m128i qv;
                 float sc, bi;
-                if (!ik_group16(ty, bg, g, &qv, &sc, &bi)) return 0.0;
+                if (!ik_group16(ty, ik_block_d(bg), bg, g, &qv, &sc, &bi)) return 0.0;
                 const int sxi = bk * 16 + g;
                 acc = fmaf(sc, x_dot16(qv, xb + bk * 256 + 16 * g, sxb[sxi]), acc) + bi * (float)sxb[sxi];
             }
@@ -2913,6 +2921,7 @@ static void moe_gu_job(int tid, void* arg) {
                 const int rbf = (int)ikdeq_row_bytes(pl->exp_gu_type, QK_K);
                 const size_t rbi = (size_t)(IK_D / QK_K) * (size_t)rbf;
                 int sx[IK_D / 16];
+                const __m256i ones16 = _mm256_set1_epi16(1);
                 for (int ti = 0; ti < nt; ti++) {
                     int tk = MO.tok_idx[base_p + ti];
                     const int8_t* xt = MO.xq + (size_t)tk * IK_D;
@@ -2920,22 +2929,26 @@ static void moe_gu_job(int tid, void* arg) {
                     float* ho = MO.dyn_h + (size_t)(base_p + ti) * IK_FF + r0;
                     ik_sx16(xt, IK_D, sx);
                     for (int r = 0; r < MOE_GU_ROWS; r++) {
+                        __m256 accum_g = _mm256_setzero_ps(), accum_u = _mm256_setzero_ps();
+                        float extra_g = 0.f, extra_u = 0.f;
                         const uint8_t* rg = w + (size_t)(r0 + r) * rbi;
                         const uint8_t* ru = w + (size_t)(IK_FF + r0 + r) * rbi;
                         float gf = 0.f, uf = 0.f;
                         for (int bk = 0; bk < IK_D / QK_K; bk++) {
                             const uint8_t* bg = rg + (size_t)bk * rbf;
                             const uint8_t* bu = ru + (size_t)bk * rbf;
+                            const float dbg = ik_block_d(bg), dbu = ik_block_d(bu);
                             for (int g = 0; g < 16; g++) {
                                 const int xo = bk * QK_K + 16 * g;
                                 const int sxi = bk * 16 + g;
-                                const float dg = dt[bk * 8 + (g >> 1)];
+                                const float dta = dt[bk * 8 + (g >> 1)];
+                                const float sxf = (float)sx[sxi];
                                 __m128i qg, qu;
                                 float scg, big, scu, biu;
-                                if (!ik_group16(pl->exp_gu_type, bg, g, &qg, &scg, &big)) break;
-                                ik_group16(pl->exp_gu_type, bu, g, &qu, &scu, &biu);
-                                gf = fmaf(dg, scg * x_dot16(qg, xt + xo, sx[sxi]) + big * (float)sx[sxi], gf);
-                                uf = fmaf(dg, scu * x_dot16(qu, xt + xo, sx[sxi]) + biu * (float)sx[sxi], uf);
+                                if (!ik_group16(pl->exp_gu_type, dbg, bg, g, &qg, &scg, &big)) break;
+                                ik_group16(pl->exp_gu_type, dbu, bu, g, &qu, &scu, &biu);
+                                gf = fmaf(dta, scg * x_dot16(qg, xt + xo, sx[sxi]) + big * sxf, gf);
+                                uf = fmaf(dta, scu * x_dot16(qu, xt + xo, sx[sxi]) + biu * sxf, uf);
                             }
                         }
                         ho[r] = situ_act(gf, uf);

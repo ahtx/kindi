@@ -2405,3 +2405,29 @@ So the GPU backend can carry the same verified codebooks (no second copy of the 
 grid-expansion arithmetic ports to the device unchanged. That is the foundation the MoE hook needs:
 next is the real kernel (a warp per (row, 32 values) or a block per expert row-block, four rows per
 activation like `k_*_x4`), batched over the 8 selected experts, then `ik_set_gpu_hooks` wired to it.
+
+### CPU: hoisting the block scale (+9 % on the MoE), and two failed faster variants
+
+`ik_group16` recomputed the block's fp16 scale (`ikdeq_h2f`, a branchy bit routine) on every 16-value
+call. Taking it once per 256-value block (`ik_block_d`):
+
+```
+moe 178 -> 161 ms, total 304 -> 277 ms, 3.62 tok/s, tokens unchanged (200001, 200008, 371, 150409, 171960)
+kernel bench: IQ2_XXS 2495 -> 2939 M values/s, IQ3_XXS 2416 -> 2783
+```
+
+Two variants were measured and reverted:
+
+- **lane accumulation** (8 float lanes per row, one horizontal sum per row): moe 161 -> 145 ms, but the
+  tokens came out wrong (12397, 196989, ...). The algebra was re-derived as correct three times, so the
+  bug is in the mapping (lane/group ordering or the bias correction) and needs a per-row unit check like
+  the per-format one before it can be trusted.
+- earlier, **4-row blocking** with two-row hadd dots: 191 -> 193 ms, no gain.
+
+### GPU detour (parked, CPU first): a hipRTC trap worth remembering
+
+The first real gate/up kernel (one lane per row, grid expansion inline) ran, but at **569 ms per
+layer** - the `static const` grid tables were placed in *per-thread local memory* by hipRTC. Passing the
+tables as kernel pointers is the fix; the host check also needs 98-byte IQ3_XXS blocks, not 882-byte
+rows. The kernel+check are in `hip_moe/test_ik_gpu_gu.py`, unfinished, and the GPU work is parked per
+the user's direction.
