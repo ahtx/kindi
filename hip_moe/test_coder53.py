@@ -41,6 +41,10 @@ USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "qwen3moe-code
 BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "8.0")) * 1e9)
 TRACE = None
 GRAPH = int(os.environ.get("KINDI_GRAPH", "0"))
+# NB: stage-skipping probes are not used here - removing a stage changes the chosen tokens, hence the
+# routing and the expert working set, so their deltas are not attributable costs.
+PROF_L = int(os.environ.get("KINDI_PROF_L", "-1"))   # per-layer marks; each includes host launch time
+PROF_L = int(os.environ.get("KINDI_PROF_L", "-1"))
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
@@ -153,21 +157,38 @@ def step(tok, pos):
 
 
 def step_dev():
+    prof = {}
     for l in range(L):
         d = layers[l]
+        tp = [None]
+        if l == PROF_L:
+            cp.cuda.runtime.deviceSynchronize(); tp[0] = time.perf_counter()
+
+        def mk(nm):
+            if tp[0] is None:
+                return
+            cp.cuda.runtime.deviceSynchronize()
+            now = time.perf_counter()
+            prof[nm] = prof.get(nm, 0.0) + now - tp[0]
+            tp[0] = now
         K.rms(h, d["an"], x, H, eps)
         K.q8_into(x, H, xq, xs, xa)
-        gmv(d["q"], d["ty_q"], nh * hd, H, xq, xs, xa, x, qg, nh * hd)
-        gmv(d["k"], d["ty_k"], nkv * hd, H, xq, xs, xa, x, kk, nkv * hd)
-        gmv(d["v"], d["ty_v"], nkv * hd, H, xq, xs, xa, x, vv, nkv * hd)
-        K.attn_ng(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], o, nh, nkv, hd, hd, eps, scale)
-        K.q8_into(o, nh * hd, oq, os_, oa)
-        gmv(d["o"], d["ty_o"], H, nh * hd, oq, os_, oa, o, y, H)
-        K.addscale(h, y, x, H, 1.0)
+        mk("norm+q8")
+        if True:
+            gmv(d["q"], d["ty_q"], nh * hd, H, xq, xs, xa, x, qg, nh * hd)
+            gmv(d["k"], d["ty_k"], nkv * hd, H, xq, xs, xa, x, kk, nkv * hd)
+            gmv(d["v"], d["ty_v"], nkv * hd, H, xq, xs, xa, x, vv, nkv * hd)
+            K.attn_ng(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], o, nh, nkv, hd, hd, eps, scale)
+            K.q8_into(o, nh * hd, oq, os_, oa)
+            gmv(d["o"], d["ty_o"], H, nh * hd, oq, os_, oa, o, y, H)
+            K.addscale(h, y, x, H, 1.0)
+        mk("attention")
+        mk("ffn norm")
         K.rms(x, d["fn"], h, H, eps)
         K.q8_into(h, H, xq, xs, xa)
         gmv(d["router"], d["ty_r"], n_exp, H, xq, xs, xa, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
+        mk("router+topk")
         if MODE == "plan":
             K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
         else:
@@ -179,14 +200,21 @@ def step_dev():
             slots = [ensure(l, e, pinned) for e in ids]
             for i in range(nused):
                 pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
+        mk("route")
         K.gate_upT(d["g"][5], d["wg"], d["wu"], fd, H, xq, xs, xa, pslot, ptok, nused, he)
         K.q8_into(he, nused * fd, hq, hs, ha)
+        mk("gate_up+q8")
         K.downT(d["d"][5], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
         K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
+        mk("down")
         K.addscale(x, yexp, h, H, 1.0)
+        mk("combine")
     K.rms(h, out_norm, x, H, eps)
     K.q8_into(x, H, xq, xs, xa)
     K.mv4k(out_ty, out_w, out_rows, H, xq, xs, xa, logits)
+    if PROF_L >= 0:
+        cp.cuda.runtime.deviceSynchronize()
+        print("layer %d stages (ms): %s" % (PROF_L, {k: round(1000 * v, 3) for k, v in prof.items()}), flush=True)
 
 
 def setup_plan():

@@ -1915,3 +1915,28 @@ The remaining gap: the token touches 3.1 GB of weights (0.55 dense + 840 expert 
 is 8 ms at DRAM rates; 50 ms means the 84-layer dependent chain (~0.6 ms per layer of small kernels) is
 the limiter now, not launches (the graph bought 17%) and not host work (none). Wider kernels per layer
 (batching the 10 pairs of a layer into fewer, larger launches) is the next lever on this model.
+## Where the 53B's 49 ms/token actually goes (and two measurement traps)
+
+The assigned change was already in place: the driver calls the prefill's batched `gate_upT`/`downT` once
+per layer for all ten pairs (four launches for the whole expert stage), not one launch per pair. Verifying
+the budget needed care:
+
+- **Stage-skipping probes are invalid on an autoregressive model.** Skipping the experts changed the
+  generated tokens (to 85580 repeated), which changed the routing and the expert working set; the same for
+  attention (tokens 20419/2952) and the head (token 0). Their deltas are not attributable costs - the
+  "head = 15 ms" that the probe suggested is really **0.91 ms**, measured on the real 151936 x 2048 Q6_K
+  matrix (330 MB, 0.36 ms at DRAM, so the warp-per-row GEMV is 2.5x off, not 16x).
+- **Split-K GEMV** (4 warps per row, 128-thread blocks) on that head: 1.86 ms vs 0.91 - rejected, the
+  per-row form already has enough parallelism at 151936 rows.
+- Sync-bracketed per-layer marks show every stage at 0.15-0.55 ms, but each mark includes the host launch
+  time of its 1-4 kernels, so they bound the chain rather than decompose the device time.
+
+What the numbers do say: with the graph the token is 49.4 ms for 84 layers = 0.59 ms/layer across ~19
+kernels, and the token's weight traffic (3.1 GB) is 8 ms at DRAM rates. The cost is the *serial chain of
+small kernels* - each of the per-layer ops (norm, q8, q/k/v, attention, o, norm, router, topk, route,
+gate_up, q8, down, combine, add) is a separate small launch whose latency is exposed 84 times - not one hot
+kernel, and not the expert batching. Fusing the per-layer small ops (rms+q8, q/k/v in one dispatch) is the
+next lever for this model; the expert stage is already in its batched form.
+
+State after the turn: 49.4 ms/token (graph), 59.1 without, prompt top5 [15801, 75698, 421, 42464, 264]
+(argmax 15801 = reference), continuation [15801, 23735, 284, 508, 15, 11] -> ' fib_sequence = [0,'.
