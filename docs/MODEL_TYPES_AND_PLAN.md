@@ -124,11 +124,20 @@ np=256..2048 (1.4..11.2 pairs/slot): **2-3.4x slower** than the per-pair kernels
 112.0 vs 178.9 tok/s in the full engine at T=128. The dynamic pair-group loop indexes `acc[8]` at
 runtime (scratch memory) and the idle lanes at low concentration never repay it. Removed.
 
-### Next: tiled attention (the wall at long prompts)
+### Attention done: tiled warp-per-key kernel
 
-Measured 4K read (Ornith): 153.4 tok/s at T=128. Chunk at pos=4096: experts ~94 ms, attention ~80 ms,
-dense 15, gdn 14, norms 6, head 4.4, routing 2.5. `k_moe_attnT` is one block per (head, token) with a
-block-wide reduction per key: 5.4 GMAC per chunk in 80 ms = 0.07 TMAC/s, 20x under the dense GEMM. A
-flash-style tiling (K/V tile in shared memory, a warp per key block, online softmax) is the next kernel.
-After that, the expert block decode (2.3 ms/layer, issue-bound) and the Python/launch overhead
-(~40 ms/chunk) are the remaining items.
+`k_moe_attnT2` (one warp per key, score tile in shared, KV rows written by `k_moe_attnKV` in their own
+launch) replaced the per-key block reduction: 99.3 -> 36.6 ms per 10 layers at pos 4064, verified to
+1.5e-6 against the per-token kernel to the top of the 4096 context. It also exposed and fixed a real bug:
+`k_moe_attn` had `sc[512]` and `k_moe_attnT` `sc[1024]`, so decode past position 512 and prefill past
+1024 were writing past the score array. 4K read: 153.4 -> 166.6 tok/s.
+
+### Current 4K chunk budget (Ornith, T=128, 768 ms for 128 tokens)
+
+experts ~94 ms, attention ~37, dense 15, gdn 14, norms 6, head 4.4, routing 2.5 per 32-token share, plus
+~25 ms per chunk of Python/launch overhead (the driver issues ~15 kernels per layer from Python).
+
+Next in cost order: (1) the expert quantised block decode (2.3 ms/layer, issue-bound - the dense GEMM
+form reaches 1.34 TMAC/s because its blocks are Q8_0 uint4, while Q4_K/Q5_K need ~40 byte loads per
+block); (2) the per-chunk launch/Python overhead (a CUDA-graph capture of the layer loop would remove
+most of it); (3) then the remaining open items (MTP, f16mv, 122B, qwen4exp, Inkling, DSV4, K2).
