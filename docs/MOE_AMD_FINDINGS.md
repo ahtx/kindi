@@ -2744,3 +2744,9 @@ Related work checked (and what applies here):
 - Edge0 (pre-router trained to predict the next token's experts) and the 122B-on-16GB-Mac article (3-bit experts,
   54 GB): predictive prefetch cannot beat a saturated SSD, and the real byte reduction is requantizing the experts
   (Q4_K_M 72.8 GB -> ~50 GB at 3-bit). That is the next large decode lever, together with MTP.
+- FluxMoE (arXiv 2604.02715): expert paging with a two-layer sliding residency window and prefetch of the next
+  layer. That is the batched-serving regime, where a layer's whole expert bank is live; for single-user top-8
+  decode it would read 32x more bytes, so our per-pick slot cache is the right shape.
+- `tonbistudio/moe-ssd-streaming-windows`: confirms the Windows NVMe wall and the OS page-cache tier. Our direct
+  I/O deliberately bypasses the page cache for cold reads; the next decode lever is an explicit **host-RAM expert
+  cache** (PCIe 24 GB/s vs SSD 2.4 GB/s), then 3-bit experts and MTP.
