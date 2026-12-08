@@ -395,3 +395,26 @@ At an effective ~175 GB/s that is ~17 ms, which is the measured 17.2 ms/token. T
 bandwidth-bound; the levers left are fewer bytes (fusing the q/k/v read, a smaller head representation) or
 a higher effective rate, not launch reduction. 58.23 tok/s already meets the 55-60 target, so decode work
 stops here; prefill (where each weight read serves T tokens) is where the remaining target is.
+## Correction: the prefill GEMM is L2-bound on the activation reads, not sdot4-bound
+
+The earlier note ("latency-bound at 8% of the sdot4 peak") was wrong. The arithmetic that matches the
+measurement: every row's warp re-reads the whole quantized activation matrix, so the L2 traffic is
+
+```
+rows * T * cols = 248320 * 32 * 2048 bytes = 16.3 GB
+16.3 GB / 625 GB/s (measured L2) = 26 ms   ~=  the measured 25.3 ms
+```
+
+So the head GEMM is **L2-bandwidth-bound on XQ**, not on sdot4 (the same work would be 4.1e9 sdot4 =
+2.1 ms at the measured 1.95e12 sdot4/s). The fix is the tiled form: one staged copy of XQ shared by the
+block's warps (8 warps = 8 rows), which divides the activation traffic by 8 -> ~2 GB -> ~3.3 ms for the
+head, or ~8,000 tok/s for that matrix at T=32.
+
+Implementation options, in order of expected gain:
+1. 8 rows per block with XQ in LDS (32 tokens x 2,048 int8 = 64 KB = the block limit; one block per WGP).
+2. 8 rows x 4 tokens per warp in registers (32 accumulators), XQ read once per 4 tokens: same 8x cut
+   with no LDS pressure and normal occupancy - the safer first form.
+3. Column tiling (128-column tiles staged in 4 KB) if the 64 KB LDS variant hurts occupancy.
+
+Until this is in, the prefill GEMM numbers stand as measured (attn_qkv 26,747 tok/s, ssm_out 46,927,
+head 1,280 tok/s at T=32) and the 900+ end-to-end read target is unverified.
