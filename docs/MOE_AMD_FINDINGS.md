@@ -823,3 +823,36 @@ remains unused; `k_moe_attn` (T=1, exact) is the attention path.
 
 Next: compare one written row (h=0..2, j=0..3 and j around rdim/2) between the two kernels at pos=16 to
 separate norm from rope, then fix and retest T=1,2,8 before any timing.
+## Qwen3.5 and Tiel: both blocked by missing format dispatch (recorded)
+
+### Qwen3.5-35B-A3B-UD-Q4_K_XL: 275 tensors are MXFP4 (type 39)
+
+Tensor census: `{0: 301, 8: 74, 12: 1, 13: 31, 14: 51, 39: 275}` - the MXFP4 tensors include the dense
+`attn_qkv`, `attn_gate` and the expert `gate`/`down` matrices, so the engine cannot even load it:
+`Q.nbytes(39, cols)` raises KeyError in `kindi/qwen4exp_quant.py` (the `BLOCK` table has no 39).
+
+The format (repo's own note, `kindi/dsv41_dspark.py`, and `fingerprint.py`'s 39: ("MXFP4", 32, 17)):
+- 17 bytes per 32 values: one **E8M0** shared scale (`2^(e-127)`) + 16 packed nibbles;
+- byte j holds element j in the low nibble and element **j+16** in the high nibble;
+- the 4-bit field is **E2M1** (OCP MXFP4): 0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives.
+So `w = e2m1[code] * 2^(e-127)`. Multiplying the code by 2 gives integers 0..12 (exact in int8), so a
+`sdot4` path is exact: `sum(w*x) = 0.5 * 2^(e-127) * sum(code2 * x)` - no correction term (no min).
+
+To run Qwen3.5, in order:
+1. `BLOCK[39] = (32, 17)` in `kindi/qwen4exp_quant.py` + a numpy E2M1/E8M0 decoder as the oracle;
+2. a `ty == 39` branch in `moe_row_dot` (and the dense `mv` dispatch: ty 8 -> mv8i, ty 12/13/14/39 ->
+   mv4k, ty 0 -> f32mv);
+3. then the existing token graph runs it unchanged (same qwen35moe shape: L=40, H=2048, Fd=512).
+
+### Tiel-Coder-35B-A3B-UD-Q5_K_XL: runs but flat logits - the expert `down` can be Q8_0
+
+Per-layer (gate, up, down) types over the 40 layers:
+
+```
+Tiel   : (13, 13, 14) x36, (14, 14, 8) x1, (13, 13, 8) x3
+Ornith : (12, 12, 13) x36, (13, 13, 14) x1, (12, 12, 14) x3
+```
+
+Our `k_moe_down` handles 12/13/14 only; Tiel's four layers with **down = Q8_0 (8)** are decoded with the
+Q6_K/Q5_K layout, which produces garbage and flattens the logits (the measured 60.11 tok/s is real, the
+output is not). Ornith never exercises that case. Fix: dispatch `k_moe_down` by type (8 -> Q8_0 branch).
