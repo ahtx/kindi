@@ -782,3 +782,25 @@ KINDI_HIP_CACHE=0) and rerun T=1 first, then T=2, before trusting any timing.
 
 With gdnT now exact and the batched expert kernels exact, attention is the last block of the prefill
 path; the 4K/900+ measurement still does not exist.
+## GPU STATE: the card is not visible to ROCm — pause all GPU work
+
+At the end of the attnT debugging session:
+
+```
+hipInfo.exe: HIP API error = 0100 "no ROCm-capable device is detected"
+torch:       RuntimeError: No CUDA GPUs are available
+```
+
+This is a **device/driver hang** following invalid kernel launches (`k_moe_attnT` first failed with
+hipError 719 "unspecified launch failure", and the xstore worker had an access violation before that).
+No TDR event was readable from the System log in this shell. Recovery is an OS-level step (reboot, or a
+driver/device reset) and is not something a process can do safely.
+
+Rules until the card is back:
+- No more kernel launches from this tree; the attnT kernel is **unverified and unsafe** and must not be
+  run until it is validated at T=1 with a guarded, minimal launch.
+- The CPU-only paths are unaffected and remain usable: the xstore streaming engine (5.40 tok/s at 1 GB,
+  6.38 at 8 GB, reference text verified) and the CPU reference engines.
+- The decode numbers (58.23 tok/s, tokens 11751 -> 13) and the exact kernels (Q8_0 GEMV, Q4_K/Q5_K/Q6_K
+  expert GEMV, gate_up/down, gemm8c, gdnT) are recorded and committed; none of them needs re-running to
+  preserve the result.
