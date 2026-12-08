@@ -1,0 +1,90 @@
+# Model type contract, engine support and plan
+
+Machine: RX 6700 XT (gfx1031, 12 GB) + Ryzen 5 5600X (6c/12t) + 48 GB DDR4, Windows, ROCm 10.1.
+Engine under construction: `hip_moe/` (native HIP, CuPy RawModule; NVIDIA sources untouched).
+
+Every number below was read from the GGUF headers on this machine, not assumed. Type ids are the GGUF
+ones: 0 F32, 1 F16, 6 Q5_0, 7 Q5_1, 8 Q8_0, 10 Q2_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16-23 I-quants,
+26 ?, 30 BF16, 39 MXFP4, 40 NVFP4, 42 Q2_0, 142/143 Kindi ternary.
+
+## What the HIP kernels support today
+
+| type | block | decode | path |
+|---|---|---|---|
+| 0 F32 | 1 / 4 B | direct | `f32mv` (only when the tensor really is F32) |
+| 8 Q8_0 | 32 / 34 B | fp16 scale + int8 | `sdot4` (dense GEMV or expert row) |
+| 12/13/14 K-quants | 256 / 144,176,210 B | d*sc*q - dmin*mn | `sdot4` + per-block min correction |
+| 39 MXFP4 | 32 / 17 B | E2M1 code x E8M0 `2^(e-127)` | `sdot4` on `code*2` (exact), 0.5 factor |
+
+Missing for other models: 1 F16, 10 Q2_K, 16-23 I-quants, 26, 30 BF16, 40 NVFP4, 42 Q2_0,
+142/143 Kindi ternary. Of those, this engine needs **1 F16** next: Tiel MTP-APEX has F16 dense
+`ssm_beta`/`ssm_alpha` (2 x 2048 x 32) - add an `f16mv` row kernel (2 bytes/value, `h2f_bits`) and map
+ty 1 in `dmv`. All other F16/BF16 dense tensors on this machine belong to engines not yet run here
+(qwen4exp indexer/PLE in Qwen4 and Whittle, Inkling sink/k-conv, the MTP drafter files).
+
+## The three models the engine is validated on
+
+| role | Ornith-35B | Qwen3.5-35B | Tiel UD-Q5 |
+|---|---|---|---|
+| gdn qkv / agate | 8 | **39** | 8 |
+| gdn ssm_out | 8 | **13** | 8 |
+| attn q/k/v | 8 | **39** | 8 |
+| attn_output | 8 | **14** | 8 |
+| ssm_beta / alpha | 0 | **8** | 0 |
+| router / sh_g | 0 | 0 | 0 |
+| sh_gate / sh_up | 8 | **39** | 8 |
+| sh_down | 8 | **14** | 8 |
+| head | 8 | **14** | 8 |
+| emb | 8 | **12** | 8 |
+| experts | 12/12/13 x36, 13/13/14, 12/12/14 | **39/39/39 x28, 39/39/14 x12** | 13/13/14 x36, **down=8 x4** |
+
+All cells are covered by the dispatcher (`dmv` + `moe_rb` + the kernel's per-type branches). The two
+gaps this table exposed and the code now closes: Qwen's Q8_0 `ssm_beta`/`alpha` (were sent to the
+F32-only kernel) and Tiel's `down = Q8_0` layers (K-quant stride).
+
+## Every model on E: with its status
+
+| model | arch | size | dims | types | engine status |
+|---|---|---|---|---|---|
+| Unsloth-Ornith-1.5-35B-A3B | qwen35moe | 22.4 GB | L40 H2048 Fd512 nv32 | 0,8,12,13,14 | **running: 58.67 tok/s, tokens 11751 -> 13**; exact path 9.14; streaming 3.18 |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 19.7 GB | L40 H2048 Fd512 | 0,8,12,13,14,**39** | MXFP4 + dispatch done; **run pending reboot** |
+| Tiel-Coder-35B-A3B-UD-Q5_K_XL | qwen35moe | 26.6 GB | L40 H2048 Fd512 | 0,8,13,14 | same shape; down=8 fixed; **run pending reboot** |
+| Tiel-Coder-35B-A3B-MTP-APEX | qwen35moe | 26.7 GB | L41 (L40 + MTP) | 0,**1**,8,13,14,**30** | **needs `f16mv`**: `ssm_beta`/`alpha` are F16 dense (the only such case in this engine's models). Its BF16 tensors are `blk.40.*` (the MTP layer), which the token engine skips; experts include down=8 |
+| Ornith-1.5-122B | qwen35moe | 79.4 GB | **L49 H3072 Fd1024 nv64**, rope sections | 0,8,12,14 (all supported) | blocked on parameterisation (H/L/Fd/nv are hard-coded) + sectional RoPE + disk tier (48 GB RAM) |
+| Qwen4-35B-A3B | **qwen4exp** | 38.6 GB | L41 H2048 | 0,6,8,12,13,14,30 | needs the qwen4exp engine (4 residual streams, n-gram table); only the CUDA shim has it, and it is wrong on AMD |
+| Inkling-2-Mini (IQ3_S / UD-Q2_K_XL) | inkling2_loop | 11.4 / 9.1 GB | L24 H2304 | 0,8,12,13,14,16-23,30,39,40,42 | needs `inkling2_cpu.c` (POSIX `sys/mman.h`) ported to Win32 + its own kernels; usage file exists |
+| DeepSeek-V4-Flash-0731 (57.5 GB) | deepseek4 | 57.5 GB | L43 H4096 | 0,1,8,10,16,26 | needs the dsv41 engine (its own kernels + MXFP4 store); we already fixed its store's int64 on Windows |
+| K2-Horizon-MoVA-36B-A4B | k2-horizon | 22.4 GB | L48 H2560 | 0,12,14 (supported) | no engine yet |
+| Qwen3-Coder-53B-A3B | qwen3moe | 32.1 GB | L84 H2048 | 0,12,14 (supported) | different arch from qwen35moe (no GDN); no engine |
+| Qwen2.5-Coder-32B | qwen2 | 19.9 GB | L64 H5120 | 0,12,14 | dense engine (`spec`/`tc`) family, not this one |
+| Whittle-Next-27B-A3B | qwen4exp | 19.6 GB | L40 H2048 | 0,1,7,13,14,30 | qwen4exp engine + Q5_1 (7) |
+| MiniCPM5-2B | llama | 1.6 GB | L42 H2048 | 0,12,14 | the `kq` engine supports it (Kindi docs) |
+| Ternary-Bonsai-2-27B (PQ2_0 / PTQ1_0) | qwen35 | 6.2-7.2 GB | L64-65 H5120 | 0,2,30,142/143 | **already the tuned ternary engine (43.1 tok/s)** |
+| bitnet-b1.58-2B | bitnet | 0.9 GB | L30 H2560 | 0,8,35 | ternary engine |
+| dspark-Inkling | dflash | 0.5 GB | L3 | 0,8,30 | Inkling drafter |
+
+## The validation ladder (mandatory, no exceptions)
+
+The GPU hangs fatally on an illegal access here (719 -> device gone -> reboot). The process that avoids
+that:
+
+1. **Host fence** (`hip_moe/fence.py`): every byte extent a launch will touch is checked against the real
+   buffer, including expert-slot divisibility (`nbytes % (row_bytes*rows) == 0`).
+2. **In-kernel fence** (`moe_row_dot`): a block whose offset exceeds the row's true byte length is skipped.
+3. **32x256 probes** of every type and every kernel family (dense row, gate_up, down, glue), device query
+   after each launch.
+4. **One layer with real tensors at full width**, device query; then 2 layers; then all 40; then the graph.
+5. Never launch a full model first.
+
+## Order of work
+
+1. Reboot; run the probes; run **Qwen3.5** (MXFP4 + dispatch complete) and **Tiel UD-Q5** (down=8 fixed).
+   Both are the same 35B shape, so the token engine applies unchanged.
+2. Tiel MTP-APEX: check whether its F16/BF16 tensors are dense (add type 1/30 branches if so); its MTP
+   layer is already skipped.
+3. Parameterise the engine from the GGUF (H, L, Fd, nv, heads, rope sections) and implement the
+   **sectional RoPE [11,11,10,0]**; then Ornith-122B with the disk tier.
+4. Batched prefill: `gdnT` (exact, T=1..8 verified), the T-batched expert kernels (exact, 5x on a
+   concentrated layer), `gemm8c` (exact); attention over T is written but writes wrong K/V — fix before
+   the 4K/900+ measurement.
+5. qwen4exp engine (Qwen4, Whittle) and the Inkling Win32 port, in that order.
