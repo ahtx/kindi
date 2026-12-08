@@ -2431,3 +2431,25 @@ layer** - the `static const` grid tables were placed in *per-thread local memory
 tables as kernel pointers is the fix; the host check also needs 98-byte IQ3_XXS blocks, not 882-byte
 rows. The kernel+check are in `hip_moe/test_ik_gpu_gu.py`, unfinished, and the GPU work is parked per
 the user's direction.
+
+### Lane accumulation in the Inkling gate/up: the bug the per-row check caught, then a real gain
+
+The lane variant (accumulate the dot in 8 float lanes, one horizontal sum per row instead of one per
+16 values) first produced wrong tokens. The new per-row check (`ik_selftest_rowdot`, per-16 dot vs lane
+dot on a real row of each format) showed the lane value at ~1e20 rather than merely mis-mapped, and a
+debug probe found it:
+
+    extra = fmaf(a, s0, extra) + fmaf(b, s1, extra);     /* extra added TWICE per iteration */
+
+2^144 ~ 1e43 of growth, clamped by float range to 1e20. Chaining the second fma on the first fixed it:
+
+    extra = fmaf(b, s1, fmaf(a, s0, extra));
+
+The check is now part of `hip_moe/test_ik_simd.py` (per-16 vs lane on IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S,
+IQ3_S, IQ2_S: all agree), and the gate/up loop keeps the faster form:
+
+```
+moe 161 -> 146 ms, total 277 -> 264 ms, 3.79 tok/s
+tokens 200001, 200008, 371, 150409, 171960, 149878, 150744 (unchanged, official test_inkling.py)
+self-test 6/6 formats; kernel bench IQ2_XXS 2656, IQ2_XS 2809, IQ3_XXS 2681, IQ1_S 2526, IQ3_S 2284, IQ2_S 2271 M values/s
+```

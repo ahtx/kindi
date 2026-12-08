@@ -1262,6 +1262,92 @@ static int ik_expand_block(int ty, const uint8_t* blk, uint8_t* qb, float* sc, f
 #endif
 }
 
+/* the verified per-16 dot of one row, and the lane-accumulating one, side by side so they can be
+ * compared on real rows before the faster one carries the model */
+static float ik_row_dot_16(int ty, const uint8_t* row, int cols, const int8_t* xq, const float* xd,
+                           const int* sx) {
+    const size_t rbf = ikdeq_row_bytes(ty, 256);
+    float acc = 0.f;
+    for (int bk = 0; bk < cols / 256; bk++) {
+        const uint8_t* b = row + (size_t)bk * rbf;
+        const float d = ik_block_d(b);
+        for (int g = 0; g < 16; g++) {
+            __m128i qv;
+            float sc, bi;
+            if (!ik_group16(ty, d, b, g, &qv, &sc, &bi)) return 0.f;
+            acc = fmaf(xd[bk * 8 + (g >> 1)], sc * x_dot16(qv, xq + bk * 256 + 16 * g, sx[bk * 16 + g]) +
+                       bi * (float)sx[bk * 16 + g], acc);
+        }
+    }
+    return acc;
+}
+
+static float ik_row_dot_lane(int ty, const uint8_t* row, int cols, const int8_t* xq, const float* xd,
+                             const int* sx) {
+    const size_t rbf = ikdeq_row_bytes(ty, 256);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 accum = _mm256_setzero_ps();
+    float extra = 0.f;
+    for (int bk = 0; bk < cols / 256; bk++) {
+        const uint8_t* b = row + (size_t)bk * rbf;
+        const float d = ik_block_d(b);
+        for (int g = 0; g < 16; g += 2) {
+            const int xo = bk * 256 + 16 * g;
+            const int sxi = bk * 16 + g;
+            const float dta = xd[bk * 8 + (g >> 1)];
+            __m128i q0, q1;
+            float s0, s1, b0, b1;
+            if (!ik_group16(ty, d, b, g, &q0, &s0, &b0)) return 0.f;
+            ik_group16(ty, d, b, g + 1, &q1, &s1, &b1);
+            const __m256i xv = _mm256_loadu_si256((const __m256i*)(xq + xo));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(q1, q0), xv), ones16);
+            accum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p),
+                                    _mm256_set_m128(_mm_set1_ps(s1 * dta), _mm_set1_ps(s0 * dta)), accum);
+            if (getenv("IK_ST_DEBUG") && bk == 0 && g == 0) {
+                int32_t t[8]; float a2[8], sc2[8];
+                _mm256_storeu_si256((__m256i*)t, p);
+                _mm256_storeu_ps(a2, _mm256_cvtepi32_ps(p));
+                _mm256_storeu_ps(sc2, _mm256_set_m128(_mm_set1_ps(s1 * dta), _mm_set1_ps(s0 * dta)));
+                fprintf(stderr, "    lane g0: s0 %g s1 %g b0 %g b1 %g dta %g\n            p %d %d %d %d | %d %d %d %d\n            asfloat %g %g %g %g | %g %g %g %g\n            sc %g %g %g %g | %g %g %g %g\n",
+                        s0, s1, b0, b1, dta, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+                        a2[0], a2[1], a2[2], a2[3], a2[4], a2[5], a2[6], a2[7],
+                        sc2[0], sc2[1], sc2[2], sc2[3], sc2[4], sc2[5], sc2[6], sc2[7]);
+            }
+            extra = fmaf((b1 - 128.f * s1) * dta, (float)sx[sxi + 1],
+                         fmaf((b0 - 128.f * s0) * dta, (float)sx[sxi], extra));
+        }
+    }
+    if (getenv("IK_ST_DEBUG")) {
+        float a2[8];
+        _mm256_storeu_ps(a2, accum);
+        fprintf(stderr, "    lane end: accum %g %g %g %g %g %g %g %g  extra %g  hsum %g\n",
+                a2[0], a2[1], a2[2], a2[3], a2[4], a2[5], a2[6], a2[7], extra, hsum256(accum));
+    }
+    return hsum256(accum) + extra;
+}
+
+/* test hook: per-16 vs lane accumulation on one real row; 0 = agree (rel < 1e-4), 1 = differ */
+int ik_selftest_rowdot(int ty, const uint8_t* row, int cols) {
+#if IK_AVX2
+    ik_sign8_init();
+    static int8_t xq[IKDEQ_MAX_COLS];
+    static int sx[IKDEQ_MAX_COLS / 16];
+    float xd[IKDEQ_MAX_COLS / 32];
+    for (int i = 0; i < cols; i++) xq[i] = (int8_t)(((i * 37 + 11) % 255) - 127);
+    for (int i = 0; i < cols / 32; i++) xd[i] = 0.011f + 0.017f * (float)(i % 13);
+    ik_sx16(xq, cols, sx);
+    const float a = ik_row_dot_16(ty, row, cols, xq, xd, sx);
+    const float b = ik_row_dot_lane(ty, row, cols, xq, xd, sx);
+    const float rel = fabsf(a - b) / (fabsf(a) + 1e-6f);
+    if (getenv("IK_ST_DEBUG"))
+        fprintf(stderr, "  rowdot ty %d: per-16 %g lane %g rel %.3e\n", ty, a, b, rel);
+    return rel < 1e-4f ? 0 : 1;
+#else
+    (void)ty; (void)row; (void)cols;
+    return 2;
+#endif
+}
+
 /* test hook: time (expand 16 values + dot) over one real row; returns M values/s, 0 on failure */
 double ik_bench_group(int ty, const uint8_t* row, int cols, int iters) {
 #if IK_AVX2
@@ -2933,25 +3019,37 @@ static void moe_gu_job(int tid, void* arg) {
                         float extra_g = 0.f, extra_u = 0.f;
                         const uint8_t* rg = w + (size_t)(r0 + r) * rbi;
                         const uint8_t* ru = w + (size_t)(IK_FF + r0 + r) * rbi;
-                        float gf = 0.f, uf = 0.f;
+                        (void)0;
                         for (int bk = 0; bk < IK_D / QK_K; bk++) {
                             const uint8_t* bg = rg + (size_t)bk * rbf;
                             const uint8_t* bu = ru + (size_t)bk * rbf;
                             const float dbg = ik_block_d(bg), dbu = ik_block_d(bu);
-                            for (int g = 0; g < 16; g++) {
+                            for (int g = 0; g < 16; g += 2) {
                                 const int xo = bk * QK_K + 16 * g;
                                 const int sxi = bk * 16 + g;
                                 const float dta = dt[bk * 8 + (g >> 1)];
-                                const float sxf = (float)sx[sxi];
-                                __m128i qg, qu;
-                                float scg, big, scu, biu;
-                                if (!ik_group16(pl->exp_gu_type, dbg, bg, g, &qg, &scg, &big)) break;
-                                ik_group16(pl->exp_gu_type, dbu, bu, g, &qu, &scu, &biu);
-                                gf = fmaf(dta, scg * x_dot16(qg, xt + xo, sx[sxi]) + big * sxf, gf);
-                                uf = fmaf(dta, scu * x_dot16(qu, xt + xo, sx[sxi]) + biu * sxf, uf);
+                                __m128i qg0, qg1, qu0, qu1;
+                                float s0, s1, t0, t1, b0, b1, c0, c1;
+                                if (!ik_group16(pl->exp_gu_type, dbg, bg, g, &qg0, &s0, &b0)) break;
+                                ik_group16(pl->exp_gu_type, dbg, bg, g + 1, &qg1, &s1, &b1);
+                                ik_group16(pl->exp_gu_type, dbu, bu, g, &qu0, &t0, &c0);
+                                ik_group16(pl->exp_gu_type, dbu, bu, g + 1, &qu1, &t1, &c1);
+                                const __m256i xv = _mm256_loadu_si256((const __m256i*)(xt + xo));
+                                accum_g = _mm256_fmadd_ps(
+                                    _mm256_cvtepi32_ps(_mm256_madd_epi16(
+                                        _mm256_maddubs_epi16(_mm256_set_m128i(qg1, qg0), xv), ones16)),
+                                    _mm256_set_m128(_mm_set1_ps(s1 * dta), _mm_set1_ps(s0 * dta)), accum_g);
+                                accum_u = _mm256_fmadd_ps(
+                                    _mm256_cvtepi32_ps(_mm256_madd_epi16(
+                                        _mm256_maddubs_epi16(_mm256_set_m128i(qu1, qu0), xv), ones16)),
+                                    _mm256_set_m128(_mm_set1_ps(t1 * dta), _mm_set1_ps(t0 * dta)), accum_u);
+                                extra_g = fmaf((b1 - 128.f * s1) * dta, (float)sx[sxi + 1],
+                                               fmaf((b0 - 128.f * s0) * dta, (float)sx[sxi], extra_g));
+                                extra_u = fmaf((c1 - 128.f * t1) * dta, (float)sx[sxi + 1],
+                                               fmaf((c0 - 128.f * t0) * dta, (float)sx[sxi], extra_u));
                             }
                         }
-                        ho[r] = situ_act(gf, uf);
+                        ho[r] = situ_act(hsum256(accum_g) + extra_g, hsum256(accum_u) + extra_u);
                     }
                 }
             } else if (pl->exp_gu_type == TY_Q8) {

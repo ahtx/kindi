@@ -40,6 +40,15 @@ def main():
                                              "OK" if ok else "MISMATCH rc=%d" % rc))
         bad += 0 if ok else 1
     print("%d/%d formats agree with the decoder" % (len(rows) - bad, len(rows)))
+    # per-row dot: the verified per-16 form against the lane-accumulating form
+    print("row dot (per-16 vs lane accumulation):")
+    for ty in sorted(rows):
+        name, cols, off = rows[ty]
+        per, bpb = BLK[ty]
+        nbytes = cols // per * bpb
+        blob = data[g.data_start + off: g.data_start + off + nbytes]
+        rc = lib.ik_selftest_rowdot(int(ty), blob, int(cols))
+        print("  %-7s %s" % (NAMES[ty], "OK" if rc == 0 else ("MISMATCH" if rc == 1 else "n/a")))
     # per-format kernel rate: expand 16 values + dot, on one real row (single-threaded here)
     print("kernel rate (expand 16 + maddubs dot, this thread):")
     for ty in sorted(rows):

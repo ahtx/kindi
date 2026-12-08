@@ -223,6 +223,8 @@ def _compile_cpu():
     # test hook: a grid format's SIMD 256-value expander against the verified row decoder
     lib.ik_selftest_row.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     lib.ik_selftest_row.restype = ctypes.c_int
+    lib.ik_selftest_rowdot.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    lib.ik_selftest_rowdot.restype = ctypes.c_int
     lib.ik_bench_group.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     lib.ik_bench_group.restype = ctypes.c_double
     lib.ik_max_batch.argtypes = []
