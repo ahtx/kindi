@@ -1314,3 +1314,23 @@ bandwidth bound (625 GB/s -> ~32 ms), which is exactly what is measured. The fix
 block with a warp per key and an online softmax: K and V then serve four queries, cutting that traffic 4x
 (estimated 36.6 -> ~10 ms per 10 layers). Shared memory is not a constraint in that form (no full score
 array needed).
+## Rejected: four queries per block with an online softmax
+
+`k_moe_attnT4` (one warp per key in 8-key tiles, running max/sum/accumulator in registers, K and V each
+read once for four query tokens) was implemented and verified against the per-token kernel
+(pos 0 and 3968, T=2..128: O rel 2e-6, K 1e-8, V 0), then timed at T=32:
+
+```
+pos0=   0   tiled(t2) 0.6 ms   t4 0.8 ms
+pos0=2048   tiled    18.2 ms   t4 25.9 ms
+pos0=4064   tiled    36.6 ms   t4 52.2 ms
+```
+
+It is 1.4x slower despite reading K/V four times less. Reason: the eight heads of a KV group already
+share the same cache rows through L2, so the per-token form is not bandwidth bound; the limit is
+instruction issue and parallelism, and t4 trades 4x the blocks for 4x the per-block serial work plus two
+barriers per 8-key tile. Removed.
+
+Conclusion recorded: `attnT2` (one warp per key, one block per (head, token)) is within ~2x of the
+instruction limit at ~2.6 ms per layer for a 32-token chunk at pos 4096, and attention is no longer the
+first-order cost (36.6 ms of a 198 ms chunk).
