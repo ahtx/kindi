@@ -1036,3 +1036,22 @@ The chunk loop is now pure host wiring, in this order per layer:
 7. head: `rmsT(h, output_norm)`, `gemm8c(output)`, argmax of the last row.
 
 Check: the last row's argmax must be 11751 (the token engine's reference). Then 4K read.
+## Prefill loop: assembled, runs safely, output not yet matching
+
+`hip_moe/test_prefill.py` runs a T<=32 chunk through the whole model with the verified kernels
+(rmsT -> gemm8c projections -> gdnT/attnT -> addscale -> rmsT -> router -> topk -> host-grouped
+gate_upT/downT/combineT -> shared expert -> head). It does not crash (fences hold) but:
+
+```
+Ornith 5 ids: last row argmax 158457, then 53983 after writing the topk outputs back explicitly
+             (reference 11751)
+Qwen3.5:      flat logits - gemm8c is Q8_0-only while Qwen's dense are MXFP4/13/14
+```
+
+So the kernels are exact but the assembly has at least one semantic mismatch (candidates: the
+`r`/`idx`/`wt` row-view handling, the beta/alpha [T][32] layout, or the residual/normalisation order
+against `test_token.py`). The typed batched GEMM (a `gemm8c` that dispatches per type, using
+`moe_row_dot` semantics with T accumulators) is needed for MXFP4 models regardless.
+
+Do not use this path for numbers yet. The per-token engine remains the verified one (Qwen3.5 68.54,
+Ornith 58.67, Tiel 57.93 tok/s, tokens 11751 -> 13).
