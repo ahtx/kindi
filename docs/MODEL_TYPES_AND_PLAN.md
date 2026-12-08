@@ -92,7 +92,11 @@ that:
 4. Batched prefill: `gdnT` (exact, T=1..8 verified), the T-batched expert kernels (exact, 5x on a
    concentrated layer), `gemm8c` (exact); attention over T is written but writes wrong K/V — fix before
    the 4K/900+ measurement.
-5. qwen4exp engine (Qwen4, Whittle) and the Inkling Win32 port, in that order.
+5. ~~qwen4exp engine (Qwen4, Whittle)~~ **done**: `hip_moe/test_qwen4.py`, 57 / 52 tok/s, both verified
+   against `qwen4exp_ref` (top5 and generation). The remaining qwen4exp gap is batched prefill (the driver
+   runs the prompt token by token) and the QSA indexer past 2048 tokens.
+6. Inkling's missing quant formats (IQ1_S, IQ3_XXS, IQ2_S, IQ4_NL, IQ3_S, IQ4_XS, Q2_0, NVFP4) are the next
+   engine-sized item; `kindi/inkling2_quant.py` has the block table to extend, IQ1_S being a 2048-entry grid.
 ## Prefill status (verified) and the next kernel design
 
 ### Verified numbers (batched prefill, 32-token chunks, 8 GB resident)
