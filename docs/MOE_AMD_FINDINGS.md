@@ -642,3 +642,28 @@ direct I/O on 1 of 1 files
 That is Kindi's expert store running with O_DIRECT on Windows and a 2 GB RAM budget. The process then
 exits without a Python traceback (a native fault after the store starts, during the load/repack or the
 first acquire); finding it is the next step. No tok/s is claimed for the nvme mode yet.
+## nvme crash isolated: xstore's I/O worker thread, not the model
+
+With MTP disabled and `faulthandler`:
+
+```
+Windows fatal exception: access violation
+Thread 0x00003a50 (most recent call first):
+  <no Python frame>
+```
+
+The fault is on a non-Python thread immediately after `xs_start` spawns the store's I/O pool, before
+`Model.__init__` returns. `KINDI_MTP=0` changes nothing, so it is the store's thread entry, not the MTP
+load.
+
+Prime suspects in the Windows path (`kindi/windows_port.h`):
+- the thread-local aligned-alloc table (`static __thread void **_kindi_aligned_ptrs`) routing `free()`
+  to `_aligned_free` per thread - an arena or I/O buffer allocated on one thread and freed on another
+  would misroute and corrupt the heap;
+- `pread` via `ReadFile` + OVERLAPPED (the DWORD count / offset handling), with `O_DIRECT` defined to 0
+  on Windows so the read is buffered.
+
+Next: instrument the store's thread entry (a print before the first queue wait, then before and after
+the first `pread`), or run under gdb, to name the exact line. Then the first nvme tok/s.
+
+No tok/s is claimed for the nvme mode.
