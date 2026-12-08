@@ -50,14 +50,14 @@ F32-only kernel) and Tiel's `down = Q8_0` layers (K-quant stride).
 | Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 19.7 GB | L40 H2048 Fd512 | 0,8,12,13,14,**39** | **running: 68.54 tok/s (14.6 ms), tokens 11751 -> 13**, 96.8% picks |
 | Tiel-Coder-35B-A3B-UD-Q5_K_XL | qwen35moe | 26.6 GB | L40 H2048 Fd512 | 0,8,13,14 | **running: 57.93 tok/s (17.3 ms), tokens 11751 -> 13**, 91.6% picks |
 | Tiel-Coder-35B-A3B-MTP-APEX | qwen35moe | 26.7 GB | L41 (L40 + MTP) | 1,8,13,14,30 | **running: 64.69 tok/s (15.5 ms), tokens 11751 -> 13, top5 matches the CPU oracle exactly**; F16 ssm_beta/alpha via `f16mv`, BF16 `blk.40` routers supported; MTP drafter not wired |
-| Ornith-1.5-122B | qwen35moe | 79.4 GB | **L49 H3072 Fd1024 nv64**, rope sections | 0,8,12,14 (all supported) | blocked on parameterisation (H/L/Fd/nv are hard-coded) + sectional RoPE + disk tier (48 GB RAM) |
-| Qwen4-35B-A3B | **qwen4exp** | 38.6 GB | L41 H2048 | 0,6,8,12,13,14,30 | needs the qwen4exp engine (4 residual streams, n-gram table); only the CUDA shim has it, and it is wrong on AMD |
-| Inkling-2-Mini (IQ3_S / UD-Q2_K_XL) | inkling2_loop | 11.4 / 9.1 GB | L24 H2304 | 0,8,12,13,14,16-23,30,39,40,42 | **Windows port done** (builds, loads, ik_reset ok); still needs type 19 IQ1_S in `_BLK_PARAMS` + a C decode/dot path for it. The Q8_0 file on disk is `dflash`, a different engine |
+| Ornith-1.5-122B | qwen35moe | 79.4 GB | **L49 H3072 Fd1024 nv64** | 0,8,12,14 (all supported) | **closest target**: same architecture and reference as the three running models, and `qwen35moe_ref` confirms the (11,11,10) rotary is plain for text. Needs the hardcoded dims parameterised (qkv 8192 -> 2*nk*dk+nv*dv, beta/alpha 32 -> nv, fd 512 -> 1024) and the disk tier for 79 GB |
+| Qwen4-35B-A3B | **qwen4exp** | 38.6 GB | L41 H2048 | 0,6,8,12,13,14,30 | needs the qwen4exp engine (4 residual streams, n-gram table) **and Q5_0 (type 6, 1 tensor)**; `qwen4exp_ref.py` is the verified oracle |
+| Inkling-2-Mini (IQ3_S / UD-Q2_K_XL) | inkling2_loop | 11.4 / 9.1 GB | L24 H2304 | 0,8,12,13,14,16-23,30,39,40,42 | **Windows port done** (builds, loads, ik_reset ok). The C engine supports F32/Q4_0/Q8/Q5K/BF16/NVFP4/IQ2; these two files need **8 more formats** (IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, Q2_0, Q5_0/1 elsewhere) - IQ1_S alone is a 2048-entry 16 KB grid. Not the cheapest unblock |
 | DeepSeek-V4-Flash-0731 (57.5 GB) | deepseek4 | 57.5 GB | L43 H4096 | 0,1,8,10,16,26 | needs the dsv41 engine (its own kernels + MXFP4 store); we already fixed its store's int64 on Windows |
-| K2-Horizon-MoVA-36B-A4B | k2-horizon | 22.4 GB | L48 H2560 | 0,12,14 (supported) | no engine yet |
-| Qwen3-Coder-53B-A3B | qwen3moe | 32.1 GB | L84 H2048 | 0,12,14 (supported) | different arch from qwen35moe (no GDN); no engine |
+| K2-Horizon-MoVA-36B-A4B | k2-horizon | 22.4 GB | L48 H2560 nh32 nkv8 hd128 | 0,12,14 (supported) | no engine and no semantics for `k2-horizon`/MoVA in the repo; would need a reference first |
+| Qwen3-Coder-53B-A3B | qwen3moe | 32.1 GB | L84 H2048 nh32 nkv4 hd128 fd768 nexp128/10 | 0,12,14 (supported) | **reference done** (`kindi/qwen3moe_ref.py`: coherent code on the first run); card port is the simpler block (no GDN, no shared expert, no attention gate, `ffn_norm`) |
 | Qwen2.5-Coder-32B | qwen2 | 19.9 GB | L64 H5120 | 0,12,14 | dense engine (`spec`/`tc`) family, not this one |
-| Whittle-Next-27B-A3B | qwen4exp | 19.6 GB | L40 H2048 | 0,1,7,13,14,30 | qwen4exp engine + Q5_1 (7) |
+| Whittle-Next-27B-A3B | qwen4exp | 19.6 GB | L40 H2048 | 0,1,7,13,14,30 | qwen4exp engine + Q5_1 (type 7, 81 tensors); `qwen4exp_ref.py` is the oracle |
 | MiniCPM5-2B | llama | 1.6 GB | L42 H2048 | 0,12,14 | the `kq` engine supports it (Kindi docs) |
 | Ternary-Bonsai-2-27B (PQ2_0 / PTQ1_0) | qwen35 | 6.2-7.2 GB | L64-65 H5120 | 0,2,30,142/143 | **already the tuned ternary engine (43.1 tok/s)** |
 | bitnet-b1.58-2B | bitnet | 0.9 GB | L30 H2560 | 0,8,35 | ternary engine |
