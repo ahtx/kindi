@@ -93,11 +93,15 @@ __device__ __constant__ signed char E2M1_2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1
 
 static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb, const signed char* xq,
                                                     const float* xs, const int* xa, int lane) {
+    /* in-kernel fence: the row's true byte length from its type. A block whose offset would pass it is
+       skipped (contributes 0) instead of reading out of bounds and taking the device down. */
+    const long long wlim = moe_rb(ty, nb << 5);
     const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const int qoff = (ty == 12) ? 16 : 48;
     float acc = 0.f;
     for (int b = lane; b < nb; b += 32) {
         if (ty == 8) {               /* Q8_0: fp16 scale + 32 int8, exact sdot4 (also the expert down=8 case) */
+            if ((long long)b * 34 + 34 > wlim) continue;
             const u8* qb = r + (long long)b * 34;
             const float d = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
             int S = 0;
@@ -108,6 +112,7 @@ static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb,
             continue;
         }
         if (ty == 39) {              /* MXFP4: 17 bytes per 32 values, E8M0 scale + 16 E2M1 nibbles */
+            if ((long long)b * 17 + 17 > wlim) continue;
             const u8* mb = r + (long long)b * 17;
             const float d = exp2f((float)((int)mb[0] - 127));
             int S = 0;
@@ -126,6 +131,7 @@ static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb,
             acc = __fmaf_rn(0.5f * d * xs[b], (float)S, acc);
             continue;
         }
+        if ((long long)(b >> 3) * bb + bb > wlim) continue;
         const u8* sb = r + (long long)(b >> 3) * bb;
         if (ty == 14) {              /* Q6_K: w = d * sc * (q - 32), sc an int8 per 16 values.
                                         q - 32 fits signed int8, so the dot needs no correction. */

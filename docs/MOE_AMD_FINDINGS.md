@@ -928,3 +928,27 @@ The only fence that cannot reboot the box is **device-side**: pass the byte leng
 4. only then reboot, rerun the 32x256 probe **through gate_up/down too**, then Qwen3.5.
 
 The card is down again; a reboot is needed before step 4.
+## Second fence layer: byte limits inside the kernel
+
+`moe_row_dot` now computes the row's true byte length from its type and **skips any block whose offset
+would pass it** (contributes 0) instead of reading out of bounds:
+
+```c
+const long long wlim = moe_rb(ty, nb << 5);
+if ((long long)b * 34 + 34 > wlim) continue;     // Q8_0
+if ((long long)b * 17 + 17 > wlim) continue;     // MXFP4
+if ((long long)(b >> 3) * bb + bb > wlim) continue;  // K-quants
+```
+
+and `gate_up`/`down` raise on the host unless the uploaded buffer is a whole number of experts
+(`nbytes % (row_bytes * rows) == 0`), which is the slot-stride class the outside fence could not see:
+
+```
+simulated bad slot buffer: 1671173 -> caught
+row bytes: q8 2176  mxfp4 1088  q4k 1152
+```
+
+With this, a wrong type/stride/index inside the quantized walk returns zeros for the bad blocks rather
+than faulting. The card is still down from the last 719; a reboot is needed, then:
+1. 32x256 probes through `gate_up`/`down` too (not just the dense kernels),
+2. then Qwen3.5.

@@ -81,7 +81,11 @@ class Kernels(object):
 
     def gate_up_into(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa, h):
         """gate_up() with a caller-owned output buffer."""
-        fence.matrix(wg, ty, fd, k, "gate_up Wg"); fence.matrix(wu, ty, fd, k, "gate_up Wu")
+        rbg = fence.matrix(wg, ty, fd, k, "gate_up Wg"); fence.matrix(wu, ty, fd, k, "gate_up Wu")
+        for nm, w in (("Wg", wg), ("Wu", wu)):
+            if fence.nbytes(w) % (rbg * fd):
+                raise ValueError("fence: gate_up %s buffer (%d B) is not a whole number of %d-byte experts"
+                                 % (nm, fence.nbytes(w), rbg * fd))
         fence.need(xq, 0, k, "gate_up xq"); fence.need(xs, 0, 4 * (k // 32), "gate_up xs")
         fence.need(h, 0, 4 * nu * fd, "gate_up H")
         self.fn("k_moe_gate_up")((int(nu) * int(fd),), (32,),
@@ -90,7 +94,10 @@ class Kernels(object):
 
     def down_into(self, ty, wd, idx, nu, k, fd, hq, hs, ha, top, y):
         """down() with a caller-owned output buffer."""
-        fence.matrix(wd, ty, k, fd, "down Wd")
+        rbd = fence.matrix(wd, ty, k, fd, "down Wd")
+        if fence.nbytes(wd) % (rbd * k):
+            raise ValueError("fence: down Wd buffer (%d B) is not a whole number of %d-byte experts"
+                             % (fence.nbytes(wd), rbd * k))
         fence.need(hq, 0, nu * fd, "down hq"); fence.need(hs, 0, 4 * (nu * fd // 32), "down hs")
         fence.need(y, 0, 4 * k, "down y")
         self.fn("k_moe_down")((int(k),), (32,),
