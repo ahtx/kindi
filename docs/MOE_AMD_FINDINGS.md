@@ -2592,10 +2592,7 @@ Both runs reproduce the reference chain exactly (`200001, 200008, 371, 150409, .
 quoted GTX 1080 numbers are 120.9 prefill / 19.8 decode and the RTX 3080 523 / 29.4. Load time is 5.8-10 s
 including the HIP host build and the 7.95 GB upload.
 
-The GPU DSpark path is not enabled yet: the 504 MB `dspark-Inkling-2-Mini-Q8_0.gguf` published today is the
-**new** `markov_ctx`/`markov_w2` layout, while the existing GPU `DsModelSpec`/`ik_gpu_ds_*` expects the older
-`dspark_fuse`/`dspark_hidden_out` layout. The CPU DSpark path handles the new layout; the GPU head still needs the
-new-layout markov kernels.
+The GPU DSpark path now handles both layouts - see the next section.
 
 
 ### Ornith streaming audit (122B and 35B) and the DeepSeek-V4 file check
@@ -2622,3 +2619,50 @@ the engine's CPU/GPU expert kernels require MXFP4 (39):
 ValueError: ...blk.42.ffn_up_exps.weight uses GGUF type 16,
 but the DeepSeek expert kernels require MXFP4 (39)
 ```
+
+
+### GPU DSpark: the new markov_ctx layout is ported, exact, and 1.65x decode on a 512-token prompt
+
+The full-GPU host (`kindi/inkling2_gpu.cu`) now loads both drafter layouts. The spec grew only by fields appended
+after the old ones (old ABI intact): `layout`, `token_embd_norm`, per-layer `ctx_mix`/`ctx_norm`,
+`markov_ctx_mix`/`markov_ctx_norm`, `markov_w2` + bias, `mask_rows`, `mask_ty`. The new math mirrors
+`kindi/inkling2_dflash.c` and llama.cpp `dflash.cpp`:
+
+- block = [rms(raw anchor tok_embd, `token_embd_norm`), mask rows 0..6]
+- per-layer injected K/V = rms(sum_i `ctx_mix[i]` * target_tap_i, `ctx_norm`); f_rnn = the same mix with
+  `markov_ctx_mix` / `markov_ctx_norm`
+- markov joint = [state, `markov_w1[prev]`, output_norm(hidden_i), f_rnn] -> joint_proj -> gate/cand/state, tanh
+- logits = target_lm_head(hidden_i) + `markov_w2 @ markov` + `markov_w2.bias`; draft i uses block row i+1
+  (`dflash.sample_from_anchor = false` in both files, so slot 0 is a bonus anchor, not a prediction slot)
+
+Two port bugs were found and fixed:
+
+- `mask_embd.weight` is **BF16** in the published Q8 file and F32 in the earlier export (the two files are
+  bit-identical in value otherwise). `dsg_bf16` keeps the tensor as BF16 on the device, but `k_ds_fill_mask`
+  read the buffer as `float*`, so the BF16 rows were decoded as garbage (acceptance fell to 22%). The kernel now
+  takes `mask_ty` and decodes BF16 rows with `d_bf16`. Both exports now draft identically.
+- the new layout applies `token_embd_norm` to the **raw** anchor embedding, while the GPU path passed the
+  already-normed embedding (`ik_get_tok_embd_normed`) and normalized a second time. `ds_tokens` now uses
+  `ik_get_tok_embd_raw` when the drafter has `layout=1`.
+
+Measured on the RX 6700 XT, ctx 2048, 512-token prompt, 128 generated, greedy, k=3, published BF16 file
+(`hip_moe/bench_ik_dspark.py`):
+
+| mode | prefill | decode | acceptance |
+|---|---|---|---|
+| plain | 3.02 s / **169.8 tok/s** | 5.15 s / **24.68 tok/s** | - |
+| DSpark k=3 | 3.10 s / **165.4 tok/s** | 3.11 s / **40.84 tok/s** | 93/102 = **91.2%** |
+
+Per-position acceptance 0.97 / 0.94 / 0.82. The speculative chain is identical to plain greedy. The k sweep on a
+12-token prompt (`hip_moe/test_ik_dspark_new.py`) is 30.3 (k=3), 28.5 (k=4), 22.1 (k=7) tok/s: the verify batch
+cost grows linearly with T while acceptance flattens after 3, so k=3 is the default. The old-layout
+`dspark-Inkling-2-Mini-Q8_0_Old.gguf` still runs exactly (10/15 accepted, 35.1 tok/s on the short prompt).
+
+At **ctx 4096** the same 512-token prompt (64 generated) gives plain 170.4 prefill / 24.93 decode and DSpark k=3
+165.6 prefill / **38.61 decode**, 45/54 = 83.3% acceptance, exact chain. So the full-GPU path is no longer limited
+to ctx 2048. The CPU `DFlashEngine` now also binds the published BF16-mask file (converted to F32 at load, 14/26
+accepted on its own chain, 53.8%), so the CPU and GPU paths accept the same drafter GGUF.
+
+Windows CPU note: the legacy CPU drafter loader now adds MinGW's DLL directory before `ctypes.CDLL`, so the
+`-fopenmp` `.so` finds `libgomp`/`libgcc`. The legacy `DSparkDrafter` rejects the `markov_ctx` layout explicitly;
+that layout's CPU implementation is `DFlashEngine` / `Engine.load_drafter`.

@@ -2538,10 +2538,25 @@ extern "C" __global__ void k_ds_add(float* __restrict__ y, const float* __restri
     if (i < n) y[i] = a[i] + b[i] + (c ? c[i] : 0.f);
 }
 
-/* rows 1..7 of the block = the mask embedding */
-extern "C" __global__ void k_ds_fill_mask(float* __restrict__ h, const float* __restrict__ mask) {
+/* rows 1..7 of the block = the mask embedding (stride 0: one shared row, IK_D: one row per slot) */
+extern "C" __global__ void k_ds_fill_mask(float* __restrict__ h, const void* __restrict__ mask, int stride,
+                                          int bf16) {
     int r = blockIdx.y + 1, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < IK_D) h[(size_t)r * IK_D + i] = mask[i];
+    if (i >= IK_D) return;
+    const size_t k = (size_t)blockIdx.y * stride + i;
+    h[(size_t)r * IK_D + i] = bf16 ? d_bf16(((const uint16_t*)mask)[k]) : ((const float*)mask)[k];
+}
+
+/* new-layout markov head: logits[v] += markov_w2.bias[v] + dot(markov_w2[v], markov) */
+extern "C" __global__ void k_ds_bias(float* __restrict__ logits, int n,
+                                     const uint16_t* __restrict__ w2, const float* __restrict__ b,
+                                     const float* __restrict__ markov) {
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n) return;
+    const uint16_t* row = w2 + (size_t)v * 256;
+    float s = b[v];
+    for (int j = 0; j < 256; j++) s = __fmaf_rn(d_bf16(row[j]), markov[j], s);
+    logits[v] += s;
 }
 
 /* joint input [state 256 | markov_w1[prev] 256 | hidden row 2304 | ctx_last 2304] */
@@ -2719,6 +2734,7 @@ typedef enum {
     FN_DS_MARKOV_IN,
     FN_DS_MARKOV_UPD,
     FN_DS_TAKE,
+    FN_DS_BIAS,
     FN_COUNT
 } IkKernelId;
 
@@ -2767,7 +2783,8 @@ static const char* k_kernel_names[FN_COUNT] = {
     "k_ds_fill_mask",
     "k_ds_markov_in",
     "k_ds_markov_upd",
-    "k_ds_take"
+    "k_ds_take",
+    "k_ds_bias"
 };
 
 typedef int (*ik_cpu_moe_fn)(int il, int ip, int T, const float* x_in, const int* sel, const uint8_t* skip_mask, float* slot_outs);
@@ -4962,6 +4979,16 @@ typedef struct {
     const uint16_t* markov_w1;
     int vocab_pad, max_ctx;
     IkDsLayerSpec layers[3];
+    int layout;
+    const float* token_norm;
+    const float* markov_ctx_mix;
+    const float* markov_ctx_norm;
+    const uint16_t* markov_w2;
+    const float* markov_w2_b;
+    int mask_rows;
+    const float* ctx_mix[3];
+    const float* ctx_norm[3];
+    int mask_ty;              /* 0 = F32, 30 = BF16 */
 } IkDsModelSpec;
 
 #define DSG_B 8
@@ -4975,6 +5002,9 @@ struct IkDsGpu {
     float fuse[4][4];
     float *dspark_norm, *mask_embd, *output_norm, *hidden_out_b, *joint_proj_b;
     uint16_t *hidden_out_w, *joint_proj_w, *markov_w1;
+    int layout, mask_rows, mask_bf16;
+    float *token_norm, *markov_w2_b;
+    uint16_t *markov_w2;
     uint16_t *ck[3], *cv[3];
     int ring[3];
     float *feat, *ctx_last, *h, *x, *hid, *qb, *kb, *vb, *att, *ffg, *ffu, *ffo, *jin, *jout, *state, *eff, *xb;
@@ -5034,14 +5064,25 @@ int ik_gpu_ds_init(void* ctx, const IkDsModelSpec* sp, int max_ctx) {
     G->ds = S;
     S->d = G->head_dev_pos;
     S->max_ctx = max_ctx;
+    S->layout = sp->layout;
+    S->mask_rows = sp->mask_rows > 0 ? sp->mask_rows : 1;
+    S->mask_bf16 = (sp->mask_ty == 30);
     int d = S->d;
     if (cudaSetDevice(G->devs[d]) != cudaSuccess) { ik_gpu_ds_free(ctx); return -1; }
-    for (int r = 0; r < 4; r++) {
-        const float* fr = sp->fuse + r * 4;
-        float mx = fr[0], s = 0.f;
-        for (int k = 1; k < 4; k++) if (fr[k] > mx) mx = fr[k];
-        for (int k = 0; k < 4; k++) { S->fuse[r][k] = expf(fr[k] - mx); s += S->fuse[r][k]; }
-        for (int k = 0; k < 4; k++) S->fuse[r][k] /= s;
+    if (sp->layout) {
+        for (int r = 0; r < 3; r++)
+            for (int k = 0; k < 4; k++)
+                S->fuse[r][k] = (sp->ctx_mix[r] && sp->ctx_mix[r][k]) ? sp->ctx_mix[r][k] : 0.f;
+        for (int k = 0; k < 4; k++)
+            S->fuse[3][k] = sp->markov_ctx_mix ? sp->markov_ctx_mix[k] : 0.f;
+    } else {
+        for (int r = 0; r < 4; r++) {
+            const float* fr = sp->fuse + r * 4;
+            float mx = fr[0], s = 0.f;
+            for (int k = 1; k < 4; k++) if (fr[k] > mx) mx = fr[k];
+            for (int k = 0; k < 4; k++) { S->fuse[r][k] = expf(fr[k] - mx); s += S->fuse[r][k]; }
+            for (int k = 0; k < 4; k++) S->fuse[r][k] /= s;
+        }
     }
     int rc = 0, own_stage = 0;
     if (!G->d_stage[d]) {                 /* the model upload frees its staging buffer when it is done */
@@ -5071,13 +5112,25 @@ int ik_gpu_ds_init(void* ctx, const IkDsModelSpec* sp, int max_ctx) {
         rc |= dsg_alloc(S, (void**)&S->cv[l], slots * IK_GQADIM * sizeof(uint16_t));
     }
     rc |= dsg_f32(S, sp->dspark_norm, IK_D, &S->dspark_norm);
-    rc |= dsg_f32(S, sp->mask_embd, IK_D, &S->mask_embd);
+    if (sp->mask_ty == 30) {
+        uint16_t* mb = NULL;
+        rc |= dsg_bf16(S, (const uint16_t*)sp->mask_embd, (size_t)S->mask_rows * IK_D, &mb);
+        S->mask_embd = (float*)mb;
+    } else {
+        rc |= dsg_f32(S, sp->mask_embd, (size_t)S->mask_rows * IK_D, &S->mask_embd);
+    }
     rc |= dsg_f32(S, sp->output_norm, IK_D, &S->output_norm);
-    rc |= dsg_f32(S, sp->hidden_out_b, IK_D, &S->hidden_out_b);
     rc |= dsg_f32(S, sp->joint_proj_b, 768, &S->joint_proj_b);
-    rc |= dsg_bf16(S, sp->hidden_out_w, (size_t)IK_D * 256, &S->hidden_out_w);
     rc |= dsg_bf16(S, sp->joint_proj_w, (size_t)768 * 5120, &S->joint_proj_w);
     rc |= dsg_bf16(S, sp->markov_w1, (size_t)sp->vocab_pad * 256, &S->markov_w1);
+    if (sp->layout) {
+        rc |= dsg_f32(S, sp->token_norm, IK_D, &S->token_norm);
+        rc |= dsg_bf16(S, sp->markov_w2, (size_t)sp->vocab_pad * 256, &S->markov_w2);
+        rc |= dsg_f32(S, sp->markov_w2_b, sp->vocab_pad, &S->markov_w2_b);
+    } else {
+        rc |= dsg_f32(S, sp->hidden_out_b, IK_D, &S->hidden_out_b);
+        rc |= dsg_bf16(S, sp->hidden_out_w, (size_t)IK_D * 256, &S->hidden_out_w);
+    }
     rc |= dsg_alloc(S, (void**)&S->feat, (size_t)IK_MAXB * 4 * IK_D * sizeof(float));
     rc |= dsg_alloc(S, (void**)&S->ctx_last, IK_D * sizeof(float));
     rc |= dsg_alloc(S, (void**)&S->h, DSG_B * IK_D * sizeof(float));
@@ -5174,8 +5227,10 @@ int ik_gpu_ds_draft(void* ctx, int anchor_tok, int pos0, int n_draft, const floa
     cudaSetDevice(G->devs[d]);
     cudaStream_t st = G->stream[d];
     cudaMemcpyAsync(S->h, anchor_embd, IK_D * sizeof(float), cudaMemcpyHostToDevice, st);
+    if (S->layout) run_k_rmsnorm(G, d, st, S->h, S->h, S->token_norm, IK_D, 1);
     {
-        void* a[2] = { &S->h, &S->mask_embd };
+        int stride = S->layout ? IK_D : 0, bf16 = S->mask_bf16;
+        void* a[4] = { &S->h, &S->mask_embd, &stride, &bf16 };
         dsg_launch(G, S, FN_DS_FILL_MASK, (unsigned)((IK_D + 255) / 256), DSG_B - 1, 256, a);
     }
     for (int l = 0; l < 3; l++) {
@@ -5231,10 +5286,17 @@ int ik_gpu_ds_draft(void* ctx, int anchor_tok, int pos0, int n_draft, const floa
             dsg_launch(G, S, FN_DS_MARKOV_UPD, 1, 1, 256, a);
         }
         float* jt = S->jout + 512;
-        launch_bf16(G, d, st, S->hidden_out_w, IK_D, 256, 1, jt, 256, S->eff, IK_D);
-        dsg_add(G, S, S->eff, S->eff, S->hidden_out_b, row, IK_D);
-        dsg_quant(G, S, S->eff, IK_D, 1);
-        launch_q8g16(G, d, st, head, 1, S->eff, S->xq4, S->xd, G->d_logits[d], hrows);
+        if (!S->layout) {
+            launch_bf16(G, d, st, S->hidden_out_w, IK_D, 256, 1, jt, 256, S->eff, IK_D);
+            dsg_add(G, S, S->eff, S->eff, S->hidden_out_b, row, IK_D);
+            dsg_quant(G, S, S->eff, IK_D, 1);
+            launch_q8g16(G, d, st, head, 1, S->eff, S->xq4, S->xd, G->d_logits[d], hrows);
+        } else {
+            dsg_quant(G, S, row, IK_D, 1);
+            launch_q8g16(G, d, st, head, 1, row, S->xq4, S->xd, G->d_logits[d], hrows);
+            void* ab[5] = { &G->d_logits[d], &hrows, &S->markov_w2, &S->markov_w2_b, &jt };
+            dsg_launch(G, S, FN_DS_BIAS, (unsigned)((hrows + 255) / 256), 1, 256, ab);
+        }
         {
             void* a1[4] = { &G->d_logits[d], &hrows, &hoff, &G->d_top2_blk[d] };
             kl_launch(G->fn[d][FN_TOP2_S1], 128, 1, 1, 256, 1, 1, st, a1);

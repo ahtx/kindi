@@ -314,6 +314,22 @@ static int df_copy_f32(const uint64_t* addr, const int* ty, int i, int n, float*
     return 0;
 }
 
+/* mask_embd ships as F32 in some exports and BF16 in others; the drafter wants F32 rows */
+static int df_copy_f32_or_bf16(const uint64_t* addr, const int* ty, int i, int n, float** dst) {
+    if (addr[i] == 0) return -1;
+    if (*dst == NULL) *dst = (float*)malloc((size_t)n * sizeof(float));
+    if (!*dst) return -2;
+    if (ty[i] == 0) {
+        memcpy(*dst, (const void*)(uintptr_t)addr[i], (size_t)n * sizeof(float));
+    } else if (ty[i] == 30) {
+        const uint16_t* s = (const uint16_t*)(uintptr_t)addr[i];
+        for (int k = 0; k < n; k++) (*dst)[k] = df_bf16(s[k]);
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
 int ik_dflash_init(int ctx, int n_threads) {
     memset(&G, 0, sizeof(G));
     if (ctx < DF_B + 8) ctx = DF_B + 8;
@@ -347,7 +363,7 @@ int ik_dflash_bind_global(const uint64_t* addr, const int* ty, int n) {
     if (df_copy_f32(addr, ty, DF_TG_CTX_MIX, 4, &G.ctx_mix_g)) return -13;
     if (df_copy_f32(addr, ty, DF_TG_CTX_NORM, DF_D, &G.ctx_norm_g)) return -14;
     if (df_copy_f32(addr, ty, DF_TG_W2_B, 200058, &G.w2_b)) return -15;
-    if (df_copy_f32(addr, ty, DF_TG_MASK, 7 * DF_D, &G.mask)) return -16;
+    if (df_copy_f32_or_bf16(addr, ty, DF_TG_MASK, 7 * DF_D, &G.mask)) return -16;
     if (ty[DF_TG_JOINT_W] != 30 || ty[DF_TG_W1] != 30 || ty[DF_TG_W2] != 30) return -17;
     G.joint_w = (const uint16_t*)(uintptr_t)addr[DF_TG_JOINT_W];
     G.w1 = (const uint16_t*)(uintptr_t)addr[DF_TG_W1];

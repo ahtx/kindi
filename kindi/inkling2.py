@@ -555,7 +555,8 @@ class DFlashEngine(object):
         if name not in self.spec.tmap:
             raise RuntimeError("dflash drafter missing tensor %s" % name)
         ne, t, _ = self.spec.tmap[name]
-        if ne != shape or t != ty:
+        ok_ty = (t == ty) or (name == "mask_embd.weight" and t in (0, 30))
+        if ne != shape or not ok_ty:
             raise RuntimeError("dflash tensor %s: expected %s type %d, got %s type %d" % (name, shape, ty, ne, t))
 
     def _addr_ty(self, names):
@@ -1094,7 +1095,9 @@ class Engine(object):
             dr.close()
         if rc != 0:
             raise RuntimeError("ik_gpu_ds_init failed (%d)" % rc)
-        self.ds_gpu = {"path": os.path.abspath(gguf_path), "layers": layers, "block": block}
+        # the new markov_ctx layout normalizes the raw anchor embedding itself (token_embd_norm)
+        self.ds_gpu = {"path": os.path.abspath(gguf_path), "layers": layers, "block": block,
+                       "raw_anchor": bool(getattr(dr, "layout", 0))}
         self._ds_tids = (ctypes.c_int * 4)(*layers)
         self._ds_in = (ctypes.c_int * IK_MAXB)()
         self._ds_out = (ctypes.c_int * IK_MAXB)()
@@ -1146,6 +1149,8 @@ class Engine(object):
         st = stats if stats is not None else {}
         for key in ("passes", "drafted", "accepted", "draft_s", "verify_s"):
             st.setdefault(key, 0)
+        st.setdefault("pos_d", [0] * 7)
+        st.setdefault("pos_a", [0] * 7)
         fed = fed if fed is not None else []
         k = max(1, min(int(k), self.ds_gpu["block"] - 1))
         n_out = 1
@@ -1159,7 +1164,10 @@ class Engine(object):
                 pos0 = self.pos
                 t0 = time.perf_counter()
                 if nd >= 1:
-                    self.lib.ik_get_tok_embd_normed(int(anchor), self._embd_buf)
+                    if self.ds_gpu.get("raw_anchor"):
+                        self.lib.ik_get_tok_embd_raw(int(anchor), self._embd_buf)
+                    else:
+                        self.lib.ik_get_tok_embd_normed(int(anchor), self._embd_buf)
                     nd = g.ik_gpu_ds_draft(c, int(anchor), pos0, nd, ctypes.addressof(self._embd_buf), self._ds_drafts)
                     if nd < 0:
                         raise RuntimeError("ik_gpu_ds_draft failed (%d)" % nd)
@@ -1184,6 +1192,10 @@ class Engine(object):
                 st["passes"] += 1
                 st["drafted"] += T - 1
                 st["accepted"] += m
+                for j in range(T - 1):
+                    st["pos_d"][j] += 1
+                    if j < m:
+                        st["pos_a"][j] += 1
                 self.pos = pos0 + acc
                 fed.extend(int(self._ds_in[i]) for i in range(acc))
                 anchor = int(self._ds_out[m])
