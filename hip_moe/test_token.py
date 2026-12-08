@@ -221,7 +221,7 @@ def main():
                             mm, base, ne, ty = m.w.t["blk.%d.%s" % (l, nm)]
                             eb = Q.nbytes(ty, ne[0]) * ne[1]
                             raw = np.frombuffer(mm, np.uint8, eb, base + e * eb)
-                            w[l][key][sl_ * eb:(sl_ + 1) * eb] = cp.asarray(raw)
+                            K.upload_pinned(raw, w[l][key], sl_ * eb)
                         old = np.where(sm == sl_)[0]
                         if len(old):
                             sm[int(old[0])] = -1

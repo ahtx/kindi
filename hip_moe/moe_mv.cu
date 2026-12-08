@@ -576,8 +576,21 @@ extern "C" __global__ void k_moe_combineT(const float* PARTS, const float* WT, c
     }
 }
 
-/* T-token Gated DeltaNet: the same recurrence and conv history as k_moe_gdn, with the tokens looped
- * inside one launch (the state advances across the chunk). One 128-thread block per V head. */
+/* T-token Gated DeltaNet: the same recurrence as k_moe_gdn, without the in-place history writes that
+ * raced across blocks inside one launch. The conv reads the chunk's own rows (QKV[t-1-u]) and, for the
+ * first tokens, the pre-chunk rows (PREV[kw-1+idx]); PREV is updated once after the token loop. */
+static __device__ __forceinline__ float gdn_convT(const float* PREV, const float* QKV, int t,
+                                                  const float* cw, int kw, int c, int C) {
+    float s = 0.f;
+    for (int u = 0; u < kw - 1; u++) {
+        const int idx = t - 1 - u;
+        const float x = (idx >= 0) ? QKV[(long long)idx * C + c] : PREV[(long long)(kw - 1 + idx) * C + c];
+        s = __fmaf_rn(x, cw[c * kw + u], s);
+    }
+    s = __fmaf_rn(QKV[(long long)t * C + c], cw[c * kw + kw - 1], s);
+    return s / (1.f + __expf(-s));
+}
+
 extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const float* B, const float* A,
                                       const float* CW, float* PREV, int kw, const float* SSMA,
                                       const float* DTB, const float* NORM, float* S, float* O,
@@ -585,12 +598,11 @@ extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const fl
     const int h = blockIdx.x, j = threadIdx.x;
     const int gk = h % nk;
     __shared__ float sq[128], sk[128], sv[128], s2[2], s3[4];
+    const int cq = gk * dk + j, ck = nk * dk + gk * dk + j, cv = 2 * nk * dk + h * dv + j;
     for (int t = 0; t < T; t++) {
-        const float* QKVt = QKV + (long long)t * C;
-        const int cq = gk * dk + j, ck = nk * dk + gk * dk + j, cv = 2 * nk * dk + h * dv + j;
-        float q = gdn_conv(PREV, QKVt, CW, kw, cq, C);
-        float k = gdn_conv(PREV, QKVt, CW, kw, ck, C);
-        float v = gdn_conv(PREV, QKVt, CW, kw, cv, C);
+        float q = gdn_convT(PREV, QKV, t, CW, kw, cq, C);
+        float k = gdn_convT(PREV, QKV, t, CW, kw, ck, C);
+        float v = gdn_convT(PREV, QKV, t, CW, kw, cv, C);
         if (j == 0) {
             const float b = B[(long long)t * nv + h];
             const float x = A[(long long)t * nv + h] + DTB[h];
@@ -618,14 +630,15 @@ extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const fl
         const float z = Z[(long long)t * nv * dv + h * dv + j];
         O[(long long)t * nv * dv + h * dv + j] = out * rsqrtf(on / (float)dv + eps) * NORM[j] *
                                                  (z / (1.f + __expf(-z)));
-        if (h == gk) {
-            for (int u = 0; u < kw - 2; u++) PREV[u * C + cq] = PREV[(u + 1) * C + cq];
-            if (kw > 1) PREV[(kw - 2) * C + cq] = QKVt[cq];
-            for (int u = 0; u < kw - 2; u++) PREV[u * C + ck] = PREV[(u + 1) * C + ck];
-            if (kw > 1) PREV[(kw - 2) * C + ck] = QKVt[ck];
-        }
-        for (int u = 0; u < kw - 2; u++) PREV[u * C + cv] = PREV[(u + 1) * C + cv];
-        if (kw > 1) PREV[(kw - 2) * C + cv] = QKVt[cv];
         __syncthreads();
+    }
+    if (T >= kw - 1) {                      /* the history for the next chunk: the last kw-1 rows */
+        if (h == gk) {
+            for (int u = 0; u < kw - 1; u++) {
+                PREV[u * C + cq] = QKV[(long long)(T - kw + 1 + u) * C + cq];
+                PREV[u * C + ck] = QKV[(long long)(T - kw + 1 + u) * C + ck];
+            }
+        }
+        for (int u = 0; u < kw - 1; u++) PREV[u * C + cv] = QKV[(long long)(T - kw + 1 + u) * C + cv];
     }
 }

@@ -715,3 +715,18 @@ repack (3.8 s), and the store's RAM budget is the scaling knob: 1 GB = 5.40 tok/
 So Kindi's active/hot-expert streaming (O_DIRECT reads, RAM cache, pinned hot set, aged eviction,
 prefetch, promotion) now runs on Windows, end to end, with correct output. Remaining for the card
 engine: use the same store for the miss path instead of pageable `cp.asarray`, with pinned async H2D.
+## Card streaming: pinned staging + async H2D, 1.93 -> 3.18 tok/s (exact)
+
+The streaming path no longer uploads via pageable `cp.asarray`: `hip_moe/moe.py` keeps one page-locked
+staging buffer (`hipHostMalloc`), copies the expert bytes in, and issues `hipMemcpyAsync` to the slot,
+syncing once per copy. Same 16 slots/layer (1.23 GB), same exactness:
+
+```
+pos 4 tok 369 -> argmax 11751   (reference 11751)
+streaming: 16 slots/layer (1.23 GB resident), on-demand uploads: 314.6 ms/token -> 3.18 tok/s
+```
+
+314.6 ms against 517.2 before (1.93 -> 3.18 tok/s). The remaining cost is the 40 per-layer host reads
+and the one sync per copy; double-buffering the staging and raising the resident set (the plan's 95.5%
+at 8 GB leaves 4.5% = ~27 MB/token) are the next steps, and xstore can replace the mmap read behind the
+same staging call.

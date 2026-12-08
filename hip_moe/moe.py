@@ -18,6 +18,35 @@ class Kernels(object):
         self.mod = cp.RawModule(code=code, options=("-std=c++17",))
         self._fn = {}
 
+    def _pin(self, nbytes):
+        """page-locked host staging buffer (grown on demand)."""
+        from kindi_hip.rocm import get_runtime
+        import ctypes
+        rt = get_runtime(); h = rt.hip
+        buf = getattr(self, "_pbuf", None)
+        if buf is not None and buf[1] >= nbytes:
+            return buf
+        if buf is not None:
+            h.hipHostFree(ctypes.c_void_p(buf[0]))
+        ptr = ctypes.c_void_p()
+        rt.check(h.hipHostMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes), 0), "hipHostMalloc")
+        self._pbuf = (ptr.value, nbytes)
+        return self._pbuf
+
+    def upload_pinned(self, src, dst, offset):
+        """src (numpy bytes) -> dst[offset:offset+len] by pinned staging + an async H2D copy."""
+        import ctypes
+        from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE
+        rt = get_runtime(); h = rt.hip
+        n = src.nbytes
+        ptr, _ = self._pin(n)
+        ctypes.memmove(ctypes.c_void_p(ptr), src.ctypes.data, n)
+        d = getattr(dst, "data", None)
+        dp = int(d.ptr) if d is not None and hasattr(d, "ptr") else int(dst.ctypes.data)
+        h.hipMemcpyAsync(ctypes.c_void_p(dp + offset), ctypes.c_void_p(ptr),
+                         ctypes.c_size_t(n), HIP_MEMCPY_HOST_TO_DEVICE, ctypes.c_void_p(0))
+        rt.check(h.hipStreamSynchronize(ctypes.c_void_p(0)), "hipStreamSynchronize")
+
     def fn(self, name):
         if name not in self._fn:
             self._fn[name] = self.mod.get_function(name)
