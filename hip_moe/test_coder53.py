@@ -40,6 +40,7 @@ MODE = os.environ.get("KINDI_MODE", "rr")            # rr | calib | plan
 USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "qwen3moe-coder53-experts.json"))
 BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "8.0")) * 1e9)
 TRACE = None
+GRAPH = int(os.environ.get("KINDI_GRAPH", "0"))
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
@@ -142,6 +143,16 @@ def gmv(w, ty, rows, cols, xqq, xss, xaa, xf, out, ldy):
 
 def step(tok, pos):
     h[...] = cp.asarray(W.rows("token_embd.weight", [tok]).float().numpy()[0])
+    posd[...] = pos
+    if GRAPH == 1:
+        cp.cuda.runtime.graphLaunch(ex_h[0], st_h[0].ptr)
+        st_h[0].synchronize()
+        return cp.asnumpy(logits)
+    step_dev()
+    return cp.asnumpy(logits)
+
+
+def step_dev():
     for l in range(L):
         d = layers[l]
         K.rms(h, d["an"], x, H, eps)
@@ -149,7 +160,6 @@ def step(tok, pos):
         gmv(d["q"], d["ty_q"], nh * hd, H, xq, xs, xa, x, qg, nh * hd)
         gmv(d["k"], d["ty_k"], nkv * hd, H, xq, xs, xa, x, kk, nkv * hd)
         gmv(d["v"], d["ty_v"], nkv * hd, H, xq, xs, xa, x, vv, nkv * hd)
-        posd[...] = pos
         K.attn_ng(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], o, nh, nkv, hd, hd, eps, scale)
         K.q8_into(o, nh * hd, oq, os_, oa)
         gmv(d["o"], d["ty_o"], H, nh * hd, oq, os_, oa, o, y, H)
@@ -177,7 +187,6 @@ def step(tok, pos):
     K.rms(h, out_norm, x, H, eps)
     K.q8_into(x, H, xq, xs, xa)
     K.mv4k(out_ty, out_w, out_rows, H, xq, xs, xa, logits)
-    return cp.asnumpy(logits)
 
 
 def setup_plan():
@@ -219,6 +228,16 @@ if __name__ == "__main__":
         TRACE = {l: np.zeros(n_exp, np.float64) for l in range(L)}
     if MODE == "plan":
         setup_plan()
+    ex_h = [None]; st_h = [None]
+    if GRAPH == 1 and MODE == "plan":
+        st = cp.cuda.Stream()
+        st.begin_capture()
+        with st:
+            step_dev()
+        g = st.end_capture()
+        ex_h[0] = cp.cuda.runtime.cudaGraphInstantiate(g)
+        st_h[0] = st
+        print("graph captured for the 84-layer token", flush=True)
     t0 = time.perf_counter()
     lg = None
     for pos, tk in enumerate(PROMPT):

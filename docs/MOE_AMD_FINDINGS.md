@@ -1898,3 +1898,20 @@ Speed: 1.78 s/token -> 85-102 ms/token, a 20x gain, with zero per-layer host syn
 above the traffic bound (3.1 GB/token of weights = 8 ms at DRAM rates): the remaining cost is the
 dependent chain of ~1176 tiny kernels per token (84 layers x 14 launches), i.e. exposed per-kernel
 latency, which is what a captured 84-layer graph would collapse.
+### 84-layer graph and a device-only step: 102 -> 50-58 ms/token
+
+`step_dev()` now holds the whole token (84 layers + head) with no host work at all (the embedding upload
+and the logits read stay outside), so it captures as one graph:
+
+```
+no graph   prompt 69.7 ms/token   generation 60.5 ms/token
+graph      prompt 58.5 ms/token   generation 49.5 ms/token    same top5, same 6 tokens, same text
+```
+
+1.78 s/token (round-robin) -> 85-102 ms (plan + device routing) -> **50-58 ms** (device-only step +
+graph): about 30x in total, with the reference match re-confirmed at every stage.
+
+The remaining gap: the token touches 3.1 GB of weights (0.55 dense + 840 expert picks x 3.06 MB), which
+is 8 ms at DRAM rates; 50 ms means the 84-layer dependent chain (~0.6 ms per layer of small kernels) is
+the limiter now, not launches (the graph bought 17%) and not host work (none). Wider kernels per layer
+(batching the 10 pairs of a layer into fewer, larger launches) is the next lever on this model.
