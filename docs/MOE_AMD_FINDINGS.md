@@ -1055,3 +1055,18 @@ against `test_token.py`). The typed batched GEMM (a `gemm8c` that dispatches per
 
 Do not use this path for numbers yet. The per-token engine remains the verified one (Qwen3.5 68.54,
 Ornith 58.67, Tiel 57.93 tok/s, tokens 11751 -> 13).
+## Prefill bisect: the mismatch is the dense dispatch, at n=1 already
+
+```
+prefill 1 ids (Ornith, id 760) -> last row argmax 241139; top5 [241139, 26049, 17045, ...]
+token engine, pos 0 (same id) -> argmax 328
+```
+
+So the chunk sequencing (pairs, history, cache) is **not** the problem: the single-token chain already
+differs. The cause is the dense GEMM: `test_prefill.py` routes **every** dense matrix through `gemm8c`,
+which decodes Q8_0 rows only. For Ornith that is wrong for `ssm_beta`/`ssm_alpha` (F32), and for Qwen it
+is wrong for every MXFP4/Q5_K/Q6_K dense matrix - the same class of bug the token engine fixed with `dmv`.
+
+The fix is the one queued: a **type-dispatching batched GEMM** (`gemm8c(ty, ...)` using the `moe_row_dot`
+semantics with T accumulators), or, as an interim, dispatch ty 8 -> gemm8c, ty 0 -> f32mv per row,
+12/13/14/39 -> mv4k per row. The latter is correct but slow; the former is the prefill path.

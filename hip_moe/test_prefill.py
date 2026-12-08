@@ -188,10 +188,12 @@ def main():
         lg = cp.asnumpy(buf["logits"][n - 1])
         return int(np.argmax(lg)), lg
 
+    ids_chk = [int(x) for x in os.environ.get("KINDI_PREFILL_IDS", "").split(",") if x.strip()] or PROMPT
     t0 = time.perf_counter()
-    tok, lg = chunk(PROMPT, 0)
+    tok, lg = chunk(ids_chk, 0)
     torch_free = cp.cuda.runtime.deviceSynchronize  # noqa: F841
-    print("prefill 5 ids -> last row argmax %d (reference 11751) in %.2f s" % (tok, time.perf_counter() - t0), flush=True)
+    print("prefill %d ids -> last row argmax %d in %.2f s; top5 %s" % (
+        len(ids_chk), tok, time.perf_counter() - t0, np.argsort(-lg)[:5].tolist()), flush=True)
     n = int(os.environ.get("KINDI_PREFILL_N", "256"))
     from kindi.gguf import GGUF
     from kindi.lightning_tokenizer import LightningTokenizer
