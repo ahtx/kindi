@@ -667,3 +667,26 @@ Next: instrument the store's thread entry (a print before the first queue wait, 
 the first `pread`), or run under gdb, to name the exact line. Then the first nvme tok/s.
 
 No tok/s is claimed for the nvme mode.
+## Kindi's O_DIRECT expert store runs on Windows: first nvme measurement, 5.40 tok/s, tokens correct
+
+Two LLP64 truncations were the fault; both fixed (file size/offsets to int64, then `issue()`'s
+`long a = X->off[m] & ~(ALIGN-1)` and `a + (long)o` to int64, which produced negative read offsets and
+the access violation).
+
+```
+LOADED in 11.5 s
+first: 11751 (reference 11751), prefill 5 tokens 0.64 s
+NVME STREAMING: 5.40 tok/s over 4 tokens; out=[11751, 13, 198, 760, 6511]
+```
+
+Settings: `KINDI_A3B_EXPERTS=nvme KINDI_XS_GB=1 KINDI_XS_THREADS=8 KINDI_XS_PIN=0`, the 20.8 GB GGUF on
+E:. The load skips the 13.9 GB expert repack (11.5 s against 20.8 s in `file` mode), the outputs match
+the reference sequence, and the store is Kindi's own: O_DIRECT reads, 1 GB RAM cache (432 experts of
+10240), 8 I/O threads, 2 MB reads.
+
+This is faster than the card engine's pageable-copy streaming (1.93 tok/s) with the same "only active /
+hot experts in RAM" policy.
+
+Remaining fault: the startup **pin preload** (the default `KINDI_XS_PIN` = nslot/2) still crashes; with
+`KINDI_XS_PIN=0` the store runs. That is the next thing to fix, then a larger `KINDI_XS_GB` (the file is
+20.8 GB against 48 GB RAM) and the pinned/async path into VRAM for the card engine.

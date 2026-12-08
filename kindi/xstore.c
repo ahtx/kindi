@@ -231,6 +231,11 @@ static void* xs_worker(void* a) {
         pthread_mutex_unlock(&XS.mu);
         XsExp* X = &XS.x[q.key];
         const XsFile* F = &XS.f[X->file[q.mat]];
+        if (getenv("KINDI_XS_DEBUG")) {
+            fprintf(stderr, "xs_worker %d: key=%d mat=%d file=%d off=%lld len=%zu fd=%d dst=%p\n",
+                    dv, q.key, q.mat, X->file[q.mat], (long long)q.off, q.len, F->fd, (void*)q.dst);
+            fflush(stderr);
+        }
         double t0 = xs_now();
         size_t got = 0; int bad = 0;
         while (got < q.len) {
@@ -304,10 +309,10 @@ static void issue(int key, int slot, int prefetch) {
     uint8_t* s = XS.arena + (size_t)slot * XS.slot_bytes;
     for (int m = 0; m < 3; m++) {
         uint8_t* dst = s + (m == 0 ? 0 : m == 1 ? XS.mat_cap[0] : XS.mat_cap[0] + XS.mat_cap[1]);
-        long a = X->off[m] & ~(long)(XS_ALIGN - 1);
+        int64_t a = X->off[m] & ~(int64_t)(XS_ALIGN - 1);
         size_t n = up4k((size_t)(X->off[m] - a) + X->len[m]);
         for (size_t o = 0; o < n; o += XS.chunk) {
-            XsReq q = {key, m, a + (long)o, n - o < XS.chunk ? n - o : XS.chunk, dst + o};
+            XsReq q = {key, m, a + (int64_t)o, n - o < XS.chunk ? n - o : XS.chunk, dst + o};
             const int dv = XS.f[X->file[m]].drive;
             ring_push(prefetch ? &XS.pq[dv] : &XS.dq[dv], q);
             X->pend++;
