@@ -192,7 +192,12 @@ class Kernels(object):
                                    pslot, ptok, np.int32(np_), h))
 
     def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts):
-        """down for the chunk's pairs: one warp per (pair, row), lane per block."""
+        """down for the chunk's pairs: 512-wide rows put two pairs in one warp (two 16-lane halves)."""
+        if int(fd) == 512:
+            self.fn("k_moe_downT16")(((int(np_) + 1) // 2 * int(k),), (32,),
+                                     (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
+                                      pslot, np.int32(np_), parts))
+            return
         self.fn("k_moe_downT")((int(np_) * int(k),), (32,),
                                (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
                                 pslot, np.int32(np_), parts))

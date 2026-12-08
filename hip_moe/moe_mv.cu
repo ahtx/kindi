@@ -623,8 +623,7 @@ extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, in
     const long long bid = blockIdx.x;
     const int p = (int)(bid / Fd), r = (int)(bid % Fd), lane = threadIdx.x;
     if (p >= np) return;
-    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
-    const long long rb = (long long)(K >> 8) * bb, eb = rb * Fd;
+    const long long rb = moe_rb(ty, K), eb = rb * Fd;
     const long long base = (long long)PSLOT[p] * eb + (long long)r * rb;
     const int t = PTOK[p], nb = K >> 5;
     const signed char* xq = XQ + (long long)t * K;
@@ -640,17 +639,33 @@ extern "C" __global__ void k_moe_downT(int ty, const u8* Wd, int K, int Fd,
     const long long bid = blockIdx.x;
     const int p = (int)(bid / K), r = (int)(bid % K), lane = threadIdx.x;
     if (p >= np) return;
-    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
-    const long long rb = (long long)(Fd >> 8) * bb, eb = rb * K;
+    const long long rb = moe_rb(ty, Fd), eb = rb * K;
     const u8* row = Wd + (long long)PSLOT[p] * eb + (long long)r * rb;
     const float a = moe_row_dot(ty, row, Fd >> 5, HQ + (long long)p * Fd,
                                 HS + (long long)p * (Fd >> 5), HA + (long long)p * (Fd >> 5), lane);
     if (lane == 0) PARTS[(long long)p * K + r] = a;
 }
 
+/* Two pairs per warp for the 512-wide down matrix (16 blocks = half a warp): lanes 0-15 serve pair
+ * 2*g, lanes 16-31 pair 2*g+1, each half doing the identical block chain and a width-16 tree - the
+ * same additions in the same order as the full-warp tree (the upper half contributes exact zeros
+ * there), so the result is bit-identical. */
+extern "C" __global__ void k_moe_downT16(int ty, const u8* Wd, int K, int Fd,
+        const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np, float* PARTS) {
+    const long long bid = blockIdx.x;
+    const int g = (int)(bid / K), r = (int)(bid % K);
+    const int p = g * 2 + (threadIdx.x >> 4), lane = threadIdx.x & 15;
+    if (p >= np) return;
+    const long long rb = moe_rb(ty, Fd), eb = rb * K;
+    const u8* row = Wd + (long long)PSLOT[p] * eb + (long long)r * rb;
+    float a = moe_row_sum(ty, row, Fd >> 5, HQ + (long long)p * Fd,
+                          HS + (long long)p * (Fd >> 5), HA + (long long)p * (Fd >> 5), lane, 16);
+    for (int off = 8; off; off >>= 1) a += __shfl_down(a, off, 16);
+    if (lane == 0) PARTS[(long long)p * K + r] = a;
+}
+
 /* One thread per (token, row) of the chunk: T*K outputs in one launch (the old form ran K threads and
- * looped T, i.e. 8 blocks for the whole GPU). Same p-order fma per element, so bit-identical. */
-extern "C" __global__ void k_moe_combineT(const float* PARTS, const float* WT, const int* PTOK,
+ * looped T, i.e. 8 blocks for the whole GPU). Same p-order fma per element, so bit-identical. */extern "C" __global__ void k_moe_combineT(const float* PARTS, const float* WT, const int* PTOK,
                                           int np, int K, int T, float* Y) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (long long)T * K) return;

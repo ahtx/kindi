@@ -1172,3 +1172,50 @@ Reverted to the warp-per-(pair,row) kernels. The lesson is recorded in the plan:
 lane-per-block form wins; expert time is now weight-traffic bound (spread 200 slots: 124 ms of which
 ~50 ms is the unavoidable 19.4 GB/chunk at 384 GB/s), so the next lever is a larger chunk (weight
 reuse across more tokens), not a different per-row mapping.
+## Prefill: 153.9 -> 177.9 tok/s (bit-identical), and the type-aware row bytes fix
+
+### down: two pairs per half-warp (exact)
+
+The 512-wide down matrix has 16 blocks per row - half a warp - so half the lanes were idle. `k_moe_downT16`
+puts two pairs in one warp (lanes 0-15 one pair, 16-31 the other), each half doing the same block chain
+and a width-16 tree; the full-warp tree added exact zeros in the upper half, so the arithmetic is
+unchanged. Measured against the single-pair kernel on real weights:
+
+```
+                    single pair       2 pairs/warp
+concentrated 8 slots   115.1 ms  ->   81.5 ms     (40 layers, gate+down)
+spread 200 slots       130.6 ms  ->   91.7 ms
+                     gate rel 0.000e+00, down rel 0.000e+00   (bit-identical)
+```
+
+### gate_up row bytes were K-quant only
+
+`k_moe_gate_upT` computed the row stride from the K-quant block size, so MXFP4 (39) and Q8_0 (8) experts
+read the wrong offsets - Qwen3.5's prefill produced flat logits. Now uses `moe_rb(ty, K)` (identical
+numbers for 12/13/14).
+
+### Verified after both changes
+
+```
+Ornith-35B  Q4_K/Q5_K    5 ids -> 11751, top5 [11751, 264, 271, 198, 279]   256 tok: 176.9 tok/s
+Qwen3.5-35B MXFP4        5 ids -> 11751, top5 [11751, 264, 198, 1076, 7172]  32 tok: 106.7 tok/s
+Tiel-35B    Q5_K         5 ids -> 11751, top5 [11751, 264, 271, 279, 198]    32 tok: 152.0 tok/s
+```
+
+### Rejected: four rows per warp
+
+`k_moe_gate_upT4`/`k_moe_downT4` (4 rows of one pair per warp, exact at rel 0) were slower - 163.5 vs
+123.7 ms spread, 118.3 vs 110.6 concentrated. With 32-thread workgroups the CU hosts at most ~16 of them,
+so fewer and longer warps lower occupancy instead of raising it. Removed; the single-pair form stands.
+
+### Stage profile (32-token chunk, Ornith, 183 resident)
+
+```
+dense    14.8 ms      experts 124.9 (gate_up 47.5, down 75.1 -> 53 after the half-warp change,
+                                        q8 0.3, combine 2.0)
+routing   2.5         norms     6.3      head 4.4
+gdn      14.0 (24 layers)   attn 0.9 (16 layers)   unattributed launches ~40
+```
+Expert time is weight-traffic bound: 183 slots x 1.9 MB x 40 layers = 13.9 GB per chunk is 36 ms at
+384 GB/s; the remaining lever is a larger chunk (same slot weights serving more tokens), since at T=32
+each chunk re-reads everything.
