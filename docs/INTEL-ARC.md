@@ -51,12 +51,13 @@ The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` i
 | q8_0 K/V | 285,212,672 bytes vs 536,870,912 at 8,192 context (53.1%), same 16 tokens, ~3-4% more ms/step | [2026-11-29 q8 K/V](benchmarks/2026-11-29-i7-8086k-arc-a770-q8-kv/README.md) |
 | Dory Q5_K + Q6_K | 2.0 s at loops=1 and 4.6 s at loops=4 vs 61.6/163.1 s host; k=1 gate 3/4 | [2026-11-30 Dory Q6](benchmarks/2026-11-30-i7-8086k-arc-a770-dory-q6/README.md) |
 | 27B server/cache | 2/2 A770 tests passed in 151.99 s; real HTTP `/v1/models` and one-token completion | [2026-12-04 server](benchmarks/2026-12-04-i7-8086k-arc-a770-bonsai27b-server/README.md) |
-| 27B resident decode | 55.025 ms/token median, 18.17 tok/s, 2.16x the measured starting speed | earlier evidence, not committed on this branch |
-| 27B 5-trit server | 20.34 tok/s median (8-token warm), 0.93-0.95 s prompt read; 16.95 tok/s sustained over 64 tokens | [2026-12-08 server](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md) |
+| 27B resident decode | 55.025 ms/token median, 18.17 tok/s, 2.16x the measured starting speed | [2026-12-07 resident](benchmarks/2026-12-07-i7-8086k-arc-a770-5trit-speedup/README.md) |
+| 27B 5-trit server | 20.34 tok/s median (6 x 8-token: 1 cold, 5 warm), 0.93-0.95 s warm prompt read; 16.95 tok/s sustained over 64 tokens | [2026-12-08 server](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md) |
 | Dory Q6_V reference | latest shared-context trace and gate | [2026-12-04 Dory P2](benchmarks/2026-12-04-i7-8086k-arc-a770-dory-p2-q6v/README.md) |
 
-These are the previously measured results from the fork's A770 test rig. They are not re-measured by
-this rebase and are not a support promise for another card or driver.
+Rows through 2026-12-04 are earlier evidence from the fork's A770 test rig. The 2026-12-07
+resident row is the carried resident pass, and the 2026-12-08 server row is a fresh run of this
+head. None is a support promise for another card or driver.
 
 ## Commands
 
@@ -79,8 +80,9 @@ kernels.
 
 ## Limits
 
-- No A770 was attached while rebasing; the CPU suite passes, but the OpenCL paths compile/import
-  only and the real model run is the earlier evidence above.
+- The rebase itself was CPU-only and no A770 was attached then; the 2026-12-08 server run later
+  ran on the A770 at this head. The earlier rows remain prior evidence, not a re-run by this
+  rebase.
 - `kindi/models`, the fork's `kindi/backends` registry and the installer are **not** part of this
   PR. The Arc path is reached through `engine.make_engine` directly, not through a `BonsaiBackend`
   adapter.
@@ -93,11 +95,11 @@ kernels.
 
 ```text
 python -m pytest -q
-381 passed, 13 skipped
+370 passed, 13 skipped
 ```
 
 A real A770 server run on the 5-trit pack is recorded in the
 [2026-12-08 page](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md): 20.34 tok/s median
-over six eight-token requests and 16.95 tok/s over four 64-token requests, with a 0.93-0.95 s warm
+over six eight-token requests (one cold, five warm) and 16.95 tok/s over four 64-token requests, with a 0.93-0.95 s warm
 prompt read. The skips are the hardware-gated A770 tests (`KINDI_ARC_PACK` and `KINDI_DORY_GGUF`)
 and the platform-specific probes; no model weights or secrets are included in this branch.
