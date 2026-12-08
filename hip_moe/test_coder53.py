@@ -36,6 +36,10 @@ H, L, nh, nkv, hd = m.H, m.L, m.nh, m.nkv, m.hd
 n_exp, nused, fd, eps = m.n_exp, m.n_used, m.fd, m.eps
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
+MODE = os.environ.get("KINDI_MODE", "rr")            # rr | calib | plan
+USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "qwen3moe-coder53-experts.json"))
+BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "8.0")) * 1e9)
+TRACE = None
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
@@ -93,6 +97,7 @@ hs = cp.zeros(nused * fd // 32, cp.float32); ha = cp.zeros(nused * fd // 32, cp.
 parts = cp.zeros(nused * H, cp.float32); yexp = cp.zeros(H, cp.float32)
 logits = cp.zeros(out_rows, cp.float32)
 uploads = [0]
+ss = cp.zeros(n_exp + 1, cp.int32); sl = cp.zeros(n_exp, cp.int32)
 
 
 def ensure(l, e, pinned):
@@ -153,11 +158,17 @@ def step(tok, pos):
         K.q8_into(h, H, xq, xs, xa)
         gmv(d["router"], d["ty_r"], n_exp, H, xq, xs, xa, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
-        ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
-        pinned = set()
-        slots = [ensure(l, e, pinned) for e in ids]
-        for i in range(nused):
-            pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
+        if MODE == "plan":
+            K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
+        else:
+            ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
+            if TRACE is not None:
+                for e in ids:
+                    TRACE[l][e] += 1.0
+            pinned = set()
+            slots = [ensure(l, e, pinned) for e in ids]
+            for i in range(nused):
+                pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
         K.gate_upT(d["g"][5], d["wg"], d["wu"], fd, H, xq, xs, xa, pslot, ptok, nused, he)
         K.q8_into(he, nused * fd, hq, hs, ha)
         K.downT(d["d"][5], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
@@ -169,7 +180,45 @@ def step(tok, pos):
     return cp.asnumpy(logits)
 
 
+def setup_plan():
+    """usage-plan resident set: contiguous slots per layer, device slot map, one upload of the set"""
+    from kindi.moe import MoESpec, Usage, plan
+    import json
+    eb = {l: 2 * layers[l]["g"][2] + layers[l]["d"][2] for l in range(L)}
+    spec = MoESpec(range(L), n_exp, nused, eb)
+    use = Usage.load(spec, USAGE)
+    print("usage: %s" % use.describe(), flush=True) if hasattr(use, "describe") else None
+    pl = plan(spec, use, BUDGET, min_card=nused)
+    print("plan: %s" % pl.describe(), flush=True)
+    t0 = time.perf_counter(); total = 0
+    for l in range(L):
+        d = layers[l]
+        sets = [int(e) for e in pl.on(l, "card")]
+        nsl = len(sets); d["nsl"] = nsl; total += nsl
+        mm, base, ebg, cols, rows, tyg = d["g"]
+        mmu, baseu, ebu, tyu = d["u"]
+        mmd, based, ebd, colsd, rowsd, tyd = d["d"]
+        d["wg"] = cp.zeros(ebg * nsl, np.uint8)      # one contiguous slot per resident expert
+        d["wu"] = cp.zeros(ebg * nsl, np.uint8)
+        d["wd"] = cp.zeros(ebd * nsl, np.uint8)
+        sm = np.full(n_exp, -1, np.int32)
+        for i, e in enumerate(sets):
+            sm[e] = i
+        d["sm"][...] = cp.asarray(sm)
+        for i, e in enumerate(sets):
+            d["wg"][i * ebg:(i + 1) * ebg] = cp.asarray(np.frombuffer(mm, np.uint8, ebg, base + e * ebg))
+            d["wu"][i * ebg:(i + 1) * ebg] = cp.asarray(np.frombuffer(mmu, np.uint8, ebu, baseu + e * ebu))
+            d["wd"][i * ebd:(i + 1) * ebd] = cp.asarray(np.frombuffer(mmd, np.uint8, ebd, based + e * ebd))
+    cp.cuda.runtime.deviceSynchronize()
+    print("resident: %d experts, %.2f GB, uploaded in %.1f s" % (
+        total, total * 3.06e6 / 1e9, time.perf_counter() - t0), flush=True)
+
+
 if __name__ == "__main__":
+    if MODE == "calib":
+        TRACE = {l: np.zeros(n_exp, np.float64) for l in range(L)}
+    if MODE == "plan":
+        setup_plan()
     t0 = time.perf_counter()
     lg = None
     for pos, tk in enumerate(PROMPT):
@@ -195,6 +244,15 @@ if __name__ == "__main__":
         print("text: %r" % tokz.decode(toks))
     except Exception as e:                      # noqa: BLE001
         print("(decode skipped: %s)" % e)
+    if MODE == "calib":
+        from kindi.moe import MoESpec, Usage
+        import json
+        eb = {l: 2 * layers[l]["g"][2] + layers[l]["d"][2] for l in range(L)}
+        spec = MoESpec(range(L), n_exp, nused, eb)
+        u = Usage(spec)
+        u.counts = {l: [float(x) for x in TRACE[l]] for l in range(L)}
+        u.save(USAGE)
+        print("usage saved to %s" % USAGE, flush=True)
     if os.environ.get("KINDI_REF"):
         t0 = time.perf_counter()
         rl = m.logits(PROMPT, last_n=1).numpy()[-1]

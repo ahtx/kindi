@@ -1869,3 +1869,32 @@ What bounds the speed: ~2500 synchronous per-expert uploads for 8 tokens (~2.5 m
 cache size barely matters - the misses are the 84 layers x up to 10 new experts each. A usage-plan resident
 set (the A3B engine reaches 90-96% of picks in 8 GB) plus pinned asynchronous uploads is the fix, not a
 bigger round-robin.
+## Qwen3-Coder-53B gets a real decoder: usage plan + device routing, 20x faster
+
+The round-robin slot cache was replaced with what the A3B engine already does:
+
+1. **Calibration** (`KINDI_MODE=calib`): the router picks of a calibration run are counted per
+   (layer, expert) and saved (`Usage`, same format as `kindi/qwen35moe-experts.json`).
+2. **Usage plan** (`KINDI_MODE=plan`): `kindi.moe.plan` chooses each layer's resident set under the card
+   budget; the set is uploaded once into contiguous slots (one pinned-sized copy per expert) and a device
+   slot map is built per layer.
+3. **Device routing**: `k_topk` -> `k_moe_route` on the card; the host never sees the picks, so there is
+   no per-layer D2H and no upload during decode (a miss becomes slot 0 with weight 0, as in the A3B fast
+   path).
+
+```
+budget   plan coverage            prompt                generation
+ 8 GB    16-55/layer, 98.3%       85.0 ms/token (0 uploads)   92.1 ms/token   top5 [15801,...]  text drifts
+10 GB    26-128/layer, 100.0%    101.6 ms/token (0 uploads) 102.6 ms/token   top5 [15801,...]  ' fib_sequence = [0,'
+```
+
+Verification: the prompt's card top5 is `[15801, 75698, 421, 42464, 264]` (argmax 15801, the reference's
+argmax) at both budgets, and at 100% coverage the continuation is **token-identical** to the fully
+resident round-robin run `[15801, 23735, 284, 508, 15, 11]`. At 98.3% coverage the free-running text
+drifts, which is exactly what the fast path's zero-weight misses predict - a good consistency check on
+the mechanism.
+
+Speed: 1.78 s/token -> 85-102 ms/token, a 20x gain, with zero per-layer host synchronisation. Still ~10x
+above the traffic bound (3.1 GB/token of weights = 8 ms at DRAM rates): the remaining cost is the
+dependent chain of ~1176 tiny kernels per token (84 layers x 14 launches), i.e. exposed per-kernel
+latency, which is what a captured 84-layer graph would collapse.
