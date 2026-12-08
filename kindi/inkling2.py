@@ -220,6 +220,9 @@ def _compile_cpu():
     lib.ik_get_profile.restype = None
     lib.ik_reset_timers.argtypes = []
     lib.ik_reset_timers.restype = None
+    # test hook: a grid format's SIMD 256-value expander against the verified row decoder
+    lib.ik_selftest_row.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    lib.ik_selftest_row.restype = ctypes.c_int
     lib.ik_max_batch.argtypes = []
     lib.ik_max_batch.restype = ctypes.c_int
     lib.ik_n_threads.argtypes = []
