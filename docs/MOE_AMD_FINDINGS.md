@@ -1726,3 +1726,27 @@ So the routed experts' 77 ms in the 4K chunk is this engine's floor for the curr
 A meaningful step past it needs a staged SGEMM over gathered pairs (shared-memory weight tiles, one tile
 serving many rows and tokens, no per-block byte-gather), which is a different kernel class rather than
 another mapping of the same one.
+## Staged-SGEMM experts: bit-exact, and it isolates the wall
+
+The last idea with a plausible mechanism: 256 threads decode a row's blocks into shared memory once (the
+same packed int32 words the register path builds, plus the per-block scales), then every pair of the slot
+is a pure sdot4 walk of LDS with the identical correction. It came out **bit-identical** on both models
+and both K-quant types (rel 0.00e+00), which also validates the decode split:
+
+```
+                    per-pair      staged      ratio
+Ornith T=32 ty 12     9.5 ms      28.2 ms     0.34x
+Ornith T=128          35.0 ms     38.3 ms     0.91x
+Tiel   T=32 ty 13    11.8 ms      33.0 ms     0.36x
+Tiel   T=128         44.1 ms      42.5 ms     1.04x
+```
+
+At 5.6 pairs/slot the staging removes 5.6x of the decode work and changes the time by -9% to +4%. That is
+the decisive measurement of the cost model: **the experts are not decode-bound**, they are dot-bound - the
+sdot4 chain plus its operand traffic - so amortising the byte-gather buys nothing. It also explains all
+seven earlier results in one line: every mapping that kept the per-output dot count (all of them) landed
+at 1.00x or worse.
+
+Consequence: the routed experts' 77 ms is the floor for this arithmetic on this GPU. Getting past it needs
+fewer MACs (expert pruning / skipping low-weight experts, or a larger chunk where 32+ tokens share an
+expert), not another kernel mapping. RDNA2 has no int8 matrix path to fall back on.
