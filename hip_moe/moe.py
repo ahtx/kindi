@@ -130,3 +130,17 @@ class Kernels(object):
         """full-chunk tiled GEMM: 8 rows x 32 tokens per warp, weights read once per row."""
         self.fn("k_moe_gemm8c")(((int(rows) + 7) // 8,), (32,),
                                 (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))
+
+    def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h):
+        self.fn("k_moe_gate_upT")((int(np_) * int(fd),), (32,),
+                                  (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa,
+                                   pslot, ptok, np.int32(np_), h))
+
+    def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts):
+        self.fn("k_moe_downT")((int(np_) * int(k),), (32,),
+                               (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
+                                pslot, np.int32(np_), parts))
+
+    def combineT(self, parts, wt, ptok, np_, k, T, y):
+        self.fn("k_moe_combineT")(((int(k) + 255) // 256,), (256,),
+                                  (parts, wt, ptok, np.int32(np_), np.int32(k), np.int32(T), y))

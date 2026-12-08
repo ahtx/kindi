@@ -530,3 +530,48 @@ extern "C" __global__ void k_moe_gemm8c(const u8* W, int rows, int cols, const s
         if (t < T) Y[(long long)t * ldy + r] = acc[g];
     }
 }
+
+/* T-batched routed experts: pairs (token, slot) sorted by slot. One warp per (pair, row).
+ * Weights of a slot are read back-to-back for all its pairs, so a heavily used expert is read once. */
+extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
+        const signed char* XQ, const float* XS, const int* XA, const int* PSLOT, const int* PTOK,
+        int np, float* H) {
+    const long long bid = blockIdx.x;
+    const int p = (int)(bid / Fd), r = (int)(bid % Fd), lane = threadIdx.x;
+    if (p >= np) return;
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
+    const long long rb = (long long)(K >> 8) * bb, eb = rb * Fd;
+    const long long base = (long long)PSLOT[p] * eb + (long long)r * rb;
+    const int t = PTOK[p], nb = K >> 5;
+    const signed char* xq = XQ + (long long)t * K;
+    const float* xs = XS + (long long)t * nb;
+    const int* xa = XA + (long long)t * nb;
+    const float g = moe_row_dot(ty, Wg + base, nb, xq, xs, xa, lane);
+    const float u = moe_row_dot(ty, Wu + base, nb, xq, xs, xa, lane);
+    if (lane == 0) H[(long long)p * Fd + r] = g / (1.f + __expf(-g)) * u;
+}
+
+extern "C" __global__ void k_moe_downT(int ty, const u8* Wd, int K, int Fd,
+        const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np, float* PARTS) {
+    const long long bid = blockIdx.x;
+    const int p = (int)(bid / K), r = (int)(bid % K), lane = threadIdx.x;
+    if (p >= np) return;
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
+    const long long rb = (long long)(Fd >> 8) * bb, eb = rb * K;
+    const u8* row = Wd + (long long)PSLOT[p] * eb + (long long)r * rb;
+    const float a = moe_row_dot(ty, row, Fd >> 5, HQ + (long long)p * Fd,
+                                HS + (long long)p * (Fd >> 5), HA + (long long)p * (Fd >> 5), lane);
+    if (lane == 0) PARTS[(long long)p * K + r] = a;
+}
+
+extern "C" __global__ void k_moe_combineT(const float* PARTS, const float* WT, const int* PTOK,
+                                          int np, int K, int T, float* Y) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= K) return;
+    for (int t = 0; t < T; t++) {
+        float a = 0.f;
+        for (int p = 0; p < np; p++)
+            if (PTOK[p] == t) a = __fmaf_rn(WT[p], PARTS[(long long)p * K + r], a);
+        Y[(long long)t * K + r] = a;
+    }
+}

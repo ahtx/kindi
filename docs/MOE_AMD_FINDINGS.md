@@ -458,3 +458,34 @@ layers ~1.5 ms, head 11.9 ms, experts (still the T=1 kernel, ~0.09 ms per layer 
 the weight traffic is shared but the kernel is not written for T) ~20 ms -> roughly 78 ms per 32 tokens,
 about **400 tok/s**. So 900+ needs: the T-batched expert kernel, batched attention and GDN, and a faster
 head (Q8R weight loads). The 900+ target stays unverified until those exist.
+## T-batched routed experts: exact and 5x faster on a concentrated layer
+
+`k_moe_gate_upT` / `k_moe_downT` / `k_moe_combineT` match the per-token expert kernels exactly and
+process a whole chunk's (token, slot) pairs sorted by slot, so a heavily used expert's weights are read
+once for all its pairs.
+
+```
+batched vs per-token: rel = 0.0000000  (256 pairs, 8 slots)
+batched        2.903 ms/chunk ->  11022 tok/s (one layer)
+per-token x32 14.927 ms/chunk ->   2144 tok/s
+```
+
+The 5.1x is an upper bound: the test gives 8 slots 32 pairs each, while the measured routing spreads
+256 pairs over ~1.4 per expert. Expect ~1.4-2x in situ; the exactness is unconditional.
+
+## Ornith-1.5-122B: same family, different shape and RoPE - not runnable by this engine yet
+
+Inspected `E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf`:
+
+| | 122B | 35B (implemented) |
+|---|---|---|
+| layers | 49 (48 + MTP) | 40 |
+| hidden | 3072 | 2048 |
+| expert FFN | 1024 | 512 |
+| ssm inner / time_step_rank | 8192 / 64 | 8192 / 32 |
+| rope | sections [11, 11, 10, 0] | plain NeoX 64 |
+| size | 73.9 GB (experts ~66 GB) | 20.8 GB |
+
+So the 122B needs: parameterised H/layers/Fd/nv/heads, the **sectional RoPE** (a different rotation
+than the NeoX one implemented), and the disk tier (73.9 GB against 48 GB RAM). It is not a drop-in and
+has not been run. The 35B engine is hard-coded to the 35B shape in `hip_moe/test_token.py`.
