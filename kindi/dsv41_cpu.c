@@ -53,8 +53,8 @@ int moe_combine_alt(int T, int nsel, const float* w, const float* parts, const i
 int moe_layer_set_stream(moe_layer* L, int (*fetch)(int, int, const int*, const uint8_t**),
                          void (*release)(int, int, const int*), int sid);
 /* xstore.c (separate object): the routed experts streamed from the model file (KINDI_DSV_EXPERTS=stream) */
-int xs_add_file(const void* base, long size, const char* path);
-int xs_add_layer(int E, const void* gate, const void* up, const void* down, long gb, long db);
+int xs_add_file(const void* base, int64_t size, const char* path);
+int xs_add_layer(int E, const void* gate, const void* up, const void* down, int64_t gb, int64_t db);
 void xs_mark_oncard(int l, int e);
 void xs_seed(int l, int e, float uses);
 int xs_start(double budget, int threads, long chunk);

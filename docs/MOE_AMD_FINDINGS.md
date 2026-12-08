@@ -624,3 +624,21 @@ Recommended order:
    oversized-model streaming measurement on this box.
 2. Then point the card engine's miss path at the same store (slot acquire -> pinned async H2D), which
    replaces the pageable `cp.asarray` that makes 16-slot streaming 1.93 tok/s.
+## Windows port fix: xstore's file offsets were 32-bit (LLP64), and O_DIRECT streaming now starts
+
+`xs_add_file(const void* base, long size, ...)`, `long off[3]` and `XsReq.off` used `long`, which is
+32 bits on Windows (LLP64) but 64 on Linux. A 20.8 GB file was truncated in the registration, so
+`xs_add_layer` rejected every layer with -2 ("expert matrix outside every registered file").
+
+Fixed: `int64_t` for the file size, the per-matrix offsets, the request offset and `xs_add_layer`'s
+lengths; the declarations in `dsv41_cpu.c` and the ctypes argtypes in `fn_cpu.py` updated to match
+(`c_longlong`). With that, the store starts on this box:
+
+```
+xstore: 864 of 10240 experts fit the cache (2.00 GB, 2.2 MB per slot), 16 I/O threads, 2048 KB reads,
+direct I/O on 1 of 1 files
+```
+
+That is Kindi's expert store running with O_DIRECT on Windows and a 2 GB RAM budget. The process then
+exits without a Python traceback (a native fault after the store starts, during the load/repack or the
+first acquire); finding it is the next step. No tok/s is claimed for the nvme mode yet.

@@ -73,8 +73,8 @@ def lib():
         if VARIANT == "qwen35moe":
             L.fm_set_xs.argtypes = [V, I, I]
             L.fm_xp_stats.argtypes = [V]
-            L.xs_add_file.argtypes = [V, ctypes.c_long, ctypes.c_char_p]
-            L.xs_add_layer.argtypes = [I, V, V, V, ctypes.c_long, ctypes.c_long]
+            L.xs_add_file.argtypes = [V, ctypes.c_longlong, ctypes.c_char_p]
+            L.xs_add_layer.argtypes = [I, V, V, V, ctypes.c_longlong, ctypes.c_longlong]
             L.xs_start.argtypes = [ctypes.c_double, I, ctypes.c_long]
             L.xs_stats.argtypes = [V, V]
             L.xs_print_stats.argtypes = [ctypes.c_char_p]

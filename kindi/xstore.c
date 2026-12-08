@@ -49,7 +49,7 @@ typedef struct { const uint8_t* base; size_t size; int fd, direct, drive; char p
 #define XS_MAXD 4                 /* drives, each with its own read queues and threads */
 typedef struct {
     const uint8_t* mm[3];         /* the matrices in the mapped file (gate, up, down) */
-    int file[3]; long off[3];     /* their place in the file */
+    int file[3]; int64_t off[3];     /* their place in the file */
     size_t len[3];
     int slot;                     /* -1: not in RAM */
     uint8_t state;                /* 0 absent, 1 loading, 2 ready, 3 failed */
@@ -61,7 +61,7 @@ typedef struct {
     unsigned miss, miss_dec;      /* demand reads (all calls / calls of at most 8 tokens: decode), for KINDI_XS_MISS_LOG */
     unsigned last;                /* clock of the last use or prefetch */
 } XsExp;
-typedef struct { int key, mat; long off; size_t len; uint8_t* dst; } XsReq;
+typedef struct { int key, mat; int64_t off; size_t len; uint8_t* dst; } XsReq;
 typedef struct { XsReq* q; int head, tail, cap; } XsRing;
 
 static struct {
@@ -98,7 +98,7 @@ static size_t up4k(size_t n) { return (n + XS_ALIGN - 1) & ~(size_t)(XS_ALIGN - 
 
 /* ---------------------------------------------------------------- registration (before xs_start) */
 /* a mapped model file: base .. base + size is the mapping of path */
-int xs_add_file(const void* base, long size, const char* path) {
+int xs_add_file(const void* base, int64_t size, const char* path) {
     if (XS.nf == XS_MAXF) return -1;
     XsFile* f = &XS.f[XS.nf];
     f->base = base; f->size = (size_t)size; f->fd = -1;
@@ -113,14 +113,14 @@ int xs_file_range(const void* p, const void** base, long* size) {
         }
     return -1;
 }
-static int xs_locate(const uint8_t* p, size_t len, int* file, long* off) {
+static int xs_locate(const uint8_t* p, size_t len, int* file, int64_t* off) {
     for (int i = 0; i < XS.nf; i++)
-        if (XS.f[i].base && p >= XS.f[i].base && p + len <= XS.f[i].base + XS.f[i].size) { *file = i; *off = (long)(p - XS.f[i].base); return 0; }
+        if (XS.f[i].base && p >= XS.f[i].base && p + len <= XS.f[i].base + XS.f[i].size) { *file = i; *off = (int64_t)(p - XS.f[i].base); return 0; }
     return -1;
 }
 /* a layer of E experts; gate/up/down point at expert 0 in the mapping, experts are gb (gate, up) and db (down) bytes
    apart. Returns the store's layer id. */
-int xs_add_layer(int E, const void* gate, const void* up, const void* down, long gb, long db) {
+int xs_add_layer(int E, const void* gate, const void* up, const void* down, int64_t gb, int64_t db) {
     if (XS.nl == XS_MAXL) return -1;
     if (XS.nx + E > XS.capx) {
         XS.capx = (XS.nx + E) * 2;
