@@ -1,0 +1,6 @@
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa | dev          | ot                    |         lm | lazy_mode  |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | ------------ | --------------------- | ---------: | ---------- | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ4_NL - 4.5 bpw |  30.82 GiB |    56.38 B | Vulkan     |  99 |         12 |   1 | Vulkan0      | per_layer_token_embd=CPU |       mmap | on         |          pp2048 |        199.80 ± 0.00 |
+| qwen4exp 35B.A3B IQ4_NL - 4.5 bpw |  30.82 GiB |    56.38 B | Vulkan     |  99 |         12 |   1 | Vulkan0      | per_layer_token_embd=CPU |       mmap | on         |            tg16 |         25.68 ± 0.00 |
+
+build: 5bc3f57a4 (13065)

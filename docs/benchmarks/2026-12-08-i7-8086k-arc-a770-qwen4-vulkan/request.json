@@ -1,0 +1,1 @@
+{"model":"qwen4","messages":[{"role":"user","content":"What is the capital of France? Answer in one short sentence."}],"max_tokens":48,"temperature":0,"stream":false}

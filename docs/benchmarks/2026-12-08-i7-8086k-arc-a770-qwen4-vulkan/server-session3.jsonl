@@ -1,0 +1,3 @@
+{"cached_tokens": 0, "completion_tokens": 24, "content": "The capital of France is Paris.", "http": 200, "predicted_ms": 1120.274, "predicted_tok_s": 20.5307, "prompt_ms": 1229.652, "prompt_tokens": 35, "request": 1, "wall_s": 2.352252}
+{"cached_tokens": 31, "completion_tokens": 24, "content": "The capital of France is Paris.", "http": 200, "predicted_ms": 1050.753, "predicted_tok_s": 21.8891, "prompt_ms": 145.695, "prompt_tokens": 35, "request": 2, "wall_s": 1.199325}
+{"cached_tokens": 31, "completion_tokens": 24, "content": "The capital of France is Paris.", "http": 200, "predicted_ms": 1129.525, "predicted_tok_s": 20.3625, "prompt_ms": 137.742, "prompt_tokens": 35, "request": 3, "wall_s": 1.270074}

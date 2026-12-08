@@ -1,0 +1,118 @@
+{
+  "bench": {
+    "tg64_tok_s": 25.43,
+    "tg64_sd_tok_s": 0.57,
+    "tg64_repetitions": 3,
+    "tg16_tok_s": 15.22,
+    "tg16_sd_tok_s": 5.49,
+    "tg16_repetitions": 3,
+    "pp512_tok_s": 65.79,
+    "pp512_sd_tok_s": 2.32,
+    "pp512_repetitions": 3,
+    "pp2048_tok_s": 70.3,
+    "pp2048_repetitions": 1,
+    "tg16_after_pp2048_tok_s": 25.76,
+    "ncmoe11_tg16_tok_s": 7.82,
+    "session2": {
+      "tg64_tok_s": 26.18,
+      "tg64_sd_tok_s": 0.52,
+      "pp512_tok_s": 186.03,
+      "pp512_sd_tok_s": 9.67,
+      "pp2048_tok_s": 199.8,
+      "tg16_after_pp2048_tok_s": 25.68
+    }
+  },
+  "server": {
+    "cold": {
+      "request": 1,
+      "http": 200,
+      "cached_tokens": 0,
+      "prompt_tokens": 35,
+      "completion_tokens": 24,
+      "prompt_ms": 6340.813,
+      "predicted_ms": 2256.661,
+      "predicted_tok_s": 10.192,
+      "wall_s": 8.600573
+    },
+    "warm": [
+      {
+        "request": 2,
+        "http": 200,
+        "cached_tokens": 31,
+        "prompt_tokens": 35,
+        "completion_tokens": 24,
+        "prompt_ms": 126.407,
+        "predicted_ms": 886.393,
+        "predicted_tok_s": 25.9479,
+        "wall_s": 1.015953
+      },
+      {
+        "request": 3,
+        "http": 200,
+        "cached_tokens": 31,
+        "prompt_tokens": 35,
+        "completion_tokens": 24,
+        "prompt_ms": 127.667,
+        "predicted_ms": 877.706,
+        "predicted_tok_s": 26.2047,
+        "wall_s": 1.008243
+      }
+    ],
+    "content": "The capital of France is Paris."
+  },
+  "server_later": {
+    "cold": {
+      "request": 1,
+      "http": 200,
+      "cached_tokens": 0,
+      "prompt_tokens": 35,
+      "completion_tokens": 24,
+      "prompt_ms": 1229.652,
+      "predicted_ms": 1120.274,
+      "predicted_tok_s": 20.5307,
+      "wall_s": 2.352252
+    },
+    "warm": [
+      {
+        "request": 2,
+        "http": 200,
+        "cached_tokens": 31,
+        "prompt_tokens": 35,
+        "completion_tokens": 24,
+        "prompt_ms": 145.695,
+        "predicted_ms": 1050.753,
+        "predicted_tok_s": 21.8891,
+        "wall_s": 1.199325
+      },
+      {
+        "request": 3,
+        "http": 200,
+        "cached_tokens": 31,
+        "prompt_tokens": 35,
+        "completion_tokens": 24,
+        "prompt_ms": 137.742,
+        "predicted_ms": 1129.525,
+        "predicted_tok_s": 20.3625,
+        "wall_s": 1.270074
+      }
+    ],
+    "content": "The capital of France is Paris."
+  },
+  "cli": {
+    "prompt_tok_s": 18.0,
+    "generation_tok_s": 15.9,
+    "content": "The capital of France is **Paris**."
+  },
+  "request": {
+    "model": "qwen4",
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is the capital of France? Answer in one short sentence."
+      }
+    ],
+    "max_tokens": 48,
+    "temperature": 0,
+    "stream": false
+  }
+}

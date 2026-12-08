@@ -1,0 +1,19 @@
+=== ncmoe 11 ===
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa | dev          | ot                    |         lm | lazy_mode  |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | ------------ | --------------------- | ---------: | ---------- | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ4_NL - 4.5 bpw |  30.82 GiB |    56.38 B | Vulkan     |  99 |         11 |   1 | Vulkan0      | per_layer_token_embd=CPU |       mmap | on         |            tg16 |          7.82 ± 0.00 |
+
+build: 5bc3f57a4 (13065)
+=== ncmoe 12 tg x3 ===
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa | dev          | ot                    |         lm | lazy_mode  |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | ------------ | --------------------- | ---------: | ---------- | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ4_NL - 4.5 bpw |  30.82 GiB |    56.38 B | Vulkan     |  99 |         12 |   1 | Vulkan0      | per_layer_token_embd=CPU |       mmap | on         |            tg16 |         15.22 ± 5.49 |
+
+build: 5bc3f57a4 (13065)
+=== ncmoe 12 pp2048/tg16 ===
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa | dev          | ot                    |         lm | lazy_mode  |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | ------------ | --------------------- | ---------: | ---------- | --------------: | -------------------: |
+| qwen4exp 35B.A3B IQ4_NL - 4.5 bpw |  30.82 GiB |    56.38 B | Vulkan     |  99 |         12 |   1 | Vulkan0      | per_layer_token_embd=CPU |       mmap | on         |          pp2048 |         70.30 ± 0.00 |
+| qwen4exp 35B.A3B IQ4_NL - 4.5 bpw |  30.82 GiB |    56.38 B | Vulkan     |  99 |         12 |   1 | Vulkan0      | per_layer_token_embd=CPU |       mmap | on         |            tg16 |         25.76 ± 0.00 |
+
+build: 5bc3f57a4 (13065)
