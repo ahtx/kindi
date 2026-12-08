@@ -2122,3 +2122,27 @@ Dense is 45 MB/layer and the 8 routed experts 18 MB: about 2.6 GB/token, i.e. ~9
 measured 300 GB/s. The other ~50 ms is ~800 launches per token at 60-75 us each (WDDM), so the next
 step is the per-token CUDA graph the A3B engine already uses (static buffers, device router, PLE rows
 and the embedding row copied into fixed staging buffers before the replay).
+## qwen4exp at 52 tok/s: the per-token graph, and Whittle runs on the same engine
+
+The eager driver was launch-bound: ~800 launches/token at 60-75 us each on WDDM against a ~9 ms
+memory floor. The body is now captured once per PLE history role (`pp[0]` / `pp[1]`, since the push
+alternates buffers) with `cp.cuda.Stream.begin_capture` and replayed with `cudaGraphLaunch`, exactly
+as the A3B engine has done since 0.9. The tensors that change per token are copied into static
+buffers before the replay: the embedding row, the 16 PLE table rows, `posd`.
+
+```
+Qwen4-35B-A3B   eager 0.060 s/token -> graph 0.0190 s/token   (52.6 tok/s), 0 uploads
+                generation 279 3516 4042 369 6312 11 (same as eager and as the reference)
+Whittle-27B     eager 0.0207 s/token (graph, plan)              (45-48 tok/s)
+                generation 279 3046 11 = the reference's exact three tokens
+                top5 [279, 411, 46157, 73990, 29822] vs ref [279, 411, 29822, 46157, 24471]
+                (ring mode's set was the reference's five, reordered)
+```
+
+Both need only the metadata-driven driver: Whittle differs in `low_rank` 320 (not 256), 180 experts,
+`ple.heads_per_ngram` 4, and its types are Q5_K/Q6_K/Q5_1/F16 - all of which the engine reads at their
+own type. `lr` is now taken from `hc_attn_down`'s row count instead of being hard-coded.
+
+`KINDI_MODE=plan KINDI_GRAPH=1 KINDI_USAGE=...` is the fast path; the usage file comes from
+`KINDI_MODE=calib` over the prompt plus 12 generated tokens. Captures are 0.1 s; replays advance the
+position through `posd` and the PLE history through the two captured graphs.

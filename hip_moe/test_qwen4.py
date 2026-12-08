@@ -48,6 +48,7 @@ dv = int(W.get("blk.0.ssm_norm.weight").numel())
 C = 2 * nk * dk + nv * dv
 n_exp, nused = m.n_exp, m.n_used
 fd = int(W.t["blk.0.ffn_gate_exps.weight"][2][1])
+lr = int(W.t["blk.0.hc_attn_down.weight"][2][1])          # hyper_connection.low_rank (256 / 320)
 kw = int(int(W.t["blk.0.ssm_conv1d.weight"][2][0]))
 ple_k, ple_dil = m.ple_kernel, m.ple_n           # PLE conv kernel and dilation = ngram_size
 ple_pad = (ple_k - 1) * ple_dil
@@ -67,8 +68,8 @@ posd = cp.zeros(1, cp.int32)
 attn_layers = set(l for l in range(L) if (l + 1) % m.interval == 0)
 ple_layers = set(m.ple_layers)
 plc = int(W.t["blk.%d.ple_key.weight" % sorted(ple_layers)[0]][2][0]) if ple_layers else H
-print("H=%d L=%d hc=%d | nh=%d nkv=%d hd=%d rdim=%d | nk=%d dk=%d nv=%d dv=%d C=%d | nexp=%d nused=%d fd=%d"
-      " | attn %d, ple %s" % (H, L, hc, nh, nkv, hd, rdim, nk, dk, nv, dv, C, n_exp, nused, fd,
+print("H=%d L=%d hc=%d lr=%d | nh=%d nkv=%d hd=%d rdim=%d | nk=%d dk=%d nv=%d dv=%d C=%d | nexp=%d nused=%d fd=%d"
+      " | attn %d, ple %s" % (H, L, hc, lr, nh, nkv, hd, rdim, nk, dk, nv, dv, C, n_exp, nused, fd,
                               len(attn_layers), sorted(ple_layers)), flush=True)
 
 
@@ -113,6 +114,7 @@ for l in range(L):
         d["pnk"] = vec(p + "ple_norm_key.weight"); d["pnq"] = vec(p + "ple_norm_query.weight")
         d["pnc"] = vec(p + "ple_norm_conv.weight"); d["pcw"] = vec(p + "ple_conv1d.weight")
         d["pp"] = [cp.zeros((ple_pad, hc * H), cp.float32), cp.zeros((ple_pad, hc * H), cp.float32)]
+        d["embp"] = cp.zeros(plc, cp.float32)
         d["ppn"] = 0
     mmg, baseg, neg, tyg = W.t[p + "ffn_gate_exps.weight"]
     d["ty_g"], d["ebg"] = tyg, Q.nbytes(tyg, int(neg[0])) * int(neg[1])
@@ -136,11 +138,11 @@ print("dense resident in %.1f s, free %.1f GB" % (time.perf_counter() - t0, torc
 
 # ---- buffers (one token at a time) ----
 h = cp.zeros(hc * H, cp.float32)              # the hc streams
-hn = cp.zeros(hc * H, cp.float32); md = cp.zeros(256, cp.float32); G = cp.zeros(hc * H, cp.float32)
+hn = cp.zeros(hc * H, cp.float32); md = cp.zeros(lr, cp.float32); G = cp.zeros(hc * H, cp.float32)
 x = cp.zeros(H, cp.float32); y = cp.zeros(H, cp.float32); INJ = cp.zeros(hc, cp.float32)
 WR = cp.zeros(hc, cp.float32)
 nq = cp.zeros(hc * H, cp.int8); nsq = cp.zeros(hc * H // 32, cp.float32); naq = cp.zeros(hc * H // 32, cp.int32)
-mq = cp.zeros(256, cp.int8); msq = cp.zeros(256 // 32, cp.float32); maq = cp.zeros(256 // 32, cp.int32)
+mq = cp.zeros(lr, cp.int8); msq = cp.zeros(lr // 32, cp.float32); maq = cp.zeros(lr // 32, cp.int32)
 hq8 = cp.zeros(H, cp.int8); hs8 = cp.zeros(H // 32, cp.float32); ha8 = cp.zeros(H // 32, cp.int32)
 oq = cp.zeros(nv * dv, cp.int8); os_ = cp.zeros(nv * dv // 32, cp.float32); oa_ = cp.zeros(nv * dv // 32, cp.int32)
 qkv = cp.zeros(C, cp.float32); z = cp.zeros(nv * dv, cp.float32)
@@ -230,8 +232,8 @@ def mixer(nw, divec, upv, injv, want_wr=True):
     rms_g(h, nw, hn)
     K.q8_into(hn, hc * H, nq, nsq, naq)
     gmv(divec[0], divec[1], divec[2], divec[3], nq, nsq, naq, hn, md, 256)
-    K.silu_scale(md, 256, 1.0 / hc)
-    K.q8_into(md, 256, mq, msq, maq)
+    K.silu_scale(md, divec[2], 1.0 / hc)
+    K.q8_into(md, divec[2], mq, msq, maq)
     gmv(upv[0], upv[1], upv[2], upv[3], mq, msq, maq, md, G, hc * H)
     K.hc_mix(G, hn, x, hc, H)
     if want_wr:
@@ -240,11 +242,15 @@ def mixer(nw, divec, upv, injv, want_wr=True):
     return x
 
 
-def ple(l, d, tok, pos):
-    """layer l's n-gram branch: h += gv + silu(conv(gvn))  (the reference's ple())"""
-    prev_ids = D["ids"]
-    rows = m.ple_rows([tok], prev_ids).reshape(-1)
-    eb = cp.asarray(W.rows("per_layer_token_embd.weight", rows).float().numpy().reshape(-1))
+def ple_rows_dev(d, tok):
+    """the PLE (n-gram table) rows of this token, decoded host-side into the layer's static buffer"""
+    rows = m.ple_rows([tok], D["ids"]).reshape(-1)
+    d["embp"][...] = cp.asarray(W.rows("per_layer_token_embd.weight", rows).float().numpy().reshape(-1))
+
+
+def ple(l, d):
+    """layer l's n-gram branch: h += gv + silu(conv(gvn))  (the reference's ple()); the rows are preloaded"""
+    eb = d["embp"]
     K.q8_into(eb, plc, eq, eqs, eqa)
     gmv(d["pk"][0], d["pk"][1], d["pk"][2], plc, eq, eqs, eqa, eb, KEY, hc * H)
     gmv(d["pv"][0], d["pv"][1], d["pv"][2], plc, eq, eqs, eqa, eb, VAL, H)
@@ -257,14 +263,6 @@ def ple(l, d, tok, pos):
     K.ple_conv(pp[n], GVN, d["pcw"], PLY, hc * H, ple_k, ple_dil)
     K.ple_push(pp[n], GVN, pp[1 - n], ple_pad, hc * H)
     d["ppn"] = 1 - n
-    if DEBUG:
-        torch.cuda.synchronize()
-        print("      ple |emb| %.4f |key| %.4f |val| %.4f |qry| %.4f gate %s |gv| %.4f |gvn| %.4f |y| %.4f |h| %.4f" % (
-            float(np.linalg.norm(cp.asnumpy(eb))), float(np.linalg.norm(cp.asnumpy(KEY))),
-            float(np.linalg.norm(cp.asnumpy(VAL))), float(np.linalg.norm(cp.asnumpy(QRY))),
-            np.round(cp.asnumpy(GATE), 4).tolist(), float(np.linalg.norm(cp.asnumpy(GV))),
-            float(np.linalg.norm(cp.asnumpy(GVN))), float(np.linalg.norm(cp.asnumpy(PLY))),
-            float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
     K.addscale(h, GV, h, hc * H, 1.0)
     K.addscale(h, PLY, h, hc * H, 1.0)
 
@@ -272,15 +270,13 @@ def ple(l, d, tok, pos):
 D = {"ids": None, "pos": 0}
 
 
-def step(tok):
-    emb_ = W.rows("token_embd.weight", [tok]).float().numpy()[0]
-    h[...] = cp.asarray(np.tile(emb_, hc))
-    posd[...] = D["pos"]
+def body():
+    """one token through the 40 layers and the head: static buffers only, so it can be graph-captured"""
     NL = int(os.environ.get("KINDI_ONLY_L", "0")) or L
     for l in range(NL):
         d = layers[l]
         if l in ple_layers:
-            ple(l, d, tok, D["pos"])
+            ple(l, d)
         mixer(d["an"], d["ad"], d["au"], d["ai"])
         if DEBUG and l == 0:
             torch.cuda.synchronize()
@@ -337,11 +333,11 @@ def step(tok):
         gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, x, sg, 1)
         K.addgatedT(yexp, ysh, sg, y, H, 1)
         K.hc_write(h, y, WR, hc, H)
-        if DEBUG or TAP is not None:
+        if (DEBUG or TAP is not None) and not GRAPHING:
             torch.cuda.synchronize()
             hh = cp.asnumpy(h)
-            if TAP is not None and (l + 1) in TAP and D["pos"] < TAP[l + 1].shape[0]:
-                ref = TAP[l + 1][D["pos"]]
+            if TAP is not None and (l + 1) in TAP and D["cur"] < TAP[l + 1].shape[0]:
+                ref = TAP[l + 1][D["cur"]]
                 rel = float(np.linalg.norm(hh - ref) / (np.linalg.norm(ref) + 1e-9))
                 print("   L%02d %s |h| %.4f ref %.4f rel %.3e%s" % (
                     l, "attn" if l in attn_layers else "gdn ", float(np.linalg.norm(hh)),
@@ -354,15 +350,62 @@ def step(tok):
     mixer(out_n, out_d, out_u, None, want_wr=False)
     K.q8_into(x, H, hq8, hs8, ha8)
     K.mv4k(out_ty, out_w, out_rows, H, hq8, hs8, ha8, logits)
-    D["pos"] += 1
+
+
+def prep(tok):
+    """host side of a token: the embedding row, the PLE rows, the position"""
+    emb_ = W.rows("token_embd.weight", [tok]).float().numpy()[0]
+    h[...] = cp.asarray(np.tile(emb_, hc))
+    posd[...] = D["pos"]
+    D["cur"] = D["pos"]
+    for l in ple_layers:
+        ple_rows_dev(layers[l], tok)
     ctx = m.ple_n - 1
     prev = list(D["ids"]) if D["ids"] is not None else [ple_eos] * ctx
     D["ids"] = np.asarray((prev + [tok])[-ctx:], np.int64)
+
+
+def step(tok):
+    prep(tok)
+    body()
+    D["pos"] += 1
     return cp.asnumpy(logits)
+
+
+def reset_state():
+    """a fresh sequence: every recurrent/conv/attention/PLE buffer and the position"""
+    for d in layers:
+        for k in ("S", "prev"):
+            if k in d:
+                d[k][...] = 0.0
+        for k in ("kc", "vc"):
+            if k in d:
+                d[k][...] = 0.0
+        if "pp" in d:
+            d["pp"][0][...] = 0.0; d["pp"][1][...] = 0.0; d["ppn"] = 0
+    posd[...] = 0
+    D["pos"] = 0; D["ids"] = None
+
+
+def make_graphs():
+    """one graph per PLE history buffer (the push alternates, so capture both roles)"""
+    graphs = []
+    st = cp.cuda.Stream()
+    for n in (0, 1):
+        for l in ple_layers:
+            layers[l]["ppn"] = n
+        st.begin_capture()
+        with st:
+            body()
+        g = st.end_capture()
+        graphs.append(cp.cuda.runtime.cudaGraphInstantiate(g))
+        reset_state()
+    return st, graphs
 
 
 TAP = None
 REFLOG = None
+GRAPHING = False
 if __name__ == "__main__":
     TAPF = os.path.join(os.environ.get("TEMP", "."), "qwen4-tap.npz")
     if os.environ.get("KINDI_TAP"):
@@ -383,19 +426,54 @@ if __name__ == "__main__":
     if MODE == "plan":
         setup_plan()
     lg = None
-    for pos, tk in enumerate(PROMPT):
+    GREP = None
+    if os.environ.get("KINDI_GRAPH"):
+        if MODE != "plan":
+            raise SystemExit("KINDI_GRAPH needs KINDI_MODE=plan (the ring path syncs per layer)")
+        if DEBUG or TAP is not None:
+            raise SystemExit("KINDI_GRAPH cannot run with the per-layer instrumentation")
         t0 = time.perf_counter()
-        lg = step(tk)
-        dt = time.perf_counter() - t0
-        print("pos %d tok %d -> argmax %d  %.3f s/token, %d uploads" % (
-            pos, tk, int(np.argmax(lg)), dt, uploads[0]), flush=True)
-    print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
-    toks = []
-    for i in range(int(os.environ.get("KINDI_GEN", "2"))):
-        tk = int(np.argmax(lg)); toks.append(tk)
-        t0 = time.perf_counter()
-        lg = step(tk)
-        print("gen %d -> %d  %.3f s/token" % (i, tk, time.perf_counter() - t0), flush=True)
+        GRAPHING = True
+        st, GREP = make_graphs()
+        GRAPHING = False
+        reset_state()
+        print("graphs captured in %.1f s (%d PLE buffers)" % (time.perf_counter() - t0, len(GREP)), flush=True)
+    if GREP is not None:
+        cur = 0
+        for pos, tk in enumerate(PROMPT):
+            prep(tk)
+            t0 = time.perf_counter()
+            cp.cuda.runtime.graphLaunch(GREP[cur], st.ptr); cur ^= 1
+            st.synchronize()
+            D["pos"] += 1
+            lg = cp.asnumpy(logits)
+            print("pos %d tok %d -> argmax %d  %.4f s/token, %d uploads" % (
+                pos, tk, int(np.argmax(lg)), time.perf_counter() - t0, uploads[0]), flush=True)
+        print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
+        N = int(os.environ.get("KINDI_GEN", "2"))
+        for i in range(N):
+            tk = int(np.argmax(lg))
+            prep(tk)
+            t1 = time.perf_counter()
+            cp.cuda.runtime.graphLaunch(GREP[cur], st.ptr); cur ^= 1
+            st.synchronize()
+            D["pos"] += 1
+            lg = cp.asnumpy(logits)
+            print("gen %d -> %d  %.4f s/token" % (i, tk, time.perf_counter() - t1), flush=True)
+    else:
+        for pos, tk in enumerate(PROMPT):
+            t0 = time.perf_counter()
+            lg = step(tk)
+            dt = time.perf_counter() - t0
+            print("pos %d tok %d -> argmax %d  %.3f s/token, %d uploads" % (
+                pos, tk, int(np.argmax(lg)), dt, uploads[0]), flush=True)
+        print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
+        toks = []
+        for i in range(int(os.environ.get("KINDI_GEN", "2"))):
+            tk = int(np.argmax(lg)); toks.append(tk)
+            t0 = time.perf_counter()
+            lg = step(tk)
+            print("gen %d -> %d  %.3f s/token" % (i, tk, time.perf_counter() - t0), flush=True)
     if MODE == "calib":
         from kindi.moe import MoESpec, Usage
         eb = {l: 2 * layers[l]["ebg"] + layers[l]["ebd"] for l in range(L)}
