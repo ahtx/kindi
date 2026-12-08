@@ -24,8 +24,10 @@ from kindi.qwen35moe_ref import Model
 from kindi import qwen4exp_quant as Q
 from kindi.moe import MoESpec, Usage, plan
 
+XROUTE = int(os.environ.get("KINDI_MOE_X", "1"))
+
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf")
-TMAX = 32
+TMAX = int(os.environ.get("KINDI_PREFILL_T", "32"))
 CTX = 4096
 PROMPT = [760, 6511, 314, 9338, 369]
 
@@ -124,19 +126,23 @@ def main():
                parts=cp.zeros(T * nused * H, cp.float32), yexp=cp.zeros((T, H), cp.float32),
                pslot=cp.zeros(T * nused, cp.int32), ptok=cp.zeros(T * nused, cp.int32),
                pwt=cp.zeros(T * nused, cp.float32),
+               sstart=cp.zeros(n_exp + 1, cp.int32), slen=cp.zeros(n_exp, cp.int32),
                shg=cp.zeros((T, fd), cp.float32), shu=cp.zeros((T, fd), cp.float32), shh=cp.zeros((T, fd), cp.float32),
                shq=cp.zeros(T * fd, cp.int8), shs=cp.zeros(T * fd // 32, cp.float32), sha=cp.zeros(T * fd // 32, cp.int32),
                ysh=cp.zeros((T, H), cp.float32), sg=cp.zeros((T, 1), cp.float32),
                logits=cp.zeros((T, out_rows), cp.float32))
 
     def gmv(wt_, ty, rows, cols, xq, xs, xa, xf, y, n, ldy):
-        """dense product by type: Q8_0 on the batched kernel, everything else row by row (interim)."""
+        """dense product by type: the batched 32-row kernels over sub-chunks, else row by row."""
         nb = cols // 32
+        xq, xs, xa, xf = xq.reshape(-1), xs.reshape(-1), xa.reshape(-1), xf.reshape(-1)
         if ty == 8:
-            K.gemmT8(wt_, rows, cols, xq, xs, y, n, ldy)
+            for b0 in range(0, n, 32):
+                K.gemmT8(wt_, rows, cols, xq[b0 * cols:], xs[b0 * nb:], y[b0:], min(32, n - b0), ldy)
             return
         if ty == 0:
-            K.gemmT32(wt_, rows, cols, xf, y, n, ldy)
+            for b0 in range(0, n, 32):
+                K.gemmT32(wt_, rows, cols, xf[b0 * cols:], y[b0:], min(32, n - b0), ldy)
             return
         for t in range(n):
             yr = y[t] if getattr(y, 'ndim', 2) == 2 else y[t * ldy:t * ldy + rows]
@@ -181,8 +187,9 @@ def main():
             gmv(d["router"], d["ty_router"], 256, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["r"], n, 256)
             K.topkT(buf["r"], 256, nused, buf["idx"], buf["wt"], n)
             np_ = n * nused
+            nsl = len(pl.on(l, "card"))
             K.route(buf["idx"], slotd[l], buf["wt"], nused, n, buf["pslot"], buf["ptok"], buf["pwt"],
-                    len(pl.on(l, "card")))
+                    nsl, buf["sstart"], buf["slen"])
             K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, buf["xq"], buf["xs"], buf["xa"],
                        buf["pslot"], buf["ptok"], np_, buf["he"])
             K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
@@ -213,7 +220,10 @@ def main():
     from kindi.lightning_tokenizer import LightningTokenizer
     tokz = LightningTokenizer(GGUF(P).kv, user_defined=True)
     text = open(os.path.join(ROOT, "docs", "A3B.md"), encoding="utf-8").read()
-    ids = tokz.encode(text, special=True)[:n]
+    ids = tokz.encode(text, special=True)
+    if len(ids) < n:
+        ids = (ids * (n // len(ids) + 1))[:n]
+    ids = ids[:n]
     t0 = time.perf_counter()
     for p0 in range(0, len(ids), TMAX):
         chunk(ids[p0:p0 + TMAX], p0)

@@ -1219,3 +1219,51 @@ gdn      14.0 (24 layers)   attn 0.9 (16 layers)   unattributed launches ~40
 Expert time is weight-traffic bound: 183 slots x 1.9 MB x 40 layers = 13.9 GB per chunk is 36 ms at
 384 GB/s; the remaining lever is a larger chunk (same slot weights serving more tokens), since at T=32
 each chunk re-reads everything.
+## First 4K prompt read, and the two walls it exposes
+
+The prefill driver now takes any chunk size (`KINDI_PREFILL_T`) and pads the read to exactly N tokens.
+
+```
+4096 tokens, Ornith-35B, 8 GB resident:
+  T=32   145.7 tok/s   219.64 ms/chunk
+  T=64   152.5 tok/s   419.55 ms/chunk
+  T=128  153.4 tok/s   834.21 ms/chunk     <- best 4K number so far
+5-id check at every chunk size: 11751, top5 [11751, 264, 271, 198, 279]
+```
+
+The 4K read is *slower per token* than the 256-token read (175.8 tok/s) because attention grows with the
+prefix. Measured on an empty cache (`k_moe_attnT`, 10 layers):
+
+```
+T= 32 pos0=   0    0.7 ms      T= 32 pos0=4096   79.7 ms
+T=128 pos0=   0    4.3 ms      T=128 pos0=4096  266.1 ms
+```
+
+At pos=4096 the chunk decomposes as: experts ~94 ms, **attention ~80 ms**, dense 15, gdn 14, norms 6,
+head 4.4, routing 2.5 = ~216 ms, matching the measured 219.6. Attention moves ~5.4 GMAC per chunk in
+80 ms (0.07 TMAC/s, 20x below the dense GEMM's 1.34): the kernel is one block per (head, token) with a
+block-wide reduction per key, so the next optimisation is a tiled flash-style attention over KV chunks.
+
+## Rejected with numbers: slot-major (gemm8c-form) expert kernels
+
+Implemented exactly as planned (`k_moe_gate_upX`/`k_moe_downX`: 8 rows of one slot x 4 of its pairs per
+warp, lane per (row,pair), full-row dot per lane, pair groups from `SSTART`/`SLEN`), verified correct
+(5 ids -> 11751; gate rel 2.8e-7, down rel 0), and measured against the per-pair kernels at four sizes:
+
+```
+                 gate (10 layers)        down (10 layers)
+np= 256  1.4/slot   pair 12.0   slot 40.2    pair 11.4   slot 50.1 ms
+np= 512  2.8/slot   pair 22.8   slot 42.5    pair 21.3   slot 50.4
+np=1024  5.6/slot   pair 44.2   slot 86.4    pair 40.3   slot 107.5
+np=2048 11.2/slot   pair 87.5   slot 169.0   pair 78.4   slot 163.1
+```
+
+Slot-major loses everywhere: 3.4x at 1.4 pairs/slot and still 2x at 11.2 pairs/slot, even though the
+per-warp arithmetic is identical. The dynamic pair-group loop indexes `acc[8]` at runtime, which lands in
+scratch memory, and the 1.4x lane waste never repays it. Removed from the source; the per-pair
+`gate_upT`/`downT16` kernels stand. Full-engine confirmation at T=128: 178.9 tok/s (per-pair) vs
+112.0 (slot-major).
+
+The per-pair expert cost is ~2.3 ms/layer (94 ms of a 32-token chunk) and scales linearly with np - it is
+issue-bound on the quantised block decode, not on weight traffic, which is why larger chunks give only a
+few percent.

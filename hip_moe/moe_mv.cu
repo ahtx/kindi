@@ -91,102 +91,106 @@ static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
 /* MXFP4 (type 39): 2 x the E2M1 code is an integer 0..12, exact in int8 for sdot4. */
 __device__ __constant__ signed char E2M1_2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
+/* One 32-value block of one row accumulated into acc: every type branch ends in the same
+ * acc = fma(xs[b], v, acc), so any caller that walks blocks in the same order reproduces the sum
+ * exactly. wlim is the row's true byte length (the in-kernel fence). */
+static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b, const signed char* xq,
+                                                      const float* xs, const int* xa, float acc,
+                                                      long long wlim) {
+    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
+    const int qoff = (ty == 12) ? 16 : 48;
+    if (ty == 8) {               /* Q8_0: fp16 scale + 32 int8, exact sdot4 (also the expert down=8 case) */
+        if ((long long)b * 34 + 34 > wlim) return acc;
+        const u8* qb = r + (long long)b * 34;
+        const float d = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
+        int S = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++)
+            S = sdot4(*(const int*)(qb + 2 + 4 * i), *(const int*)(xq + ((long long)b << 5) + 4 * i), S);
+        return __fmaf_rn(d * xs[b], (float)S, acc);
+    }
+    if (ty == 39) {              /* MXFP4: 17 bytes per 32 values, E8M0 scale + 16 E2M1 nibbles */
+        if ((long long)b * 17 + 17 > wlim) return acc;
+        const u8* mb = r + (long long)b * 17;
+        const float d = exp2f((float)((int)mb[0] - 127));
+        int S = 0;
+        #pragma unroll
+        for (int g = 0; g < 8; g++) {
+            const int v = 4 * g;
+            int c4 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int jj = v + k;
+                const int code = (mb[1 + (jj & 15)] >> (4 * (jj >> 4))) & 15;
+                c4 |= (((int)E2M1_2[code]) & 0xFF) << (8 * k);
+            }
+            S = sdot4(c4, *(const int*)(xq + ((long long)b << 5) + v), S);
+        }
+        return __fmaf_rn(0.5f * d * xs[b], (float)S, acc);
+    }
+    if ((long long)(b >> 3) * bb + bb > wlim) return acc;
+    const u8* sb = r + (long long)(b >> 3) * bb;
+    if (ty == 14) {              /* Q6_K: w = d * sc * (q - 32), sc an int8 per 16 values.
+                                    q - 32 fits signed int8, so the dot needs no correction. */
+        const int n = (b & 7) >> 2, p = b & 3;
+        const u8* ql = sb + 64 * n;
+        const u8* qh = sb + 128 + 32 * n;
+        int S0 = 0, S1 = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int q4 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int v = 4 * i + k;
+                const int lo = (p & 1) ? ql[32 + v] : ql[v];
+                const int q = ((p & 2) ? (lo >> 4) : (lo & 15)) | (((qh[v] >> (2 * p)) & 3) << 4);
+                q4 |= ((q - 32) & 0xFF) << (8 * k);
+            }
+            const int xq4 = *(const int*)(xq + ((long long)b << 5) + 4 * i);
+            if (i < 4) S0 = sdot4(q4, xq4, S0); else S1 = sdot4(q4, xq4, S1);
+        }
+        const float d = h2f_bits((unsigned short)(sb[208] | (sb[209] << 8)));
+        const int s0 = (int)(signed char)sb[192 + 8 * n + 2 * p];
+        const int s1 = (int)(signed char)sb[192 + 8 * n + 2 * p + 1];
+        const float v = d * ((float)s0 * (float)S0 + (float)s1 * (float)S1);
+        return __fmaf_rn(xs[b], v, acc);
+    }
+    const int j = b & 7, k = j & 3, u = j >> 2;
+    const int x = sb[4 + k], y = sb[4 + k + 4], z = sb[4 + k + 8];
+    const int sc = ((u ? z : x) & 15) | ((x >> (2 * u)) & 48);
+    const int mn = ((u ? (z >> 4) : y) & 15) | ((y >> (2 * u)) & 48);
+    const u8* qs = sb + qoff + 32 * (j >> 1);
+    int S = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int n = 4 * i;
+        int q4;
+        if (ty == 12) {
+            q4 = (j & 1) ? ((qs[n] >> 4) | ((qs[n + 1] >> 4) << 8) | ((qs[n + 2] >> 4) << 16) | ((qs[n + 3] >> 4) << 24))
+                         : ((qs[n] & 15) | ((qs[n + 1] & 15) << 8) | ((qs[n + 2] & 15) << 16) | ((qs[n + 3] & 15) << 24));
+        } else {
+            const int h0 = (sb[16 + n] >> j) & 1, h1 = (sb[16 + n + 1] >> j) & 1;
+            const int h2 = (sb[16 + n + 2] >> j) & 1, h3 = (sb[16 + n + 3] >> j) & 1;
+            q4 = (j & 1) ? (((qs[n] >> 4) | (h0 << 4)) | (((qs[n + 1] >> 4) | (h1 << 4)) << 8) |
+                            (((qs[n + 2] >> 4) | (h2 << 4)) << 16) | (((qs[n + 3] >> 4) | (h3 << 4)) << 24))
+                         : (((qs[n] & 15) | (h0 << 4)) | (((qs[n + 1] & 15) | (h1 << 4)) << 8) |
+                            (((qs[n + 2] & 15) | (h2 << 4)) << 16) | (((qs[n + 3] & 15) | (h3 << 4)) << 24));
+        }
+        S = sdot4(q4, *(const int*)(xq + ((long long)b << 5) + n), S);
+    }
+    const float d = h2f_bits((unsigned short)(sb[0] | (sb[1] << 8)));
+    const float dmin = h2f_bits((unsigned short)(sb[2] | (sb[3] << 8)));
+    const float v = d * (float)sc * (float)S - dmin * (float)mn * (float)xa[b];
+    return __fmaf_rn(xs[b], v, acc);
+}
+
 static __device__ __forceinline__ float moe_row_sum(int ty, const u8* r, int nb, const signed char* xq,
                                                     const float* xs, const int* xa, int lane, int step) {
     /* in-kernel fence: the row's true byte length from its type. A block whose offset would pass it is
        skipped (contributes 0) instead of reading out of bounds and taking the device down. */
     const long long wlim = moe_rb(ty, nb << 5);
-    const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
-    const int qoff = (ty == 12) ? 16 : 48;
     float acc = 0.f;
-    for (int b = lane; b < nb; b += step) {
-        if (ty == 8) {               /* Q8_0: fp16 scale + 32 int8, exact sdot4 (also the expert down=8 case) */
-            if ((long long)b * 34 + 34 > wlim) continue;
-            const u8* qb = r + (long long)b * 34;
-            const float d = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
-            int S = 0;
-            #pragma unroll
-            for (int i = 0; i < 8; i++)
-                S = sdot4(*(const int*)(qb + 2 + 4 * i), *(const int*)(xq + ((long long)b << 5) + 4 * i), S);
-            acc = __fmaf_rn(d * xs[b], (float)S, acc);
-            continue;
-        }
-        if (ty == 39) {              /* MXFP4: 17 bytes per 32 values, E8M0 scale + 16 E2M1 nibbles */
-            if ((long long)b * 17 + 17 > wlim) continue;
-            const u8* mb = r + (long long)b * 17;
-            const float d = exp2f((float)((int)mb[0] - 127));
-            int S = 0;
-            #pragma unroll
-            for (int g = 0; g < 8; g++) {
-                const int v = 4 * g;
-                int c4 = 0;
-                #pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    const int jj = v + k;
-                    const int code = (mb[1 + (jj & 15)] >> (4 * (jj >> 4))) & 15;
-                    c4 |= (((int)E2M1_2[code]) & 0xFF) << (8 * k);
-                }
-                S = sdot4(c4, *(const int*)(xq + ((long long)b << 5) + v), S);
-            }
-            acc = __fmaf_rn(0.5f * d * xs[b], (float)S, acc);
-            continue;
-        }
-        if ((long long)(b >> 3) * bb + bb > wlim) continue;
-        const u8* sb = r + (long long)(b >> 3) * bb;
-        if (ty == 14) {              /* Q6_K: w = d * sc * (q - 32), sc an int8 per 16 values.
-                                        q - 32 fits signed int8, so the dot needs no correction. */
-            const int n = (b & 7) >> 2, p = b & 3;
-            const u8* ql = sb + 64 * n;
-            const u8* qh = sb + 128 + 32 * n;
-            int S0 = 0, S1 = 0;
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                int q4 = 0;
-                #pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    const int v = 4 * i + k;
-                    const int lo = (p & 1) ? ql[32 + v] : ql[v];
-                    const int q = ((p & 2) ? (lo >> 4) : (lo & 15)) | (((qh[v] >> (2 * p)) & 3) << 4);
-                    q4 |= ((q - 32) & 0xFF) << (8 * k);
-                }
-                const int xq4 = *(const int*)(xq + ((long long)b << 5) + 4 * i);
-                if (i < 4) S0 = sdot4(q4, xq4, S0); else S1 = sdot4(q4, xq4, S1);
-            }
-            const float d = h2f_bits((unsigned short)(sb[208] | (sb[209] << 8)));
-            const int s0 = (int)(signed char)sb[192 + 8 * n + 2 * p];
-            const int s1 = (int)(signed char)sb[192 + 8 * n + 2 * p + 1];
-            const float v = d * ((float)s0 * (float)S0 + (float)s1 * (float)S1);
-            acc = __fmaf_rn(xs[b], v, acc);
-            continue;
-        }
-        const int j = b & 7, k = j & 3, u = j >> 2;
-        const int x = sb[4 + k], y = sb[4 + k + 4], z = sb[4 + k + 8];
-        const int sc = ((u ? z : x) & 15) | ((x >> (2 * u)) & 48);
-        const int mn = ((u ? (z >> 4) : y) & 15) | ((y >> (2 * u)) & 48);
-        const u8* qs = sb + qoff + 32 * (j >> 1);
-        int S = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            const int n = 4 * i;
-            int q4;
-            if (ty == 12) {
-                q4 = (j & 1) ? ((qs[n] >> 4) | ((qs[n + 1] >> 4) << 8) | ((qs[n + 2] >> 4) << 16) | ((qs[n + 3] >> 4) << 24))
-                             : ((qs[n] & 15) | ((qs[n + 1] & 15) << 8) | ((qs[n + 2] & 15) << 16) | ((qs[n + 3] & 15) << 24));
-            } else {
-                const int h0 = (sb[16 + n] >> j) & 1, h1 = (sb[16 + n + 1] >> j) & 1;
-                const int h2 = (sb[16 + n + 2] >> j) & 1, h3 = (sb[16 + n + 3] >> j) & 1;
-                q4 = (j & 1) ? (((qs[n] >> 4) | (h0 << 4)) | (((qs[n + 1] >> 4) | (h1 << 4)) << 8) |
-                                (((qs[n + 2] >> 4) | (h2 << 4)) << 16) | (((qs[n + 3] >> 4) | (h3 << 4)) << 24))
-                             : (((qs[n] & 15) | (h0 << 4)) | (((qs[n + 1] & 15) | (h1 << 4)) << 8) |
-                                (((qs[n + 2] & 15) | (h2 << 4)) << 16) | (((qs[n + 3] & 15) | (h3 << 4)) << 24));
-            }
-            S = sdot4(q4, *(const int*)(xq + ((long long)b << 5) + n), S);
-        }
-        const float d = h2f_bits((unsigned short)(sb[0] | (sb[1] << 8)));
-        const float dmin = h2f_bits((unsigned short)(sb[2] | (sb[3] << 8)));
-        const float v = d * (float)sc * (float)S - dmin * (float)mn * (float)xa[b];
-        acc = __fmaf_rn(xs[b], v, acc);
-    }
+    for (int b = lane; b < nb; b += step) acc = moe_block_acc(ty, r, b, xq, xs, xa, acc, wlim);
     return acc;
 }
 
@@ -461,7 +465,8 @@ extern "C" __global__ void k_moe_lookup(const int* IDX, const int* SLOT, int n, 
  * and, within a slot, at most one pair per token, so combineT's per-token sum order is unchanged. */
 #define MOE_NS_MAX 1024
 extern "C" __global__ void k_moe_route(const int* IDX, const int* SLOT, const float* WT, int nk, int T,
-                                       int* PSLOT, int* PTOK, float* PWT, int ns) {
+                                       int* PSLOT, int* PTOK, float* PWT, int ns,
+                                       int* SSTART, int* SLEN) {
     __shared__ int cnt[MOE_NS_MAX], cur[MOE_NS_MAX];
     const int tid = threadIdx.x, bd = blockDim.x;
     const int np = nk * T;
@@ -477,7 +482,12 @@ extern "C" __global__ void k_moe_route(const int* IDX, const int* SLOT, const fl
     __syncthreads();
     if (tid == 0) {
         int acc = 0;
-        for (int i = 0; i < ns; i++) { const int c = cnt[i]; cur[i] = acc; acc += c; }
+        for (int i = 0; i < ns; i++) {
+            const int c = cnt[i];
+            cur[i] = acc; SSTART[i] = acc; SLEN[i] = c;
+            acc += c;
+        }
+        SSTART[ns] = acc;
     }
     __syncthreads();
     for (int q = tid; q < np; q += bd) {
