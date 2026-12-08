@@ -907,3 +907,24 @@ Validation order after the reboot (no deviation):
    separate process with a device query after each;
 2. only then Qwen3.5 at full size;
 3. any 719 still means reboot, but the fence removes the known causes.
+## Qwen3.5 crash: device down again; the next fence must be inside the kernel
+
+Evidence gathered without the GPU:
+- expert types: (gate, up, down) = (39, 39, 39) x28 and (39, 39, 14) x12 - gate and up always match, so
+  the single-type `gate_up` and its slot stride are consistent with the upload;
+- the six type probes (0, 8, 12, 13, 14, 39) at 32x256 all ran and the device stayed healthy;
+- the full Qwen3.5 run then faulted 719 during the first token's layers and the device disappeared.
+
+So the remaining classes are indices a host fence cannot evaluate: an expert slot, the activation
+length inside `moe_row_dot`, or a glue kernel's grid/index at full size (the probes did not cover
+`gate_up`/`down` at real slot counts, nor the 2048/4096-wide glue).
+
+The only fence that cannot reboot the box is **device-side**: pass the byte length of W to
+`moe_row_dot`/`gate_up`/`down` and return 0 for any block whose offset would pass it. Plan:
+1. add `long long wlim` to `moe_row_dot` and check every branch's block offset against it (a compare per
+   block, negligible against the loads);
+2. add the same limit to the activation reads (xq/xs) so a bad `cols` cannot walk off;
+3. callers pass `fence.nbytes(w)` (the wrappers already compute it);
+4. only then reboot, rerun the 32x256 probe **through gate_up/down too**, then Qwen3.5.
+
+The card is down again; a reboot is needed before step 4.
