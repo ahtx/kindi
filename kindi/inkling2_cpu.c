@@ -864,6 +864,90 @@ static void kp_run(ik_fn fn, void* arg) {
     }
 }
 
+/* ---------------------------------------------------------------- fused i-quant dots (AVX2)
+ *
+ * The shipped files' expert formats decode *inside* the dot: a block becomes a biased int8 vector with
+ * one scale, and a maddubs chain consumes 16 values at a time against the q8 activation. `sx` is
+ * sum(x) over each 16-value group of that activation (the +128 bias correction). The grid values are
+ * integers, so the result is the same sum ikdeq_row produces, without materialising a float row.
+ */
+static const unsigned char ik_iq4nl_u8[16] = {
+    1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241
+};
+
+static void ik_sx16(const int8_t* xq, int cols, int* sx) {
+#if IK_AVX2
+    const __m256i ones = _mm256_set1_epi8(1);
+    for (int g = 0; g < cols / 32; g++) {
+        const __m256i xv = _mm256_loadu_si256((const __m256i*)(xq + (size_t)g * 32));
+        const __m256i p = _mm256_maddubs_epi16(ones, xv);
+        const __m256i t = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+        int32_t r[8];
+        _mm256_storeu_si256((__m256i*)r, t);
+        sx[2 * g] = r[0] + r[1] + r[2] + r[3];
+        sx[2 * g + 1] = r[4] + r[5] + r[6] + r[7];
+    }
+#else
+    for (int g = 0; g < cols / 16; g++) {
+        int t = 0;
+        for (int i = 0; i < 16; i++) t += xq[g * 16 + i];
+        sx[g] = t;
+    }
+#endif
+}
+
+#if IK_AVX2
+static inline int ik_dot16(const uint8_t* q, const int8_t* x, int sx) {
+    const __m128i qv = _mm_loadu_si128((const __m128i*)q);
+    const __m128i xv = _mm_loadu_si128((const __m128i*)x);
+    __m128i p = _mm_maddubs_epi16(qv, xv);
+    p = _mm_madd_epi16(p, _mm_set1_epi16(1));
+    int32_t r[4];
+    _mm_storeu_si128((__m128i*)r, p);
+    return r[0] + r[1] + r[2] + r[3] - 128 * sx;
+}
+#endif
+
+/* IQ4_NL: 18 bytes per 32 values, the low nibbles are the first 16 values */
+static inline float ik_iq4nl_dot32(const uint8_t* blk, const int8_t* xq, const int* sx, float hd) {
+    const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
+#if IK_AVX2
+    const __m128i lut = _mm_loadu_si128((const __m128i*)ik_iq4nl_u8);
+    const __m128i v = _mm_loadu_si128((const __m128i*)(blk + 2));
+    uint8_t q0[16], q1[16];
+    _mm_storeu_si128((__m128i*)q0, _mm_shuffle_epi8(lut, _mm_and_si128(v, _mm_set1_epi8(0x0F))));
+    _mm_storeu_si128((__m128i*)q1, _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(v, 4), _mm_set1_epi8(0x0F))));
+    return d * hd * (float)(ik_dot16(q0, xq, sx[0]) + ik_dot16(q1, xq + 16, sx[1]));
+#else
+    int s = 0;
+    for (int j = 0; j < 16; j++) s += ik_kv_iq4nl[blk[2 + j] & 0x0F] * xq[j];
+    for (int j = 0; j < 16; j++) s += ik_kv_iq4nl[blk[2 + j] >> 4] * xq[16 + j];
+    return d * hd * (float)s;
+#endif
+}
+
+/* Q2_0: 18 bytes per 64 values, 2-bit codes, value = d * (code - 1) */
+static inline float ik_q20_dot64(const uint8_t* blk, const int8_t* xq, const int* sx, const float* hd) {
+    const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
+    float acc = 0.f;
+    for (int g = 0; g < 2; g++) {
+        const uint8_t* qs = blk + 2 + 8 * g;
+        uint8_t q[32];
+        for (int j = 0; j < 32; j++) {
+            const int code = (qs[j >> 2] >> (2 * (j & 3))) & 3;
+            q[j] = (uint8_t)(code - 1 + 128);
+        }
+#if IK_AVX2
+        const int s = ik_dot16(q, xq + 32 * g, sx[2 * g]) + ik_dot16(q + 16, xq + 32 * g + 16, sx[2 * g + 1]);
+#else
+        int s = 0;
+        for (int j = 0; j < 32; j++) s += (q[j] - 128) * xq[32 * g + j];
+#endif
+        acc += hd[g] * (float)s;
+    }
+    return d * acc;
+}
+
 /* ---------------------------------------------------------------- GEMV / GEMM kernels */
 typedef struct {
     int rows, cols, type;
@@ -2449,18 +2533,45 @@ static void moe_dn_job(int tid, void* arg) {
                     }
                 }
             } else {
-                /* the file's own down format (IQ4_NL/Q2_0/IQ4_XS/...): decode each row once */
-                const size_t rbd = ikdeq_row_bytes(pl->exp_dn_type, IK_FF);
+                const int dty = pl->exp_dn_type;
+                const size_t rbd = ikdeq_row_bytes(dty, IK_FF);
                 const float wsd = (pl->has_exp_scale) ? pl->exp_dn_scale[e] : 1.0f;
-                float* rowd = mg_deq(tid);
-                for (int r = 0; r < MOE_DN_ROWS; r++) {
-                    ikdeq_row(pl->exp_dn_type, w + (size_t)(r0 + r) * rbd, rowd, IK_FF);
+                if (dty == 20 || dty == 42) {
+                    /* IQ4_NL / Q2_0: decode inside the int8 dot against the q8 activation of dyn_h */
+                    int sx[IK_FF / 16];
                     for (int ti = 0; ti < nt; ti++) {
-                        const float* ht = MO.dyn_h + (size_t)(base_p + ti) * IK_FF;
-                        float s = 0.f;
-                        for (int i = 0; i < IK_FF; i++) s = fmaf(rowd[i], ht[i], s);
+                        const int8_t* hq = MO.hq + (size_t)(base_p + ti) * IK_FF;
+                        const float* hd = MO.hd + (size_t)(base_p + ti) * (IK_FF / QK_Q8);
                         int tk = MO.tok_idx[base_p + ti], sl = MO.tok_slot[base_p + ti];
-                        MO.out[((size_t)tk * IK_NU + sl) * IK_D + r0 + r] = s * wsd;
+                        float* dst = MO.out + ((size_t)tk * IK_NU + sl) * IK_D + r0;
+                        ik_sx16(hq, IK_FF, sx);
+                        for (int r = 0; r < MOE_DN_ROWS; r++) {
+                            const uint8_t* row = w + (size_t)(r0 + r) * rbd;
+                            float acc = 0.f;
+                            if (dty == 20) {
+                                for (int b = 0; b < IK_FF / 32; b++)
+                                    acc += ik_iq4nl_dot32(row + (size_t)b * 18, hq + (size_t)b * 32,
+                                                          sx + 2 * b, hd[b]);
+                            } else {
+                                for (int b = 0; b < IK_FF / 64; b++)
+                                    acc += ik_q20_dot64(row + (size_t)b * 18, hq + (size_t)b * 64,
+                                                        sx + 4 * b, hd + 2 * b);
+                            }
+                            dst[r] = acc * wsd;
+                        }
+                    }
+                } else {
+                    /* the other vendor formats (IQ4_XS/Q8_0/...): decode each row once */
+                    float* rowd = mg_deq(tid);
+                    for (int r = 0; r < MOE_DN_ROWS; r++) {
+                        ikdeq_row(dty, w + (size_t)(r0 + r) * rbd, rowd, IK_FF);
+                        for (int ti = 0; ti < nt; ti++) {
+                            const float* ht = MO.dyn_h + (size_t)(base_p + ti) * IK_FF;
+                            float s = 0.f;
+                            for (int i = 0; i < IK_FF; i++) s = fmaf(rowd[i], ht[i], s);
+                            int tk = MO.tok_idx[base_p + ti], sl = MO.tok_slot[base_p + ti];
+                            MO.out[((size_t)tk * IK_NU + sl) * IK_D + r0 + r] = s * wsd;
+                        }
                     }
                 }
             }

@@ -2256,3 +2256,40 @@ Speed is the open end: the raw formats run through a scalar decode-and-dot (0.9 
 against 48 layer-evaluations a token). The fast route is the one the engine was built for: an int8
 decomposition of the grid formats for the expert kernels, or a repack of the experts to NVFP4/IQ2 for
 the GPU path (which streams only the usage plan's hot experts to the card).
+## Inkling speed: the CPU ceiling, and what the community numbers say
+
+The ported engine's CPU path decodes the shipped files' vendor formats in a scalar loop. Measured on
+this box (Ryzen, 6 cores/12 threads), one token is 48 layer applications x 8 experts = ~3 G active
+weight values, and at ~275 M values/s per thread that is 0.9 s.
+
+Community decode numbers for this model (awesome-inkling), same 26.4B/3.4B-active architecture:
+
+| hardware | engine | decode |
+|---|---|---|
+| RX 7900 XTX (RDNA3, ROCm/Windows) | patched llama.cpp | 59-60 tok/s |
+| Strix Halo iGPU (RDNA3.5) | Gufo HIP | 45 tok/s |
+| RTX 5060 Ti 8 GB | inkling-8gb (llama.cpp) | 21 tok/s |
+| 2x RTX 3060 | llama.cpp | 30 tok/s |
+| **this box, CPU only** | this engine | **0.69 s/token = 1.5 tok/s** |
+
+The CPU is running the wrong engine: the 6700 XT is idle because the Inkling GPU path in this tree
+(`inkling2_gpu.cu` + `inkling2_gpu.py`) is a CUDA-host/Metal design (`-lcudart`, `/usr/local/cuda`),
+which cannot load on ROCm. A native-HIP backend is the only route to the 30-60 tok/s class.
+
+### What landed now
+
+- `ik_iq4nl_dot32` / `ik_q20_dot64` / `ik_sx16` / `ik_dot16` (AVX2): the down experts' IQ4_NL and Q2_0
+  (21 + 3 layers) decode inside the int8 dot against the q8 activation - nibbles through `pshufb`
+  with the 16-level table, no float row materialised. 0.90 -> 0.69 s/token (1.5 tok/s), text
+  unchanged; prefill 0.39 -> 0.33 s/token.
+- `tools/inkling2_reference.py`: the upstream fp32 reference (Splash's executable spec) with a `Q2_0`
+  reader shim, to grade this engine's logits against it.
+
+### The plan for the GPU (the 20-40x)
+
+`hip_moe` is the proven pattern here: dense resident, the usage plan's experts resident, int8 dots at
+~300 GB/s. Inkling's sizes suit it (dense ~2-3 GB, experts ~7 GB at Q2_0 in 12 GB of VRAM), and the
+architecture's dense ops are 2304-win matvecs. What is needed: a native-HIP backend for the Inkling
+applications (attention with relative bias/sink, the short convolutions, the block mixes, the loop
+messages) plus expert kernels for IQ1_S/IQ2_*/IQ3_*/IQ4_NL/Q2_0 - the same shape of work as the five
+qwen35moe models already running on the card.
