@@ -7,13 +7,18 @@ loaded, no kernel is compiled and no support claim is made.  The three paths it
 names are the ones the tree actually has:
 
 * **Bonsai dense packs** - ``KINDI_DEVICE=intel`` builds ``ArcEngine`` for the
-  measured 2.5 27B pack; the smaller packs (and a same-shaped Bonsai 2 27B)
+  measured 2.5 27B and Bonsai 2 2B packs; the other packs (including a
+  same-shaped Bonsai 2 27B and a 2B pack from another source quantization)
   remain ``intel-step`` probes.  The report
   prices the resident ternary weights and the host K/V cache, including the q8_0
   and k8v4 sizes, so a context can be chosen before the card runs out.
 * **Dory 1.0** - ``tools/dory_reference.py --device Arc`` keeps the Q5_K and
   Q6_K matrices in their GGUF blocks on the card.  It is a reference forward,
   not a serving engine; the KV envelope comes from ``kindi.dory``.
+* **Qwen4-35B-A3B** - ``tools/qwen4_arc_reference.py --device Arc`` keeps a
+  bounded hot set of the routed experts' Q4_K / IQ4_XS / Q5_K blocks on the card,
+  with the dense path, attention and the shared expert in the fp32 reference.
+  It is a reference forward, not a serving engine.
 * **Inkling 2 Mini** - the CPU engine is the only path.  ``inkling2_gpu.cu`` is
   CUDA/NVRTC, so the report says why Arc is not available instead of presenting
   the CUDA modes as a card path.
@@ -123,7 +128,7 @@ def _int_bytes(value):
 
 
 def _bonsai(path, ctx, device):
-    from .intel_gate import SERVER_MODEL, server_supported
+    from .intel_gate import server_name
 
     man = load_json(os.path.join(path, "kindi_pack.json"))
     dims = man.get("dimensions") or {}
@@ -140,7 +145,8 @@ def _bonsai(path, ctx, device):
         raise ValueError("%s: kindi_pack.json does not carry the weight byte counts" % path)
     kv = _kv_sizes(n_attn, ctx, kv_heads, head_dim)
     max_ctx = int(man.get("context_length") or 0)
-    server = server_supported(man)
+    measured = server_name(man)
+    server = measured is not None
     max_alloc = device.get("max_alloc_mib")
     chunked = bool(max_alloc and parts["bcodes_bytes"] > int(max_alloc) * 1024 * 1024)
     # The host-attention server path no longer reserves the unused device K/V
@@ -170,10 +176,9 @@ def _bonsai(path, ctx, device):
         "fits": fits,
         "headroom_bytes": headroom,
         "path_kind": "server" if server else "probe",
-        "reason": ("ArcEngine serves the measured %s pack (width 5120, 64 layers)"
-                   % SERVER_MODEL if server else
-                   "ArcEngine is gated to the measured %s pack; use intel-step for "
-                   "this pack" % SERVER_MODEL),
+        "reason": ("ArcEngine serves the measured %s pack" % measured if server else
+                   "ArcEngine is gated to the measured Bonsai 2.5 27B and Bonsai 2 2B "
+                   "packs; use intel-step for this pack"),
         "command": (_intel_prefix() + _pasteable(
                          [sys.executable, "-m", "kindi", "--pack", os.path.abspath(path),
                           "--ctx", str(ctx), "serve"])
@@ -268,6 +273,133 @@ def _dory(path, g, ctx, loops, device):
     }
 
 
+def _qwen4_command(path, hot_gb):
+    """The Qwen4 Arc reference command, absolute so any cwd works."""
+    return _pasteable([sys.executable, os.path.join(_REPO_ROOT, "tools", "qwen4_arc_reference.py"),
+                       "--model", os.path.abspath(path), "--device", "Arc",
+                       "--hot-gb", "%.1f" % hot_gb, "--prompt", "The capital of France is",
+                       "--n-new", "1"])
+
+
+def _qwen4(path, g, ctx, device):
+    from .qwen4exp_arc import KERNELS as ARC_EXPERT_KERNELS
+    from .qwen4exp_meta import main_layer_count, shards
+    from .qwen4exp_quant import NAMES as QUANT_NAMES
+    from .qwen4exp_quant import nbytes as quant_nbytes
+
+    expected = shards(path)
+    files = [p for p in expected if os.path.isfile(p)]
+    missing = [os.path.basename(p) for p in expected if not os.path.isfile(p)]
+    base = _gguf(files[0]) if files else g
+    kv = base.kv or {}
+    arch = kv.get("general.architecture")
+    if arch != "qwen4exp":
+        raise ValueError("%s declares architecture %r, not qwen4exp" % (path, arch))
+    total = sum(os.path.getsize(p) for p in files)
+    expert_bytes = ple_bytes = dense_bytes = mtp_bytes = 0
+    expert_types = {}
+    expert_tensors = 0
+    layers = main_layer_count(kv, arch)
+    # The PLE table lives in a later shard (Unsloth's file: shard 2), so the byte
+    # classes must be summed over every shard's index, not just the first one.
+    # Blocks at or past the main-layer count are the MTP block, not the model.
+    for p in files:
+        shard = _gguf(p)
+        for name, ne, ty, _off in shard.tensors:
+            n = _tensor_values((name, ne, ty, _off))
+            size = quant_nbytes(ty, n)
+            layer = int(name.split(".")[1]) if name.startswith("blk.") else -1
+            if layer >= layers:
+                mtp_bytes += size
+                continue
+            if layer >= 0 and "_exps." in name:
+                expert_bytes += size
+                expert_types[ty] = expert_types.get(ty, 0) + 1
+                expert_tensors += 1
+            elif name == "per_layer_token_embd.weight":
+                ple_bytes += size
+            else:
+                dense_bytes += size
+    nextn = int(kv.get(arch + ".nextn_predict_layers", 0) or 0)
+    max_ctx = int(kv.get(arch + ".context_length", 0) or 0)
+    warnings = ["the fit line is the device hot-set ceiling only; the fp32 dense path, "
+                "the shared expert, attention and the PLE table stay in host memory"]
+    hot_setting = 10.0
+    raw_hot = os.environ.get("KINDI_QWEN4_HOT_GB")
+    if raw_hot:
+        try:
+            hot_setting = float(raw_hot)
+            if hot_setting < 0:
+                raise ValueError
+        except ValueError:
+            warnings.append("KINDI_QWEN4_HOT_GB=%r is not a non-negative number; using 10 GiB"
+                            % raw_hot)
+            hot_setting = 10.0
+    budget = max(0, int(device.get("global_mem_mib") or 0) - RESERVE_MIB) * 1024 * 1024
+    hot = min(int(hot_setting * (1 << 30)), expert_bytes)
+    if budget:
+        hot = min(hot, budget)
+    if missing:
+        warnings.append("%d of %d shards are missing (%s); the file is incomplete"
+                        % (len(missing), len(expected), ", ".join(missing)))
+    if nextn:
+        warnings.append("this file has %d blocks with nextn_predict_layers=%d: blk.%d is "
+                        "the MTP block and only the first %d blocks run as the model"
+                        % (layers + nextn, nextn, layers, layers))
+    if expert_bytes > hot:
+        warnings.append("the routed experts are %.2f GiB; the %.2f GiB hot set "
+                        "uploads a cold expert before use and evicts the least recently used one"
+                        % (expert_bytes / (1 << 30), hot / (1 << 30)))
+    if ple_bytes:
+        warnings.append("the per-layer embedding table is %.2f GiB and is read row by row from "
+                        "the GGUF on the host" % (ple_bytes / (1 << 30)))
+    if total and budget and total > budget:
+        warnings.append("the whole file is %.2f GiB and does not fit the card; no full-device "
+                        "residency is claimed" % (total / (1 << 30)))
+    unsupported = sorted(set(expert_types) - set(ARC_EXPERT_KERNELS))
+    unsupported_names = [QUANT_NAMES.get(t, str(t)) for t in unsupported]
+    if unsupported:
+        warnings.append("routed expert blocks of type %s have no Arc kernel; the reference "
+                        "command is not offered" % ", ".join(unsupported_names))
+    usable = not unsupported and not missing
+    path_kind = "reference" if usable else "none"
+    command = _qwen4_command(path, hot_setting) if usable else ""
+    if missing:
+        reason = "the file is incomplete: missing shard(s) %s" % ", ".join(missing)
+    elif unsupported:
+        reason = ("no Arc expert kernel for this file's routed block types (%s)"
+                  % ", ".join(unsupported_names))
+    else:
+        reason = ("the ArcExperts reference runs the routed Q4_K/IQ4_XS/Q5_K/Q6_K expert "
+                  "matvecs on the card; dense layers, attention, the shared expert and "
+                  "sampling stay on the host. It is not a serving engine.")
+    return {
+        "family": "qwen4",
+        "id": kv.get("general.name") or "Qwen4-35B-A3B",
+        "path": os.path.abspath(path),
+        "architecture": arch,
+        "geometry": {"layers": layers, "mtp_blocks": nextn, "embd": kv.get(arch + ".embedding_length"),
+                     "experts": kv.get(arch + ".expert_count"),
+                     "used_experts": kv.get(arch + ".expert_used_count"),
+                     "context_length": max_ctx},
+        "weights": {"stored_bytes": total, "expert_bytes": expert_bytes,
+                    "ple_bytes": ple_bytes, "dense_bytes": dense_bytes,
+                    "mtp_bytes": mtp_bytes, "device_hot_bytes": hot},
+        "tensors": {"experts": expert_tensors},
+        "expert_types": {str(k): v for k, v in sorted(expert_types.items())},
+        "kv": {"note": "the reference keeps its state in host memory per sequence"},
+        "resident_bytes": 0,
+        "max_ctx": max_ctx,
+        "fits": None,
+        "headroom_bytes": None,
+        "path_kind": path_kind,
+        "reason": reason,
+        "command": command,
+        "warnings": warnings,
+        "chunked_codes": False,
+    }
+
+
 def _inkling(path, g, ctx, device):
     from .inkling2 import Spec
 
@@ -331,12 +463,16 @@ def inspect_path(path, ctx=4096, loops=2, device_name=None, caps=None):
         arch = (g.kv or {}).get("general.architecture")
         if arch == "dory":
             model = _dory(path, g, ctx, loops, dev)
+        elif arch == "qwen4exp":
+            model = _qwen4(path, g, ctx, dev)
         elif arch == "inkling2_loop":
             model = _inkling(path, g, ctx, dev)
         else:
             raise ValueError("%s declares architecture %r; expected a Bonsai pack or a "
-                             "dory/inkling2_loop GGUF" % (path, arch))
+                             "dory/qwen4exp/inkling2_loop GGUF" % (path, arch))
     result = "ok" if model.get("fits") is not False else "does-not-fit"
+    if model.get("family") == "qwen4" and model.get("path_kind") == "none":
+        result = "unsupported"
     if dev.get("available") and dev.get("arc") and "a770" not in str(dev.get("name")).lower():
         model.setdefault("warnings", []).insert(
             0, "the measured card is the Arc A770; this %s has no hardware run here" % dev.get("name"))
@@ -407,17 +543,33 @@ def render(report):
                      % (report["loops"], _human_bytes(model["kv"]["bytes_per_token"]),
                         _human_bytes(model["kv"]["per_layer_token_bytes"]),
                         _human_bytes(model["kv"]["per_loop_bytes"])))
+    elif model["family"] == "qwen4":
+        weights = model["weights"]
+        lines.append("  file: %.2f GiB, %d main layers%s"
+                     % (weights["stored_bytes"] / (1 << 30), model["geometry"]["layers"],
+                        " + %d MTP block" % model["geometry"]["mtp_blocks"]
+                        if model["geometry"]["mtp_blocks"] else ""))
+        lines.append("  device expert hot set: up to %.2f GiB of %.2f GiB routed experts"
+                     % (weights["device_hot_bytes"] / (1 << 30),
+                        weights["expert_bytes"] / (1 << 30)))
+        lines.append("  host: PLE %.2f GiB + dense %.2f GiB + MTP %.2f GiB"
+                     % (weights["ple_bytes"] / (1 << 30), weights["dense_bytes"] / (1 << 30),
+                        weights["mtp_bytes"] / (1 << 30)))
     else:
         lines.append("  weights: %.2f GiB device-resident, all CPU-only on this host"
                      % (model["weights"]["device_weights_bytes"] / (1 << 30)))
     if model.get("fits") is None:
-        lines.append("  fit: unknown without a device")
+        if model.get("family") == "qwen4":
+            lines.append("  fit: no whole-model fit; the card holds the expert hot set only")
+        else:
+            lines.append("  fit: unknown without a device")
     else:
         lines.append("  fit: %s, headroom %s" % ("yes" if model["fits"] else "no",
                                                 _human_bytes(model.get("headroom_bytes"))))
     for warning in model.get("warnings") or []:
         lines.append("  warning: %s" % warning)
-    lines.append("  command: %s" % model["command"])
+    if model.get("command"):
+        lines.append("  command: %s" % model["command"])
     return "\n".join(lines)
 
 

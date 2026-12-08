@@ -3,7 +3,7 @@
 This is a probe, not a backend: it enumerates the OpenCL platforms, picks one
 Intel GPU (by index or by name substring, because the driver's device order is
 not stable), and records the capability fields the Arc decode hypotheses in
-``docs/INTEL-ARC.md`` rest on -- OpenCL C version, extension list, compute units,
+``docs/ROADMAP.md`` rest on -- OpenCL C version, extension list, compute units,
 clocks, global memory, per-allocation cap and local memory. It launches no
 kernel, allocates no device buffer and loads no model, so it runs anywhere the
 loader loads.

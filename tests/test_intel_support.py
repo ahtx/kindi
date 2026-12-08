@@ -11,6 +11,7 @@ import os
 import pytest
 
 from kindi import cards, intel_support
+from kindi.intel_gate import SERVER_2B_SOURCE_SHA256, SERVER_27B_MTP_SOURCE_SHA256, SERVER_27B_SOURCE_SHA256
 
 DEVICE = {"result": "pass", "device_index": 0, "device": {
     "name": "Intel(R) Arc(TM) A770 Graphics", "driver_version": "32.0.101.9175",
@@ -18,10 +19,11 @@ DEVICE = {"result": "pass", "device_index": 0, "device": {
     "max_alloc_mib": 4095, "local_mem_kib": 64, "max_work_group_size": 1024}}
 
 
-def _pack(tmp_path, model="Bonsai-2.5-27B"):
+def _pack(tmp_path, model="Ternary-Bonsai-2.5-27B"):
     (tmp_path / "kindi_pack.json").write_text(json.dumps({
         "model": model,
-        "source_format": "dense ternary",
+        "source_format": "PTQ1_0",
+        "source_sha256": SERVER_27B_SOURCE_SHA256,
         "context_length": 262144,
         "bcodes_bytes": 6717440000,
         "dpm_bytes": 419840000,
@@ -78,6 +80,71 @@ def test_smaller_arc_pack_is_a_probe_not_a_serving_claim(tmp_path):
     assert model["path_kind"] == "probe"
     assert "intel-step" in model["command"]
     assert "server" not in model["reason"]
+
+
+def test_the_measured_2b_pack_is_a_server_path(tmp_path):
+    manifest = json.loads((_pack(tmp_path) / "kindi_pack.json").read_text(encoding="utf-8"))
+    manifest["model"] = "Ternary-Bonsai-2-2B"
+    manifest["source_sha256"] = SERVER_2B_SOURCE_SHA256
+    manifest["dimensions"].update(width=2048, layers=24)
+    manifest.pop("source_format", None)
+    (tmp_path / "kindi_pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+    model = intel_support.inspect_path(tmp_path, caps=DEVICE)["model"]
+    assert model["path_kind"] == "server"
+    assert "Bonsai 2 2B" in model["reason"]
+    assert "serve" in model["command"]
+
+
+def test_the_catalog_arc_artifacts_are_the_gate_measured_sources():
+    """`kindi models` labels catalog rows; each must name the exact source file
+    the server gate was measured on, not just a shape."""
+    from kindi.catalog import MODELS
+    from kindi.intel_gate import SERVER_2B_SOURCE_SHA256, SERVER_27B_MTP_SOURCE_SHA256, SERVER_27B_SOURCE_SHA256
+
+    assert MODELS["bonsai-2b"]["sha"] == SERVER_2B_SOURCE_SHA256
+    assert MODELS["bonsai-2.5-27b"]["sha"] == SERVER_27B_SOURCE_SHA256
+    assert MODELS["bonsai25-27b"]["sha"] == SERVER_27B_SOURCE_SHA256
+    assert MODELS["bonsai-2.5-27b-mtp"]["sha"] == SERVER_27B_MTP_SOURCE_SHA256
+
+
+def test_a_2b_pack_from_another_source_quantization_stays_a_probe(tmp_path):
+    manifest = json.loads((_pack(tmp_path) / "kindi_pack.json").read_text(encoding="utf-8"))
+    manifest["model"] = "Ternary-Bonsai-2-2B"
+    manifest["source_sha256"] = SERVER_2B_SOURCE_SHA256
+    manifest["dimensions"].update(width=2048, layers=24)
+    manifest["source_format"] = "PQ2_0"
+    (tmp_path / "kindi_pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+    model = intel_support.inspect_path(tmp_path, caps=DEVICE)["model"]
+    assert model["path_kind"] == "probe"
+    assert "intel-step" in model["command"]
+
+
+def test_a_five_trit_2b_pack_stays_a_probe(tmp_path):
+    manifest = json.loads((_pack(tmp_path) / "kindi_pack.json").read_text(encoding="utf-8"))
+    manifest["model"] = "Ternary-Bonsai-2-2B"
+    manifest["source_sha256"] = SERVER_2B_SOURCE_SHA256
+    manifest["dimensions"].update(width=2048, layers=24)
+    manifest["trit_pack"] = 5
+    (tmp_path / "kindi_pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+    model = intel_support.inspect_path(tmp_path, caps=DEVICE)["model"]
+    assert model["path_kind"] == "probe"
+    assert "intel-step" in model["command"]
+
+
+def test_the_measured_five_trit_27b_is_a_server_path(tmp_path):
+    """REQ-0020 M3/M4: only the measured 5-trit base artifact is a server path."""
+    manifest = json.loads((_pack(tmp_path) / "kindi_pack.json").read_text(encoding="utf-8"))
+    manifest["trit_pack"] = 5
+    (tmp_path / "kindi_pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+    model = intel_support.inspect_path(tmp_path, caps=DEVICE)["model"]
+    assert model["path_kind"] == "server"
+    assert "serve" in model["command"]
+
+    manifest["source_sha256"] = SERVER_27B_MTP_SOURCE_SHA256
+    (tmp_path / "kindi_pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+    model = intel_support.inspect_path(tmp_path, caps=DEVICE)["model"]
+    assert model["path_kind"] == "probe"
+    assert "intel-step" in model["command"]
 
 
 def test_a_non_arc_intel_gpu_is_not_advertised_as_an_arc_path(tmp_path):
@@ -159,7 +226,6 @@ def test_intel_cards_uses_the_probe_and_never_counts_as_cuda():
 
 
 def test_the_dory_report_uses_the_whole_model_kv_not_one_layer(tmp_path, monkeypatch):
-
     class _G(object):
         kv = {
             "general.architecture": "dory", "dory.block_count": 72,
@@ -214,7 +280,6 @@ def test_a_context_beyond_the_dory_file_is_warned(tmp_path, monkeypatch):
     monkeypatch.setattr(intel_support, "_gguf", lambda _p: _G())
     report = intel_support.inspect_path(model, ctx=262145, loops=2, caps=DEVICE)
     assert any("exceeds the file's declared" in w for w in report["model"]["warnings"])
-    assert "53" not in intel_support._human_bytes(1048576)   # 1 MiB, not 0.00 GiB
     assert intel_support._human_bytes(1048576) == "1.00 MiB"
 
 
@@ -267,3 +332,96 @@ def test_json_report_is_sorted_and_serializable(tmp_path):
     assert '"probe": "intel-support"' in text
     assert json.loads(text)["model"]["path_kind"] == "server"
     assert os.path.isabs(report["model"]["path"])
+
+
+class _QwenG(object):
+    def __init__(self):
+        self.kv = {
+            "general.architecture": "qwen4exp", "general.name": "Qwen4-35B-A3B",
+            "qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1,
+            "qwen4exp.embedding_length": 2048, "qwen4exp.expert_count": 256,
+            "qwen4exp.expert_used_count": 8, "qwen4exp.context_length": 262144,
+        }
+        from kindi import qwen4exp_quant as Q
+        self.tensors = [
+            ("blk.0.ffn_gate_exps.weight", [2048, 512, 256], Q.Q4_K, 0),
+            ("blk.0.ffn_up_exps.weight", [2048, 512, 256], Q.Q4_K, 0),
+            ("blk.0.ffn_down_exps.weight", [512, 2048, 256], Q.IQ4_XS, 0),
+            ("blk.0.attn_q.weight", [2048, 2048], Q.Q8_0, 0),
+            ("blk.40.ffn_gate_exps.weight", [2048, 512, 256], Q.Q4_K, 0),
+        ]
+
+
+class _QwenShard2(object):
+    def __init__(self):
+        from kindi import qwen4exp_quant as Q
+        self.kv = {}
+        self.tensors = [("per_layer_token_embd.weight", [2048, 262144], Q.IQ4_NL, 0)]
+
+
+def _fake_gguf(path):
+    return _QwenG() if str(path).endswith("00001-of-00002.gguf") else _QwenShard2()
+
+
+def test_qwen4_reports_the_arc_expert_reference_and_the_mtp_block(tmp_path, monkeypatch):
+    model = tmp_path / "qwen4-00001-of-00002.gguf"
+    model.write_bytes(b"Q4")
+    (tmp_path / "qwen4-00002-of-00002.gguf").write_bytes(b"Q4")
+    monkeypatch.setattr(intel_support, "_gguf", _fake_gguf)
+    report = intel_support.inspect_path(model, caps=DEVICE)
+    m = report["model"]
+    assert report["result"] == "ok"
+    assert m["family"] == "qwen4" and m["path_kind"] == "reference"
+    assert m["geometry"]["layers"] == 40 and m["geometry"]["mtp_blocks"] == 1
+    assert m["tensors"]["experts"] == 3
+    assert m["weights"]["mtp_bytes"] > 0
+    assert m["weights"]["expert_bytes"] >= m["weights"]["device_hot_bytes"] > 0
+    assert m["fits"] is None
+    assert "qwen4_arc_reference.py" in m["command"]
+    assert any("MTP block" in w for w in m["warnings"])
+    text = intel_support.render(report)
+    assert "main layers" in text and "hot set" in text
+
+
+class _QwenBad(_QwenG):
+    def __init__(self):
+        super().__init__()
+        from kindi import qwen4exp_quant as Q
+        self.tensors[0] = ("blk.0.ffn_gate_exps.weight", [2048, 512, 256], Q.Q8_0, 0)
+
+
+def test_qwen4_reports_an_unsupported_expert_type_without_a_command(tmp_path, monkeypatch):
+    model = tmp_path / "qwen4-00001-of-00002.gguf"
+    model.write_bytes(b"Q4")
+    (tmp_path / "qwen4-00002-of-00002.gguf").write_bytes(b"Q4")
+    monkeypatch.setattr(intel_support, "_gguf", lambda p: _QwenBad() if str(p).endswith("00001-of-00002.gguf") else _QwenShard2())
+    report = intel_support.inspect_path(model, caps=DEVICE)
+    m = report["model"]
+    assert report["result"] == "unsupported"
+    assert m["path_kind"] == "none" and m["command"] == ""
+    assert "no Arc expert kernel" in m["reason"]
+    assert any("no Arc kernel" in w for w in m["warnings"])
+
+
+def test_qwen4_reports_a_missing_shard_instead_of_offering_a_broken_command(tmp_path, monkeypatch):
+    model = tmp_path / "qwen4-00001-of-00002.gguf"
+    model.write_bytes(b"Q4")
+    monkeypatch.setattr(intel_support, "_gguf", _fake_gguf)
+    report = intel_support.inspect_path(model, caps=DEVICE)
+    m = report["model"]
+    assert report["result"] == "unsupported"
+    assert m["path_kind"] == "none" and m["command"] == ""
+    assert "incomplete" in m["reason"]
+    assert any("missing" in w for w in m["warnings"])
+
+
+def test_qwen4_uses_the_configured_hot_set_in_the_report_and_command(tmp_path, monkeypatch):
+    model = tmp_path / "qwen4-00001-of-00002.gguf"
+    model.write_bytes(b"Q4")
+    (tmp_path / "qwen4-00002-of-00002.gguf").write_bytes(b"Q4")
+    monkeypatch.setattr(intel_support, "_gguf", _fake_gguf)
+    monkeypatch.setenv("KINDI_QWEN4_HOT_GB", "4")
+    report = intel_support.inspect_path(model, caps=DEVICE)
+    m = report["model"]
+    assert "--hot-gb 4.0" in m["command"]
+    assert m["weights"]["device_hot_bytes"] == min(4 << 30, m["weights"]["expert_bytes"])

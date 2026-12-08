@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from kindi import cache, intel_engine
+from kindi.intel_gate import SERVER_27B_SOURCE_SHA256
 
 
 class _FakeDev(object):
@@ -165,6 +166,157 @@ def test_a_saved_opening_restores_the_host_arrays_and_the_device_state(tmp_path)
     assert [a[2, 0, 0] for a in eng.Kc] == [np.float16(4), np.float16(6)]
 
 
+def test_the_arc_cache_fingerprint_identifies_the_pack_layout_and_source(tmp_path):
+    """A 4-trit state must never be resumed by a 5-trit (or other-source) engine.
+
+    The saved-opening/turn key is the token prefix; the fingerprint is what keeps
+    differently packed arithmetic apart when two packs share a state directory.
+    """
+    def fingerprint(trit_pack, source_sha256):
+        step = _FakeStep()
+        step.manifest = dict(step.manifest, model="Ternary-Bonsai-2.5-27B",
+                             trit_pack=trit_pack, source_sha256=source_sha256)
+        eng = _engine(tmp_path, step)
+        try:
+            return eng.cache_fingerprint()
+        finally:
+            eng.close()
+
+    base = SERVER_27B_SOURCE_SHA256
+    four = fingerprint(4, base)
+    five = fingerprint(5, base)
+    other_source = fingerprint(4, "0" * 64)
+    assert len({four, five, other_source}) == 3
+
+
+_ARC_BASE_MANIFEST = {
+    "model": "Ternary-Bonsai-2.5-27B",
+    "dimensions": {"width": 5120, "layers": 64},
+    "source_format": "PTQ1_0",
+    "source_sha256": SERVER_27B_SOURCE_SHA256,
+    "trit_pack": 4,
+}
+
+
+@pytest.mark.parametrize("change", [
+    {"model": "Other-Arc"},
+    {"dimensions": {"width": 5120, "layers": 63}},
+    {"dimensions": {"width": 5119, "layers": 64}},
+    {"source_format": "Q2_0"},
+    {"source_sha256": "0" * 64},
+    {"trit_pack": 5},
+], ids=["model", "layers", "width", "format", "source", "trit"])
+def test_a_different_arc_pack_identity_is_invisible_to_the_cache(tmp_path, change):
+    """Every identity field the requirement names must stop a saved state at the consumer."""
+    def engine(manifest):
+        step = _FakeStep()
+        step.manifest = dict(step.manifest, **manifest)
+        eng = _engine(tmp_path, step)
+        return eng, cache.engine_fingerprint(eng, {"head": "exact"})
+
+    tokens = [1, 2, 3]
+    first, fp_first = engine(_ARC_BASE_MANIFEST)
+    second, fp_second = engine(dict(_ARC_BASE_MANIFEST, **change))
+    try:
+        openings_first = cache.Openings(first, str(tmp_path / "openings"), 2, lambda *a: None,
+                                        fingerprint=fp_first)
+        for pos, tok in enumerate(tokens):
+            first.feed(tok, pos)
+        openings_first.save(tokens, [m.copy() for m in first.M], [c.copy() for c in first.conv])
+        assert openings_first.has(tokens)
+
+        openings_second = cache.Openings(second, str(tmp_path / "openings"), 2, lambda *a: None,
+                                         fingerprint=fp_second)
+        assert not openings_second.has(tokens)
+        assert openings_first.key_of(tokens) not in openings_second.entries
+
+        turns_first = cache.Turns(first, str(tmp_path / "turns"), keep=2, disk_mb=8,
+                                  log=lambda *a: None, fingerprint=fp_first)
+        assert turns_first.capture(tokens, ([m.copy() for m in first.M],
+                                            [c.copy() for c in first.conv])) is True
+        assert turns_first.wait(5)
+        key = turns_first.key_of(tokens)
+        assert key in turns_first.entries
+
+        turns_second = cache.Turns(second, str(tmp_path / "turns"), keep=2, disk_mb=8,
+                                   log=lambda *a: None, fingerprint=fp_second)
+        assert key not in turns_second.entries
+    finally:
+        first.close()
+        second.close()
+
+
+def test_the_same_arc_pack_identity_can_reuse_its_saved_state(tmp_path):
+    """The separation must not turn every cache into a miss for the same pack."""
+    def engine():
+        step = _FakeStep()
+        step.manifest = dict(step.manifest, **_ARC_BASE_MANIFEST)
+        eng = _engine(tmp_path, step)
+        return eng, cache.engine_fingerprint(eng, {"head": "exact"})
+
+    tokens = [1, 2, 3]
+    first, fp_first = engine()
+    second, fp_second = engine()
+    try:
+        openings_first = cache.Openings(first, str(tmp_path / "openings"), 2, lambda *a: None,
+                                        fingerprint=fp_first)
+        for pos, tok in enumerate(tokens):
+            first.feed(tok, pos)
+        openings_first.save(tokens, [m.copy() for m in first.M], [c.copy() for c in first.conv])
+        assert fp_first[0] == fp_second[0]
+        assert cache.Openings(second, str(tmp_path / "openings"), 2, lambda *a: None,
+                              fingerprint=fp_second).has(tokens)
+
+        turns_first = cache.Turns(first, str(tmp_path / "turns"), keep=2, disk_mb=8,
+                                  log=lambda *a: None, fingerprint=fp_first)
+        assert turns_first.capture(tokens, ([m.copy() for m in first.M],
+                                            [c.copy() for c in first.conv])) is True
+        assert turns_first.wait(5)
+        key = turns_first.key_of(tokens)
+        turns_second = cache.Turns(second, str(tmp_path / "turns"), keep=2, disk_mb=8,
+                                   log=lambda *a: None, fingerprint=fp_second)
+        assert key in turns_second.entries
+    finally:
+        first.close()
+        second.close()
+
+
+def test_a_runner_uses_the_pack_specific_cache_directory(tmp_path):
+    """The production Runner must wire the pack set into its openings/turns roots."""
+    cfg = _cfg(tmp_path)
+    cfg.update(prefix_max=2, prefix_min=0, turn_save=0)
+    runners = []
+    try:
+        for trit_pack in (4, 5):
+            step = _FakeStep()
+            step.manifest = dict(step.manifest, model="Ternary-Bonsai-2.5-27B",
+                                 trit_pack=trit_pack, source_sha256=SERVER_27B_SOURCE_SHA256)
+            eng = _engine(tmp_path, step)
+            runners.append(cache.Runner(eng, cfg, "arc-27b", lambda *a: None))
+
+        assert runners[0].fingerprint[0] != runners[1].fingerprint[0]
+        assert runners[0].openings.root != runners[1].openings.root
+        assert runners[0].turns.root != runners[1].turns.root
+    finally:
+        for runner in runners:
+            runner.eng.close()
+
+
+def test_the_cache_engine_fingerprint_separates_arc_pack_layouts(tmp_path):
+    """`cache.Runner` saves under `engine_fingerprint`, not the raw Arc string."""
+    fingerprints = []
+    for trit_pack in (4, 5):
+        step = _FakeStep()
+        step.manifest = dict(step.manifest, model="Ternary-Bonsai-2.5-27B",
+                             trit_pack=trit_pack, source_sha256=SERVER_27B_SOURCE_SHA256)
+        eng = _engine(tmp_path, step)
+        try:
+            fingerprints.append(cache.engine_fingerprint(eng, {"head": "exact"})[0])
+        finally:
+            eng.close()
+    assert fingerprints[0] != fingerprints[1]
+
+
 def test_a_saved_turn_restores_the_device_state_too(tmp_path):
     step = _FakeStep()
     eng = _engine(tmp_path, step)
@@ -274,7 +426,7 @@ def test_kindi_generate_applies_a_json_grammar_over_the_arc_engine(tmp_path):
     assert picked
 
 
-def test_the_server_path_is_gated_to_the_27b_shape(tmp_path):
+def test_the_arc_server_gate_refuses_a_non_measured_manifest(tmp_path):
     (tmp_path / "kindi_pack.json").write_text(json.dumps({"dimensions": {"width": 2048, "layers": 24}}),
                                             encoding="utf-8")
     with pytest.raises(SystemExit, match="Bonsai 2.5 27B"):
@@ -290,13 +442,48 @@ def test_a_same_shaped_bonsai_2_27b_is_not_admitted(tmp_path):
 
 
 
+def test_the_bonsai_backend_closes_its_engine():
+    from kindi.backends.bonsai import BonsaiBackend
+
+    class Engine(object):
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    backend = BonsaiBackend()
+    engine = Engine()
+    backend.engine = engine
+    backend.close()
+    assert backend.engine is None
+    assert engine.closed
+
+
 def _write_27b_pack(tmp_path):
     pack = tmp_path / "pack"
     pack.mkdir()
     (pack / "kindi_pack.json").write_text(json.dumps({
         "model": "Ternary-Bonsai-2.5-27b",
+        "source_format": "PTQ1_0",
+        "source_sha256": SERVER_27B_SOURCE_SHA256,
         "dimensions": {"width": 5120, "layers": 64},
     }), encoding="utf-8")
+    (pack / "vocab.json").write_text(json.dumps(["<a>", "<b>", "<c>", "<d>"]), encoding="utf-8")
+    (pack / "merges.txt").write_text("", encoding="utf-8")
+    return pack
+
+
+def _write_2b_pack(tmp_path, source_format=None):
+    pack = tmp_path / "pack-2b"
+    pack.mkdir()
+    man = {
+        "model": "Ternary-Bonsai-2-2B",
+        "source_sha256": "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa",
+        "dimensions": {"width": 2048, "layers": 24},
+    }
+    if source_format is not None:
+        man["source_format"] = source_format
+    (pack / "kindi_pack.json").write_text(json.dumps(man), encoding="utf-8")
     (pack / "vocab.json").write_text(json.dumps(["<a>", "<b>", "<c>", "<d>"]), encoding="utf-8")
     (pack / "merges.txt").write_text("", encoding="utf-8")
     return pack
@@ -308,7 +495,7 @@ def test_the_intel_gateway_dispatches_to_the_arc_engine(tmp_path, monkeypatch):
     pack = _write_27b_pack(tmp_path)
 
     class GatewayArcStep(object):
-        def __new__(cls, pack, ctx=4096, device=0, device_name=None):
+        def __new__(cls, pack, ctx=4096, device=0, device_name=None, resident=None):
             return _FakeStep(ctx=ctx, vocab=4)
 
     from kindi import intel_step
@@ -320,6 +507,94 @@ def test_the_intel_gateway_dispatches_to_the_arc_engine(tmp_path, monkeypatch):
         assert engine.kv == "f16"
     finally:
         engine.close()
+
+
+def test_the_intel_gateway_loads_a_27b_pack_through_the_bonsai_backend(tmp_path, monkeypatch):
+    from kindi.backends.bonsai import BonsaiBackend
+
+    pack = _write_27b_pack(tmp_path)
+
+    class GatewayArcStep(object):
+        def __new__(cls, pack, ctx=4096, device=0, device_name=None, resident=None):
+            return _FakeStep(ctx=ctx, vocab=4)
+
+    from kindi import intel_step
+    monkeypatch.setattr(intel_step, "ArcStep", GatewayArcStep)
+    monkeypatch.setenv("KINDI_DEVICE", "intel")
+    backend = BonsaiBackend()
+    backend.load({"pack": str(pack), "ctx": 16})
+    try:
+        assert backend.loaded
+        assert isinstance(backend.engine, intel_engine.ArcEngine)
+        assert backend.engine.kv == "f16"
+        assert len(backend.engine.vocab) == 4
+    finally:
+        backend.close()
+    assert backend.engine is None
+    assert not backend.loaded
+
+
+def test_the_intel_gateway_dispatches_the_measured_2b_pack(tmp_path, monkeypatch):
+    from kindi.engine import make_engine
+
+    pack = _write_2b_pack(tmp_path)
+
+    class GatewayArcStep(object):
+        def __new__(cls, pack, ctx=4096, device=0, device_name=None, resident=None):
+            return _FakeStep(ctx=ctx, vocab=4)
+
+    from kindi import intel_step
+    monkeypatch.setattr(intel_step, "ArcStep", GatewayArcStep)
+    monkeypatch.setenv("KINDI_DEVICE", "intel")
+    engine = make_engine(str(pack), ctx=16, log=lambda *a: None)
+    try:
+        assert isinstance(engine, intel_engine.ArcEngine)
+        assert engine.kv == "f16"
+    finally:
+        engine.close()
+
+
+def test_a_2b_pack_from_another_source_quantization_is_not_the_measured_artifact(tmp_path):
+    from kindi import intel_gate
+
+    measured = json.loads((_write_2b_pack(tmp_path) / "kindi_pack.json").read_text(encoding="utf-8"))
+    assert intel_gate.server_supported(measured)
+    assert intel_gate.server_name(measured) == intel_gate.SERVER_2B_MODEL
+    for fmt in ("PQ2_0", "Q2_0"):
+        other = dict(measured, source_format=fmt)
+        assert not intel_gate.server_supported(other), fmt
+        assert "Bonsai 2 2B" in intel_gate.server_refusal(other)
+    five_trit = dict(measured, trit_pack=5)
+    assert not intel_gate.server_supported(five_trit)
+    assert not intel_gate.server_supported(dict(measured, model="x2b"))
+    assert not intel_gate.server_supported(dict(measured, source_sha256="0" * 64))
+
+
+def test_generate_walks_every_prompt_token_and_the_requested_steps(tmp_path):
+    step = _FakeStep()
+    eng = _engine(tmp_path, step)
+    got = eng.generate([1, 2, 3], 4)
+    assert len(got) == 4
+    # Three prompt tokens feed two positions, then four head steps run.
+    assert len(step.m_before) == 6
+    assert got == [3, 3, 3, 3]      # _FakeStep's argmax is the token it was fed
+
+
+def test_the_27b_gate_requires_a_measured_source_and_layout():
+    from kindi import intel_gate
+
+    man = {"model": "Ternary-Bonsai-2.5-27B", "source_format": "PTQ1_0",
+           "source_sha256": intel_gate.SERVER_27B_SOURCE_SHA256,
+           "dimensions": {"width": 5120, "layers": 64}}
+    assert intel_gate.server_name(man) == intel_gate.SERVER_MODEL
+    assert intel_gate.server_name(dict(man, source_sha256=intel_gate.SERVER_27B_MTP_SOURCE_SHA256)) \
+        == intel_gate.SERVER_MODEL
+    assert not intel_gate.server_supported(dict(man, source_sha256="0" * 64))
+    five_trit = dict(man, trit_pack=5)
+    assert intel_gate.server_name(five_trit) == intel_gate.SERVER_MODEL
+    refused = dict(five_trit, source_sha256=intel_gate.SERVER_27B_MTP_SOURCE_SHA256)
+    assert not intel_gate.server_supported(refused)
+    assert "base-source 5-trit" in intel_gate.server_refusal(refused)
 
 
 def test_a_failed_upload_blocks_decode_until_reset(tmp_path):
@@ -347,21 +622,139 @@ def test_a_missing_vocabulary_closes_the_step(tmp_path):
     assert step.closed
 
 
-def test_the_server_adapter_refuses_a_quantized_or_device_attention_cache(tmp_path):
+def test_the_server_adapter_refuses_a_quantized_cache_and_accepts_attention_switches(tmp_path):
     step = _FakeStep()
     step.kv = "q8_0"
     with pytest.raises(SystemExit, match="f16 K/V only"):
         _engine(tmp_path, step)
 
-    # A fake step bypasses the construction-time mode check; the real ArcStep is
-    # where KINDI_INTEL_ATTN is refused. Keep this assertion on the env gate.
+    # Device attention is now the server default; the env gate no longer refuses it.
     old = os.environ.get("KINDI_INTEL_ATTN")
     os.environ["KINDI_INTEL_ATTN"] = "1"
     try:
-        with pytest.raises(SystemExit, match="host attention"):
-            intel_engine.ArcEngine(str(tmp_path), log=lambda *a: None)
+        intel_engine._server_modes()
     finally:
         if old is None:
             os.environ.pop("KINDI_INTEL_ATTN", None)
         else:
             os.environ["KINDI_INTEL_ATTN"] = old
+
+
+def test_the_server_accepts_the_resident_probe_mode(monkeypatch):
+    """The resident path now keeps a host mirror, so saved openings can restore it."""
+    monkeypatch.setenv("KINDI_INTEL_RESIDENT", "1")
+    intel_engine._server_modes()
+
+
+def test_the_server_refuses_an_injected_resident_step(tmp_path):
+    """The constructor's test seam must not bypass the host-K/V rule."""
+    step = _FakeStep()
+    step.use_resident = True
+    with pytest.raises(SystemExit, match="host K/V mirror"):
+        _engine(tmp_path, step)
+    assert step.closed                     # the engine owns a step once passed
+
+
+def test_the_server_uses_the_resident_step_and_fills_the_host_kv_mirror(tmp_path):
+    class _MirrorStep(_FakeStep):
+        def __init__(self):
+            super().__init__()
+            self.use_resident = True
+            self.use_attn = True
+            self.mirror_reads = []
+            self.mirror_writes = 0
+
+        def read_kv_mirror(self, n):
+            self.mirror_reads.append(n)
+
+        def write_kv_mirror(self):
+            self.mirror_writes += 1
+
+    step = _MirrorStep()
+    eng = _engine(tmp_path, step)
+    assert eng._resident is True
+    eng.feed(1, 0)
+    assert step.mirror_reads == []          # no per-token drain
+    assert eng.Kc[0][0, 0, 0] == np.float16(2)
+    assert step.mirror_reads == [1]         # one lazy read for the checkpoint view
+    assert eng.Vc[0][0, 0, 0] == np.float16(3)
+    assert step.mirror_reads == [1]         # Kc/Vc share the dirty flag
+    eng.state_restored()
+    assert step.mirror_writes == 1
+
+    # A branch restore must capture the device K/V before the cache replaces
+    # the host state; otherwise state_restored uploads stale rows.
+    eng.feed(3, 1)
+    eng.begin_restore()
+    assert step.mirror_reads[-1] == 2
+
+
+def test_the_server_resident_default_can_be_disabled(monkeypatch):
+    monkeypatch.delenv("KINDI_INTEL_SERVER_RESIDENT", raising=False)
+    assert intel_engine._server_resident() is True
+    for raw in ("0", "false", "no", "off"):
+        monkeypatch.setenv("KINDI_INTEL_SERVER_RESIDENT", raw)
+        assert intel_engine._server_resident() is False
+    monkeypatch.setenv("KINDI_INTEL_SERVER_RESIDENT", "1")
+    assert intel_engine._server_resident() is True
+
+
+def test_an_owned_resident_step_is_closed_when_the_server_refuses_it(tmp_path, monkeypatch):
+    """A step this constructor built must not leak its OpenCL objects on refusal."""
+    (tmp_path / "kindi_pack.json").write_text(json.dumps({"model": "fake"}), encoding="utf-8")
+    made = []
+
+    class _OwnedStep(_FakeStep):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.use_resident = True
+            made.append(self)
+
+    from kindi import intel_gate, intel_step
+    monkeypatch.setattr(intel_gate, "server_supported", lambda man: True)
+    monkeypatch.setattr(intel_step, "ArcStep", _OwnedStep)
+    with pytest.raises(SystemExit, match="host K/V mirror"):
+        intel_engine.ArcEngine(str(tmp_path), device=0, log=lambda *a: None)
+    assert made and made[0].closed
+
+
+def test_the_server_accepts_an_empty_resident_variable(monkeypatch):
+    """An empty value is off for the step, so it must be off for the server too."""
+    monkeypatch.setenv("KINDI_INTEL_RESIDENT", "")
+    intel_engine._server_modes()
+    monkeypatch.setenv("KINDI_INTEL_RESIDENT", "false")
+    intel_engine._server_modes()
+
+
+def test_the_server_refuses_an_injected_device_attention_step(tmp_path):
+    """Device attention has no host K/V, whether resident or not."""
+    step = _FakeStep()
+    step.use_attn = True
+    with pytest.raises(SystemExit, match="device-attention"):
+        _engine(tmp_path, step)
+
+
+def test_the_server_refuses_device_attention_outside_the_resident_mode(tmp_path):
+    """A non-resident device-attention step would bypass the mirror lifecycle."""
+    class _MirrorStep(_FakeStep):
+        def __init__(self):
+            super().__init__()
+            self.use_attn = True
+
+        def read_kv_mirror(self, n):
+            pass
+
+        def write_kv_mirror(self):
+            pass
+
+    step = _MirrorStep()
+    with pytest.raises(SystemExit, match="KINDI_INTEL_SERVER_RESIDENT"):
+        _engine(tmp_path, step)
+    assert step.closed
+
+
+def test_the_server_treats_empty_and_false_attention_as_off(monkeypatch):
+    monkeypatch.setenv("KINDI_INTEL_ATTN", "")
+    intel_engine._server_modes()
+    monkeypatch.setenv("KINDI_INTEL_ATTN", "false")
+    intel_engine._server_modes()

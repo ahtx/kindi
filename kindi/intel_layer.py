@@ -57,6 +57,7 @@ from .intel_cl import (
     pick_device,
 )
 from .intel_ternary import _buffer
+from .trit5 import BYTES_PER_PHASE, check_pack, row5
 
 PROBE = "intel-norm-fold"
 DEFAULT_REPEATS = 9
@@ -82,12 +83,15 @@ SOURCE = """
    serial sum, which is why the probe counts how often the float it writes still matches. */
 __kernel void nop(__global float *o) { if (get_global_id(0) == 0) { o[0] = 1.0f; } }
 
-__kernel void rms_sum(__global const float *h, __global const float *res, __global float *sig,
+__kernel void rms_sum(__global float *h, __global const float *res, __global float *sig,
                       uint n, uint add, __local float *lhi, __local float *llo) {
     uint t = get_local_id(0), nt = get_local_size(0);
     float hi = 0.0f, lo = 0.0f;
     for (uint e = t; e < n; e += nt) {
+        /* add == 2 is the resident decode path: fold the pending block output into
+           the residual in place, so the next layer reads the accumulated h. */
         float xf = add ? (h[e] + res[e]) : h[e];
+        if (add == 2) { h[e] = xf; }
         float v = xf * xf, pe = fma(xf, xf, -v);   /* xf*xf is exactly v + pe */
         float s = hi + v, bb = s - hi;
         lo += (hi - (s - bb)) + (v - bb) + pe;
@@ -150,6 +154,86 @@ __kernel void fold_sign(__global const float *h, __global const float *res, __gl
     float sc = 1.0f / sqrt((float)hb);
     for (uint j = t; j < hb; j += nt) { xp[base + j] = o[j] * sc; }
 }
+
+#ifdef KINDI_FUSED
+/* The resident pair fusion: rms_sum(add) and fold_sign in one work-group.
+   A single work-group owns the whole vector: it computes the same compensated
+   reduction as rms_sum, keeps the reciprocal RMS in local memory, then walks the
+   Hadamard blocks one at a time with the exact stage order of fold_sign.  A global
+   barrier is not available in OpenCL 1.2, so the blocks are serialized instead of
+   the old one-work-group-per-block launch; that is the measured trade (one launch
+   saved per norm instead of D/HB fold groups in parallel).  The arithmetic is the
+   same operation order: the truncation-free square pair, the tree reduction, the
+   (h*s)*w product, the sign multiply and the butterflies. */
+__kernel void norm_fold(__global float *h, __global const float *res,
+                        __global const float *w, __global const float *sg,
+                        __global float *xn, __global float *xp,
+                        uint n, uint hb, uint add,
+                        __local float *lhi, __local float *llo,
+                        __local float *o, __local float *scal) {
+    uint t = get_local_id(0), nt = get_local_size(0);
+    float hi = 0.0f, lo = 0.0f;
+    for (uint e = t; e < n; e += nt) {
+        float xf = add ? (h[e] + res[e]) : h[e];
+        if (add == 2) { h[e] = xf; }
+        float v = xf * xf, pe = fma(xf, xf, -v);
+        float s = hi + v, bb = s - hi;
+        lo += (hi - (s - bb)) + (v - bb) + pe;
+        hi = s;
+    }
+    lhi[t] = hi;
+    llo[t] = lo;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint st = nt >> 1; st > 0; st >>= 1) {
+        if (t < st) {
+            float a = lhi[t], b = lhi[t + st], s = a + b, bb = s - a;
+            lhi[t] = s;
+            llo[t] += (a - (s - bb)) + (b - bb) + llo[t + st];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (t == 0) {
+        float nf = (float)n;
+        float q = lhi[0] / nf;
+        float rem = fma(-q, nf, lhi[0]);
+        float accn = q + (rem + llo[0]) / nf;
+        scal[0] = 1.0f / sqrt(accn + 1e-6f);
+    }
+    /* One 256-lane work-group; hb is a multiple of the lane count (guarded by
+       _norm_fold_fused), so each h[e] written by add == 2 is read back by the
+       same lane in the block phase. The local barrier publishes scal[0]. */
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sig = scal[0];
+    uint blocks = n / hb;
+    for (uint b = 0; b < blocks; b++) {
+        uint base = b * hb;
+        for (uint j = t; j < hb; j += nt) {
+            uint e = base + j;
+            /* add == 2 already wrote the sum into h in the reduction phase; add == 1
+               is the non-mutating residual path and still needs the addition here. */
+            float xf = (add == 1) ? (h[e] + res[e]) : h[e];
+            float x = (xf * sig) * w[e];
+            xn[e] = x;
+            o[j] = sg[e] * x;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint step = 1; step < hb; step <<= 1) {
+            uint per = step << 1;
+            for (uint m = t; m < (hb >> 1); m += nt) {
+                uint i = (m / step) * per + (m % step);
+                float a = o[i], c = o[i + step];
+                o[i] = a + c;
+                o[i + step] = a - c;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float sc = 1.0f / sqrt((float)hb);
+        for (uint j = t; j < hb; j += nt) { xp[base + j] = o[j] * sc; }
+        barrier(CLK_LOCAL_MEM_FENCE);   /* next block overwrites o */
+    }
+}
+
+#endif
 """
 
 
@@ -252,11 +336,16 @@ def ref_rmsfold(h, res, w, sg, hb, add):
 def _launch(lib, queue, kernel, total, local, report, key):
     global_size = (ctypes.c_size_t * 1)(total)
     local_size = (ctypes.c_size_t * 1)(local)
+    event = ctypes.c_void_p() if report.get("profile") is not None else None
+    wait = (ctypes.c_void_p * 1)(event) if event is not None else None
     code = int(lib.clEnqueueNDRangeKernel(queue, kernel, 1, None, global_size, local_size,
-                                          0, None, None))
+                                          0, None, wait))
     report["returncodes"][key] = _hex(code)
     if code != CL_SUCCESS:
         raise ValueError("%s returned %s" % (key, _hex(code)))
+    if event is not None:
+        from .intel_step import _profile_event
+        _profile_event(lib, report, key, wait[0])
 
 
 def _local_arg(lib, kernel, index, nbytes):
@@ -323,14 +412,21 @@ def run_norm(pack_dir, repeats=DEFAULT_REPEATS, loader=None, opener=None, device
     try:
         index = json.load(open(os.path.join(pack_dir, "index.json"), encoding="utf-8"))
         manifest = json.load(open(os.path.join(pack_dir, "kindi_pack.json"), encoding="utf-8"))
+        bc_index = json.load(open(os.path.join(pack_dir, "bcodes_index.json"), encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return _fail(report, "cannot read the pack's metadata: %s" % exc)
     hb = int(manifest.get("hadamard_block") or 512)
+    try:
+        trit_pack = check_pack(manifest, bc_index, pack_dir)
+    except ValueError as exc:
+        return _fail(report, "the pack is inconsistent: %s" % exc)
+    decode_row = row5 if trit_pack == 5 else _row
     sign = _signs(pack_dir, index)
     if not sign:
         return _fail(report, "the pack ships no sign table (signs_<width>.f32)")
     dims = manifest.get("dimensions") or {}
     report["pack"].update({"model": manifest.get("model"), "hadamard_block": hb,
+                           "trit_pack": trit_pack,
                            "sign_widths": sorted(sign), "layers": dims.get("layers"),
                            "width": dims.get("width"), "ffn": dims.get("ffn")})
     if not isinstance(device, int) or device < 0:
@@ -508,7 +604,8 @@ def run_norm(pack_dir, repeats=DEFAULT_REPEATS, loader=None, opener=None, device
             "note": "two kernels per call, timed with the arguments already bound; it excludes the "
                     "layer's own launches and the 27B's 5120/17408 weights are synthetic here",
         }
-        _embed(lib, context, queue, rms, fold, pack_dir, index, sign, hb, report, buffers)
+        _embed(lib, context, queue, rms, fold, pack_dir, index, sign, hb, report, buffers,
+               decode_row, trit_pack)
     finally:
         for buf in buffers:
             for handle in buf.values():
@@ -547,7 +644,8 @@ def _sigma_trials(lib, context, queue, rms, fold, n, hb, sg, w, trials, report):
                                                   "worst_relative": worst}
 
 
-def _embed(lib, context, queue, rms, fold, pack_dir, index, sign, hb, report, buffers):
+def _embed(lib, context, queue, rms, fold, pack_dir, index, sign, hb, report, buffers,
+           decode_row=_row, trit_pack=4):
     """K2: decode a real `token_embd` row on the host, fold it on the card, time both halves."""
     entry = index["tensors"].get("token_embd.weight")
     if not entry or "bc_off" not in entry:
@@ -562,12 +660,12 @@ def _embed(lib, context, queue, rms, fold, pack_dir, index, sign, hb, report, bu
     dpm16 = np.memmap(os.path.join(pack_dir, "dpm.bin"), dtype=np.float16, mode="r")
     rows = [0, 1, 12345, int(entry["rows"]) - 1]
     start = time.perf_counter()
-    decoded = [_row(bcodes, dpm16, entry, r) for r in rows]
+    decoded = [decode_row(bcodes, dpm16, entry, r) for r in rows]
     decode_us = (time.perf_counter() - start) / len(rows) * 1e6
     times = 50
     start = time.perf_counter()
     for _ in range(times):
-        _row(bcodes, dpm16, entry, 7)
+        decode_row(bcodes, dpm16, entry, 7)
     single_us = (time.perf_counter() - start) / times * 1e6
     folded = bool(entry.get("folded"))
     row = decoded[0]
@@ -590,7 +688,7 @@ def _embed(lib, context, queue, rms, fold, pack_dir, index, sign, hb, report, bu
         "tensor": "token_embd.weight", "cols": cols, "rows": int(entry["rows"]),
         "folded": folded, "host_decode_us_per_row": round(single_us, 2),
         "host_decode_batch_us": round(decode_us, 2),
-        "host_decode_bytes": ((cols >> 7) << 5) + (cols >> 7) * 2,
+        "host_decode_bytes": (cols >> 7) * ((BYTES_PER_PHASE if trit_pack == 5 else 32) + 2),
         "fold_us": round((time.perf_counter() - start) / 20 * 1e6, 2),
         "enqueues": 1, "exact": _diff(got, want),
         "note": "the decoder is intel-pack's validated byte layout; the fold is checked against "

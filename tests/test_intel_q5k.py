@@ -83,6 +83,80 @@ def test_device_gemv_reads_every_value_of_every_block(q5_device):
     np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-3)
 
 
+def test_device_gemv_waits_with_the_blocking_read_not_an_extra_finish(q5_device, monkeypatch):
+    """The input read is CL_TRUE, so a separate clFinish is a redundant host trip."""
+    rows, cols = 3, 512
+    key = "test.no-extra-finish"
+    raw = q5k_raw(rows, cols, seed=22)
+    q5_device.add(key, raw, rows, cols)
+    x = np.random.default_rng(23).standard_normal((1, cols)).astype(np.float32)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("matmul must not call clFinish before its blocking read")
+
+    monkeypatch.setattr(q5, "_finish", boom)
+    got = q5_device.matmul(key, x)
+    want = q5.reference_gemv(raw, rows, cols, x)
+    np.testing.assert_allclose(got, want, rtol=2e-4, atol=1e-3)
+
+
+def test_the_read_helper_is_the_blocking_read_matmul_relies_on():
+    """`matmul` has no completion wait of its own; this helper must stay CL_TRUE."""
+    from kindi import intel_cl
+
+    observed = []
+
+    class _Lib(object):
+        def clEnqueueReadBuffer(self, queue, handle, blocking, offset, size,
+                                pointer, wait_count, waits, event):
+            observed.append((queue, handle, blocking, offset, size))
+            return 0
+
+    report = {"returncodes": {}}
+    assert intel_cl._read_back(_Lib(), 11, 22, 4, report, "read") == b"\0" * 16
+    assert observed == [(11, 22, 1, 0, 16)]
+    assert report["returncodes"] == {"read": "0x00000000"}
+
+
+@pytest.mark.parametrize("finish_fails", [False, True])
+def test_matmul_drains_before_it_releases_the_input_when_the_read_fails(monkeypatch, finish_fails):
+    """A failed finish is best effort; the read error must survive and the release follow it."""
+    events = []
+    blocking_seen = []
+
+    class _Lib(object):
+        def clEnqueueNDRangeKernel(self, *_args):
+            events.append("enqueue")
+            return 0
+
+        def clReleaseMemObject(self, handle):
+            events.append(("release", handle))
+
+    device = q5.Q5KMatVec.__new__(q5.Q5KMatVec)
+    device.lib, device.context, device.report = _Lib(), 1, {}
+    device.queue, device.kernel, device.buffers = 2, 3, {"one": 7}
+    device.shapes, device._scratch_buffers, device.calls = {"one": (4, 256)}, {}, 0
+    device._scratch = lambda *_args, **_kwargs: 42
+
+    def fail_read(*_args, blocking=1, **_kwargs):
+        blocking_seen.append(blocking)
+        raise ValueError("injected read failure")
+
+    def finish(*_args, **_kwargs):
+        events.append("finish")
+        if finish_fails:
+            raise RuntimeError("injected finish failure")
+
+    monkeypatch.setattr(q5, "create_buffer", lambda *_args, **_kwargs: 41)
+    monkeypatch.setattr(q5, "_set_arg", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(q5, "_read_back", fail_read)
+    monkeypatch.setattr(q5, "_finish", finish)
+    with pytest.raises(ValueError, match="injected read failure"):
+        device.matmul("one", np.zeros((1, 256), dtype=np.float32))
+    assert events == ["enqueue", "finish", ("release", 41)]
+    assert blocking_seen == [1]
+
+
 def test_device_refuses_a_tensor_the_kernel_cannot_index(q5_device):
     with pytest.raises(ValueError, match="multiple of 256"):
         q5_device.add("test.bad", b"\0" * 176, 1, 512 - 1)
@@ -324,6 +398,34 @@ def test_scratch_keeps_the_old_buffer_when_reallocation_fails(monkeypatch):
         device._scratch("y", 8, q5.CL_MEM_WRITE_ONLY, "clCreateBufferY")
     assert device._scratch_buffers["y"] == (41, 4)
     assert device.lib.released == []
+
+
+def test_matmul_releases_the_input_buffer_when_the_output_allocation_fails(monkeypatch):
+    """The output scratch is allocated after the input upload; an OOM there must not leak the input."""
+    class _Lib(object):
+        def __init__(self):
+            self.released = []
+
+        def clReleaseMemObject(self, handle):
+            self.released.append(handle)
+
+    device = q5.Q5KMatVec.__new__(q5.Q5KMatVec)
+    device.lib, device.context, device.report = _Lib(), 1, {}
+    device.queue, device.kernel, device.buffers = None, None, {"one": 7}
+    device.shapes = {"one": (4, 256)}
+    device._scratch_buffers = {}
+    device.calls = 0
+
+    def create(_lib, _ctx, _flags, _arr, _report, key):
+        if key == "clCreateBufferY":
+            raise ValueError("clCreateBufferY returned CL_OUT_OF_HOST_MEMORY")
+        return 41
+
+    monkeypatch.setattr(q5, "create_buffer", create)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="CL_OUT_OF_HOST_MEMORY"):
+            device.matmul("one", np.zeros((1, 256), dtype=np.float32))
+    assert device.lib.released == [41, 41]
 
 
 def test_scratch_successful_growth_releases_the_old_buffer(monkeypatch):

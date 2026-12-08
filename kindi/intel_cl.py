@@ -30,6 +30,7 @@ CL_MEM_WRITE_ONLY = 1 << 1
 CL_MEM_READ_ONLY = 1 << 2
 CL_MEM_COPY_HOST_PTR = 1 << 5
 CL_CONTEXT_PLATFORM = 0x1084
+CL_QUEUE_PROFILING_ENABLE = 1 << 1
 CL_PLATFORM_VERSION = 0x0901
 CL_PLATFORM_NAME = 0x0902
 CL_PLATFORM_VENDOR = 0x0903
@@ -190,6 +191,21 @@ def _bind(lib):
                                         ctypes.POINTER(ctypes.c_void_p)]
     lib.clFinish.restype = ctypes.c_int
     lib.clFinish.argtypes = [ctypes.c_void_p]
+    # Profiling is opt-in, and the CPU smoke fixture deliberately exposes only the core
+    # entry points.  Bind these when present instead of making every loader provide them; an
+    # actual profiling run still fails loudly inside `_launch` if the calls are missing.
+    for name, restype, argtypes in (
+            ("clWaitForEvents", ctypes.c_int, [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]),
+            ("clReleaseEvent", ctypes.c_int, [ctypes.c_void_p]),
+            ("clGetEventProfilingInfo", ctypes.c_int,
+             [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p,
+              ctypes.POINTER(ctypes.c_size_t)])):
+        try:
+            function = getattr(lib, name)
+        except AttributeError:
+            continue
+        function.restype = restype
+        function.argtypes = argtypes
 
 
 def _query(getter, handle, param):
@@ -376,9 +392,20 @@ def _buffer(lib, context, flags, data, report, key):
     return handle
 
 
+_ARG_BYTES = (ctypes.c_uint64 * 2)()
+
+
 def _set_arg(lib, kernel, index, value):
-    pointer = ctypes.cast(ctypes.pointer(value), ctypes.c_void_p)
-    code = int(lib.clSetKernelArg(kernel, index, ctypes.sizeof(value), pointer))
+    """Set one kernel argument through a reusable 16-byte staging slot.
+
+    clSetKernelArg copies the bytes before it returns, so the slot can be reused.  The
+      old path built a fresh `pointer` and `cast` object for every argument; the 27B
+      resident step sets 7,637 of them, and that object churn was a measurable part of
+      the host submission gap.  Scalar and 64-bit pointer arguments both fit here.
+    """
+    size = ctypes.sizeof(value)
+    ctypes.memmove(_ARG_BYTES, ctypes.byref(value), size)
+    code = int(lib.clSetKernelArg(kernel, index, size, _ARG_BYTES))
     if code != CL_SUCCESS:
         raise ValueError("clSetKernelArg(%d) returned %s" % (index, _hex(code)))
 
@@ -404,10 +431,16 @@ def _finish(lib, queue, report, key):
         raise ValueError("%s returned %s" % (key, _hex(code)))
 
 
-def _read_back(lib, queue, handle, elements, report, key):
+def _read_back(lib, queue, handle, elements, report, key, blocking=1):
+    """Read a buffer, waiting for completion by default (``blocking=CL_TRUE``).
+
+    Callers that rely on this read as their only completion wait must pass
+    ``blocking=1`` explicitly so a future non-blocking read cannot silently race
+    the kernel.
+    """
     total = elements * 4
     out = ctypes.create_string_buffer(total)
-    code = int(lib.clEnqueueReadBuffer(queue, handle, 1, 0, total,
+    code = int(lib.clEnqueueReadBuffer(queue, handle, int(blocking), 0, total,
                                        ctypes.cast(out, ctypes.c_void_p), 0, None, None))
     report["returncodes"][key] = _hex(code)
     if code != CL_SUCCESS:

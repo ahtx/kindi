@@ -202,11 +202,16 @@ def default_parts(cols):
 def _launch_2d(lib, queue, kernel, dim0, dim1, report, key):
     """Enqueue a 2-D NDRange with no local size; dim0 (the row axis) stays the fastest-varying one."""
     global_size = (ctypes.c_size_t * 2)(dim0, dim1)
+    event = ctypes.c_void_p() if report.get("profile") is not None else None
+    wait = (ctypes.c_void_p * 1)(event) if event is not None else None
     code = int(lib.clEnqueueNDRangeKernel(queue, kernel, 2, None, global_size, None,
-                                          0, None, None))
+                                          0, None, wait))
     report["returncodes"][key] = _hex(code)
     if code != CL_SUCCESS:
         raise ValueError("%s returned %s" % (key, _hex(code)))
+    if event is not None:
+        from .intel_step import _profile_event
+        _profile_event(lib, report, key, wait[0])
 
 
 def _launch_1d(lib, queue, kernel, total, report, key):
