@@ -47,8 +47,8 @@ F32-only kernel) and Tiel's `down = Q8_0` layers (K-quant stride).
 | model | arch | size | dims | types | engine status |
 |---|---|---|---|---|---|
 | Unsloth-Ornith-1.5-35B-A3B | qwen35moe | 22.4 GB | L40 H2048 Fd512 nv32 | 0,8,12,13,14 | **running: 58.67 tok/s, tokens 11751 -> 13**; exact path 9.14; streaming 3.18 |
-| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 19.7 GB | L40 H2048 Fd512 | 0,8,12,13,14,**39** | MXFP4 + dispatch done; **run pending reboot** |
-| Tiel-Coder-35B-A3B-UD-Q5_K_XL | qwen35moe | 26.6 GB | L40 H2048 Fd512 | 0,8,13,14 | same shape; down=8 fixed; **run pending reboot** |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 19.7 GB | L40 H2048 Fd512 | 0,8,12,13,14,**39** | **running: 68.54 tok/s (14.6 ms), tokens 11751 -> 13**, 96.8% picks |
+| Tiel-Coder-35B-A3B-UD-Q5_K_XL | qwen35moe | 26.6 GB | L40 H2048 Fd512 | 0,8,13,14 | **running: 57.93 tok/s (17.3 ms), tokens 11751 -> 13**, 91.6% picks |
 | Tiel-Coder-35B-A3B-MTP-APEX | qwen35moe | 26.7 GB | L41 (L40 + MTP) | 0,**1**,8,13,14,**30** | **needs `f16mv`**: `ssm_beta`/`alpha` are F16 dense (the only such case in this engine's models). Its BF16 tensors are `blk.40.*` (the MTP layer), which the token engine skips; experts include down=8 |
 | Ornith-1.5-122B | qwen35moe | 79.4 GB | **L49 H3072 Fd1024 nv64**, rope sections | 0,8,12,14 (all supported) | blocked on parameterisation (H/L/Fd/nv are hard-coded) + sectional RoPE + disk tier (48 GB RAM) |
 | Qwen4-35B-A3B | **qwen4exp** | 38.6 GB | L41 H2048 | 0,6,8,12,13,14,30 | needs the qwen4exp engine (4 residual streams, n-gram table); only the CUDA shim has it, and it is wrong on AMD |

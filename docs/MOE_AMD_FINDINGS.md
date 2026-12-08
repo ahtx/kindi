@@ -952,3 +952,17 @@ With this, a wrong type/stride/index inside the quantized walk returns zeros for
 than faulting. The card is still down from the last 719; a reboot is needed, then:
 1. 32x256 probes through `gate_up`/`down` too (not just the dense kernels),
 2. then Qwen3.5.
+
+
+## Three qwen35moe models run on the card (same engine, type dispatch)
+
+| model | ms/token | tok/s | picks served | tokens |
+|---|---:|---:|---:|---|
+| Ornith-1.5-35B-A3B (Q4_K_XL) | 17.0 | 58.67 | 95.5% | 11751 -> 13 |
+| Qwen3.5-35B-A3B (MXFP4 + Q8_0/K mixes) | 14.6 | **68.54** | 96.8% | 11751 -> 13 |
+| Tiel-Coder-35B-A3B (Q5_K_XL, down=8 layers) | 17.3 | 57.93 | 91.6% | 11751 -> 13 |
+
+Enabled by: per-type dispatch (0/8/12/13/14/39) for every dense matrix, `ssm_beta`/`alpha` and the
+router/shared-expert gate through the same integer path, MXFP4 in `sdot4`, the Q8_0 expert-down branch,
+type-aware row bytes, and the host + in-kernel fences. Qwen3.5 is the fastest because its MXFP4 experts
+carry 2.25 bits/value (less bandwidth per token) - the same reason it streams less.
