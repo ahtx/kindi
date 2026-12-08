@@ -24,7 +24,8 @@ from kindi.qwen35moe_ref import Model
 from kindi import qwen4exp_quant as Q
 from kindi.moe import MoESpec, Usage, plan
 
-GRAPH = int(os.environ.get("KINDI_PREFILL_GRAPH", "0"))   # measured: neutral on the batched path,
+GRAPH = int(os.environ.get("KINDI_PREFILL_GRAPH", "0"))
+NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))   # timing probe: run the chunk with the routed experts skipped   # measured: neutral on the batched path,
                                                            # harmful when a dense matrix is per-row
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf")
@@ -190,11 +191,14 @@ def main():
             nsl = len(pl.on(l, "card"))
             K.route(buf["idx"], slotd[l], buf["wt"], nused, n, buf["pslot"], buf["ptok"], buf["pwt"],
                     nsl, buf["sstart"], buf["slen"])
-            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, buf["xq"], buf["xs"], buf["xa"],
-                       buf["pslot"], buf["ptok"], np_, buf["he"])
-            K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
-            K.downT(d["ty_d"], d["wd"], H, fd, buf["hq"], buf["hs"], buf["ha"], buf["pslot"], np_, buf["parts"])
-            K.combineT(buf["parts"], buf["pwt"], buf["ptok"], np_, H, n, buf["yexp"])
+            if NOEXP:
+                buf["yexp"][...] = 0
+            else:
+                K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, buf["xq"], buf["xs"], buf["xa"],
+                           buf["pslot"], buf["ptok"], np_, buf["he"])
+                K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
+                K.downT(d["ty_d"], d["wd"], H, fd, buf["hq"], buf["hs"], buf["ha"], buf["pslot"], np_, buf["parts"])
+                K.combineT(buf["parts"], buf["pwt"], buf["ptok"], np_, H, n, buf["yexp"])
             gmv(d["sh_gate"], d["ty_sh_gate"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shg"], n, fd)
             gmv(d["sh_up"], d["ty_sh_up"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shu"], n, fd)
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)

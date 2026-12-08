@@ -132,15 +132,23 @@ launch) replaced the per-key block reduction: 99.3 -> 36.6 ms per 10 layers at p
 `k_moe_attn` had `sc[512]` and `k_moe_attnT` `sc[1024]`, so decode past position 512 and prefill past
 1024 were writing past the score array. 4K read: 153.4 -> 166.6 tok/s.
 
-### Current 4K chunk budget (Ornith, T=32, 180 ms for 32 tokens)
+### Current 4K chunk budget (Ornith, T=32, measured by omission)
 
-experts 74.8 ms (gate_up 37.1, down 35.4), attention 36.6, dense 14.8, gdn 14.0, norms 6.2, head 4.4,
-routing 2.5, and ~27 ms per chunk of Python/launch overhead (the driver issues ~15 kernels per layer from
-Python).
+```
+chunk with experts    180.50 ms   (177.3 tok/s)
+chunk without         105.45 ms   (303.5 tok/s)
+routed experts         75.05 ms
+attention              36.6  ms   (measured at pos 4096)
+dense + gdn + norms + head + routing + glue  68.9 ms
+```
 
-Verified: prefill 4K 182.5 tok/s (T=128), 256 tokens 194.4 tok/s, decode 60.20 / 73.83 / 59.89 tok/s
-(Ornith / Qwen3.5 / Tiel), all at tokens 11751 -> 13.
+4K read: 177.3 (T=32) / 183.5 (T=64) / **182.5 tok/s (T=128)**, all ending on the same last-chunk argmax
+(6481). 256 tokens: 192.2 tok/s. Decode: 60.20 / 73.83 / 59.89 tok/s, tokens 11751 -> 13.
 
-Next in cost order: (1) the per-chunk launch/Python overhead - a CUDA-graph capture of the layer loop
-would remove most of the ~27 ms; (2) the expert kernels' block scheduling (still ~6x above their
-instruction floor); (3) then the remaining open items (MTP, f16mv, 122B, qwen4exp, Inkling, DSV4, K2).
+The chunk graph is implemented (position read from a device scalar, kernel-only `chunk_dev`) but is
+neutral on the batched path and 1.5x slower when a dense matrix is per-row (8k graph nodes), so it is off
+by default. The host is already hidden behind device work, so launch overhead is not a lever here.
+
+Next in cost order: the routed expert block scheduling (75 ms, issue-bound per-warp with 524k warps per
+layer at np=256) and attention (36.6 ms at a 4K prefix), then the dense/gdn 69 ms; then the remaining
+open items (MTP, f16mv, 122B, qwen4exp, Inkling, DSV4, K2).

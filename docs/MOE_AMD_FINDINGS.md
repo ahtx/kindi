@@ -1420,3 +1420,16 @@ work. At 4K/T=32 (180.5 ms) that is attention 36.6 ms (measured), dense 14.8, gd
 4.4, routing 2.5, and the routed experts + their traffic the rest (~100 ms; the 74.8 ms stage number was
 measured on one layer's 183 slots with gate=up, so it is a lower bound). Experts and attention remain the
 two walls.
+## The real expert share inside the engine: 75 ms of a 180.5 ms chunk
+
+Timing probe (`KINDI_NOEXP=1` runs the chunk with the routed experts skipped, shared expert intact):
+
+```
+4K, T=32:   with experts 180.50 ms/chunk (177.3 tok/s)
+            without        105.45 ms/chunk (303.5 tok/s)
+            experts         75.05 ms        <- matches the 74.8 ms stage figure exactly
+```
+
+So the 4K/T=32 chunk is: routed experts 75.0, attention 36.6, everything else (dense, GDN, norms, head,
+routing, glue) 68.9 ms. Experts remain the single largest item, and the stage profiler was not
+underestimating as I suspected in the previous entry - it is the real cost.
