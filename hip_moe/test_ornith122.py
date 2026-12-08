@@ -37,6 +37,7 @@ C = 2 * nk * dk + nv * dv
 n_exp, nused, kw, eps = m.n_exp, m.n_used, 4, m.eps
 fd = int(W.t["blk.0.ffn_gate_exps.weight"][2][1])
 SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
+SCRATCH = int(os.environ.get("KINDI_SCRATCH", "0"))
 MODE = os.environ.get("KINDI_MODE", "ring")          # ring | calib | plan
 USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "ornith122-experts.json"))
 BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "6.0")) * 1e9)
@@ -139,10 +140,12 @@ def setup_plan():
     for l in range(L):
         d = layers[l]
         sets = [int(e) for e in pl.on(l, "card")]
-        nsl = len(sets); d["nsl"] = nsl; total += nsl
-        d["wg"] = cp.zeros(d["ebg"] * nsl, np.uint8)
-        d["wu"] = cp.zeros(d["ebg"] * nsl, np.uint8)
-        d["wd"] = cp.zeros(d["ebd"] * nsl, np.uint8)
+        nsl = len(sets); d["nplan"] = nsl; d["nscratch"] = SCRATCH
+        d["nsl"] = nsl + SCRATCH; total += nsl
+        d["wg"] = cp.zeros(d["ebg"] * (nsl + SCRATCH), np.uint8)
+        d["wu"] = cp.zeros(d["ebg"] * (nsl + SCRATCH), np.uint8)
+        d["wd"] = cp.zeros(d["ebd"] * (nsl + SCRATCH), np.uint8)
+        d["smap"] = {}; d["sold"] = {}; d["snext"] = 0
         sm = np.full(n_exp, -1, np.int32)
         for i, e in enumerate(sets):
             sm[e] = i
@@ -150,6 +153,7 @@ def setup_plan():
                 mm, base = d[mmk]
                 d[key][i * ebk:(i + 1) * ebk] = cp.asarray(np.frombuffer(mm, np.uint8, ebk, base + e * ebk))
         d["sm"][...] = cp.asarray(sm)
+        d["smh"] = sm
     cp.cuda.runtime.deviceSynchronize()
     print("resident: %d experts, %.2f GB, uploaded in %.1f s, free %.1f GB" % (
         total, total * (2 * layers[0]["ebg"] + layers[0]["ebd"]) / 1e9, time.perf_counter() - t0,
@@ -175,6 +179,17 @@ def ensure(l, e, pinned):
         np.frombuffer(mm, np.uint8, d["ebd"], base + e * d["ebd"]))
     d["slot_of"][s] = e; d["map"][e] = s; pinned.add(s); uploads[0] += 1
     return s
+
+
+def upload_slot(l, e, s):
+    d = layers[l]
+    mm, base = d["gg"]; d["wg"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
+        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
+    mm, base = d["ggu"]; d["wu"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
+        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
+    mm, base = d["ggd"]; d["wd"][s * d["ebd"]:(s + 1) * d["ebd"]] = cp.asarray(
+        np.frombuffer(mm, np.uint8, d["ebd"], base + e * d["ebd"]))
+    uploads[0] += 1
 
 
 def gmv(w, ty, rows, cols, xq_, xs_, xa_, xf, out, ldy):
@@ -217,6 +232,22 @@ def step(tok, pos):
         K.topk(r, n_exp, nused, idx, wt)
         if MODE == "plan":
             K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
+        elif MODE == "stream":
+            ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
+            slots = []
+            for e in ids:
+                e = int(e); s = int(d["smh"][e])
+                if s < 0 and SCRATCH > 0:
+                    s = d["smap"].get(e)
+                    if s is None:
+                        s = d["nplan"] + (d["snext"] % SCRATCH); d["snext"] += 1
+                        old = d["sold"].get(s)
+                        if old is not None: del d["smap"][old]
+                        upload_slot(l, e, s); d["smap"][e] = s; d["sold"][s] = e
+                if s < 0: s = 0
+                slots.append(s)
+            for i in range(nused):
+                pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
         else:
             ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
             if TRACE is not None:
@@ -255,7 +286,7 @@ def step(tok, pos):
 if __name__ == "__main__":
     if MODE == "calib":
         TRACE = {l: np.zeros(n_exp, np.float64) for l in range(L)}
-    if MODE == "plan":
+    if MODE in ("plan", "stream"):
         setup_plan()
     lg = None
     for pos, tk in enumerate(PROMPT):

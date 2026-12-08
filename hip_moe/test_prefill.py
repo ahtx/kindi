@@ -33,7 +33,7 @@ PROFL = int(os.environ.get("KINDI_PROF_LAYER", "-1"))  # time one layer stage by
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf")
 TMAX = int(os.environ.get("KINDI_PREFILL_T", "32"))
-CTX = 4096
+CTX = int(os.environ.get("KINDI_CTX", "4096"))
 PROMPT = [760, 6511, 314, 9338, 369]
 
 
@@ -43,7 +43,7 @@ def main():
     H, L = m.H, m.L
     nh, nkv, hd, rdim = m.nh, m.nkv, m.hd, m.rope_dim
     nk, nv, dk, dv = m.ssm_groups, m.ssm_heads, m.ssm_state, 128
-    eps, nused, n_exp, fd, kw = m.eps, m.n_used, m.n_exp, 512, 4
+    eps, nused, n_exp, fd, kw = m.eps, m.n_used, m.n_exp, int(m.w.t["blk.0.ffn_gate_exps.weight"][2][1]), 4
     scale = 1.0 / (hd ** 0.5)
     invf = cp.asarray(m.inv_freq.float().numpy())
     attn_layers = [l for l in range(L) if (l + 1) % m.interval == 0]

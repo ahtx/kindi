@@ -2596,3 +2596,29 @@ The GPU DSpark path is not enabled yet: the 504 MB `dspark-Inkling-2-Mini-Q8_0.g
 **new** `markov_ctx`/`markov_w2` layout, while the existing GPU `DsModelSpec`/`ik_gpu_ds_*` expects the older
 `dspark_fuse`/`dspark_hidden_out` layout. The CPU DSpark path handles the new layout; the GPU head still needs the
 new-layout markov kernels.
+
+
+### Ornith streaming audit (122B and 35B) and the DeepSeek-V4 file check
+
+**35B-A3B (Q4_K_XL, 22.3 GB):** the HIP engine runs with dense resident and an 8 GB hot-expert plan.
+`test_token.py` gives the exact 5-token reference (`11751 -> 13`, top5 `[11751,264,271,198,279]`) and
+**62.27 tok/s** graph replay. `test_prefill.py` runs 256 tokens in 32-token chunks at **228.0 tok/s**.
+The plan covers 95.5% of measured picks; misses are zero-weighted in the fast plan path.
+
+**122B (Q4_K_M, 79 GB, 72.8 GB of experts):** only ~4.4-6 GB of experts fit next to the 5.14 GB dense and
+0.81 GB head on the 12 GB card, so the 8-of-256 picks per layer cannot all be resident. Measured modes:
+- token-by-token ring, exact (every pick uploaded): 3.9-5.7 s/token cold; ~1.5-1.9 s/token with a warm plan and
+  a 4/8-slot on-demand scratch cache (`KINDI_MODE=stream`, `KINDI_SCRATCH=8`).
+- `test_prefill.py` batched 32-token chunks with the 4.5 GB plan: **86.1 tok/s** prefill (371.6 ms/chunk), but the
+  plan only holds 16 experts/layer, so the zero-weight misses make the logits approximate (top5 changes).
+- the full fast plan (0.04-0.06 s/token in the log) is the same approximation; exact 122B is bounded by
+  streaming ~2 GB of expert bytes per token from disk, not by the GPU kernels.
+
+DeepSeek-V4-Flash file check: `E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf`
+**cannot load in Kindi's dsv41 engine** - the file's `blk.42.ffn_up_exps.weight` is GGUF type 16 (IQ2_XXS) while
+the engine's CPU/GPU expert kernels require MXFP4 (39):
+
+```
+ValueError: ...blk.42.ffn_up_exps.weight uses GGUF type 16,
+but the DeepSeek expert kernels require MXFP4 (39)
+```
