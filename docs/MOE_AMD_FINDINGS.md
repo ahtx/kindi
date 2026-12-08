@@ -1850,3 +1850,22 @@ those the A3B engine already uses: a usage-plan resident set instead of a 16-slo
 plan reaches 90-96% of picks in 8 GB), and device-side routing (`k_moe_route`). With those, the per-token
 traffic is ~1.2 GB of experts (10 per layer x 84 x 1.28 MB) plus 0.55 GB of dense, i.e. ~5 ms at DRAM
 rates, so ~10-20 ms/token is the expectable range rather than 1.8 s.
+### Slot allocation bug in the 53B driver (found by the slot-count sweep)
+
+The round-robin slot allocator could evict an expert picked *earlier in the same token* when it wrapped,
+silently feeding a wrong expert's weights to that pair. It showed as a different argmax at slots=32
+(421 instead of 15801) while slots=16 and 48 happened to be right. The allocator now pins the slots of the
+token being routed. After the fix, three cache sizes give the same, reference-matching answer:
+
+```
+slots=16  2945 uploads  top5 [15801, 75698, 421, 42464, 264]   ' fib_sequence = [0,'
+slots=32  2495 uploads  same top5 / same text
+slots=48  2494 uploads  same top5 / same text
+```
+
+A three-configuration consistency check is cheap and it caught a bug that a single run would have hidden.
+
+What bounds the speed: ~2500 synchronous per-expert uploads for 8 tokens (~2.5 ms each = 6-7 s), so the
+cache size barely matters - the misses are the 84 layers x up to 10 new experts each. A usage-plan resident
+set (the A3B engine reaches 90-96% of picks in 8 GB) plus pinned asynchronous uploads is the fix, not a
+bigger round-robin.

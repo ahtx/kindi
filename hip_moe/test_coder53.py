@@ -95,12 +95,19 @@ logits = cp.zeros(out_rows, cp.float32)
 uploads = [0]
 
 
-def ensure(l, e):
+def ensure(l, e, pinned):
+    """the expert's slot; a new one is taken from the round-robin, never one already used by this token"""
     d = layers[l]
     s = d["map"].get(e)
     if s is not None:
+        pinned.add(s)
         return s
-    s = d["next"]; d["next"] = (s + 1) % SLOTS
+    for _ in range(SLOTS):
+        s = d["next"]; d["next"] = (d["next"] + 1) % SLOTS
+        if s not in pinned:
+            break
+    else:
+        s = d["next"]; d["next"] = (d["next"] + 1) % SLOTS
     old = d["slot_expert"].get(s)
     if old is not None:
         del d["map"][old]; d["sm_np"][old] = -1
@@ -111,6 +118,7 @@ def ensure(l, e):
     mm, base, ebd, cols_d, rows_d, tyd = d["d"]
     d["wd"][s * ebd:(s + 1) * ebd] = cp.asarray(np.frombuffer(mm, np.uint8, ebd, base + e * ebd))
     d["slot_expert"][s] = e; d["map"][e] = s; d["sm_np"][e] = s
+    pinned.add(s)
     d["sm"][...] = cp.asarray(d["sm_np"])
     uploads[0] += 1
     return s
@@ -146,7 +154,8 @@ def step(tok, pos):
         gmv(d["router"], d["ty_r"], n_exp, H, xq, xs, xa, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
         ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
-        slots = [ensure(l, e) for e in ids]
+        pinned = set()
+        slots = [ensure(l, e, pinned) for e in ids]
         for i in range(nused):
             pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
         K.gate_upT(d["g"][5], d["wg"], d["wu"], fd, H, xq, xs, xa, pslot, ptok, nused, he)
