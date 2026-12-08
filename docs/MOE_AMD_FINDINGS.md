@@ -690,3 +690,28 @@ hot experts in RAM" policy.
 Remaining fault: the startup **pin preload** (the default `KINDI_XS_PIN` = nslot/2) still crashes; with
 `KINDI_XS_PIN=0` the store runs. That is the next thing to fix, then a larger `KINDI_XS_GB` (the file is
 20.8 GB against 48 GB RAM) and the pinned/async path into VRAM for the card engine.
+## xstore on Windows: pin preload works, RAM budget scales (1 GB 5.40 -> 8 GB 6.38 tok/s)
+
+The "pin preload crash" was the int64 `issue()` bug, not the pin path. Retested after the fix:
+
+```
+OK thr=16 pin=0 first=11751
+OK thr=16 pin=0.5 first=11751     <- the default pin share
+OK thr=8  pin=0.5 first=11751
+```
+
+With `KINDI_XS_GB=8` (3456 of 10240 experts resident), 16 I/O threads, default pin:
+
+```
+LOADED in 3.8 s (8 GB store)
+first: 11751 reference 11751
+NVME 8GB: 6.38 tok/s over 8 tokens
+out=[11751, 13, 198, 760, 6511, 314, 9338, 369, 11751, 13, 198, 760]
+```
+
+The output is the reference text (" Paris.\nThe capital of France is ..."), the load skips the 13.9 GB
+repack (3.8 s), and the store's RAM budget is the scaling knob: 1 GB = 5.40 tok/s, 8 GB = 6.38 tok/s.
+
+So Kindi's active/hot-expert streaming (O_DIRECT reads, RAM cache, pinned hot set, aged eviction,
+prefetch, promotion) now runs on Windows, end to end, with correct output. Remaining for the card
+engine: use the same store for the miss path instead of pageable `cp.asarray`, with pinned async H2D.
