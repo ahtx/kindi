@@ -52,7 +52,7 @@ F32-only kernel) and Tiel's `down = Q8_0` layers (K-quant stride).
 | Tiel-Coder-35B-A3B-MTP-APEX | qwen35moe | 26.7 GB | L41 (L40 + MTP) | 0,**1**,8,13,14,**30** | **needs `f16mv`**: `ssm_beta`/`alpha` are F16 dense (the only such case in this engine's models). Its BF16 tensors are `blk.40.*` (the MTP layer), which the token engine skips; experts include down=8 |
 | Ornith-1.5-122B | qwen35moe | 79.4 GB | **L49 H3072 Fd1024 nv64**, rope sections | 0,8,12,14 (all supported) | blocked on parameterisation (H/L/Fd/nv are hard-coded) + sectional RoPE + disk tier (48 GB RAM) |
 | Qwen4-35B-A3B | **qwen4exp** | 38.6 GB | L41 H2048 | 0,6,8,12,13,14,30 | needs the qwen4exp engine (4 residual streams, n-gram table); only the CUDA shim has it, and it is wrong on AMD |
-| Inkling-2-Mini (IQ3_S / UD-Q2_K_XL) | inkling2_loop | 11.4 / 9.1 GB | L24 H2304 | 0,8,12,13,14,16-23,30,39,40,42 | needs `inkling2_cpu.c` (POSIX `sys/mman.h`) ported to Win32 + its own kernels; usage file exists |
+| Inkling-2-Mini (IQ3_S / UD-Q2_K_XL) | inkling2_loop | 11.4 / 9.1 GB | L24 H2304 | 0,8,12,13,14,16-23,30,39,40,42 | **Windows port done** (builds, loads, ik_reset ok); still needs type 19 IQ1_S in `_BLK_PARAMS` + a C decode/dot path for it. The Q8_0 file on disk is `dflash`, a different engine |
 | DeepSeek-V4-Flash-0731 (57.5 GB) | deepseek4 | 57.5 GB | L43 H4096 | 0,1,8,10,16,26 | needs the dsv41 engine (its own kernels + MXFP4 store); we already fixed its store's int64 on Windows |
 | K2-Horizon-MoVA-36B-A4B | k2-horizon | 22.4 GB | L48 H2560 | 0,12,14 (supported) | no engine yet |
 | Qwen3-Coder-53B-A3B | qwen3moe | 32.1 GB | L84 H2048 | 0,12,14 (supported) | different arch from qwen35moe (no GDN); no engine |

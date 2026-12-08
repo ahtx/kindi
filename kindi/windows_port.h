@@ -16,6 +16,7 @@
 #endif
 
 #include <windows.h>
+#include <malloc.h>    /* _aligned_malloc for posix_memalign */
 #include <pthread.h>   /* MinGW-w64 winpthreads */
 #include <sched.h>
 #include <io.h>
@@ -223,6 +224,16 @@ static inline int munmap(void *addr, size_t length) {
     return -1;
 }
 static inline int madvise(void *addr, size_t length, int advice) { (void)addr; (void)length; (void)advice; return 0; }
+
+/* ---- posix_memalign (MinGW's msvcrt has no export). The buffers allocated through this are the
+ * persistent weight/pool blocks (never freed); anything freed must use _aligned_free. ---- */
+static inline int posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    void *p = _aligned_malloc(size, alignment);
+    if (!p) return 12; /* ENOMEM */
+    *memptr = p;
+    return 0;
+}
 
 /* ---- pread ---- */
 static inline long long pread(int fd, void *buf, size_t count, long long offset) {

@@ -1455,3 +1455,26 @@ What would actually move it is fewer *row-dots* for the same output (arithmetic 
 which changes the summation order and has only ever paid off when a whole tile of tokens is processed per
 decoded block - and that form needs a fixed-size accumulator tile (the dynamic one spilled to scratch).
 That remains a bigger kernel project than a pairing change.
+## Inkling CPU engine now builds and runs on Windows; the remaining blocker is IQ1_S, not POSIX
+
+`kindi/inkling2_cpu.c` included `<sys/mman.h>`, `<sched.h>` and friends unconditionally. It now includes
+`windows_port.h` on `_WIN32` (which supplies mmap/munmap/madvise/pread, affinity and the futex), and
+`windows_port.h` gained `posix_memalign` (MinGW's msvcrt has no export; the only caller, `huge_alloc`,
+allocates the persistent model/pool buffers that are never freed).
+
+```
+gcc -O3 -std=gnu11 -march=native -Wall -Wextra -Ikindi -shared kindi/inkling2_cpu.c  -> builds (0.2 MB DLL)
+ctypes.CDLL(dll)                                                                    -> loads
+ik_state_bytes() -> 3833856     ik_reset() -> ok
+```
+
+So the POSIX dependency is gone. What still stops an Inkling run is model support, not the port:
+
+- `Inkling-2-Mini-UD-Q2_K_XL.gguf` and `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` both contain **type 19
+  (IQ1_S)**, which neither `_BLK_PARAMS` in `inkling2.py` nor the C kernels implement (the engine has
+  IQ2/IQ3/SIMD paths but no IQ1).
+- `dspark-Inkling-2-Mini-Q8_0.gguf` is a `dflash` architecture file (`general.architecture: dflash`), not
+  `inkling2_loop`, so it belongs to the dspark engine.
+
+Next for Inkling: add IQ1_S (256-value block, 50 bytes) to the Python block table and a C decode/dot path,
+or supply an inkling2_loop GGUF whose experts are IQ2/IQ3/Q4/Q8.

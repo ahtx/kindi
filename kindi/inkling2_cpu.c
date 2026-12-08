@@ -7,6 +7,10 @@
  * offload hooks for hetero_k420 / hybrid_multi / gpu_pinned / gpu_full.
  */
 #define _GNU_SOURCE
+#if defined(_WIN32)
+#include <unistd.h>            /* before the port: it defines sleep() as a macro */
+#include "windows_port.h"      /* mmap/munmap/madvise/pread/affinity/futex for MinGW */
+#else
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -20,6 +24,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
