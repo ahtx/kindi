@@ -144,3 +144,10 @@ class Kernels(object):
     def combineT(self, parts, wt, ptok, np_, k, T, y):
         self.fn("k_moe_combineT")(((int(k) + 255) // 256,), (256,),
                                   (parts, wt, ptok, np.int32(np_), np.int32(k), np.int32(T), y))
+
+    def gdnT(self, qkv, z, b, a, cw, prev, kw, ssma, dtb, norm, s, o, nk, nv, dk, dv, c, eps, T):
+        """T Gated DeltaNet tokens in one launch (state and conv history advance across the chunk)."""
+        self.fn("k_moe_gdnT")((int(nv),), (int(dk),),
+                              (qkv, z, b, a, cw, prev, np.int32(kw), ssma, dtb, norm, s, o,
+                               np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c),
+                               np.float32(eps), np.int32(T)))

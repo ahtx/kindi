@@ -514,3 +514,44 @@ The three fixes, in measured order:
    can overlap the previous layer's expert compute.
 
 The 8 GB whole-set preload is gone; the shape is now residency + streaming, as required.
+## Status: batched GDN is WRONG; the 122B prefill needs the engine parameterised
+
+Two findings to record, and one honest stop.
+
+### 1. k_moe_gdnT (T-token GDN in one launch) is currently incorrect
+
+```
+gdnT vs 32x gdn: rel = 0.7350175
+batched        0.664 ms/chunk ->  48215 tok/s
+per-token x32  1.436 ms/chunk ->  22282 tok/s
+```
+
+It is 2.2x faster but 0.735 off the exact per-token path, so it is NOT to be used. The per-token
+`k_moe_gdn` (validated rel 0.0000002 over two stateful steps) remains the only exact GDN. The batch
+version needs a token-by-token state comparison to find the divergence (the conv history and the shared
+q/k updates are the first suspects); it is not wired into anything.
+
+### 2. The 122B prefill is a parameterisation job, not a data problem
+
+`E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf` (same qwen35moe family):
+
+| parameter | 122B | engine today |
+|---|---:|---:|
+| block_count | 49 (48 + MTP) | 40 hard-coded |
+| embedding_length | 3072 | 2048 hard-coded |
+| expert FFN | 1024 | 512 hard-coded |
+| ssm.time_step_rank (nv) | 64 | 32 hard-coded |
+| ssm.inner_size | 8192 | 8192 (qkv C differs: 2*16*128 + 64*128 = 12,288) |
+| rope sections | [11, 11, 10, 0] | plain NeoX(64) only |
+| experts total | ~66 GB | 20.8 GB file |
+
+So making its prefill run needs, in order:
+1. Read H, L, Fd, nv, nk, dk, kw, head counts and the rope sections from the GGUF (the engine's literals
+   2048 / 512 / 32 / 8192 / 40 are hard-coded in `test_token.py`).
+2. Implement the **sectional RoPE** [11,11,10,0] (a different rotation from the NeoX one implemented;
+   the reference in `kindi/qwen4exp_ref.py` ignores the sections, so it cannot be used as the oracle for
+   this model as-is).
+3. The disk tier: 73.9 GB against 48 GB RAM, with ~12 GB VRAM - dense + a small resident set, the rest
+   streamed (the streaming path exists but is pageable-H2D bound at 1.93 tok/s today).
+
+None of this can be claimed done, and none of it is blocked on user data.

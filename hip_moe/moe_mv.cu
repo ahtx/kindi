@@ -575,3 +575,57 @@ extern "C" __global__ void k_moe_combineT(const float* PARTS, const float* WT, c
         Y[(long long)t * K + r] = a;
     }
 }
+
+/* T-token Gated DeltaNet: the same recurrence and conv history as k_moe_gdn, with the tokens looped
+ * inside one launch (the state advances across the chunk). One 128-thread block per V head. */
+extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const float* B, const float* A,
+                                      const float* CW, float* PREV, int kw, const float* SSMA,
+                                      const float* DTB, const float* NORM, float* S, float* O,
+                                      int nk, int nv, int dk, int dv, int C, float eps, int T) {
+    const int h = blockIdx.x, j = threadIdx.x;
+    const int gk = h % nk;
+    __shared__ float sq[128], sk[128], sv[128], s2[2], s3[4];
+    for (int t = 0; t < T; t++) {
+        const float* QKVt = QKV + (long long)t * C;
+        const int cq = gk * dk + j, ck = nk * dk + gk * dk + j, cv = 2 * nk * dk + h * dv + j;
+        float q = gdn_conv(PREV, QKVt, CW, kw, cq, C);
+        float k = gdn_conv(PREV, QKVt, CW, kw, ck, C);
+        float v = gdn_conv(PREV, QKVt, CW, kw, cv, C);
+        if (j == 0) {
+            const float b = B[(long long)t * nv + h];
+            const float x = A[(long long)t * nv + h] + DTB[h];
+            const float sp = x > 20.f ? x : log1pf(__expf(x));
+            s2[0] = 1.f / (1.f + __expf(-b));
+            s2[1] = SSMA[h] * sp;
+        }
+        const float qn = block_sum(q * q, s3, j), kn = block_sum(k * k, s3, j);
+        q *= rsqrtf(qn + 1e-6f) / sqrtf((float)dk);
+        k *= rsqrtf(kn + 1e-6f);
+        sq[j] = q; sk[j] = k; sv[j] = v;
+        __syncthreads();
+        const float beta = s2[0], g = s2[1], gexp = __expf(g);
+        float* Sh = S + (long long)h * dk * dv;
+        float mem = 0.f;
+        for (int r = 0; r < dk; r++) mem = __fmaf_rn(Sh[r * dv + j] * gexp, sk[r], mem);
+        const float dlt = (sv[j] - mem) * beta;
+        float out = 0.f;
+        for (int r = 0; r < dk; r++) {
+            const float s = __fmaf_rn(Sh[r * dv + j], gexp, sk[r] * dlt);
+            Sh[r * dv + j] = s;
+            out = __fmaf_rn(s, sq[r], out);
+        }
+        const float on = block_sum(out * out, s3, j);
+        const float z = Z[(long long)t * nv * dv + h * dv + j];
+        O[(long long)t * nv * dv + h * dv + j] = out * rsqrtf(on / (float)dv + eps) * NORM[j] *
+                                                 (z / (1.f + __expf(-z)));
+        if (h == gk) {
+            for (int u = 0; u < kw - 2; u++) PREV[u * C + cq] = PREV[(u + 1) * C + cq];
+            if (kw > 1) PREV[(kw - 2) * C + cq] = QKVt[cq];
+            for (int u = 0; u < kw - 2; u++) PREV[u * C + ck] = PREV[(u + 1) * C + ck];
+            if (kw > 1) PREV[(kw - 2) * C + ck] = QKVt[ck];
+        }
+        for (int u = 0; u < kw - 2; u++) PREV[u * C + cv] = PREV[(u + 1) * C + cv];
+        if (kw > 1) PREV[(kw - 2) * C + cv] = QKVt[cv];
+        __syncthreads();
+    }
+}
