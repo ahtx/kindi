@@ -4,6 +4,9 @@ Every kernel here is exact against its per-token oracle (see docs/MOE_AMD_FINDIN
 token engine's layer order with the T-batched kernels:
   rmsT -> gemm8c projections -> gdnT/attnT -> addscale -> rmsT -> router gemm8c -> topk per row ->
   host-grouped (slot, token) pairs -> gate_upT/downT/combineT -> shared expert (gemm8c/silu/addgatedT).
+The plan resident set is approximate for the 122B: experts not in the plan are clamped to slot 0. Use
+`hip_moe/prefill_exact.py` when the tokens must match the exact per-token engine.
+
 Run: python hip_moe/test_prefill.py
 """
 import os
@@ -121,7 +124,7 @@ def main():
                o=cp.zeros((T, nh * hd), cp.float32), qg=cp.zeros((T, 2 * nh * hd), cp.float32),
                kk=cp.zeros((T, nkv * hd), cp.float32), vv=cp.zeros((T, nkv * hd), cp.float32),
                qkv=cp.zeros((T, 8192), cp.float32), z=cp.zeros((T, nv * dv), cp.float32),
-               b=cp.zeros((T, 32), cp.float32), a=cp.zeros((T, 32), cp.float32),
+               b=cp.zeros((T, nv), cp.float32), a=cp.zeros((T, nv), cp.float32),
                r=cp.zeros((T, 256), cp.float32), idx=cp.zeros((T, nused), cp.int32), wt=cp.zeros((T, nused), cp.float32),
                xq=cp.zeros(T * H, cp.int8), xs=cp.zeros(T * H // 32, cp.float32), xa=cp.zeros(T * H // 32, cp.int32),
                oq=cp.zeros(T * nh * hd, cp.int8), os=cp.zeros(T * nh * hd // 32, cp.float32),
@@ -191,8 +194,8 @@ def main():
             else:
                 gmv(d["qkv"], d["ty_qkv"], 8192, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qkv"], n, 8192)
                 gmv(d["agate"], d["ty_agate"], nv * dv, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["z"], n, nv * dv)
-                gmv(d["beta"], d["ty_beta"], 32, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["b"], n, 32)
-                gmv(d["alpha"], d["ty_alpha"], 32, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["a"], n, 32)
+                gmv(d["beta"], d["ty_beta"], nv, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["b"], n, nv)
+                gmv(d["alpha"], d["ty_alpha"], nv, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["a"], n, nv)
                 K.gdnT(buf["qkv"], buf["z"], buf["b"], buf["a"], d["cw"], d["prev"], kw, d["ssma"], d["dtb"],
                        d["ssm_norm"], d["S"], buf["o"], nk, nv, dk, dv, 8192, eps, n)
                 K.q8_into(buf["o"], n * nv * dv, buf["oq"], buf["os"], buf["oa"])

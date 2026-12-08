@@ -225,6 +225,14 @@ def step(tok, pos):
                    nk, nv, dk, dv, C, eps, 1)
             K.q8_into(o, nv * dv, oq, os_, oa)
             gmv(d["so"][0], d["so"][1], H, nv * dv, oq, os_, oa, o, y, H)
+            if DEBUG and l == 0 and pos == len(PROMPT) - 1:
+                torch.cuda.synchronize()
+                print("  L0 stages: |h_in|=%.5f |xn|=%.5f |qkv|=%.5f |z|=%.5f |b|=%.5f |a|=%.5f |o|=%.5f |S|=%.5f |y|=%.5f" % (
+                    float(np.linalg.norm(cp.asnumpy(h))), float(np.linalg.norm(cp.asnumpy(x))),
+                    float(np.linalg.norm(cp.asnumpy(qkv))), float(np.linalg.norm(cp.asnumpy(z))),
+                    float(np.linalg.norm(cp.asnumpy(b))), float(np.linalg.norm(cp.asnumpy(a))),
+                    float(np.linalg.norm(cp.asnumpy(o))), float(np.linalg.norm(cp.asnumpy(d["S"]))),
+                    float(np.linalg.norm(cp.asnumpy(y)))), flush=True)
         K.addscale(h, y, x, H, 1.0)
         K.rms(x, d["pn"], h, H, eps)
         K.q8_into(h, H, hq8, hs8, ha8)
@@ -264,6 +272,9 @@ def step(tok, pos):
         K.q8_into(he, nused * fd, hq, hs, ha)
         K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
         K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
+        if DEBUG and l == 0 and pos == len(PROMPT) - 1:
+            torch.cuda.synchronize()
+            print("  MoE: |yexp|=%.5f" % float(np.linalg.norm(cp.asnumpy(yexp))), flush=True)
         gmv(d["shg"][0], d["shg"][1], fd, H, hq8, hs8, ha8, h, shg, fd)
         gmv(d["shu"][0], d["shu"][1], fd, H, hq8, hs8, ha8, h, shu, fd)
         K.silu_mul(shg, shu, shh, fd)
@@ -271,6 +282,11 @@ def step(tok, pos):
         gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
         gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, h, sg, 1)
         K.addgatedT(yexp, ysh, sg, y, H, 1)
+        if DEBUG and l == 0 and pos == len(PROMPT) - 1:
+            torch.cuda.synchronize()
+            print("  MoE: |ysh|=%.5f |sg|=%.5f |y|=%.5f" % (
+                float(np.linalg.norm(cp.asnumpy(ysh))), float(cp.asnumpy(sg)[0]),
+                float(np.linalg.norm(cp.asnumpy(y)))), flush=True)
         K.addscale(x, y, h, H, 1.0)
         if DEBUG:
             torch.cuda.synchronize()

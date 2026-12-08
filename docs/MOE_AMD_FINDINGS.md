@@ -2666,3 +2666,41 @@ accepted on its own chain, 53.8%), so the CPU and GPU paths accept the same draf
 Windows CPU note: the legacy CPU drafter loader now adds MinGW's DLL directory before `ctypes.CDLL`, so the
 `-fopenmp` `.so` finds `libgomp`/`libgcc`. The legacy `DSparkDrafter` rejects the `markov_ctx` layout explicitly;
 that layout's CPU implementation is `DFlashEngine` / `Engine.load_drafter`.
+
+
+### Exact 122B Ornith prefill: layer-major streaming, 15.9 tok/s (and the 35B at 63.6)
+
+**A geometry bug first.** The batched qwen35moe path hardcoded the GDN gate/alpha projection to `nv = 32`
+(the 35B), while the 122B has `nv = 64`. `ssm_beta`/`ssm_alpha` wrote 64 rows into a 32-wide buffer with
+`ldy = 32`, overlapping rows. Fixed in `hip_moe/test_prefill.py` and the exact path. The previous 86.1 tok/s
+122B plan number was measured through that bug; the corrected approximate plan is **90.5 tok/s** on the
+512-token prompt (`test_prefill.py`, `KINDI_MOE_CARD_GB=4.5`, T=32), last argmax **220**.
+
+**The exact path** (`hip_moe/prefill_exact.py`) processes one layer for all tokens before the next, so every
+expert of the layer is read once: the union of all chunks' unique sets, 70.2 GB for the 122B. There is no way
+around that read for an exact 512-token prompt - every one of the 256 experts in every layer is selected at
+least once. The 256-expert set is staged through two pinned buffers into device A/B by a background thread
+(Win32 `ReadFile` directly into pinned memory, optionally `FILE_FLAG_NO_BUFFERING`; async H2D on its own
+stream) while the previous layer's mixer/MoE runs. A host `threading.Event` is the readiness gate (HIP events
+on the main stream did not order the kernels against the upload stream on this build).
+
+Exactness: on `[760,6511,314,9338,369]` the layer-major prefill's last row is **argmax 11751,
+top5 [11751, 524, 2512, 264, 1259]**, identical to the per-token exact engine (`test_ornith122.py
+MODE=ring`, 2.24 s/token). The approximate plan gives argmax 264 on the same 5 tokens.
+
+Measured on the RX 6700 XT (Samsung 980 NVMe, 2.3-2.5 GB/s sequential; 512-token prompt, T=32):
+
+| model / mode | prefill | last argmax | exact |
+|---|---|---|---|
+| 122B, approximate plan (16 experts/layer resident) | **90.5 tok/s** | 220 | **no** |
+| 122B, exact layer-major (all 256/layer) | **15.9 tok/s** (32.1 s) | 198 | **yes** |
+| 35B, approximate plan (95.5% coverage) | **233.8 tok/s** | 198 | yes on this prompt |
+| 35B, exact layer-major (all 256/layer, 19.7 GB) | **63.6 tok/s** (8.05 s) | 198 | **yes** |
+
+The exact 122B path is I/O bound: 70.2 GB / 2.5 GB/s = 28 s = 18.7 tok/s is the floor; 32.1 s is within 15%
+of it (the stage log shows 27.4 s of reads, 4.6 s of pinned-buffer/H2D slack, 30.0 s of main-thread wait).
+Compared with token-by-token exact streaming (1.5-1.9 s/token, ~0.5-0.65 tok/s), the exact layer-major prefill
+is **25-30x faster**, while the old 86-90 tok/s plan is not a correct reference. The 35B plan is much closer to
+exact (95.5% coverage) and matches the exact argmax here, so it remains the fast path for the 35B.
+
+Decode is unchanged: exact 122B decode is still the streaming token engine at 1.5-1.9 s/token.
