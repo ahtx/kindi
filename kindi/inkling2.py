@@ -751,10 +751,16 @@ class Engine(object):
         self.dspark_path = None
         self.ds_gpu = None
         self._dspark_feat_buf = None
+        self.hip_moe = None
         self._embd_buf = (ctypes.c_float * IK_D)()
         self._is_full_gpu = (self.gpu_ctx is not None and self.mode not in ("cpu", "hetero_k420"))
         self.log("loaded Inkling-2-Mini (%s, %d CPU threads, ctx %d) in %.1f s" % (
             self.mode, self.lib.ik_n_threads(), self.ctx, time.time() - t0))
+        if os.environ.get("KINDI_HIP_MOE", "").strip().lower() in ("1", "on", "yes", "true"):
+            try:
+                self.attach_hip_moe()
+            except Exception as e:  # noqa: BLE001
+                self.log("HIP MoE attach failed: %s" % e)
 
     def attach_dspark(self, gguf_path, threads=None):
         """Attach a CPU DSpark drafter (Q8_0, zero VRAM) to accelerate greedy decoding."""
@@ -772,6 +778,16 @@ class Engine(object):
         self.log("attached DSpark drafter %s (%d CPU threads, layers=%s, block=%d)" % (
             os.path.basename(self.dspark_path), thr, self.dspark.target_layers, self.dspark.block_size))
         return self.dspark
+
+    def attach_hip_moe(self, layers=None, log=None):
+        """Run the expert stage on the RX 6700 XT with the native HIP kernels (weights stay compressed)."""
+        if self.hip_moe is not None:
+            return self.hip_moe
+        if self.gpu_ctx is not None:
+            raise RuntimeError("the native HIP MoE backend needs the CPU engine (KINDI_DEVICE=cpu)")
+        from .inkling2_hip import attach as _hip_attach
+        self.hip_moe = _hip_attach(self, layers=layers, log=log or self.log)
+        return self.hip_moe
 
     def reset(self):
         self.lib.ik_reset()
@@ -1227,6 +1243,12 @@ class Engine(object):
         return u
 
     def close(self):
+        if getattr(self, "hip_moe", None) is not None:
+            try:
+                self.hip_moe.close()
+            except Exception:
+                pass
+            self.hip_moe = None
         if getattr(self, "ds_gpu", None) is not None and self.gpu_ctx is not None:
             try:
                 self.gpu_ctx.lib.ik_gpu_ds_free(self.gpu_ctx.ctx_ptr)

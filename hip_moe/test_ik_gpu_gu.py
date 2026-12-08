@@ -29,8 +29,6 @@ FD = 1152
 RB = COLS // 256 * 98          # one IQ3_XXS row: 9 superblocks of 98 bytes
 
 CU = r"""
-#include "inkling2_grids.h"
-
 static __device__ __forceinline__ float h2f(unsigned short h) {
     unsigned int s = (unsigned int)(h & 0x8000u) << 16;
     unsigned int e = (h >> 10) & 31u, m = h & 1023u;
@@ -91,7 +89,7 @@ extern "C" __global__ void k_ik_gu(const unsigned char* w, int npair, int fd, in
 
 
 def build():
-    return cp.RawModule(code=CU, options=("-std=c++17", "-I" + HEAD))
+    return cp.RawModule(code=CU, options=("-std=c++17", "-O3", "-I" + HEAD))
 
 
 def main():
@@ -123,15 +121,15 @@ def main():
         ref_u[i] = mat[FD:] @ xf
     t_ref = time.perf_counter() - t0
     from gguf import quants as GQ2
-    GQ2.IQ3_S.init_grid()
-    grid_np = np.asarray(GQ2.IQ3_S.grid).reshape(GQ2.IQ3_S.grid_shape).astype(np.int8).reshape(-1)
+    GQ2.IQ3_XXS.init_grid()
+    grid_np = np.asarray(GQ2.IQ3_XXS.grid).reshape(GQ2.IQ3_XXS.grid_shape).astype(np.int8).reshape(-1)
     sign_np = np.frombuffer(GQ2.IQ2_XXS.ksigns, dtype=np.uint8)
     grid_d = cp.asarray(grid_np)
     sign_d = cp.asarray(sign_np)
     mod = build()
     fn = mod.get_function("k_ik_gu")
     w_d = cp.asarray(packed)
-    ps_d = cp.asarray(experts)
+    ps_d = cp.asarray(np.arange(NE, dtype=np.int32))   # packed order, not the file expert id
     xq_d = cp.asarray(xq)
     xd_d = cp.asarray(xd)
     yg_d = cp.zeros(NE * FD, cp.float32)

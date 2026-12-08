@@ -2531,3 +2531,34 @@ Measured on the same machine: **11.07 tok/s decode, 12.7 tok/s prefill** (22-tok
 
 Self-tests after all changes: 6/6 grid formats, 6/6 per-16 vs lane, 2/2 fused Q4_K/Q5_K; base chain
 `200001 -> 200008, 371, 150409, 171960, 149878, 150744` unchanged; drafter chain identical to plain greedy.
+
+
+### Native HIP MoE backend for Inkling-2-Mini (RX 6700 XT, gfx1031)
+
+The expert stage now runs on the card through the existing `ik_set_gpu_hooks` interface. The CPU keeps the
+dense/attention/head/router work; every selected expert slot is marked GPU-owned, so `run_moe_cpu` skips it.
+
+- `kindi/inkling2_hip.cu`: native HIP row dots for **all** formats in the IQ3_S file ? IQ2_XXS (16), IQ2_XS (17),
+  IQ3_XXS (18), IQ1_S (19), IQ3_S (21), IQ2_S (22) gate/up, and Q2_0 (42) / IQ4_NL (20) down. Values are decoded
+  from the GGUF blocks inside the dot; grid/sign tables are passed as device pointers (never compiled in).
+- `kindi/inkling2_hip.py`: uploads all 24x128 experts (9.52 GB) once, keeps the kernels and buffers resident,
+  and installs `moe_start`/`moe_wait` callbacks. `KINDI_HIP_MOE=1` attaches automatically; otherwise
+  `eng.attach_hip_moe()`.
+- `hip_moe/test_ik_hip_formats.py`: every format against `gguf.quants` on a real GGUF row. **8/8 exact**,
+  max relative error 5.9e-7.
+- Fixed the parked `hip_moe/test_ik_gpu_gu.py` seed: it passed expert ids as packed slots, used the IQ3_S grid
+  for an IQ3_XXS tensor, and compiled at -O0 (568 ms/layer). Corrected: 156.8 us/layer for 8 experts.
+
+Measured in one process, 20-token prompt, 24 generated tokens, 12 CPU threads:
+
+| mode | prefill | decode |
+|---|---|---|
+| CPU (all experts) | 4.20 s / **4.8 tok/s** | 5.96 s / **3.86 tok/s** |
+| HIP MoE (9.52 GB resident) | 1.42 s / **14.1 tok/s** | 3.31 s / **6.94 tok/s** |
+| speedup | **2.96x** | **1.80x** |
+
+All 24 tokens are identical to the CPU chain (`200001, 200008, 371, 150409, 171960, 149878, 150744, ...`).
+Profile totals: CPU 10.16 s vs HIP 4.73 s; MoE 6.44 s vs 1.38 s. The remaining decode cost is the CPU
+dense/attention/head (~150 ms/token) plus one stream sync per layer (~1-3 ms); the three HIP kernels themselves
+are 223-399 us/layer (gu+quant+down). Next target: move dense/attention to the same stream so the per-layer
+sync and the CPU work disappear together.
