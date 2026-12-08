@@ -966,3 +966,27 @@ Enabled by: per-type dispatch (0/8/12/13/14/39) for every dense matrix, `ssm_bet
 router/shared-expert gate through the same integer path, MXFP4 in `sdot4`, the Q8_0 expert-down branch,
 type-aware row bytes, and the host + in-kernel fences. Qwen3.5 is the fastest because its MXFP4 experts
 carry 2.25 bits/value (less bandwidth per token) - the same reason it streams less.
+## Correction: attnT was right all along - all four prefill blocks are exact
+
+The "wrong K/V" was a test bug: after attention's position became a **device int32**, the oracle in my
+test still passed a Python `int`, so the kernel read the position from address t. With a device scalar:
+
+```
+T= 2 p0= 0  out rel=0.0000000  K rel=0.0000000  V rel=0.0000000
+T= 4 p0=16  out rel=0.0000000  K rel=0.0000000  V rel=0.0000000
+T= 8 p0=16  out rel=0.0000000  K rel=0.0000000  V rel=0.0000000
+T=32 p0=16  out rel=0.0000000  K rel=0.0000000  V rel=0.0000000
+```
+
+So the batched prefill path is complete at the kernel level, all bit-exact against the T=1 oracle:
+
+| block | status | measured |
+|---|---|---|
+| dense GEMM `gemm8c` (T<=32) | exact | attn_qkv 80,050 tok/s, ssm_out 126,258, head 2,691 |
+| routed experts `gate_upT/downT/combineT` | exact | 5x on a concentrated layer |
+| Gated DeltaNet `gdnT` | exact (T=1..8) | 48,215 tok/s per layer chunk |
+| attention `attnT` (T=32, prefix 16) | exact | out/K/V rel 0 |
+
+Remaining to a measured prefill: **assemble** the per-chunk loop (dense projections -> attention/GDN ->
+router/top-k -> expert batches -> combine) exactly as the token engine does, then a 4K read. And the
+same T=3 verify pass is what MTP needs.
