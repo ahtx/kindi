@@ -767,14 +767,19 @@ extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const fl
                                                  (z / (1.f + __expf(-z)));
         __syncthreads();
     }
-    if (T >= kw - 1) {                      /* the history for the next chunk: the last kw-1 rows */
+    /* The history for the next chunk: shift in this chunk's rows, oldest slot first. A chunk shorter
+       than kw-1 keeps the older PREV rows in the leading slots - a 1- or 2-token verify chunk (MTP,
+       speculative decoding) carries the previous tokens' history exactly as the per-token kernel does.
+       The read index is T+u >= u, so the in-place shift never reads an element it has overwritten. */
+    for (int u = 0; u < kw - 1; u++) {
+        const int src = T - (kw - 1) + u;
+        const int row = (src >= 0) ? src : -1;
+        const int from = (src >= 0) ? 0 : (kw - 1 + src);
         if (h == gk) {
-            for (int u = 0; u < kw - 1; u++) {
-                PREV[u * C + cq] = QKV[(long long)(T - kw + 1 + u) * C + cq];
-                PREV[u * C + ck] = QKV[(long long)(T - kw + 1 + u) * C + ck];
-            }
+            PREV[u * C + cq] = (row >= 0) ? QKV[(long long)row * C + cq] : PREV[(long long)from * C + cq];
+            PREV[u * C + ck] = (row >= 0) ? QKV[(long long)row * C + ck] : PREV[(long long)from * C + ck];
         }
-        for (int u = 0; u < kw - 1; u++) PREV[u * C + cv] = QKV[(long long)(T - kw + 1 + u) * C + cv];
+        PREV[u * C + cv] = (row >= 0) ? QKV[(long long)row * C + cv] : PREV[(long long)from * C + cv];
     }
 }
 

@@ -265,6 +265,33 @@ def main():
             graphs[n] = (st, None)
         return graphs[n]
 
+    def reset_state():
+        for l in range(L):
+            d = w[l]
+            for k in ("kc", "vc", "prev", "S"):
+                if k in d:
+                    d[k][...] = 0
+        buf["logits"][...] = 0
+
+    if int(os.environ.get("KINDI_PREFILL_T3CHECK", "0")):
+        # the verify pass: one chunk of three tokens must reproduce three single-token steps
+        # (this is exactly what the MTP loop runs on its candidate tokens)
+        ids3 = [760, 6511, 314]
+        reset_state()
+        singles = []
+        for i, tk in enumerate(ids3):
+            chunk([tk], i, read=True)
+            singles.append(cp.asnumpy(buf["logits"][0]).copy())
+            print("single pos %d argmax %d" % (i, int(np.argmax(singles[-1]))), flush=True)
+        reset_state()
+        chunk(ids3, 0, read=False)
+        cp.cuda.runtime.deviceSynchronize()
+        tri = cp.asnumpy(buf["logits"][:3]).copy()
+        for i in range(3):
+            rel = float(np.linalg.norm(tri[i] - singles[i]) / (np.linalg.norm(singles[i]) + 1e-9))
+            print("T=3 pos %d: logits rel %.3e  argmax chunk %d / single %d" % (
+                i, rel, int(np.argmax(tri[i])), int(np.argmax(singles[i]))), flush=True)
+
     ids_chk = [int(x) for x in os.environ.get("KINDI_PREFILL_IDS", "").split(",") if x.strip()] or PROMPT
     t0 = time.perf_counter()
     tok, lg = chunk(ids_chk, 0)

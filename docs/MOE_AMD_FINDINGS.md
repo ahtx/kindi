@@ -1548,3 +1548,39 @@ are draft errors, not numerical noise (the oracle drafter agrees with the GPU on
 
 Caveat: the hidden states here are the CPU oracle's; the engine's own h will differ by ~1e-2, so this is
 an upper-bound estimate until the loop runs end-to-end inside the decode engine.
+## The MTP verify chunk exposed a real GDN bug; engine-state acceptance 67%
+
+### Bug: chunks of 1 or 2 tokens carried stale conv history
+
+`k_moe_gdnT` updated its rolling conv history only when `T >= kw-1` (3 rows). Every 1- or 2-token chunk
+therefore left `PREV` untouched, so the next chunk's first tokens convolved against the *old* rows. The
+per-token decode kernel updates `PREV` every token, which is why decode was unaffected - but an MTP
+verify pass is exactly a 2-3 token chunk. Fixed with the general shift (oldest slot first; the read index
+is `T+u >= u`, so the in-place shift never reads what it has overwritten; `T >= kw-1` behaves as before).
+
+Proof with a new engine-level check (`KINDI_PREFILL_T3CHECK=1`): one 3-token chunk against three
+single-token steps, from a reset state, comparing *every* position's logits:
+
+```
+before:  T=3 pos 0 rel 0.000e+00 | pos 1 rel 6.6e-01 | pos 2 rel 4.6e-01   (argmax 314 vs 11, 279 vs 198)
+after:   T=3 pos 0 rel 0.000e+00 | pos 1 rel 0.000e+00 | pos 2 rel 0.000e+00  (argmax identical)
+5-id checks unchanged: Ornith 11751, Qwen3.5 11751, Tiel-APEX 11751
+```
+
+### Engine-state acceptance (supersedes the oracle-h estimate)
+
+`test_token.py` now dumps the hidden state and chosen token per decode step (`KINDI_MOE_HSEQ`), and
+`test_mtp.py` runs the verified drafter on those states:
+
+```
+engine tokens: 198, 760, 6511, 314, 9338, 369, 11751
+step 0: draft 760   engine-next 760   HIT      step 3: draft 279   engine-next 9338  miss
+step 1: draft 6511  engine-next 6511  HIT      step 4: draft 369   engine-next 369   HIT
+step 2: draft 314   engine-next 314   HIT      step 5: draft 279   engine-next 11751 miss
+engine-state acceptance 4/6 = 67%
+```
+
+Both eager and graph-replayed decode produce the same chain, and the bit-exact prefill chunk agrees on
+the step where the CPU oracle was one rank off (760 vs 32: the engine is self-consistent). What remains
+for MTP is the loop itself: K drafts, the T=3 verify chunk (now exact), state snapshot/rollback on a
+rejected draft, and the end-to-end tok/s.

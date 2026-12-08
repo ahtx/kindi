@@ -176,6 +176,33 @@ def oracle_stages(h_np, tid):
 
 if __name__ == "__main__":
     rng = np.random.RandomState(0)
+    seq = os.environ.get("KINDI_MTP_ENGINE_SEQ")
+    if seq:
+        import glob
+        fs = sorted(glob.glob(os.path.join(seq, "step_*.npz")))
+        tr = [np.load(f) for f in fs]
+        toks = [int(d["tok"]) for d in tr]
+        print("engine tokens:", toks, flush=True)
+        hits = 0
+        for i in range(len(tr) - 1):
+            posd[...] = 0
+            d0, _, _ = draft(cp.asarray(tr[i]["h"].astype(np.float32).reshape(-1)), toks[i])
+            hit = (d0 == toks[i + 1])
+            hits += int(hit)
+            print("step %d: draft %-7d engine-next %-7d %s" % (i, d0, toks[i + 1], "HIT" if hit else "miss"), flush=True)
+        n = max(1, len(tr) - 1)
+        print("engine-state acceptance %d/%d = %.0f%%" % (hits, n, 100.0 * hits / n), flush=True)
+        sys.exit(0)
+    eng = os.environ.get("KINDI_MTP_ENGINE_H")
+    if eng:
+        d = np.load(eng)
+        h_e, nxt_e = d["h"].astype(np.float32).reshape(-1), int(d["nxt"])
+        posd[...] = 0
+        t0 = time.perf_counter()
+        a_e, lg_e, _ = draft(cp.asarray(h_e), nxt_e)
+        print("engine hidden (norm %.4f) + token %d -> draft %d in %.1f ms (engine's next token: %d)" % (
+            float(np.linalg.norm(h_e)), nxt_e, a_e, 1000 * (time.perf_counter() - t0), 13), flush=True)
+        sys.exit(0)
     PROMPT = [760, 6511, 314, 9338, 369]
     # a real hidden state: the oracle's own streams after the last layer, per prompt token
     streams = []

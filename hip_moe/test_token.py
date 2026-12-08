@@ -305,6 +305,12 @@ def main():
     dt = time.perf_counter() - t0
     print("5-token prompt eager: %.1f ms/token" % (1000 * dt / len(PROMPT)))
     print("first generated token: %d (reference 11751)" % nxt)
+    if os.environ.get("KINDI_MOE_H_DUMP"):
+        # the hidden state after the last layer for the last prompt token, and the token it predicts:
+        # exactly what the MTP drafter consumes
+        np.savez(os.environ["KINDI_MOE_H_DUMP"], h=cp.asnumpy(buf["h"]), nxt=np.int32(nxt))
+        print("hidden state dumped to %s (norm %.4f)" % (
+            os.environ["KINDI_MOE_H_DUMP"], float(np.linalg.norm(cp.asnumpy(buf["h"])))))
 
     if TRACE["on"]:
         from kindi.gguf import GGUF
@@ -371,6 +377,29 @@ def main():
         st.synchronize()
         dt = time.perf_counter() - t0
         print("prefill read: %.1f tok/s (%.2f ms/token, token-by-token baseline)" % (len(ids) / dt, 1000 * dt / len(ids)))
+        return
+    if os.environ.get("KINDI_MOE_HSEQ"):
+        # the MTP loop's inputs: the engine's own hidden state and chosen token at each step
+        N = int(os.environ["KINDI_MOE_HSEQ"])
+        d = os.environ.get("KINDI_MOE_HSEQ_DIR") or os.path.join(os.environ.get("TEMP", "."), "apex_trace")
+        os.makedirs(d, exist_ok=True)
+        p_ = len(PROMPT)
+        tk0 = int(np.argmax(lg_g))          # the token the check just produced: feed it, not the old one
+        buf["h"][...] = cp.asarray(m.w.rows("token_embd.weight", [tk0]).float().numpy()[0])
+        print("trace: starting from token %d at pos %d" % (tk0, p_ + 1), flush=True)
+        for i in range(N):
+            p_ += 1
+            if os.environ.get("KINDI_MOE_HSEQ_EAGER"):
+                buf["posd"][...] = p_
+                step(buf["h"], p_, write_pos=False)
+            else:
+                buf["posd"][...] = p_
+                cp.cuda.runtime.graphLaunch(ex, st.ptr)
+                st.synchronize()
+            tk = int(np.argmax(cp.asnumpy(buf["logits"])))
+            np.savez(os.path.join(d, "step_%d.npz" % i), h=cp.asnumpy(buf["h"]), tok=np.int32(tk))
+            print("trace step %d: pos %d token %d" % (i, p_, tk), flush=True)
+            buf["h"][...] = cp.asarray(m.w.rows("token_embd.weight", [tk]).float().numpy()[0])
         return
     pos = len(PROMPT)
     t0 = time.perf_counter(); N = 20

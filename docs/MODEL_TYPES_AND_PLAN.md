@@ -81,7 +81,9 @@ that:
 1. Reboot; run the probes; run **Qwen3.5** (MXFP4 + dispatch complete) and **Tiel UD-Q5** (down=8 fixed).
    Both are the same 35B shape, so the token engine applies unchanged.
 2. Tiel MTP-APEX: **base model done** (f16mv/bf16mv, oracle-verified). **Drafter forward done**
-   (`hip_moe/test_mtp.py`: blk.40 as (h, id, pos) -> logits, argmax 13 on the real hidden state, matching
+   (drafter verified; **engine-state acceptance 4/6 = 67%**; the T=3 verify chunk is bit-identical to 3
+   single steps at every position after fixing `gdnT`'s history for chunks shorter than kw-1).
+   Next: the K-draft + verify loop with state snapshot/rollback, then end-to-end tok/s.
    `mtp_logits`; identical top5 on a random h; single-step acceptance 4/6 = 67%). Next: the K-draft +
    T=3 verify loop inside the decode engine and its end-to-end tok/s.
    `mtp_logits`; identical top5 on a random h). Next: the K-draft + T=3 verify loop and its acceptance rate.
