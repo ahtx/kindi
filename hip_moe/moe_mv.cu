@@ -1104,12 +1104,12 @@ extern "C" __global__ void k_moe_gemm8c(const u8* W, int rows, int cols, const s
  * Weights of a slot are read back-to-back for all its pairs, so a heavily used expert is read once. */
 extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
         const signed char* XQ, const float* XS, const int* XA, const int* PSLOT, const int* PTOK,
-        int np, float* H) {
+        int np, int STRIDE, float* H) {
     const int nr = (Fd + 7) >> 3;
     const int p = (int)(blockIdx.x / nr), r = (int)(blockIdx.x % nr) * 8 + (int)(threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (p >= np || r >= Fd) return;
-    const long long rb = moe_rb(ty, K), eb = rb * Fd;
+    const long long rb = moe_rb(ty, K), eb = STRIDE ? STRIDE : rb * Fd;
     const long long base = (long long)PSLOT[p] * eb + (long long)r * rb;
     const int t = PTOK[p], nb = K >> 5;
     const signed char* xq = XQ + (long long)t * K;
@@ -1121,12 +1121,13 @@ extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, in
 }
 
 extern "C" __global__ void k_moe_downT(int ty, const u8* Wd, int K, int Fd,
-        const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np, float* PARTS) {
+        const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np,
+        int STRIDE, float* PARTS) {
     const int nr = (K + 7) >> 3;
     const int p = (int)(blockIdx.x / nr), r = (int)(blockIdx.x % nr) * 8 + (int)(threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (p >= np || r >= K) return;
-    const long long rb = moe_rb(ty, Fd), eb = rb * K;
+    const long long rb = moe_rb(ty, Fd), eb = STRIDE ? STRIDE : rb * K;
     const u8* row = Wd + (long long)PSLOT[p] * eb + (long long)r * rb;
     const float a = moe_row_dot(ty, row, Fd >> 5, HQ + (long long)p * Fd,
                                 HS + (long long)p * (Fd >> 5), HA + (long long)p * (Fd >> 5), lane);
@@ -1138,12 +1139,13 @@ extern "C" __global__ void k_moe_downT(int ty, const u8* Wd, int K, int Fd,
  * same additions in the same order as the full-warp tree (the upper half contributes exact zeros
  * there), so the result is bit-identical. */
 extern "C" __global__ void k_moe_downT16(int ty, const u8* Wd, int K, int Fd,
-        const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np, float* PARTS) {
+        const signed char* HQ, const float* HS, const int* HA, const int* PSLOT, int np,
+        int STRIDE, float* PARTS) {
     const long long bid = blockIdx.x;
     const int g = (int)(bid / K), r = (int)(bid % K);
     const int p = g * 2 + (threadIdx.x >> 4), lane = threadIdx.x & 15;
     if (p >= np) return;
-    const long long rb = moe_rb(ty, Fd), eb = rb * K;
+    const long long rb = moe_rb(ty, Fd), eb = STRIDE ? STRIDE : rb * K;
     const u8* row = Wd + (long long)PSLOT[p] * eb + (long long)r * rb;
     float a = moe_row_sum(ty, row, Fd >> 5, HQ + (long long)p * Fd,
                           HS + (long long)p * (Fd >> 5), HA + (long long)p * (Fd >> 5), lane, 16);

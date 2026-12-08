@@ -192,22 +192,22 @@ class Kernels(object):
         self.fn("k_moe_gemm8c")(((int(rows) + 7) // 8,), (32,),
                                 (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))
 
-    def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h):
+    def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h, stride=0):
         """gate/up for the chunk's (token, slot) pairs: one warp per (pair, row), lane per block."""
         self.fn("k_moe_gate_upT")((int(np_) * ((int(fd) + 7) // 8),), (256,),
                                   (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa,
-                                   pslot, ptok, np.int32(np_), h))
+                                   pslot, ptok, np.int32(np_), np.int32(stride), h))
 
-    def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts):
+    def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts, stride=0):
         """down for the chunk's pairs: 512-wide rows put two pairs in one warp (two 16-lane halves)."""
-        if int(fd) == 512:
+        if int(fd) == 512 and not stride:
             self.fn("k_moe_downT16")(((int(np_) + 1) // 2 * int(k),), (32,),
                                      (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
-                                      pslot, np.int32(np_), parts))
+                                      pslot, np.int32(np_), np.int32(0), parts))
             return
         self.fn("k_moe_downT")((int(np_) * ((int(k) + 7) // 8),), (256,),
                                (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
-                                pslot, np.int32(np_), parts))
+                                pslot, np.int32(np_), np.int32(stride), parts))
 
     def combineT(self, parts, wt, ptok, np_, k, T, y):
         """one thread per (token, row): T*K outputs in one launch."""

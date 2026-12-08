@@ -48,6 +48,7 @@ BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "6.0")) * 1e9)
 TRACE = None
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))
+NANCHK = int(os.environ.get("KINDI_DBG_NAN", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 HOST_GB = float(os.environ.get("KINDI_HOST_CACHE_GB", "0"))
 EXPERT_GB = float(os.environ.get("KINDI_EXPERT_GB", "7.4"))
@@ -136,6 +137,8 @@ class FastRead(object):
                                           ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
         size = max(max(d["ebg"] for d in layers), max(d["ebd"] for d in layers)) + 8192
         self.pin = [cp.cuda.alloc_pinned_memory(size) for _ in range(4)]
+        maxrec = max(2 * d["ebg"] + d["ebd"] + 3 * 4096 for d in layers)
+        self.pin_rec = cp.cuda.alloc_pinned_memory(maxrec + 4096 + 8192)
         self.ev = [cp.cuda.Event() for _ in range(4)]
         self.st = cp.cuda.Stream()
         self.token_done = cp.cuda.Event()
@@ -169,7 +172,7 @@ class FastRead(object):
         off = 0
         for l, d in enumerate(layers):
             self.host_layer_off[l] = off
-            self.host_slot_bytes[l] = 2 * d["ebg"] + d["ebd"] + 4 * 4096
+            self.host_slot_bytes[l] = 4096 + d.get("rec", 2 * d["ebg"] + d["ebd"] + 3 * 4096)
             off += nsl[l] * self.host_slot_bytes[l]
         self.host = cp.cuda.alloc_pinned_memory(off)
         self.host_nslots = list(nsl)
@@ -277,16 +280,42 @@ class FastRead(object):
         if slot >= 0:
             base = self.host.ptr + self.host_layer_off[l] + slot * self.host_slot_bytes[l]
             ebg, ebd = d["ebg"], d["ebd"]
+            rec = d.get("rec", 0)
             t0 = time.perf_counter()
-            for key, src, eb in (("wg", base + 4096, ebg), ("wu", base + 4096 + ebg + 4096, ebg),
-                                 ("wd", base + 4096 + 2 * ebg + 2 * 4096, ebd)):
-                dst = int(d[key].data.ptr) + s * eb
-                rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst), ctypes.c_void_p(src),
-                                             ctypes.c_size_t(eb), HIP_MEMCPY_HOST_TO_DEVICE,
+            if rec:
+                dst = int(d["wg"].data.ptr) + s * rec
+                rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst), ctypes.c_void_p(base + 4096),
+                                             ctypes.c_size_t(rec), HIP_MEMCPY_HOST_TO_DEVICE,
                                              ctypes.c_void_p(self.st.ptr))
-                self.rt.check(rc, "hipMemcpyAsync")
-                self.bytes += eb
+                self.rt.check(rc, "hipMemcpyAsync(record)")
+                self.bytes += rec
+            else:
+                for key, src, eb in (("wg", base + 4096, ebg), ("wu", base + 4096 + ebg + 4096, ebg),
+                                     ("wd", base + 4096 + 2 * ebg + 2 * 4096, ebd)):
+                    dst = int(d[key].data.ptr) + s * eb
+                    rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst), ctypes.c_void_p(src),
+                                                 ctypes.c_size_t(eb), HIP_MEMCPY_HOST_TO_DEVICE,
+                                                 ctypes.c_void_p(self.st.ptr))
+                    self.rt.check(rc, "hipMemcpyAsync")
+                    self.bytes += eb
             self.t_h2d += time.perf_counter() - t0
+            if self.sync_each:
+                self.st.synchronize()
+            return
+        rec = d.get("rec", 0)
+        if rec:
+            pbase = self.pin_rec.ptr
+            ebg, ebd = d["ebg"], d["ebd"]
+            for mmk, off, eb in (("gg", 0, ebg), ("ggu", ebg + 4096, ebg),
+                                 ("ggd", 2 * ebg + 2 * 4096, ebd)):
+                mm, tbase = d[mmk]
+                self._read_to(pbase + 4096 + off, mm, tbase + e * eb, eb)
+            dst = int(d["wg"].data.ptr) + s * rec
+            rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst), ctypes.c_void_p(pbase + 4096),
+                                         ctypes.c_size_t(rec), HIP_MEMCPY_HOST_TO_DEVICE,
+                                         ctypes.c_void_p(self.st.ptr))
+            self.rt.check(rc, "hipMemcpyAsync(record)")
+            self.bytes += rec
             if self.sync_each:
                 self.st.synchronize()
             return
@@ -377,9 +406,21 @@ def setup_plan():
         hostl = [int(e) for e in pl.on(l, "host")]
         nsl = len(card); d["nplan"] = nsl; d["nscratch"] = SCRATCH
         d["nsl"] = nsl + SCRATCH; total += nsl
-        d["wg"] = cp.zeros(d["ebg"] * d["nsl"], np.uint8)
-        d["wu"] = cp.zeros(d["ebg"] * d["nsl"], np.uint8)
-        d["wd"] = cp.zeros(d["ebd"] * d["nsl"], np.uint8)
+        ebg, ebd = d["ebg"], d["ebd"]
+        rec = 2 * ebg + ebd + 3 * 4096
+        d["rec"] = rec
+        arena = np.zeros(d["nsl"] * rec, np.uint8)
+        mmg, bg = d["gg"]; mmu, bu = d["ggu"]; mmd, bd = d["ggd"]
+        for i, e in enumerate(card):
+            o = i * rec
+            arena[o:o + ebg] = np.frombuffer(mmg, np.uint8, ebg, bg + e * ebg)
+            arena[o + ebg + 4096:o + 2 * ebg + 4096] = np.frombuffer(mmu, np.uint8, ebg, bu + e * ebg)
+            arena[o + 2 * ebg + 2 * 4096:o + 2 * ebg + 2 * 4096 + ebd] = \
+                np.frombuffer(mmd, np.uint8, ebd, bd + e * ebd)
+        d["arena"] = cp.asarray(arena)
+        d["wg"] = d["arena"]
+        d["wu"] = d["arena"][ebg + 4096:]
+        d["wd"] = d["arena"][2 * ebg + 2 * 4096:]
         d["smap"] = {}; d["sold"] = {}; d["snext"] = 0
         sm = np.full(n_exp, -1, np.int32)
         for i, e in enumerate(card):
@@ -387,15 +428,9 @@ def setup_plan():
         d["smh"] = sm
         d["_host_list"] = hostl
         host_nsl.append(len(hostl))
-        for key, mmk, ebk in (("wg", "gg", d["ebg"]), ("wu", "ggu", d["ebg"]), ("wd", "ggd", d["ebd"])):
-            mm, base = d[mmk]
-            buf = np.empty(nsl * ebk, np.uint8)
-            for i, e in enumerate(card):
-                buf[i * ebk:(i + 1) * ebk] = np.frombuffer(mm, np.uint8, ebk, base + e * ebk)
-            d[key][:nsl * ebk] = cp.asarray(buf)
         d["sm"][...] = cp.asarray(sm)
     cp.cuda.runtime.deviceSynchronize()
-    used = sum((2 * layers[l]["ebg"] + layers[l]["ebd"]) * layers[l]["nplan"] for l in range(L))
+    used = sum(layers[l]["rec"] * layers[l]["nplan"] for l in range(L))
     print("resident: %d experts, %.2f GB, uploaded in %.1f s, free %.1f GB" % (
         total, used / 1e9, time.perf_counter() - t0,
         torch.cuda.mem_get_info()[0] / 1e9), flush=True)
@@ -503,6 +538,8 @@ def step(tok, pos):
             psp, pwp = pslot, pwt
         elif MODE == "stream":
             ids, ws = FAST.read_router(idx, wt)
+            if os.environ.get("KINDI_DBG_IDS"):
+                print("  L%02d ids %s" % (l, ids), flush=True)
             slots = []
             for e in ids:
                 e = int(e); s = int(d["smh"][e])
@@ -539,9 +576,9 @@ def step(tok, pos):
         if NOEXP:
             yexp[...] = 0
         else:
-            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, psp, ptok, nused, he)
+            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, psp, ptok, nused, he, stride=d.get("rec", 0))
             K.q8_into(he, nused * fd, hq, hs, ha)
-            K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, psp, nused, parts)
+            K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, psp, nused, parts, stride=d.get("rec", 0))
             K.combineT(parts, pwp, ptok, nused, H, 1, yexp)
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
@@ -554,6 +591,12 @@ def step(tok, pos):
             print("  MoE: |ysh|=%.5f |sg|=%.5f |y|=%.5f" % (
                 float(np.linalg.norm(cp.asnumpy(ysh))), float(cp.asnumpy(sg)[0]),
                 float(np.linalg.norm(cp.asnumpy(y)))), flush=True)
+        if NANCHK:
+            torch.cuda.synchronize()
+            nan_a = cp.asnumpy(yexp)
+            if not np.isfinite(nan_a).all():
+                print("NAN yexp L%d pos%d |yexp|=%s" % (l, pos, nan_a[:4]), flush=True)
+                raise SystemExit(3)
         K.addscale(x, y, h, H, 1.0)
         if DEBUG:
             torch.cuda.synchronize()
