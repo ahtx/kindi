@@ -12,19 +12,21 @@ import numpy as np
 
 F32, F16, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0, MXFP4 = (
     0, 1, 6, 7, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42, 39)
+Q3_K, IQ2_XXS, IQ2_XS, IQ1_S = 11, 16, 17, 19
 
 # type -> (values per block, bytes per block)
 BLOCK = {
     F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q5_0: (32, 22), Q5_1: (32, 24),
     Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18),
-    Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
+    Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), Q3_K: (256, 110),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
+    IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ1_S: (256, 50),
     108: (32, 34),        # Q8R: Q8_0 regrouped on the card (kindi/qwen4exp_gpu.py q8r_regroup), not a file type
     MXFP4: (32, 17),      # OCP MXFP4: one E8M0 shared scale + 16 packed E2M1 nibbles per 32 values
 }
 NAMES = {F32: "F32", F16: "F16", Q5_0: "Q5_0", Q5_1: "Q5_1", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
          IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0",
-         MXFP4: "MXFP4"}
+         Q3_K: "Q3_K", IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ1_S: "IQ1_S", MXFP4: "MXFP4"}
 
 # the 16 levels of IQ4_NL / IQ4_XS (a non-uniform 4-bit code)
 IQ4_LEVELS = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
@@ -55,6 +57,29 @@ def _grids():
             return np.array(vals, dtype=dt).view(np.uint8).reshape(n, width)
         _GRIDS = (table("nbq_iq3xxs_grid", 256, 4), table("nbq_iq3s_grid", 512, 4), table("nbq_iq2s_grid", 1024, 8))
     return _GRIDS
+
+
+_IK_GRIDS = None
+
+
+def _inkling_grids():
+    """IQ2_XXS (256x8), IQ2_XS (512x8), IQ1_S (2048x8) and the 128 sign bytes, from inkling2_grids.h"""
+    global _IK_GRIDS
+    if _IK_GRIDS is None:
+        text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "inkling2_grids.h"),
+                    encoding="utf-8").read()
+
+        def table(name, n, signed):
+            body = re.search(r"%s\[%d\]\s*=\s*\{([^}]*)\}" % (name, n), text).group(1)
+            vals = [int(v, 0) for v in re.findall(r"-?(?:0x[0-9a-fA-F]+|\d+)", body)]
+            if len(vals) != n:
+                raise ValueError("%s: %d entries, expected %d" % (name, len(vals), n))
+            return np.array(vals, dtype=np.int8 if signed else np.uint8)
+        _IK_GRIDS = (table("ik_grid_iq2xxs", 2048, True).reshape(256, 8),
+                     table("ik_grid_iq2xs", 4096, True).reshape(512, 8),
+                     table("ik_grid_iq1s", 16384, True).reshape(2048, 8),
+                     table("ikdeq_ksigns", 128, False))
+    return _IK_GRIDS
 
 
 def _f16(b, off):
@@ -231,8 +256,81 @@ def _mxfp4(b):
     return E2M1[codes] * scale[:, None]
 
 
-_DEC = {Q5_0: _q5_0, Q5_1: _q5_1, Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
-        IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, MXFP4: _mxfp4}
+def _q3k(b):
+    # block_q3_K: hmask[32], qs[64], scales[12], d (fp16). The 12 scale bytes pack 16 signed 6-bit
+    # scales; the C reference (llama.cpp dequantize_row_q3_K) expands them through a 4-word shuffle.
+    d = _f16(b, 108)
+    hm, qs = b[:, 0:32], b[:, 32:96]
+    aux = np.zeros((b.shape[0], 4), np.uint32)
+    aux[:, :3] = b[:, 96:108].copy().view(np.uint32).reshape(-1, 3)
+    tmp = aux[:, 2].copy()
+    aux[:, 2] = ((aux[:, 0] >> 4) & 0x0F0F0F0F) | (((tmp >> 4) & 0x03030303) << 4)
+    aux[:, 3] = ((aux[:, 1] >> 4) & 0x0F0F0F0F) | (((tmp >> 6) & 0x03030303) << 4)
+    aux[:, 0] = (aux[:, 0] & 0x0F0F0F0F) | (((tmp >> 0) & 0x03030303) << 4)
+    aux[:, 1] = (aux[:, 1] & 0x0F0F0F0F) | (((tmp >> 2) & 0x03030303) << 4)
+    sc = aux.view(np.int8).reshape(-1, 16).astype(np.int32) - 32
+    out = np.empty((b.shape[0], 256), np.float32)
+    for half in range(2):
+        qseg = qs[:, half * 32:(half + 1) * 32].astype(np.int32)
+        hseg = hm.astype(np.int32)
+        for j in range(4):
+            mb = 1 << (half * 4 + j)
+            for sub in range(2):
+                idx = half * 8 + 2 * j + sub
+                dl = d * sc[:, idx].astype(np.float32)
+                qv = (qseg[:, 16 * sub:16 * sub + 16] >> (2 * j)) & 3
+                high = np.where((hseg[:, 16 * sub:16 * sub + 16] & mb) != 0, 0, 4)
+                out[:, idx * 16:(idx + 1) * 16] = dl[:, None] * (qv - high)
+    return out
+
+
+def _iq2xxs(b):
+    g2, _, _, signs = _inkling_grids()
+    d = _f16(b, 0) * 0.25
+    q = b[:, 2:66].reshape(-1, 8, 8).astype(np.uint32)
+    lo = q[:, :, 0] | (q[:, :, 1] << 8) | (q[:, :, 2] << 16) | (q[:, :, 3] << 24)
+    hi = q[:, :, 4] | (q[:, :, 5] << 8) | (q[:, :, 6] << 16) | (q[:, :, 7] << 24)
+    db = d[:, None] * (0.5 + (hi >> 28).astype(np.float32))
+    idx = np.stack([(lo >> (8 * k)) & 255 for k in range(4)], axis=2)
+    sidx = np.stack([(hi >> (7 * k)) & 127 for k in range(4)], axis=2)
+    vals = g2[idx].reshape(-1, 8, 32).astype(np.float32)
+    sign = _signs(signs[sidx]).reshape(-1, 8, 32)
+    return (db[:, :, None] * vals * sign).reshape(-1, 256)
+
+
+def _iq2xs(b):
+    _, g2x, _, signs = _inkling_grids()
+    d = _f16(b, 0) * 0.25
+    q = b[:, 2:66].copy().view(np.uint16).reshape(-1, 32).astype(np.int32)
+    sc = b[:, 66:74].astype(np.int32)
+    out = np.empty((b.shape[0], 8, 32), np.float32)
+    for s in range(8):
+        for g in range(4):
+            k = 4 * s + g
+            qq = q[:, k]
+            sn = (sc[:, k >> 2] >> (4 * ((k >> 1) & 1))) & 15
+            db = d * (0.5 + sn.astype(np.float32))
+            vals = g2x[qq & 511].astype(np.float32)
+            sign = _signs(signs[qq >> 9])
+            out[:, s, g * 8:(g + 1) * 8] = db[:, None] * vals * sign
+    return out.reshape(-1, 256)
+
+
+def _iq1s(b):
+    _, _, g1, _ = _inkling_grids()
+    d = _f16(b, 0)
+    qs = b[:, 2:34].reshape(-1, 8, 4).astype(np.int32)
+    h = b[:, 34:50].copy().view(np.uint16).reshape(-1, 8).astype(np.int32)
+    dl = d[:, None] * (2 * ((h >> 12) & 7) + 1).astype(np.float32)
+    delta = np.where(h & 0x8000, -0.125, 0.125).astype(np.float32)
+    idx = qs | (((h[:, :, None] >> (3 * np.arange(4))) & 7) << 8)
+    vals = g1[idx].reshape(-1, 8, 32).astype(np.float32)
+    return (dl[:, :, None] * (vals + delta[:, :, None])).reshape(-1, 256)
+
+
+_DEC = {Q5_0: _q5_0, Q5_1: _q5_1, Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs,
+        Q2_0: _q2_0, IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, MXFP4: _mxfp4,
+        Q3_K: _q3k, IQ2_XXS: _iq2xxs, IQ2_XS: _iq2xs, IQ1_S: _iq1s}
 
 
 def decode(ty, raw, n):
