@@ -120,3 +120,13 @@ class Kernels(object):
         """Y[T][ldy] = W[rows, cols] @ X[T, cols] by integer dot (T <= 32)."""
         self.fn("k_moe_gemm8i")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), xq, xs, y,
                                                      np.int32(T), np.int32(ldy)))
+
+    def gemm8t(self, w, rows, cols, xq, xs, y, T, ldy):
+        """tiled prefill GEMM: 8 rows x 4 tokens per warp (activation read shared by 8 rows)."""
+        self.fn("k_moe_gemm8t")(((int(rows) + 7) // 8, (int(T) + 3) // 4), (32,),
+                                (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))
+
+    def gemm8c(self, w, rows, cols, xq, xs, y, T, ldy):
+        """full-chunk tiled GEMM: 8 rows x 32 tokens per warp, weights read once per row."""
+        self.fn("k_moe_gemm8c")(((int(rows) + 7) // 8,), (32,),
+                                (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))

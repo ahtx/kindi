@@ -418,3 +418,23 @@ Implementation options, in order of expected gain:
 
 Until this is in, the prefill GEMM numbers stand as measured (attn_qkv 26,747 tok/s, ssm_out 46,927,
 head 1,280 tok/s at T=32) and the 900+ end-to-end read target is unverified.
+## Prefill GEMM tiled: 8 rows x 32 tokens per warp (weights read once per row)
+
+`k_moe_gemm8c`: lane = (row, token mod 4), the eight 4-token groups looped inside, so a row's weights
+are read once for all 32 tokens and a token's activations once for all 8 rows. Exact (rel 3e-7) against
+the dequantized reference. T=32:
+
+| matrix | one row/warp | 8x4 tile | **8x32 tile** |
+|---|---:|---:|---:|
+| attn_qkv 8192x2048 | 1.211 ms (26,422 tok/s) | 0.408 ms | **0.406 ms (78,763 tok/s)** |
+| ssm_out 2048x4096 | 0.550 ms (58,169) | 0.234 ms | **0.253 ms (126,258 tok/s)** |
+| output head 248320x2048 | 25.5 ms (1,254) | 16.1 ms | **12.799 ms (2,500 tok/s)** |
+
+The head is now weight-once and activation-shared, yet still 16% of the sdot4 peak (2.1 ms of pure dot
+work). The remaining cost is the per-lane activation load pattern (512 32-byte reads per lane per tile,
+unvectorised) and the 8-deep sdot4 chain per group. The next levers, in order: vectorise the xq loads
+(one 32-byte uint4 per lane per group instead of eight 4-byte reads), then two independent accumulator
+chains per group. Neither changes the arithmetic, so correctness stays bit-exact.
+
+End-to-end 900+ remains unverified: the head alone at 2,500 tok/s caps a 32-token chunk read, and the
+batched attention/GDN/MoE over T are not built yet.

@@ -463,3 +463,63 @@ extern "C" __global__ void k_moe_gemm8i(const u8* W, int rows, int cols, const s
         if (lane == 0) Y[(long long)t * ldy + row] = a;
     }
 }
+
+/* Tiled prefill GEMM: one warp computes an 8-row x 4-token tile; lane = (row, token). The 8 rows share
+ * each token's activation read and the 4 tokens share each row's weights (cache broadcast), so the
+ * activation traffic drops 8x against the one-row-per-warp form - the L2 bottleneck it had. */
+extern "C" __global__ void k_moe_gemm8t(const u8* W, int rows, int cols, const signed char* XQ,
+                                        const float* XS, float* Y, int T, int ldy) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + (lane >> 2);
+    const int t = blockIdx.y * 4 + (lane & 3);
+    if (r >= rows || t >= T) return;
+    const int nb = cols >> 5;
+    const u8* row = W + (long long)r * ((long long)nb * 34);
+    const signed char* xrow = XQ + (long long)t * cols;
+    const float* xs = XS + (long long)t * nb;
+    float acc = 0.f;
+    for (int b = 0; b < nb; b++) {
+        const u8* blk = row + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const int* xq = (const int*)(xrow + ((long long)b << 5));
+        int s = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) s = sdot4(q[i], xq[i], s);
+        acc = __fmaf_rn(h2f_bits((unsigned short)(blk[0] | (blk[1] << 8))) * xs[b], (float)s, acc);
+    }
+    Y[(long long)t * ldy + r] = acc;
+}
+
+/* Tiled prefill GEMM, full chunk: a warp covers 8 rows x 32 tokens; lane = (row, token mod 4) and the
+ * eight 4-token groups are looped inside, so a row's weights are read ONCE for all 32 tokens and each
+ * token's activations once for all 8 rows (cache broadcast both ways). Eight accumulators per lane. */
+extern "C" __global__ void k_moe_gemm8c(const u8* W, int rows, int cols, const signed char* XQ,
+                                        const float* XS, float* Y, int T, int ldy) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + (lane >> 2);
+    const int t0 = lane & 3;
+    if (r >= rows) return;
+    const int nb = cols >> 5;
+    const u8* row = W + (long long)r * ((long long)nb * 34);
+    const int ng = (T + 3) >> 2;                       /* 4-token groups, <= 8 for T <= 32 */
+    float acc[8];
+    for (int g = 0; g < 8; g++) acc[g] = 0.f;
+    for (int b = 0; b < nb; b++) {
+        const u8* blk = row + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        for (int g = 0; g < ng; g++) {
+            const int t = g * 4 + t0;
+            if (t >= T) continue;
+            const int* xq = (const int*)(XQ + (long long)t * cols + ((long long)b << 5));
+            int s = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) s = sdot4(q[i], xq[i], s);
+            acc[g] = __fmaf_rn(d * XS[(long long)t * nb + b], (float)s, acc[g]);
+        }
+    }
+    for (int g = 0; g < ng; g++) {
+        const int t = g * 4 + t0;
+        if (t < T) Y[(long long)t * ldy + r] = acc[g];
+    }
+}
