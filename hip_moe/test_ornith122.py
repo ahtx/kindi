@@ -26,7 +26,7 @@ import cupy as cp
 from hip_moe.moe import Kernels
 from kindi.qwen35moe_ref import Model
 from kindi import qwen4exp_quant as Q
-from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE
+from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST
 from kindi_hip.cupy_shim import get_elapsed_time
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf")
@@ -139,6 +139,15 @@ class FastRead(object):
         self.ev = [cp.cuda.Event() for _ in range(4)]
         self.st = cp.cuda.Stream()
         self.token_done = cp.cuda.Event()
+        # async router mailbox: one pinned D2H that waits on topk only
+        self.mail_i = cp.cuda.alloc_pinned_memory(nused * 4)
+        self.mail_w = cp.cuda.alloc_pinned_memory(nused * 4)
+        self.mail_ev = cp.cuda.Event()
+        self.mail_done = cp.cuda.Event()
+        self.mail_st = cp.cuda.Stream()
+        self.stage_ev = cp.cuda.Event()
+        self.pslot_pin = [cp.cuda.alloc_pinned_memory(nused * 4) for _ in range(L)]
+        self.pwt_pin = [cp.cuda.alloc_pinned_memory(nused * 4) for _ in range(L)]
         self.sync_each = int(os.environ.get("KINDI_FAST_SYNC", "0"))
         self.n = 0
         self.bytes = 0
@@ -205,6 +214,37 @@ class FastRead(object):
             return -1
         self.host_hits += 1
         return slot
+
+    def read_router(self, idx, wt):
+        """pinned D2H of top-k ids/weights, waiting on the topk kernel only"""
+        self.mail_ev.record()                       # after topk on the compute stream
+        self.mail_st.wait_event(self.mail_ev)       # own stream: no wait behind expert uploads
+        for dst, src in ((self.mail_i, idx), (self.mail_w, wt)):
+            rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst.ptr), ctypes.c_void_p(int(src.data.ptr)),
+                                         ctypes.c_size_t(nused * 4), HIP_MEMCPY_DEVICE_TO_HOST,
+                                         ctypes.c_void_p(self.mail_st.ptr))
+            self.rt.check(rc, "hipMemcpyAsync(router)")
+        self.mail_done.record(self.mail_st)
+        self.mail_done.synchronize()
+        ids = list(np.frombuffer((ctypes.c_int32 * nused).from_address(self.mail_i.ptr), dtype=np.int32))
+        ws = np.frombuffer((ctypes.c_float * nused).from_address(self.mail_w.ptr), dtype=np.float32).copy()
+        return ids, ws
+
+    def stage_slots(self, l, slots, ws, pdst, wdst):
+        """one 32 B upload per layer on the copy stream; the compute stream waits on stage_ev"""
+        ps = np.ascontiguousarray(slots, np.int32)
+        pw = np.ascontiguousarray(ws, np.float32)
+        ctypes.memmove(self.pslot_pin[l].ptr, ps.ctypes.data, nused * 4)
+        ctypes.memmove(self.pwt_pin[l].ptr, pw.ctypes.data, nused * 4)
+        for dst, src in ((pdst, self.pslot_pin[l]), (wdst, self.pwt_pin[l])):
+            rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(int(dst.data.ptr)), ctypes.c_void_p(src.ptr),
+                                         ctypes.c_size_t(nused * 4), HIP_MEMCPY_HOST_TO_DEVICE,
+                                         ctypes.c_void_p(self.st.ptr))
+            self.rt.check(rc, "hipMemcpyAsync(slot)")
+
+    def stage_done(self):
+        self.stage_ev.record(self.st)
+        cp.cuda.Stream.null.wait_event(self.stage_ev)
 
     def _read(self, ptr, mm, off, k):
         if self.k32 is not None:
@@ -286,6 +326,7 @@ aq = cp.zeros(nh * hd, cp.int8); as_ = cp.zeros(nh * hd // 32, cp.float32); aa =
 h = cp.zeros(H, cp.float32); x = cp.zeros(H, cp.float32); y = cp.zeros(H, cp.float32)
 r = cp.zeros(n_exp, cp.float32); idx = cp.zeros(nused, cp.int32); wt = cp.zeros(nused, cp.float32)
 pslot = cp.zeros(nused, cp.int32); ptok = cp.zeros(nused, cp.int32); pwt = cp.zeros(nused, cp.float32)
+pslot_all = cp.zeros((L, nused), cp.int32); pwt_all = cp.zeros((L, nused), cp.float32)
 pslot_np = np.zeros(nused, np.int32); pwt_np = np.zeros(nused, np.float32)
 he = cp.zeros(nused * fd, cp.float32); hq = cp.zeros(nused * fd, cp.int8)
 hs = cp.zeros(nused * fd // 32, cp.float32); ha = cp.zeros(nused * fd // 32, cp.int32)
@@ -457,8 +498,9 @@ def step(tok, pos):
         if PROF: pev[l][3].record()
         if MODE == "plan":
             K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
+            psp, pwp = pslot, pwt
         elif MODE == "stream":
-            ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
+            ids, ws = FAST.read_router(idx, wt)
             slots = []
             for e in ids:
                 e = int(e); s = int(d["smh"][e])
@@ -472,7 +514,8 @@ def step(tok, pos):
                 if s < 0: s = 0
                 slots.append(s)
             pslot_np[:] = slots; pwt_np[:] = ws
-            pslot[...] = pslot_np; pwt[...] = pwt_np
+            FAST.stage_slots(l, pslot_np, pwt_np, pslot_all[l], pwt_all[l])
+            psp, pwp = pslot_all[l], pwt_all[l]
         else:
             ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
             if TRACE is not None:
@@ -482,19 +525,22 @@ def step(tok, pos):
             slots = [ensure(l, e, pinned) for e in ids]
             pslot_np[:] = slots; pwt_np[:] = ws
             pslot[...] = pslot_np; pwt[...] = pwt_np
+            psp, pwp = pslot, pwt
         if DEBUG and l == 0:
             torch.cuda.synchronize()
             print("      L0 picks %s slots %s |h| %.4f" % (ids, slots, float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
-        if MODE != "plan":
+        if MODE == "stream":
+            FAST.stage_done()
+        elif MODE != "plan":
             FAST.sync()
         if PROF: pev[l][4].record()
         if NOEXP:
             yexp[...] = 0
         else:
-            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
+            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, psp, ptok, nused, he)
             K.q8_into(he, nused * fd, hq, hs, ha)
-            K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
-            K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
+            K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, psp, nused, parts)
+            K.combineT(parts, pwp, ptok, nused, H, 1, yexp)
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
             print("  MoE: |yexp|=%.5f" % float(np.linalg.norm(cp.asnumpy(yexp))), flush=True)
