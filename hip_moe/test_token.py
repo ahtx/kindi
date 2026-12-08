@@ -150,11 +150,14 @@ def main():
                sha=cp.empty(fd // 32, cp.int32))
     idx8 = cp.asarray(np.arange(nused, dtype=np.int32))
 
-    def dmv(d, key, rows, cols, xq, xs, xa, y):
-        if d["ty_" + key] == 8:
+    def dmv(d, key, rows, cols, xq, xs, xa, xf, y):
+        ty = d["ty_" + key]
+        if ty == 8:
             K.mv8i(d[key], rows, cols, xq, xs, y)
+        elif ty == 0:                     # F32: 4 bytes per value, a different kernel entirely
+            K.f32mv(d[key], rows, cols, xf, y)
         else:
-            K.mv4k(d["ty_" + key], d[key], rows, cols, xq, xs, xa, y)
+            K.mv4k(ty, d[key], rows, cols, xq, xs, xa, y)
 
     def set_experts(l, ids):
         d = w[l]
@@ -176,18 +179,18 @@ def main():
             K.rms(buf["h"], d["attn_norm"], buf["x"], H, eps)
             K.q8_into(buf["x"], H, buf["xq"], buf["xs"], buf["xa"])
             if l in attn_layers:
-                dmv(d, "q", 2 * nh * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["qg"])
-                dmv(d, "k", nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["kk"])
-                dmv(d, "v", nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["vv"])
+                dmv(d, "q", 2 * nh * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qg"])
+                dmv(d, "k", nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["kk"])
+                dmv(d, "v", nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["vv"])
                 if write_pos:
                     buf["posd"][...] = pos
                 K.attn(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, buf["posd"], d["kc"], d["vc"],
                        buf["o"], nh, nkv, hd, rdim, eps, scale)
                 K.q8_into(buf["o"], nh * hd, buf["oq"], buf["os"], buf["oa"])
-                dmv(d, "o", H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["y"])
+                dmv(d, "o", H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"])
             else:
-                dmv(d, "qkv", 8192, H, buf["xq"], buf["xs"], buf["xa"], buf["qkv"])
-                dmv(d, "agate", nv * dv, H, buf["xq"], buf["xs"], buf["xa"], buf["z"])
+                dmv(d, "qkv", 8192, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qkv"])
+                dmv(d, "agate", nv * dv, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["z"])
                 K.f32mv(d["beta"], 32, H, buf["x"], buf["b"])
                 K.f32mv(d["alpha"], 32, H, buf["x"], buf["a"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
@@ -202,7 +205,7 @@ def main():
                     cp.cuda.runtime.deviceSynchronize()
                     print("    gdn l%d: |o| %.3f |S| %.3f" % (l, float(cp.linalg.norm(buf["o"])), float(cp.linalg.norm(d["S"]))))
                 K.q8_into(buf["o"], nv * dv, buf["oq"], buf["os"], buf["oa"])
-                dmv(d, "ssm_out", H, nv * dv, buf["oq"], buf["os"], buf["oa"], buf["y"])
+                dmv(d, "ssm_out", H, nv * dv, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                     cp.cuda.runtime.deviceSynchronize(); print("    l%d ssm_out |y| %.3f" % (l, float(cp.linalg.norm(buf["y"]))))
             K.addscale(buf["h"], buf["y"], buf["x"], H, 1.0)
@@ -255,11 +258,11 @@ def main():
             K.down_into(d["ty_d"], d["wd"], buf["slot"], nused, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["wte"], buf["yexp"])
             if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
                 cp.cuda.runtime.deviceSynchronize(); print("    l%d after down |yexp| %.3f" % (l, float(cp.linalg.norm(buf["yexp"]))))
-            dmv(d, "sh_gate", fd, H, buf["xq"], buf["xs"], buf["xa"], buf["shg"])
-            dmv(d, "sh_up", fd, H, buf["xq"], buf["xs"], buf["xa"], buf["shu"])
+            dmv(d, "sh_gate", fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shg"])
+            dmv(d, "sh_up", fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shu"])
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], fd)
             K.q8_into(buf["shh"], fd, buf["shq"], buf["shs"], buf["sha"])
-            dmv(d, "sh_down", H, fd, buf["shq"], buf["shs"], buf["sha"], buf["ysh"])
+            dmv(d, "sh_down", H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"], buf["ysh"])
             K.f32mv(d["sh_g"], 1, H, buf["h"], buf["sg"])
             K.addgated(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H)
             K.addscale(buf["x"], buf["y"], buf["h"], H, 1.0)
@@ -272,6 +275,8 @@ def main():
         K.q8_into(buf["x"], H, buf["xq"], buf["xs"], buf["xa"])
         if out_ty == 8:
             K.mv8i(out_w, out_rows, out_cols, buf["xq"], buf["xs"], buf["logits"])
+        elif out_ty == 0:
+            K.f32mv(out_w, out_rows, out_cols, buf["x"], buf["logits"])
         else:
             K.mv4k(out_ty, out_w, out_rows, out_cols, buf["xq"], buf["xs"], buf["xa"], buf["logits"])
         return buf["logits"]

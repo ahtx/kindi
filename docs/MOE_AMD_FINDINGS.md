@@ -882,3 +882,28 @@ tensor -> illegal access. Fix before any further Qwen run:
 
 Qwen3.5 loads and plans correctly with MXFP4 support (79-222 experts/layer, 96.8% of picks, 8 GB), so
 only this dispatch gap and the validation order stand between it and a first measurement.
+## Fencing: every risky launch is byte-checked on the host before it reaches the GPU
+
+New `hip_moe/fence.py`: `row_bytes(ty, cols)` mirrors the kernel's layout (Q8_0 34/32, MXFP4 17/32,
+K-quants 144/176/210 per 256, F32 4/value) and `matrix()` / `need()` raise unless the buffer really holds
+the extent the kernel will index. Wired into `mv8i`, `mv4k`, `gate_up`, `down`, `attn`, `attnT`.
+
+Host-only proof (no GPU touched):
+
+```
+mxfp4 2048 row bytes: 1088
+fence caught: needs 2176 bytes (2 x 1088), buffer has 1088
+fence caught: kquant stride needs 73728 bytes (64 x 1152), buffer has 4096
+```
+
+Those are the two failure classes that took the device down: a row-bytes mismatch and a wrong-type
+stride. With the fence they raise in Python.
+
+Also fixed the dispatch that caused the last 719: **F32 (ty 0) dense matrices now go to `f32mv`**, not to
+the K-quant row kernel; `dmv` passes the fp32 input for exactly that case.
+
+Validation order after the reboot (no deviation):
+1. `fence` checks pass for every call, then a **32x64** run of each kernel type (8, 12, 13, 14, 39, 0) in a
+   separate process with a device query after each;
+2. only then Qwen3.5 at full size;
+3. any 719 still means reboot, but the fence removes the known causes.

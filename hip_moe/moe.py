@@ -7,6 +7,8 @@ import os
 
 import numpy as np
 
+from . import fence
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -66,7 +68,10 @@ class Kernels(object):
         return xq, xs, xa
 
     def mv4k(self, ty, w, rows, cols, xq, xs, xa, y):
-        """y[rows] = W[rows, cols] @ x by integer dot (ty 12 = Q4_K, 13 = Q5_K)."""
+        """y[rows] = W[rows, cols] @ x by integer dot (Q8_0 / K-quants / MXFP4)."""
+        fence.matrix(w, ty, rows, cols, "mv4k W")
+        fence.need(xq, 0, cols, "mv4k xq"); fence.need(xs, 0, 4 * (cols // 32), "mv4k xs")
+        fence.need(y, 0, 4 * rows, "mv4k y")
         self.fn("k_moe_mv4k")((int(rows),), (32,),
                               (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, y))
 
@@ -76,12 +81,18 @@ class Kernels(object):
 
     def gate_up_into(self, ty, wg, wu, idx, nu, fd, k, xq, xs, xa, h):
         """gate_up() with a caller-owned output buffer."""
+        fence.matrix(wg, ty, fd, k, "gate_up Wg"); fence.matrix(wu, ty, fd, k, "gate_up Wu")
+        fence.need(xq, 0, k, "gate_up xq"); fence.need(xs, 0, 4 * (k // 32), "gate_up xs")
+        fence.need(h, 0, 4 * nu * fd, "gate_up H")
         self.fn("k_moe_gate_up")((int(nu) * int(fd),), (32,),
                                  (np.int32(ty), wg, wu, idx, np.int32(nu), np.int32(fd), np.int32(k),
                                   xq, xs, xa, h))
 
     def down_into(self, ty, wd, idx, nu, k, fd, hq, hs, ha, top, y):
         """down() with a caller-owned output buffer."""
+        fence.matrix(wd, ty, k, fd, "down Wd")
+        fence.need(hq, 0, nu * fd, "down hq"); fence.need(hs, 0, 4 * (nu * fd // 32), "down hs")
+        fence.need(y, 0, 4 * k, "down y")
         self.fn("k_moe_down")((int(k),), (32,),
                               (np.int32(ty), wd, idx, np.int32(nu), np.int32(k), np.int32(fd),
                                hq, hs, ha, top, y))
@@ -94,6 +105,8 @@ class Kernels(object):
 
     def attn(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
         """one token's full attention (grid = nh, block = hd); pos is a device int32 scalar."""
+        fence.need(qg, 0, 4 * 2 * nh * hd, "attn qg"); fence.need(kx, 0, 4 * nkv * hd, "attn kx")
+        fence.need(o, 0, 4 * nh * hd, "attn O")
         self.fn("k_moe_attn")((int(nh),), (int(hd),),
                               (qg, kx, vx, qn, kn, invf, pos, kc, vc, o,
                                np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
@@ -143,6 +156,9 @@ class Kernels(object):
 
     def mv8i(self, w, rows, cols, xq, xs, y):
         """Q8_0 GEMV by integer dot (xq/xs from q8())."""
+        fence.matrix(w, 8, rows, cols, "mv8i W")
+        fence.need(xq, 0, cols, "mv8i xq"); fence.need(xs, 0, 4 * (cols // 32), "mv8i xs")
+        fence.need(y, 0, 4 * rows, "mv8i y")
         self.fn("k_moe_mv8i")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), xq, xs, y))
 
     def gemm8i(self, w, rows, cols, xq, xs, y, T, ldy):
@@ -183,6 +199,9 @@ class Kernels(object):
 
     def attnT(self, qg, kx, vx, qn, kn, invf, pos0, kc, vc, o, nh, nkv, hd, rdim, eps, scale, T):
         """batched chunked-causal attention, one block per (head, token)."""
+        fence.need(qg, 0, 4 * T * 2 * nh * hd, "attnT qg"); fence.need(kx, 0, 4 * T * nkv * hd, "attnT kx")
+        fence.need(o, 0, 4 * T * nh * hd, "attnT O")
+        fence.need(kc, 0, 4 * (pos0 + T) * nkv * hd, "attnT KC"); fence.need(vc, 0, 4 * (pos0 + T) * nkv * hd, "attnT VC")
         self.fn("k_moe_attnT")((int(nh), int(T)), (int(hd),),
                                (qg, kx, vx, qn, kn, invf, np.int32(pos0), kc, vc, o,
                                 np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
