@@ -1024,6 +1024,52 @@ static inline float ik_iq1s_dot32(const uint8_t* qs, uint16_t h, const int8_t* x
     return dl * (float)acc + dl * delta * (float)sx;
 }
 
+/* Q6_K: 210 B per 256 values. Decode a whole block to biased int8 (value + 128) plus the 16 per-16
+ * scales, so the dot runs 16 values at a time through maddubs instead of one multiply-add per value. */
+static void ik_q6k_block_u8(const uint8_t* b, uint8_t* q, float* sc) {
+    const uint8_t* ql = b;
+    const uint8_t* qh = b + 128;
+    const int8_t* s8 = (const int8_t*)(b + 192);
+    const float d = ikdeq_h2f((uint16_t)(b[208] | (b[209] << 8)));
+    for (int h2 = 0; h2 < 2; h2++) {
+        for (int l = 0; l < 32; l++) {
+            const int q1 = (int)((ql[l] & 0xF) | ((qh[l] & 3) << 4)) - 32;
+            const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            const int o = h2 * 128 + l;
+            q[o] = (uint8_t)(q1 + 128);
+            q[o + 32] = (uint8_t)(q2 + 128);
+            q[o + 64] = (uint8_t)(q3 + 128);
+            q[o + 96] = (uint8_t)(q4 + 128);
+        }
+        ql += 64; qh += 32;
+    }
+    for (int i = 0; i < 16; i++) sc[i] = d * (float)s8[i];
+}
+
+/* Q4_K / Q5_K: 144 / 176 bytes per 256 values. Per 32-value group: 32 nibble bytes (+ 32 high-bit
+ * bytes for Q5_K) and a 6-bit scale and min. value = dd*q - dm, so the dot is dd*sum(q x) - dm*sum(x). */
+static void ik_q4k_block_u8(const uint8_t* b, int q5, uint8_t* q, float* dd, float* dm) {
+    const float d = ikdeq_h2f((uint16_t)(b[0] | (b[1] << 8)));
+    const float dmin = ikdeq_h2f((uint16_t)(b[2] | (b[3] << 8)));
+    int sc[8], mn[8];
+    ikdeq_k_scale_min(b + 4, sc, mn);
+    const uint8_t* qs = b + (q5 ? 48 : 16);
+    const uint8_t* qh = q5 ? (b + 16) : NULL;
+    for (int g = 0; g < 8; g++) {
+        const uint8_t* qb = qs + 32 * (g >> 1);
+        uint8_t* o = q + 32 * g;
+        for (int j = 0; j < 32; j++) {
+            int v = (g & 1) ? (qb[j] >> 4) : (qb[j] & 0x0F);
+            if (qh) v |= ((qh[j] >> g) & 1) << 4;
+            o[j] = (uint8_t)(v + 128);
+        }
+        dd[g] = d * (float)sc[g];
+        dm[g] = dmin * (float)mn[g];
+    }
+}
+
 /* Q2_0: 18 bytes per 64 values, 2-bit codes, value = d * (code - 1) */
 static inline float ik_q20_dot64(const uint8_t* blk, const int8_t* xq, const int* sx, const float* hd) {
     const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
@@ -1515,8 +1561,64 @@ static void gemv_job(int t, void* a) {
                         }
                     }
                 }
+            } else if (m->type == 12 || m->type == 13) {
+                /* Q4_K / Q5_K dense: block decode + maddubs, with the min term on sum(x) */
+                const size_t rb = ikdeq_row_bytes(m->type, m->cols);
+                const int grp = rem < 4 ? rem : 4;
+                const int q5 = (m->type == 13);
+                int sx[IKDEQ_MAX_COLS / 16];
+                for (int tt = 0; tt < MG.T; tt++) {
+                    const int8_t* xt = op->xq + (size_t)tt * op->xs;
+                    const float* dt = op->xd + (size_t)tt * (op->xs / QK_Q8);
+                    ik_sx16(xt, m->cols, sx);
+                    for (int j = 0; j < grp; j++) {
+                        const uint8_t* row = m->data + (size_t)(r + j) * rb;
+                        float acc = 0.f;
+                        uint8_t qb[QK_K];
+                        float dd[8], dm[8];
+                        for (int bk = 0; bk < m->cols / QK_K; bk++) {
+                            ik_q4k_block_u8(row + (size_t)bk * (q5 ? 176 : 144), q5, qb, dd, dm);
+                            for (int g = 0; g < 8; g++) {
+                                const int sb = bk * 16 + 2 * g;
+                                const int xo = bk * QK_K + 32 * g;      /* the activation's offset in the row */
+                                const float sq = (float)ik_dot16(qb + 32 * g, xt + xo, sx[sb]) +
+                                                 (float)ik_dot16(qb + 32 * g + 16, xt + xo + 16, sx[sb + 1]);
+                                const float sxs = (float)(sx[sb] + sx[sb + 1]);
+                                acc = fmaf(dt[bk * 8 + g], dd[g] * sq - dm[g] * sxs, acc);
+                            }
+                        }
+                        op->y[(size_t)tt * op->ys + r + j] = acc;
+                    }
+                }
+            } else if (m->type == 14) {
+                /* Q6_K dense: block decode to biased int8 + maddubs dots (16 values per instruction) */
+                const size_t rb = ikdeq_row_bytes(m->type, m->cols);
+                const int grp = rem < 4 ? rem : 4;
+                const int nb32 = m->cols / QK_Q8;
+                int sx[IKDEQ_MAX_COLS / 16];
+                for (int tt = 0; tt < MG.T; tt++) {
+                    const int8_t* xt = op->xq + (size_t)tt * op->xs;
+                    const float* dt = op->xd + (size_t)tt * (op->xs / QK_Q8);
+                    ik_sx16(xt, m->cols, sx);
+                    for (int j = 0; j < grp; j++) {
+                        const uint8_t* row = m->data + (size_t)(r + j) * rb;
+                        float acc = 0.f;
+                        uint8_t qb[QK_K];
+                        float sc[16];
+                        for (int bk = 0; bk < m->cols / QK_K; bk++) {
+                            ik_q6k_block_u8(row + (size_t)bk * 210, qb, sc);
+                            for (int g = 0; g < 16; g += 2) {
+                                const int base = (int)((size_t)bk * QK_K + (size_t)g * 16);
+                                const float s32 = (float)ik_dot16(qb + g * 16, xt + base, sx[base / 16]) * sc[g] +
+                                                  (float)ik_dot16(qb + (g + 1) * 16, xt + base + 16, sx[base / 16 + 1]) * sc[g + 1];
+                                acc = fmaf(dt[bk * 8 + g / 2], s32, acc);
+                            }
+                        }
+                        op->y[(size_t)tt * op->ys + r + j] = acc;
+                    }
+                }
             } else {
-                /* Q4_K / Q6_K / IQ* : decode each row of the group once, then dot it with every token */
+                /* Q4_K / IQ* : decode each row of the group once, then dot it with every token */
                 const size_t rb = ikdeq_row_bytes(m->type, m->cols);
                 float* sb = mg_deq(t);
                 const int grp = rem < 4 ? rem : 4;      /* the item is a group of up to 4 rows */
