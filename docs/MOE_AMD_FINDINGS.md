@@ -804,3 +804,22 @@ Rules until the card is back:
 - The decode numbers (58.23 tok/s, tokens 11751 -> 13) and the exact kernels (Q8_0 GEMV, Q4_K/Q5_K/Q6_K
   expert GEMV, gate_up/down, gemm8c, gdnT) are recorded and committed; none of them needs re-running to
   preserve the result.
+## GPU recovered; attnT runs but writes wrong K/V (unused)
+
+After the reboot: `hipInfo` sees gfx1031, torch works, the module compiles, and a guarded T=1 launch of
+`k_moe_attnT` succeeds with the device healthy (12.55 GB free). Stepping T up no longer faults, but the
+numerics are wrong and localised by comparing the cache itself:
+
+```
+T= 2 out rel=0.9384281 cache rel=1.9883026
+T= 4 out rel=0.9380212 cache rel=2.4591150
+T= 8 out rel=0.9541168 cache rel=3.1621346
+T=16 out rel=0.9623439 cache rel=4.2369504
+```
+
+`cache rel > 1` means the K/V rows written by the chunk kernel differ from the exact T=1 kernel's, so the
+bug is in the per-token norm/rope/cache-write path of the chunk kernel (not the softmax or the gate). It
+remains unused; `k_moe_attn` (T=1, exact) is the attention path.
+
+Next: compare one written row (h=0..2, j=0..3 and j around rdim/2) between the two kernels at pos=16 to
+separate norm from rope, then fix and retest T=1,2,8 before any timing.
