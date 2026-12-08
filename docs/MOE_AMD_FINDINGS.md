@@ -1584,3 +1584,64 @@ Both eager and graph-replayed decode produce the same chain, and the bit-exact p
 the step where the CPU oracle was one rank off (760 vs 32: the engine is self-consistent). What remains
 for MTP is the loop itself: K drafts, the T=3 verify chunk (now exact), state snapshot/rollback on a
 rejected draft, and the end-to-end tok/s.
+## MTP break-even measured: the prefill-style verify chunk cannot pay
+
+Cost of a verify chunk in the chunked engine (Tiel-APEX, N=192 tokens, so attention is small):
+
+```
+T=3 chunk  67.29 ms / 3 tokens = 22.4 ms/token   (44.6 tok/s)
+T=4 chunk  76.86 ms / 4 tokens = 19.2 ms/token   (52.0 tok/s)
+T=8 chunk 116.04 ms / 8 tokens = 14.5 ms/token   (68.9 tok/s)
+decode engine (verified):        15.6 ms/token   (64 tok/s)
+```
+
+A 3-token verify costs 67 ms = 4.3 decode steps, and even at 100% acceptance that is 22.4 ms/token,
+worse than simply decoding. The fixed per-chunk work (~55 ms: dense weight reads, GDN, norms, head,
+routing, launches) is the problem; it is amortised only from T=8 upward, where acceptance is already near
+zero for a 67%-accurate drafter.
+
+Which kills the loop as specified: it must run the verify chunk through the *decode* engine's weight-resident
+graphed path, not the chunked engine. And even there the ceiling is modest, because the decode step is
+weight-bound: one step streams 8 experts/layer, three tokens stream up to 24 (dedup ~1.5x with 67%
+agreement) - so a batched verify costs ~2x a step at best, not 1x. With 67% acceptance that is ~13 ms/token
+against the current 15.6, i.e. a ~20% gain, not 2x.
+
+Conclusion recorded instead of building a loop that loses: MTP in this engine is worth at most ~20% and
+only after porting the batched T=3 forward into the decode engine (gemm8c/attnT2/gdnT + the resident expert
+set) plus GDN/KV snapshot-rollback. The drafter and the exact verify chunk are ready for it if that is
+prioritised over the larger open items (122B, qwen4exp, Inkling IQ1_S, DSV4/K2 engines).
+## In-engine decomposition at 4K/T=32 (omission probes) and the shared-expert anomaly
+
+```
+baseline                     183.4 ms/chunk
+without routed experts       106.3   -> experts      77.1 ms
+without the shared expert    158.4   -> shared exp.   25.0 ms
+without the head             176.7   -> head           6.8 ms
+```
+
+The head at 6.8 ms and the experts at 77 ms match the stage profiler. The shared expert does not: its three
+Q8_0 GEMMs timed in isolation at the engine's shape (512x2048, 512x2048, 2048x512, T=32) cost
+0.066 + 0.050 + 0.060 = **0.18 ms per layer, i.e. ~7 ms per chunk**, while removing the whole block saves
+25 ms. The block also issues silu, q8 and addgated (all O(n*fd), microseconds) - so ~18 ms is either the
+per-layer small-kernel dispatch cost (6 launches x 40 layers) or a slow path inside one of those calls
+(`gmv` for the F32 `sh_g` row goes through `gemmT32`, whose `acc[32]` is a dynamically indexed register
+array - a candidate for a scratch-memory spill). This is the next thing to pin down; it is 10% of the
+chunk.
+
+A per-layer sync-bracketed profiler was added (`KINDI_PROF_LAYER=n`) but its first delta absorbs the
+launch backlog, so only the omission probes above are trustworthy.
+
+## MTP break-even (the reason the loop is not wired)
+
+```
+verify chunk cost (Tiel-APEX):  T=1 45.7 | T=2 57.3 | T=3 67.3 | T=4 76.9 | T=8 116.0 ms
+decode engine per token:                        15.6 ms (64 tok/s)
+```
+
+A 3-token verify costs 4.3 decode steps; even at 100% acceptance that is 22.4 ms/token against 15.6. The
+fixed ~34 ms/chunk (dense weight reads, GDN, norms, head, routing, launches) only amortises from T=8,
+where a 67%-accurate drafter never accepts. So the loop as specified is a measured loss; it would only pay
+as a batched verify inside the weight-resident decode engine, and even there the ceiling is ~20% (one step
+streams 8 experts/layer, three tokens up to 24, dedup ~1.5x at 67% agreement => ~2x a step, not 1x).
+Recorded rather than built. The drafter forward, its 67% engine-state acceptance and the bit-exact T=3
+verify chunk are ready if that ~20% is prioritised.

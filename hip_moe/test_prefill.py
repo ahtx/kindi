@@ -25,7 +25,10 @@ from kindi import qwen4exp_quant as Q
 from kindi.moe import MoESpec, Usage, plan
 
 GRAPH = int(os.environ.get("KINDI_PREFILL_GRAPH", "0"))
-NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))   # timing probe: run the chunk with the routed experts skipped   # measured: neutral on the batched path,
+NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))   # timing probe: run the chunk with the routed experts skipped
+NOHEAD = int(os.environ.get("KINDI_NOHEAD", "0")) # timing probe: skip the final head GEMM
+NOSH = int(os.environ.get("KINDI_NOSH", "0"))     # timing probe: skip the shared expert
+PROFL = int(os.environ.get("KINDI_PROF_LAYER", "-1"))  # time one layer stage by stage   # measured: neutral on the batched path,
                                                            # harmful when a dense matrix is per-row
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf")
@@ -165,8 +168,17 @@ def main():
 
     def chunk_dev(n):
         """every kernel of one chunk, with no host reads: capturable as one graph."""
+        prof = {}
         for l in range(L):
             d = w[l]
+            tp = [time.perf_counter()] if l == PROFL else None
+            def mk(nm):
+                if tp is None:
+                    return
+                cp.cuda.runtime.deviceSynchronize()
+                now = time.perf_counter()
+                prof[nm] = prof.get(nm, 0.0) + now - tp[0]
+                tp[0] = now
             K.rmsT(buf["h"], d["attn_norm"], buf["x"], H, n, eps)
             K.q8_into(buf["x"], n * H, buf["xq"], buf["xs"], buf["xa"])
             if l in attn_layers:
@@ -186,6 +198,7 @@ def main():
                        d["ssm_norm"], d["S"], buf["o"], nk, nv, dk, dv, 8192, eps, n)
                 K.q8_into(buf["o"], n * nv * dv, buf["oq"], buf["os"], buf["oa"])
                 gmv(d["ssm_out"], d["ty_ssm_out"], H, nv * dv, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"], n, H)
+            mk("mixer+dense")
             K.addscale(buf["h"], buf["y"], buf["x"], n * H, 1.0)
             K.rmsT(buf["x"], d["post_norm"], buf["h"], H, n, eps)
             K.q8_into(buf["h"], n * H, buf["xq"], buf["xs"], buf["xa"])
@@ -203,17 +216,27 @@ def main():
                 K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
                 K.downT(d["ty_d"], d["wd"], H, fd, buf["hq"], buf["hs"], buf["ha"], buf["pslot"], np_, buf["parts"])
                 K.combineT(buf["parts"], buf["pwt"], buf["ptok"], np_, H, n, buf["yexp"])
-            gmv(d["sh_gate"], d["ty_sh_gate"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shg"], n, fd)
-            gmv(d["sh_up"], d["ty_sh_up"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shu"], n, fd)
-            K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)
-            K.q8_into(buf["shh"], n * fd, buf["shq"], buf["shs"], buf["sha"])
-            gmv(d["sh_down"], d["ty_sh_down"], H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"], buf["ysh"], n, H)
-            gmv(d["sh_g"], d["ty_sh_g"], 1, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["sg"], n, 1)
-            K.addgatedT(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H, n)
+            mk("router+experts")
+            if NOSH:
+                K.addscale(buf["yexp"], buf["yexp"], buf["y"], H, 0.0) if False else buf["y"].fill(0)
+                K.addscale(buf["yexp"], buf["y"], buf["y"], H * n, 1.0)
+            else:
+                gmv(d["sh_gate"], d["ty_sh_gate"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shg"], n, fd)
+                gmv(d["sh_up"], d["ty_sh_up"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shu"], n, fd)
+                K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)
+                K.q8_into(buf["shh"], n * fd, buf["shq"], buf["shs"], buf["sha"])
+                gmv(d["sh_down"], d["ty_sh_down"], H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"], buf["ysh"], n, H)
+                gmv(d["sh_g"], d["ty_sh_g"], 1, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["sg"], n, 1)
+                K.addgatedT(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H, n)
+            mk("shared")
             K.addscale(buf["x"], buf["y"], buf["h"], n * H, 1.0)
         K.rmsT(buf["h"], out_norm, buf["x"], H, n, eps)
         K.q8_into(buf["x"], n * H, buf["xq"], buf["xs"], buf["xa"])
-        gmv(out_w, out_ty, out_rows, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["logits"], n, out_rows)
+        if not NOHEAD:
+            gmv(out_w, out_ty, out_rows, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["logits"], n, out_rows)
+        if PROFL >= 0:
+            cp.cuda.runtime.deviceSynchronize()
+            print("layer %d stages: %s" % (PROFL, {k: round(1000 * v, 3) for k, v in prof.items()}), flush=True)
 
     def chunk(ids, pos0, read=True):
         """upload the chunk's embeddings and position, run the kernels (eager or as one graph)."""
@@ -292,7 +315,7 @@ def main():
             print("T=3 pos %d: logits rel %.3e  argmax chunk %d / single %d" % (
                 i, rel, int(np.argmax(tri[i])), int(np.argmax(singles[i]))), flush=True)
 
-    ids_chk = [int(x) for x in os.environ.get("KINDI_PREFILL_IDS", "").split(",") if x.strip()] or PROMPT
+    ids_chk = ([int(x) for x in os.environ.get("KINDI_PREFILL_IDS", "").split(",") if x.strip()] or PROMPT)[:TMAX]
     t0 = time.perf_counter()
     tok, lg = chunk(ids_chk, 0)
     print("prefill %d ids -> last row argmax %d in %.2f s; top5 %s" % (
