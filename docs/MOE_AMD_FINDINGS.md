@@ -1433,3 +1433,25 @@ Timing probe (`KINDI_NOEXP=1` runs the chunk with the routed experts skipped, sh
 So the 4K/T=32 chunk is: routed experts 75.0, attention 36.6, everything else (dense, GDN, norms, head,
 routing, glue) 68.9 ms. Experts remain the single largest item, and the stage profiler was not
 underestimating as I suspected in the previous entry - it is the real cost.
+## Rejected: same-slot pair grouping for gate/up (bit-identical, still slower)
+
+`k_moe_gate_upT2` paired the pairs that share a slot (router emits PMATE, the group head decodes each
+weight block once and dots it with both tokens, both tree reductions unchanged so the results are
+bit-identical) and `k_moe_route` emitted the mate map. Verified rel 0.000e+00 at both sizes, and timed:
+
+```
+T= 32 np= 256 avg/slot 1.4 singles 88 | per-pair  9.3 ms   paired 10.1 ms
+T=128 np=1024 avg/slot 5.6 singles 92 | per-pair 36.2 ms   paired 39.2 ms
+```
+
+Slower at both, and at 5.6 pairs/slot the row traffic should have halved. Conclusion: these kernels are
+not weight-traffic bound - a layer's resident set (183 x 0.6 MB) is largely served from L2 across pairs -
+they are bound by per-warp instructions and block dispatch. Pairing halves the warps but each warp then
+does twice the row-dots, so neither term moves, while the early-exit blocks still cost a launch. This is
+the same wall that defeated the slot-major (gemm8c-form) kernel and the 4-rows-per-warp kernel; three
+different groupings, all measured, all slower. The current warp-per-(pair,row) form stands.
+
+What would actually move it is fewer *row-dots* for the same output (arithmetic dedup across tokens),
+which changes the summation order and has only ever paid off when a whole tile of tokens is processed per
+decoded block - and that form needs a fixed-size accumulator tile (the dynamic one spilled to scratch).
+That remains a bigger kernel project than a pairing change.
