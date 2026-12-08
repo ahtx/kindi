@@ -175,11 +175,7 @@ def main():
             K.rmsT(buf["x"], d["post_norm"], buf["h"], H, n, eps)
             K.q8_into(buf["h"], n * H, buf["xq"], buf["xs"], buf["xa"])
             gmv(d["router"], d["ty_router"], 256, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["r"], n, 256)
-            ti, tw = cp.zeros(nused, cp.int32), cp.zeros(nused, cp.float32)
-            for t in range(n):
-                K.topk(cp.ascontiguousarray(buf["r"][t]), 256, nused, ti, tw)
-                buf["idx"][t] = ti          # write back explicitly (row views may be copies)
-                buf["wt"][t] = tw
+            K.topkT(buf["r"], 256, nused, buf["idx"], buf["wt"], n)
             idxs, wts = cp.asnumpy(buf["idx"]), cp.asnumpy(buf["wt"])
             pairs = []
             for t in range(n):

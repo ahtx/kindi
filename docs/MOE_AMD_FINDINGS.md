@@ -1104,3 +1104,27 @@ prefill 256 tokens in 32-token chunks: 76.0 tok/s (421.14 ms/chunk)
 32 tokens in one launch), the expert batches (gate_upT/downT), and the per-layer host work (32 topk
 launches + the pair grouping + one D2H per layer). None of these is a correctness issue: the chunk
 verifies against the token engine at every step.
+## Prefill profile, and routing fixed: 76.0 -> 110.0 tok/s
+
+Stage profile of a 32-token chunk (real weights, sync per stage):
+
+```
+dense    15.6 ms
+experts 147.3 ms
+routing 140.3 ms   (32 topk launches x 40 layers + one D2H per layer)
+head      5.9 ms
+sum     309.1 ms   (measured chunk 421 ms; the rest is GDN/attention/rms/glue)
+```
+
+Routing was pure launch/sync overhead: replaced by `k_moe_topkT` (one 256-thread block per token, one
+launch per layer, one D2H of [T][8]):
+
+```
+prefill 5 ids -> 11751 (top5 identical)      bit-equal preserved
+prefill 256 tokens: 76.0 -> 110.0 tok/s (290.82 ms/chunk)
+```
+
+Next by the same profile: **experts, 147 ms**. `gate_upT`/`downT` use one warp per (pair, row), so a
+slot's weight row is re-read once per pair (up to 32x). Rewriting them as one warp per (slot, row) that
+loops the slot's contiguous pair range cuts that traffic and the warp count ~8x; expected ~147 -> ~25 ms,
+i.e. ~200 tok/s. Then dense (15.6) and head (5.9) are the floor.

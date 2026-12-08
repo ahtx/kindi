@@ -817,3 +817,25 @@ extern "C" __global__ void k_moe_gemmT32(const float* W, int rows, int cols, con
         if (lane == 0) Y[(long long)t * ldy + row] = a;
     }
 }
+
+/* softmax + top-k for T rows in one launch: one 256-thread block per token (same selection as topk). */
+extern "C" __global__ void k_moe_topkT(const float* L, int n, int K, int* IDX, float* WT, int T) {
+    __shared__ float s[256];
+    const int t = blockIdx.x, j = threadIdx.x;
+    if (t >= T) return;
+    s[j] = L[(long long)t * n + j];
+    __syncthreads();
+    if (j != 0) return;
+    float mx = s[0];
+    for (int i = 1; i < n; i++) mx = fmaxf(mx, s[i]);
+    float sum = 0.f;
+    for (int i = 0; i < n; i++) { s[i] = __expf(s[i] - mx); sum += s[i]; }
+    for (int i = 0; i < n; i++) s[i] /= sum;
+    float tot = 0.f;
+    for (int k = 0; k < K; k++) {
+        int bi = -1; float bv = -1.f;
+        for (int i = 0; i < n; i++) if (s[i] > bv) { bv = s[i]; bi = i; }
+        IDX[(long long)t * K + k] = bi; WT[(long long)t * K + k] = bv; tot += bv; s[bi] = -1.f;
+    }
+    for (int k = 0; k < K; k++) WT[(long long)t * K + k] /= tot;
+}
