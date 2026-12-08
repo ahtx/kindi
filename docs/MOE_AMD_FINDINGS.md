@@ -555,3 +555,45 @@ So making its prefill run needs, in order:
    streamed (the streaming path exists but is pageable-H2D bound at 1.93 tok/s today).
 
 None of this can be claimed done, and none of it is blocked on user data.
+## Streaming reference: Kindi's own xstore.c (the design to copy), and the gdnT status
+
+### The reference design (kindi/xstore.c, Windows-portable)
+
+- Reads **only the experts a call routes to**, straight from the model file with **O_DIRECT** (aligned
+  buffers, past the page cache) by a pool of pread threads with many reads in flight (KINDI_XS_THREADS,
+  default 32; each expert split into KINDI_XS_CHUNK pieces so one expert keeps several requests on the
+  drive).
+- **RAM cache with a byte budget** (KINDI_XS_GB): slots hold the matrices byte-for-byte, so the kernels
+  compute the same bits as from the mapped file.
+- **Pins the most used experts** (the engine passes the usage order and skips the experts already on the
+  cards) and **evicts by an aged use count** - recently used stay.
+- **Prefetch**: the engine names the experts it predicts for the next layers; they are read at lower
+  priority, and a prefetch evicts only an expert used less than the predicted one.
+- **Promotion**: an expert a call needs that a prefetch already asked for goes to the front.
+- **Never fails**: with no free slot it reads through the mapped file and counts it.
+- llama.cpp by contrast relies on mmap + the OS page cache and `--n-cpu-moe` layer placement: no hot set,
+  no eviction policy, no prefetch.
+
+### What this engine has, and what to add
+
+| piece | state |
+|---|---|
+| usage order + counts | done (kindi/qwen35moe-experts.json, 120 tokens) |
+| plan: card / host / disk by picks-per-byte | done (kindi/moe.py, 95.5% at 8 GB) |
+| card slots with on-demand upload + eviction | done (KINDI_MOE_SLOTS=16, exact, 1.22 GB) |
+| RAM cache with byte budget + aged eviction | **to add** (ours is the GGUF page cache today) |
+| O_DIRECT pread pool for the misses | **to add** (ours is pageable `cp.asarray`: 1.93 tok/s is that cost) |
+| prefetch of the next layers' predicted experts | **to add** (the usage trace gives the order) |
+| promotion of in-flight experts | **to add** |
+| pinned staging + async H2D | **to add** |
+
+The measured reason to add them: at 16 slots the miss stream is ~590 MB/token; pageable H2D at ~3 GB/s
+is ~200 ms of the 517. With O_DIRECT NVMe reads (~3 GB/s) plus pinned async copies and a 4 GB resident
+set (misses 4.5% = ~27 MB/token), the same design lands at a few ms.
+
+### gdnT: still wrong, still unused
+
+The rewrite (history read from the chunk's rows instead of shifted in place) did not fix it:
+`rel = 1.084` over two chunks against 64x k_moe_gdn. It stays out of the engine; k_moe_gdn (rel 2e-7
+over two stateful steps) is the only exact GDN. Diffing the state (conv rows, S, and the per-token
+output) against the oracle is the way in.
