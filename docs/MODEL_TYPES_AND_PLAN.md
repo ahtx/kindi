@@ -116,11 +116,19 @@ scattered 4-byte loads, no broadcast of a row block to the lanes that share it, 
 dependent block chain. Four rows per warp: also slower (163.5 vs 123.7) because 32-thread workgroups cap
 the CU at ~16 resident warps, so fewer/longer warps lower occupancy.
 
-### Next kernel: gemm8c-form experts (8 rows x 4 pairs per warp)
+### Tried and rejected: gemm8c-form (slot-major) expert kernels
 
-The dense `gemm8c` (lane = (row, token), lane sums the whole row, weight block loaded once and reused for
-the 4 token lanes) sustains 1.34 TMAC/s; the expert kernels sustain ~0.3. The expert version needs, per
-layer, the slot pair ranges (SSTART/SLEN from `k_moe_route`) and lane = (8 rows of one slot, 4 of that
-slot's pairs), looping pair groups with acc[4]. Weight traffic per token drops up to 4x and warp count
-per layer from np*rows to nslots*rows/8 (down: 524k -> 47k). Expected 95 -> ~25-30 ms, i.e. ~300 tok/s.
-It is the non-exact (serial-block) summation, so it must be re-verified at 11751 like gemm8c was (1.7e-7).
+`k_moe_gate_upX`/`k_moe_downX` (8 rows of one slot x 4 of its pairs per warp, lane per (row,pair),
+SSTART/SLEN pair ranges) were implemented, verified correct (11751; gate 2.8e-7, down 0) and measured at
+np=256..2048 (1.4..11.2 pairs/slot): **2-3.4x slower** than the per-pair kernels at every size, and
+112.0 vs 178.9 tok/s in the full engine at T=128. The dynamic pair-group loop indexes `acc[8]` at
+runtime (scratch memory) and the idle lanes at low concentration never repay it. Removed.
+
+### Next: tiled attention (the wall at long prompts)
+
+Measured 4K read (Ornith): 153.4 tok/s at T=128. Chunk at pos=4096: experts ~94 ms, attention ~80 ms,
+dense 15, gdn 14, norms 6, head 4.4, routing 2.5. `k_moe_attnT` is one block per (head, token) with a
+block-wide reduction per key: 5.4 GMAC per chunk in 80 ms = 0.07 TMAC/s, 20x under the dense GEMM. A
+flash-style tiling (K/V tile in shared memory, a warp per key block, online softmax) is the next kernel.
+After that, the expert block decode (2.3 ms/layer, issue-bound) and the Python/launch overhead
+(~40 ms/chunk) are the remaining items.
