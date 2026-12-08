@@ -2477,3 +2477,25 @@ Self-tests all green:
 - Official `test_inkling.py`: 200001, 200008, 371, 150409, 171960, 149878, 150744 (unchanged)
 
 CPU ceiling arithmetic unchanged: the kernel bench now ~3.5 G vals/s/thread ? 1.2 cycles/value, still ? 4?5 tok/s on 6 cores. The GPU (native HIP) is the only path beyond.
+
+### Speculative decoding for Inkling: framework integrated, dflash forward pass TODO
+
+The speculative decoding integration is now in place:
+- Main model (`inkling2_loop`) captures hidden states at layers [5, 23, 41, 48] via `ik_set_dspark_targets`
+- Drafter model (`dflash`, 368M, 3 layers) loads via `DFlashEngine`
+- Speculative loop runs: main step ? capture features ? drafter forward ? verify ? accept/reject
+- `generate_speculative(prompt_ids, n, tokenizer=tok)` added to Engine
+
+**Current status**: 0% acceptance rate because the drafter falls back to token-ID-based generation
+instead of running on the main model's hidden states.
+
+**What's missing**: The dflash forward pass that takes the 4 feature vectors (4 ? 2304) from target layers,
+projects via `joint_proj` (5120?768), runs through 3 transformer blocks with context-mixing attention,
+and uses the markov predictor (`markov_w1`/`markov_w2`) for logits.
+
+**Next step**: Implement `inkling2_dflash.c` with the full dflash forward pass:
+1. `ik_dflash_set_features` stores the 4?2304 feature matrix
+2. `ik_dflash_prefill`/`ik_dflash_step` run the transformer on the projected features
+3. Output logits via markov predictor ? sample next token
+
+The integration framework is complete; the C kernel is the remaining work.

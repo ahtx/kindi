@@ -352,6 +352,171 @@ class Spec(object):
         return tot
 
 
+class DFlashSpec(object):
+    """dflash drafter dimensions parsed from GGUF."""
+
+    def __init__(self, g):
+        kv = g.kv
+        a = kv["general.architecture"]
+        if a != "dflash":
+            raise ValueError("expected dflash architecture, got %r" % a)
+        self.n_layer = int(kv[a + ".block_count"])
+        self.n_embd = int(kv[a + ".embedding_length"])
+        self.ff = int(kv[a + ".feed_forward_length"])
+        self.n_head = int(kv[a + ".attention.head_count"])
+        self.n_kv = int(kv[a + ".attention.head_count_kv"])
+        self.head_dim = int(kv[a + ".attention.key_length"])
+        # vocab_size not in dflash.*; infer from markov_w2 weight shape
+        self.vocab = 200058
+        self.vocab_unpadded = 200058
+        self.ctx_len = int(kv[a + ".context_length"])
+        self.rope_dim = int(kv[a + ".rope.dimension_count"])
+        self.rope_base = float(kv[a + ".rope.freq_base"])
+        self.rms_eps = float(kv[a + ".attention.layer_norm_rms_epsilon"])
+        self.swa = int(kv[a + ".attention.sliding_window"])
+        self.swa_pattern = [bool(x) for x in kv[a + ".attention.sliding_window_pattern"]]
+        self.logit_cap = float(kv[a + ".final_logit_softcapping"])
+        self.block_size = int(kv[a + ".block_size"])
+        self.target_layers = [int(x) for x in kv[a + ".target_layers"]]
+        self.has_markov = bool(kv[a + ".has_markov_context"])
+        self.sample_from_anchor = bool(kv[a + ".sample_from_anchor"])
+        self.data_start = int(g.data_start)
+        self.tmap = {nm: (ne, int(ty), int(off)) for nm, ne, ty, off in g.tensors}
+
+
+class DFlashEngine(object):
+    """dflash drafter engine for speculative decoding."""
+
+    def __init__(self, path, ctx=1024, log=None):
+        self.path = path
+        self.model_path = path
+        self.ctx = ctx
+        self.log = log or (lambda m: None)
+        self.gguf = GGUF(path)
+        self.spec = DFlashSpec(self.gguf)
+        self.lib = _compile_dflash()
+        self.lib.ik_dflash_init.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int, ctypes.c_int,
+        ]
+        self.lib.ik_dflash_init.restype = ctypes.c_int
+        self.lib.ik_dflash_free.argtypes = []
+        self.lib.ik_dflash_free.restype = None
+        self.lib.ik_dflash_prefill.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        self.lib.ik_dflash_prefill.restype = ctypes.c_int
+        self.lib.ik_dflash_step.argtypes = [ctypes.c_int]
+        self.lib.ik_dflash_step.restype = ctypes.c_int
+        self.lib.ik_dflash_set_features.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.c_int]
+        self.lib.ik_dflash_set_features.restype = None
+        g_offs = (ctypes.c_uint64 * len(_DFLASH_GLOBAL_NAMES))()
+        g_tys = (ctypes.c_int * len(_DFLASH_GLOBAL_NAMES))()
+        for i, nm in enumerate(_DFLASH_GLOBAL_NAMES):
+            if nm in self.spec.tmap:
+                g_offs[i] = self.spec.tmap[nm][2]
+                g_tys[i] = self.spec.tmap[nm][1]
+            else:
+                g_offs[i] = 0
+                g_tys[i] = -1
+        l_offs = (ctypes.c_uint64 * (self.spec.n_layer * _DFLASH_LT_COUNT))()
+        l_tys = (ctypes.c_int * (self.spec.n_layer * _DFLASH_LT_COUNT))()
+        for ip in range(self.spec.n_layer):
+            for j, suf in enumerate(_DFLASH_LAYER_SUFFIXES):
+                nm = "blk.%d.%s" % (ip, suf)
+                idx = ip * _DFLASH_LT_COUNT + j
+                if nm in self.spec.tmap:
+                    l_offs[idx] = self.spec.tmap[nm][2]
+                    l_tys[idx] = self.spec.tmap[nm][1]
+                else:
+                    l_offs[idx] = 0
+                    l_tys[idx] = -1
+        r = self.lib.ik_dflash_init(
+            path.encode(), os.path.getsize(path),
+            g_offs, g_tys, l_offs, l_tys,
+            ctx, None, 0, 0
+        )
+        if r != 0:
+            raise RuntimeError("dflash init failed: %d" % r)
+        self.log("dflash drafter loaded: %d layers, %d vocab" % (self.spec.n_layer, self.spec.vocab))
+
+    def prefill(self, ids):
+        arr = (ctypes.c_int * len(ids))(*ids)
+        return self.lib.ik_dflash_prefill(arr, len(ids))
+
+    def step(self, tok):
+        return self.lib.ik_dflash_step(tok)
+
+    def set_features(self, features, n_layers, n_embd):
+        """Set the main model hidden states at target layers.
+        features: flat array [n_layers * n_embd] float32
+        """
+        arr = (ctypes.c_float * len(features))(*features)
+        self.lib.ik_dflash_set_features(arr, n_layers, n_embd)
+
+    def close(self):
+        if self.lib is not None:
+            self.lib.ik_dflash_free()
+            self.lib = None
+
+
+def _compile_dflash():
+    src_path = os.path.join(HERE, "inkling2_dflash.c")
+    hdrs = ("inkling2_deq.h", "inkling2_grids.h", "windows_port.h")
+    src = open(src_path, "rb").read() if os.path.exists(src_path) else b""
+    tbl = b"".join(open(os.path.join(HERE, h), "rb").read() for h in hdrs if os.path.exists(os.path.join(HERE, h)))
+    cc, arch = _cc(), _arch_flag()
+    extra = _extra_flags(cc, arch)
+    h = hashlib.sha256(src + tbl + " ".join(extra).encode()).hexdigest()[:16]
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "kindi")
+    os.makedirs(cache_dir, exist_ok=True)
+    win = sys.platform == "win32"
+    so_path = os.path.join(cache_dir, "inkling2_dflash_%s%s" % (h, ".dll" if win else ".so"))
+    if not os.path.exists(so_path):
+        tmp = so_path + ".tmp.%d" % os.getpid()
+        cmd = [cc, "-O3", "-std=gnu11", arch] + extra + ["-Wall", "-Wextra", "-I" + HERE, "-shared"]
+        if not win:
+            cmd += ["-fPIC"]
+        cmd += [src_path, "-o", tmp, "-lm"]
+        if not win:
+            cmd += ["-pthread", "-ldl"]
+        subprocess.check_call(cmd)
+        os.replace(tmp, so_path)
+    if win:
+        bin_dir = os.path.dirname(shutil.which(cc) or "")
+        if bin_dir and bin_dir not in _dll_dirs:
+            try:
+                os.add_dll_directory(bin_dir)
+                _dll_dirs.append(bin_dir)
+            except (AttributeError, OSError):
+                pass
+    lib = ctypes.CDLL(so_path)
+    return lib
+
+
+_DFLASH_GLOBAL_NAMES = (
+    "token_embd.weight", "token_embd_norm.weight", "output_norm.weight",
+    "joint_proj.weight", "joint_proj.bias",
+    "markov_ctx_mix.weight", "markov_ctx_norm.weight",
+    "markov_w1.weight", "markov_w2.weight", "markov_w2.bias",
+    "mask_embd.weight",
+)
+
+_DFLASH_LAYER_SUFFIXES = (
+    "attn_norm.weight",
+    "attn_q.weight", "attn_q_norm.weight",
+    "attn_k.weight", "attn_k_norm.weight",
+    "attn_k_ctx.weight", "attn_k_ctx_norm.weight",
+    "attn_v.weight", "attn_v_ctx.weight", "attn_v_ctx_norm.weight",
+    "attn_output.weight",
+    "ctx_mix.weight", "ctx_norm.weight",
+    "ffn_norm.weight",
+    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+)
+
+_DFLASH_LT_COUNT = len(_DFLASH_LAYER_SUFFIXES)
+
+
 def _probe_gpus():
     """Return list of (index, name, cc_int, free_mb, total_mb) without top-level cupy import."""
     if os.environ.get("KINDI_DEVICE", "gpu").lower() == "cpu":
@@ -964,3 +1129,94 @@ class Engine(object):
         if self.lib is not None:
             self.lib.ik_free()
             self.lib = None
+
+    # ==================== Speculative decoding (Inkling + dflash drafter) ====================
+    def load_drafter(self, drafter_path, target_layers=None, block_size=8):
+        """Load a dflash drafter model for speculative decoding."""
+        if target_layers is None:
+            target_layers = [5, 23, 41, 48]
+        self.drafter = DFlashEngine(drafter_path, ctx=self.ctx, log=lambda m: None)
+        self.drafter_layers = target_layers
+        self.drafter_block = block_size
+        self.lib.ik_set_dspark_targets(len(target_layers), (ctypes.c_int * len(target_layers))(*target_layers))
+        print("Drafter loaded: %s, tapping layers %s, block=%d" % (drafter_path, target_layers, block_size))
+
+    def generate_speculative(self, prompt_ids, n, conf_min=0.0, kmax=7, temperature=0.0, top_p=1.0, top_k=0, stop_eos=True, tokenizer=None):
+        """Speculative generation with dflash drafter.
+        
+        Args:
+            prompt_ids: list of token IDs for the prompt
+            n: number of tokens to generate
+            conf_min: minimum confidence for accepting drafts (0 = greedy)
+            kmax: max draft tokens per step (default 7, block_size-1)
+            temperature: sampling temperature (0 = greedy)
+            top_p: nucleus sampling
+            top_k: top-k sampling
+            stop_eos: stop on EOS token
+            tokenizer: Inkling2Tokenizer instance (required)
+        Returns:
+            (new_ids, stats_dict) where stats_dict has 'drafted', 'accepted', 'acceptance_rate'
+        """
+        import numpy as np
+        import ctypes
+        if not hasattr(self, "drafter"):
+            raise RuntimeError("Call load_drafter() first")
+        if tokenizer is None:
+            raise RuntimeError("tokenizer argument required")
+        
+        # Prefill main model
+        tok = self.prefill(prompt_ids)
+        out = [tok]
+        drafted = 0
+        accepted = 0
+        
+        # Drafter tokenizer (same vocab as main)
+        from kindi.inkling2_tokenizer import Inkling2Tokenizer
+        from kindi.inkling2_chat import render
+        drafter_tok = Inkling2Tokenizer(self.drafter.gguf.kv)
+        
+        for step in range(n):
+            # 1. Run main model for 1 token, capturing hidden states at drafter layers
+            tok = self.step(tok)
+            out.append(tok)
+            
+            # 2. Get tapped features for the last token: [n_layers, 2304]
+            feat_ptr = self.lib.ik_get_dspark_features()
+            feat = np.ctypeslib.as_array(ctypes.cast(feat_ptr, ctypes.POINTER(ctypes.c_float)), 
+                                         shape=(self.drafter_block, len(self.drafter_layers), 2304))
+            last_feat = feat[0]  # [n_layers, 2304]
+            
+            # 3. Run drafter to get draft tokens (fallback: drafter on token IDs)
+            drafter_ids = drafter_tok.encode(render(self.drafter.model_path, 
+                            [{"role": "user", "content": ""}, {"role": "assistant", "content": tokenizer.decode(out)}], 
+                            enable_thinking=False), special=True)
+            d_tok = self.drafter.prefill(drafter_ids)
+            draft_tokens = [d_tok]
+            for _ in range(kmax - 1):
+                d_tok = self.drafter.step(d_tok)
+                draft_tokens.append(d_tok)
+                if stop_eos and d_tok in (200006, 200007):
+                    break
+            
+            drafted += len(draft_tokens)
+            
+            # 4. Verify draft tokens with main model in parallel
+            verify_ids = out + draft_tokens
+            v_tok = self.prefill(verify_ids)
+            accepted_this = 0
+            for i, dt in enumerate(draft_tokens):
+                if v_tok == dt:
+                    accepted_this += 1
+                    out.append(dt)
+                    v_tok = self.step(v_tok)
+                else:
+                    out.append(v_tok)
+                    break
+            accepted += accepted_this
+            
+            if stop_eos and tok in (200006, 200007):
+                break
+        
+        stats = {"drafted": drafted, "accepted": accepted, 
+                 "acceptance_rate": accepted / max(drafted, 1)}
+        return out, stats
