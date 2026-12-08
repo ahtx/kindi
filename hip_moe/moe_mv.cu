@@ -97,6 +97,11 @@ __device__ __constant__ signed char E2M1_2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1
 static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b, const signed char* xq,
                                                       const float* xs, const int* xa, float acc,
                                                       long long wlim) {
+    /* the block's 32 quantized activations: two aligned 16-byte loads instead of eight words */
+    const uint4 xv0 = *(const uint4*)(xq + ((long long)b << 5));
+    const uint4 xv1 = *(const uint4*)(xq + ((long long)b << 5) + 16);
+    const int xw[8] = {(int)xv0.x, (int)xv0.y, (int)xv0.z, (int)xv0.w,
+                       (int)xv1.x, (int)xv1.y, (int)xv1.z, (int)xv1.w};
     const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const int qoff = (ty == 12) ? 16 : 48;
     if (ty == 8) {               /* Q8_0: fp16 scale + 32 int8, exact sdot4 (also the expert down=8 case) */
@@ -106,7 +111,7 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
         int S = 0;
         #pragma unroll
         for (int i = 0; i < 8; i++)
-            S = sdot4(*(const int*)(qb + 2 + 4 * i), *(const int*)(xq + ((long long)b << 5) + 4 * i), S);
+            S = sdot4(*(const int*)(qb + 2 + 4 * i), xw[i], S);
         return __fmaf_rn(d * xs[b], (float)S, acc);
     }
     if (ty == 39) {              /* MXFP4: 17 bytes per 32 values, E8M0 scale + 16 E2M1 nibbles */
@@ -124,7 +129,7 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
                 const int code = (mb[1 + (jj & 15)] >> (4 * (jj >> 4))) & 15;
                 c4 |= (((int)E2M1_2[code]) & 0xFF) << (8 * k);
             }
-            S = sdot4(c4, *(const int*)(xq + ((long long)b << 5) + v), S);
+            S = sdot4(c4, xw[g], S);
         }
         return __fmaf_rn(0.5f * d * xs[b], (float)S, acc);
     }
@@ -146,7 +151,7 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
                 const int q = ((p & 2) ? (lo >> 4) : (lo & 15)) | (((qh[v] >> (2 * p)) & 3) << 4);
                 q4 |= ((q - 32) & 0xFF) << (8 * k);
             }
-            const int xq4 = *(const int*)(xq + ((long long)b << 5) + 4 * i);
+            const int xq4 = xw[i];
             if (i < 4) S0 = sdot4(q4, xq4, S0); else S1 = sdot4(q4, xq4, S1);
         }
         const float d = h2f_bits((unsigned short)(sb[208] | (sb[209] << 8)));
@@ -164,19 +169,14 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
     #pragma unroll
     for (int i = 0; i < 8; i++) {
         const int n = 4 * i;
-        int q4;
-        if (ty == 12) {
-            q4 = (j & 1) ? ((qs[n] >> 4) | ((qs[n + 1] >> 4) << 8) | ((qs[n + 2] >> 4) << 16) | ((qs[n + 3] >> 4) << 24))
-                         : ((qs[n] & 15) | ((qs[n + 1] & 15) << 8) | ((qs[n + 2] & 15) << 16) | ((qs[n + 3] & 15) << 24));
-        } else {
-            const int h0 = (sb[16 + n] >> j) & 1, h1 = (sb[16 + n + 1] >> j) & 1;
-            const int h2 = (sb[16 + n + 2] >> j) & 1, h3 = (sb[16 + n + 3] >> j) & 1;
-            q4 = (j & 1) ? (((qs[n] >> 4) | (h0 << 4)) | (((qs[n + 1] >> 4) | (h1 << 4)) << 8) |
-                            (((qs[n + 2] >> 4) | (h2 << 4)) << 16) | (((qs[n + 3] >> 4) | (h3 << 4)) << 24))
-                         : (((qs[n] & 15) | (h0 << 4)) | (((qs[n + 1] & 15) | (h1 << 4)) << 8) |
-                            (((qs[n + 2] & 15) | (h2 << 4)) << 16) | (((qs[n + 3] & 15) | (h3 << 4)) << 24));
+        const int wd = *(const int*)(qs + n);            /* four quantization bytes at once */
+        const int lo4 = (j & 1) ? ((wd >> 4) & 0x0F0F0F0F) : (wd & 0x0F0F0F0F);
+        int q4 = lo4;
+        if (ty != 12) {                                   /* Q5_K: the high bit of each value */
+            const int hb = *(const int*)(sb + 16 + n);    /* four high-bit bytes at once */
+            q4 |= ((hb >> j) & 0x01010101) << 4;
         }
-        S = sdot4(q4, *(const int*)(xq + ((long long)b << 5) + n), S);
+        S = sdot4(q4, xw[i], S);
     }
     const float d = h2f_bits((unsigned short)(sb[0] | (sb[1] << 8)));
     const float dmin = h2f_bits((unsigned short)(sb[2] | (sb[3] << 8)));

@@ -116,7 +116,8 @@ r = cp.asarray((rng.randn(T, 256) * 0.1).astype(np.float32))
 idx = cp.zeros(T * nused, cp.int32); wt = cp.zeros(T * nused, cp.float32)
 slotd = cp.asarray(np.arange(256, dtype=np.int32))
 p_sl = cp.zeros(npair, cp.int32); p_tk = cp.zeros(npair, cp.int32); p_w = cp.zeros(npair, cp.float32)
-rt_ms = timeit(lambda: [K.route(idx, slotd, wt, nused, T, p_sl, p_tk, p_w, NS) for _ in range(L)])
+ss = cp.zeros(NS + 1, cp.int32); sl_ = cp.zeros(NS, cp.int32)
+rt_ms = timeit(lambda: [K.route(idx, slotd, wt, nused, T, p_sl, p_tk, p_w, NS, ss, sl_) for _ in range(L)])
 tk_ms = timeit(lambda: [K.topkT(r, 256, nused, idx, wt, T) for _ in range(L)])
 
 # ---- norms/glue, x40

@@ -1341,3 +1341,41 @@ the dependency chains: verified correct (O rel 1.5e-6) but slower - 39.2 vs 36.6
 Reverted. The kernel stays as committed in `f072e4d`; at ~2.6 ms per layer for a 32-token chunk at a 4K
 prefix, attention is now 18% of the chunk and the remaining costs are the expert block decode (~94 ms)
 and ~25 ms of per-chunk launch/Python overhead.
+## Expert block decode vectorised: 124.9 -> 74.8 ms, and it lifts decode too
+
+Two changes in `moe_block_acc`, both arithmetic-identical:
+
+1. **Q4_K/Q5_K nibble unpack as word operations.** The old code assembled each 4-value word from
+   four separate byte loads (`qs[k] >> 4` etc., or 32 byte loads per 32-value block). Now:
+   `lo4 = (wd >> 4) & 0x0F0F0F0F` or `wd & 0x0F0F0F0F` from one 32-bit load, and for Q5_K the high bits
+   from one load: `((hb >> j) & 0x01010101) << 4`. Checked exhaustively in numpy (4000 random blocks x
+   8 lanes: exact for every lane).
+2. **Activations hoisted.** Every type branch read the 32 quantized activations as eight 32-bit loads;
+   now two aligned `uint4` loads at the top of the block and the eight words come from registers.
+
+```
+experts  124.9 -> 74.8 ms   (gate_up 47.5 -> 37.1, down 75.1 -> 35.4, q8 0.3, combine 2.0)
+dense     14.8      routing 2.5     norms 6.2     head 4.4     gdn 14.0 (24 layers)   attn 0.9 (16)
+```
+
+### Prefill, all verified at 11751
+
+```
+4096 tokens   T=32  161.4 -> 177.7 tok/s
+4096 tokens   T=128 166.6 -> 182.5 tok/s
+256 tokens    T=32  175.5 -> 194.4 tok/s
+Qwen3.5 32 tok (MXFP4 experts)  102.8 tok/s, still 11751
+Tiel    32 tok (Q5_K + down=8)  152.0 -> 178.8 tok/s, still 11751
+```
+
+### Decode (moe_row_dot uses the same block function)
+
+```
+Ornith  58.67 -> 60.20 tok/s
+Qwen3.5 68.54 -> 73.83 tok/s
+Tiel    57.93 -> 59.89 tok/s
+all three: first token 11751, next 13 (reference sequence unchanged)
+```
+
+The decode kernels call `moe_row_dot`, which now runs the same vectorised block decode, so the gain
+applies there as well - and the reference tokens prove the bit identities did not change any result.
