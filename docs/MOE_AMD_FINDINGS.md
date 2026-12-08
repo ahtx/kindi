@@ -2377,3 +2377,16 @@ is bigger.
 The honest conclusion: on this 6-core CPU the compressed-format engine tops out near 4-5 tok/s; 12-20
 is a GPU target (the community's RDNA3 numbers are 59 tok/s on a 7900 XTX). The CPU work still to do
 (4-row blocking, shared activation/horizontal sums) is worth ~10-30%, not 4x.
+
+## Four-row blocking of the Inkling gate/up loop: no gain (so the CPU tuning stops here)
+
+With one activation load per 16-value group shared by four rows and two-row `hadd` dots:
+moe 191 -> 193 ms, total 309 ms (3.23 tok/s), tokens unchanged, self-test 6/6. Reverted (the simpler
+single-row loop is kept).
+
+The isolated kernel already runs at 1.4 cycles/value and the dot is a minority of that: the per-row
+grid expansion (two table loads, sign loads, sign_epi8, bias, scale math) dominates, and it is per-row
+by nature. That matches the bench (2.0-2.5 G values/s/thread) and the arithmetic in the previous
+section: this 6-core CPU tops out near 4-5 tok/s for the compressed formats, and 12-20 tok/s is a GPU
+target. The CPU path stays as the correctness/general engine; the speed work moves to a native-HIP MoE
+backend on the 6700 XT (the path the other five models already use).
