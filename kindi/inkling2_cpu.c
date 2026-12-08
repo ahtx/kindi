@@ -127,6 +127,7 @@
 #define BIQ2_XS  38
 
 #include "inkling2_iq2_tables.h"
+#include "inkling2_deq.h"     /* the shipped files' own GGML formats: Q4_K..IQ1_S, Q2_0 */
 
 /* Per-layer tensor IDs in flat tensor table passed by Python */
 enum {
@@ -699,6 +700,7 @@ static void rmsnorm_f32(float* y, const float* x, const float* w, int n) {
 
 /* ---------------------------------------------------------------- thread pool */
 typedef void (*ik_fn)(int t, void* arg);
+static float* g_deq;      /* per-thread decode scratch (allocated with the pool) */
 static struct {
     int n, cpu[IK_KMAXT];
     pthread_t th[IK_KMAXT];
@@ -823,6 +825,12 @@ static void kp_init(int req_threads) {
         KP.cpu[t] = list[t];
         pthread_create(&KP.th[t], NULL, kp_worker, (void*)(intptr_t)t);
     }
+    if (!g_deq) {
+        const size_t dsz = (size_t)n * 4 * IKDEQ_MAX_COLS * sizeof(float);
+        g_deq = (float*)huge_alloc(dsz);
+        if (!g_deq) { fprintf(stderr, "inkling2: decode scratch alloc failed (%zu bytes)\n", dsz); }
+        else memset(g_deq, 0, dsz);
+    }
 }
 
 static void kp_destroy(void) {
@@ -864,11 +872,22 @@ typedef struct {
 } Mat;
 
 static Mat wrap_mat(const uint8_t* raw, int ty, int rows, int cols) {
-    size_t rb = (ty == TY_Q4_0) ? (size_t)(cols / QK_Q4) * BQ4 :
-                (ty == TY_Q8)   ? (size_t)(cols / QK_Q8) * BQ8 :
-                                  (size_t)cols * 4;
+    size_t rb = ikdeq_row_bytes(ty, cols);
+    if (!rb) rb = (ty == TY_Q4_0) ? (size_t)(cols / QK_Q4) * BQ4 :
+                   (ty == TY_Q8)   ? (size_t)(cols / QK_Q8) * BQ8 : (size_t)cols * 4;
     Mat m = {rows, cols, ty, (uint8_t*)raw, (size_t)rows * rb};
     return m;
+}
+
+/* one row of any decodable GGML type dotted with `cols` fp32 activations (the generic expert path) */
+/* the expert types the specialised job paths handle (everything else goes through the generic row dot) */
+static int ik_exp_fast(int gu, int dn, int has_scale) {
+    /* the NVFP4 kernels belong to the repacked files (a per-expert scale tensor and its convention);
+       a plain GGML NVFP4 expert tensor is decoded like every other vendor format instead */
+    const int nv = has_scale ? 1 : 0;
+    const int gu_ok = (gu == TY_Q5K || (gu == TY_NVFP4 && nv) || gu == TY_IQ2XS_128 || gu == TY_IQ2XXS_128);
+    const int dn_ok = (dn == TY_Q8 || (dn == TY_NVFP4 && nv) || dn == TY_IQ2XS_128 || dn == TY_IQ2XXS_128);
+    return gu_ok && dn_ok;
 }
 
 static void k_f32x4(const float* w, int K, int T, const float* x, int xs, float* y, int ys) {
@@ -1052,6 +1071,14 @@ static struct {
     _Atomic long next;
 } MG;
 
+static float* mg_deq(int t) {
+    if (!g_deq || t < 0 || t >= KP.n) {
+        fprintf(stderr, "mg_deq: bad t=%d KP.n=%d g_deq=%p\n", t, KP.n, (void*)g_deq);
+        return g_deq ? g_deq : (float*)(size_t)64;   /* do not silently walk off */
+    }
+    return g_deq + (size_t)t * 4 * IKDEQ_MAX_COLS;
+}
+
 static void k_q4_0_x4(const uint8_t* w, size_t rb, int nb, int T, const int8_t* xq, const float* xd,
                       int xstride, float* y, int ys) {
 #if IK_AVX2
@@ -1198,7 +1225,7 @@ static void gemv_job(int t, void* a) {
                         }
                     }
                 }
-            } else {
+            } else if (m->type == TY_F32) {
                 const float* w = (const float*)m->data + (size_t)r * m->cols;
                 if (rem >= 4) k_f32x4(w, m->cols, MG.T, op->xf, op->xs, op->y + r, op->ys);
                 else {
@@ -1210,6 +1237,30 @@ static void gemv_job(int t, void* a) {
                             for (int k = 0; k < m->cols; k++) s += wr[k] * xt[k];
                             op->y[(size_t)tt * op->ys + r + j] = s;
                         }
+                    }
+                }
+            } else {
+                /* Q4_K / Q6_K / IQ* : decode each row of the group once, then dot it with every token */
+                const size_t rb = ikdeq_row_bytes(m->type, m->cols);
+                float* sb = mg_deq(t);
+                const int grp = rem < 4 ? rem : 4;      /* the item is a group of up to 4 rows */
+                for (int j = 0; j < grp; j++)
+                    if (rb) ikdeq_row(m->type, m->data + (size_t)(r + j) * rb, sb + (size_t)j * IKDEQ_MAX_COLS, m->cols);
+                const int nb = m->cols / QK_Q8;
+                for (int tt = 0; tt < MG.T; tt++) {
+                    const int8_t* xt = op->xq + (size_t)tt * op->xs;
+                    const float* dt = op->xd + (size_t)tt * (op->xs / QK_Q8);
+                    for (int j = 0; j < grp; j++) {
+                        float s = 0.f;
+                        if (rb) {
+                            for (int b = 0; b < nb; b++) {
+                                float t = 0.f;
+                                for (int i = 0; i < QK_Q8; i++)
+                                    t = fmaf(sb[(size_t)j * IKDEQ_MAX_COLS + b * QK_Q8 + i], (float)xt[b * QK_Q8 + i], t);
+                                s = fmaf(dt[b], t, s);
+                            }
+                        }
+                        op->y[(size_t)tt * op->ys + r + j] = s;
                     }
                 }
             }
@@ -1749,6 +1800,8 @@ typedef struct {
     size_t data_start;
     int ctx;
     const uint8_t* tok_embd;
+    int emb_ty;              /* token_embd's GGML type (BF16 in the shipped IQ3_S file, Q8_0 in the repacked ones) */
+    size_t emb_rb;
     float* tok_norm;
     Mat output_head;
     float* output_norm;
@@ -2196,7 +2249,8 @@ static void moe_gu_job(int tid, void* arg) {
             int base_p = MO.u_off[u];
             float ws = (pl->has_exp_scale && pl->exp_gu_type == TY_NVFP4) ? pl->exp_gu_scale[e] : 1.0f;
 
-            if (pl->exp_gu_type == TY_NVFP4 || pl->exp_gu_type == TY_IQ2XS_128 || pl->exp_gu_type == TY_IQ2XXS_128) {
+            if ((pl->exp_gu_type == TY_NVFP4 && pl->has_exp_scale) ||
+                pl->exp_gu_type == TY_IQ2XS_128 || pl->exp_gu_type == TY_IQ2XXS_128) {
                 const int8_t* src_q = (pl->exp_gu_type == TY_NVFP4) ? MO.xnv : MO.xq;
                 size_t rb = (pl->exp_gu_type == TY_NVFP4) ? rb_nv :
                             (pl->exp_gu_type == TY_IQ2XS_128) ? rb_i2xs : rb_i2xxs;
@@ -2255,7 +2309,7 @@ static void moe_gu_job(int tid, void* arg) {
                         for (int r = 0; r < MOE_GU_ROWS; r++) ho[r] = situ_act(gv[r], uv[r]);
                     }
                 }
-            } else {
+            } else if (pl->exp_gu_type == TY_Q5K) {
                 size_t q8k_sz = (size_t)(IK_D / QK_K) * (4 + QK_K + 32);
                 for (int ti = 0; ti < nt; ti++) {
                     int tk = MO.tok_idx[base_p + ti];
@@ -2266,6 +2320,25 @@ static void moe_gu_job(int tid, void* arg) {
                         k_q5k_row(w + (size_t)(r0 + r) * rb_q5, IK_D / QK_K, 1, xk, q8k_sz, &gf, 1, 0);
                         k_q5k_row(w + (size_t)(IK_FF + r0 + r) * rb_q5, IK_D / QK_K, 1, xk, q8k_sz, &uf, 1, 0);
                         ho[r] = situ_act(gf, uf);
+                    }
+                }
+            } else {
+                /* the file's own expert format (IQ2_XXS/IQ3_XXS/IQ3_S/IQ1_S/...): decode each row once,
+                   then dot it with every token that picked the expert */
+                const size_t rbg = ikdeq_row_bytes(pl->exp_gu_type, IK_D);
+                const float wsg = (pl->has_exp_scale) ? pl->exp_gu_scale[e] : 1.0f;
+                float* rowg = mg_deq(tid), *rowu = rowg + IKDEQ_MAX_COLS;
+                for (int r = 0; r < MOE_GU_ROWS; r++) {
+                    ikdeq_row(pl->exp_gu_type, w + (size_t)(r0 + r) * rbg, rowg, IK_D);
+                    ikdeq_row(pl->exp_gu_type, w + (size_t)(IK_FF + r0 + r) * rbg, rowu, IK_D);
+                    for (int ti = 0; ti < nt; ti++) {
+                        const float* xt = MO.x + (size_t)MO.tok_idx[base_p + ti] * IK_D;
+                        float gf = 0.f, uf = 0.f;
+                        for (int i = 0; i < IK_D; i++) {
+                            gf = fmaf(rowg[i], xt[i], gf);
+                            uf = fmaf(rowu[i], xt[i], uf);
+                        }
+                        MO.dyn_h[(size_t)(base_p + ti) * IK_FF + r0 + r] = situ_act(gf * wsg, uf * wsg);
                     }
                 }
             }
@@ -2333,7 +2406,7 @@ static void moe_dn_job(int tid, void* arg) {
                         }
                     }
                 }
-            } else if (pl->exp_dn_type == TY_NVFP4) {
+            } else if (pl->exp_dn_type == TY_NVFP4 && pl->has_exp_scale) {
                 if (nt <= 8) {
                     float res[8][MOE_DN_ROWS];
                     const int8_t* hnv = MO.hnv + (size_t)base_p * IK_FF;
@@ -2354,7 +2427,7 @@ static void moe_dn_job(int tid, void* arg) {
                             k_nvfp4_x4(w + (size_t)(r0 + r) * rb_nv, rb_nv, IK_FF / QK_NV, 1, hnv, hd, IK_FF, ws, dst + r, 4);
                     }
                 }
-            } else {
+            } else if (pl->exp_dn_type == TY_Q8) {
                 if (nt <= 8) {
                     float res[8][MOE_DN_ROWS];
                     const int8_t* hq = MO.hq + (size_t)base_p * IK_FF;
@@ -2373,6 +2446,21 @@ static void moe_dn_job(int tid, void* arg) {
                         const float* hd = MO.hd + (size_t)(base_p + ti) * (IK_FF / QK_Q8);
                         for (int r = 0; r < MOE_DN_ROWS; r += 4)
                             k_q8_raw_x4(w + (size_t)(r0 + r) * rb_q8, rb_q8, IK_FF / QK_Q8, 1, hq, hd, IK_FF, dst + r, 4);
+                    }
+                }
+            } else {
+                /* the file's own down format (IQ4_NL/Q2_0/IQ4_XS/...): decode each row once */
+                const size_t rbd = ikdeq_row_bytes(pl->exp_dn_type, IK_FF);
+                const float wsd = (pl->has_exp_scale) ? pl->exp_dn_scale[e] : 1.0f;
+                float* rowd = mg_deq(tid);
+                for (int r = 0; r < MOE_DN_ROWS; r++) {
+                    ikdeq_row(pl->exp_dn_type, w + (size_t)(r0 + r) * rbd, rowd, IK_FF);
+                    for (int ti = 0; ti < nt; ti++) {
+                        const float* ht = MO.dyn_h + (size_t)(base_p + ti) * IK_FF;
+                        float s = 0.f;
+                        for (int i = 0; i < IK_FF; i++) s = fmaf(rowd[i], ht[i], s);
+                        int tk = MO.tok_idx[base_p + ti], sl = MO.tok_slot[base_p + ti];
+                        MO.out[((size_t)tk * IK_NU + sl) * IK_D + r0 + r] = s * wsd;
                     }
                 }
             }
@@ -2446,7 +2534,8 @@ static void run_moe_cpu(int ip, int T, const float* x_in, const int8_t* xq, cons
         }
     }
 
-    if (T == 1 && MO.uniq_n >= KP.n && !(g_imat && g_imat->enabled)) {
+    if (T == 1 && MO.uniq_n >= KP.n && !(g_imat && g_imat->enabled) &&
+        ik_exp_fast(pl->exp_gu_type, pl->exp_dn_type, pl->has_exp_scale)) {
         atomic_store(&MW.next, 0);
         kp_run(moe_fused_t1_job, NULL);
         return;
@@ -2825,6 +2914,9 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
     const uint8_t* base = M.map + data_start;
     #define TPTR(off) ((const uint8_t*)(base + (off)))
     M.tok_embd = TPTR(g_offs[GT_TOK_EMBD]);
+    M.emb_ty = g_tys[GT_TOK_EMBD];
+    M.emb_rb = ikdeq_row_bytes(M.emb_ty, IK_D);
+    if (!M.emb_rb) M.emb_rb = (size_t)(IK_D / QK_Q8) * BQ8;   /* Q8_0 as before when the type is unknown */
     M.tok_norm = (float*)huge_alloc(IK_D * 4);
     memcpy(M.tok_norm, TPTR(g_offs[GT_TOK_NORM]), IK_D * 4);
     M.output_norm = (float*)huge_alloc(IK_D * 4);
@@ -2886,11 +2978,13 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
         size_t gu_eb = (pl->exp_gu_type == TY_NVFP4)      ? (size_t)IK_FF2 * (IK_D / QK_NV) * BNV :
                        (pl->exp_gu_type == TY_IQ2XS_128)  ? (size_t)IK_FF2 * (IK_D / QK_IQ2) * BIQ2_XS :
                        (pl->exp_gu_type == TY_IQ2XXS_128) ? (size_t)IK_FF2 * (IK_D / QK_IQ2) * BIQ2_XXS :
-                                                            (size_t)IK_FF2 * (IK_D / QK_K) * BQ5K;
+                       ikdeq_row_bytes(pl->exp_gu_type, IK_D) ? ikdeq_row_bytes(pl->exp_gu_type, IK_D) * (size_t)IK_FF2 :
+                                                             (size_t)IK_FF2 * (IK_D / QK_K) * BQ5K;
         size_t dn_eb = (pl->exp_dn_type == TY_NVFP4)      ? (size_t)IK_D * (IK_FF / QK_NV) * BNV :
                        (pl->exp_dn_type == TY_IQ2XS_128)  ? (size_t)IK_D * (IK_FF / QK_IQ2) * BIQ2_XS :
                        (pl->exp_dn_type == TY_IQ2XXS_128) ? (size_t)IK_D * (IK_FF / QK_IQ2) * BIQ2_XXS :
-                                                            (size_t)IK_D * (IK_FF / QK_Q8) * BQ8;
+                       ikdeq_row_bytes(pl->exp_dn_type, IK_FF) ? ikdeq_row_bytes(pl->exp_dn_type, IK_FF) * (size_t)IK_D :
+                                                             (size_t)IK_D * (IK_FF / QK_Q8) * BQ8;
         pl->has_exp_scale = (lt[LT_GATE_UP_SCALE] >= 0);
         if (pl->has_exp_scale) {
             memcpy(pl->exp_gu_scale, TPTR(lo[LT_GATE_UP_SCALE]), IK_NE * 4);
@@ -3024,16 +3118,9 @@ void ik_rollback_conv(int k_acc) {
     }
 }
 
-void ik_get_tok_embd_normed(int tok, float* out_2304) {
-    size_t emb_rb = (size_t)(IK_D / QK_Q8) * BQ8;
-    const uint8_t* er = M.tok_embd + (size_t)tok * emb_rb;
-    for (int b = 0; b < IK_D / QK_Q8; b++) {
-        const uint8_t* B = er + (size_t)b * BQ8;
-        uint16_t hs; memcpy(&hs, B, 2);
-        float d = h2f(hs);
-        const int8_t* qs = (const int8_t*)(B + 2);
-        for (int j = 0; j < QK_Q8; j++) out_2304[b * QK_Q8 + j] = (float)qs[j] * d;
-    }
+void ik_get_tok_embd_normed(int tok, float* out_2304) {   /* geometry follows M.emb_ty */
+    const uint8_t* er = M.tok_embd + (size_t)tok * M.emb_rb;
+    ikdeq_row(M.emb_ty, er, out_2304, IK_D);
     rmsnorm_f32(out_2304, out_2304, M.tok_norm, IK_D);
 }
 
@@ -3108,17 +3195,11 @@ static inline void maybe_tap_dspark(int visit, int T, const float* src) {
 static int run_forward_internal(const int* toks, int T, int pos0, float* logits_out, int need_logits, int apply_cap) {
     if (T <= 0 || T > M.max_t) return -1;
     double t_all0 = now_sec();
-    size_t emb_rb = (size_t)(IK_D / QK_Q8) * BQ8;
+    const size_t emb_rb = M.emb_rb;
     for (int t = 0; t < T; t++) {
         const uint8_t* er = M.tok_embd + (size_t)toks[t] * emb_rb;
         float* dst = M.buf_cur + (size_t)t * IK_D;
-        for (int b = 0; b < IK_D / QK_Q8; b++) {
-            const uint8_t* B = er + (size_t)b * BQ8;
-            uint16_t hs; memcpy(&hs, B, 2);
-            float d = h2f(hs);
-            const int8_t* qs = (const int8_t*)(B + 2);
-            for (int j = 0; j < QK_Q8; j++) dst[b * QK_Q8 + j] = (float)qs[j] * d;
-        }
+        ikdeq_row(M.emb_ty, er, dst, IK_D);
         rmsnorm_f32(dst, dst, M.tok_norm, IK_D);
     }
     M.timers[0] += now_sec() - t_all0;

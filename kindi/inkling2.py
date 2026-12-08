@@ -13,6 +13,7 @@ Uses zero top-level CuPy dependency so CPU-only and prefill/host-init run withou
 import ctypes
 import hashlib
 import os
+import shutil
 import platform
 import subprocess
 import sys
@@ -50,6 +51,20 @@ _BLK_PARAMS = {
     TY_NVFP4: (36, 64),
     TY_IQ2XXS_128: (34, 128),
     TY_IQ2XS_128: (38, 128),
+    # the shipped files' own formats (decoded by kindi/inkling2_deq.h, verified against gguf.quants)
+    1: (2, 1),        # F16
+    12: (144, 256),   # Q4_K
+    14: (210, 256),   # Q6_K
+    16: (66, 256),    # IQ2_XXS
+    17: (74, 256),    # IQ2_XS
+    18: (98, 256),    # IQ3_XXS
+    19: (50, 256),    # IQ1_S
+    20: (18, 32),     # IQ4_NL
+    21: (110, 256),   # IQ3_S
+    22: (82, 256),    # IQ2_S
+    23: (136, 256),   # IQ4_XS
+    39: (17, 32),     # MXFP4
+    42: (18, 64),     # Q2_0
 }
 GT_COUNT = 5
 LT_COUNT = 42
@@ -148,11 +163,15 @@ def _extra_flags(cc, arch):
     return []
 
 
+_dll_dirs = []
+
+
 def _compile_cpu():
     src_path = os.path.join(HERE, "inkling2_cpu.c")
-    tbl_path = os.path.join(HERE, "inkling2_iq2_tables.h")
+    # every header the build includes goes into the cache key (the decoder tables are 120 KB of grids)
+    hdrs = ("inkling2_iq2_tables.h", "inkling2_deq.h", "inkling2_grids.h", "windows_port.h")
     src = open(src_path, "rb").read()
-    tbl = open(tbl_path, "rb").read() if os.path.exists(tbl_path) else b""
+    tbl = b"".join(open(os.path.join(HERE, h), "rb").read() for h in hdrs if os.path.exists(os.path.join(HERE, h)))
     cc, arch = _cc(), _arch_flag()
     extra = _extra_flags(cc, arch)
     h = hashlib.sha256(src + tbl + " ".join(extra).encode()).hexdigest()[:16]
@@ -170,6 +189,15 @@ def _compile_cpu():
             cmd += ["-pthread", "-ldl"]
         subprocess.check_call(cmd)
         os.replace(tmp, so_path)
+    if win:
+        # a MinGW-built DLL needs its runtime (libwinpthread, libgcc_s) on the search path
+        bin_dir = os.path.dirname(shutil.which(cc) or "")
+        if bin_dir and bin_dir not in _dll_dirs:
+            try:
+                os.add_dll_directory(bin_dir)
+                _dll_dirs.append(bin_dir)
+            except (AttributeError, OSError):
+                pass
     lib = ctypes.CDLL(so_path)
     lib.ik_init.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t,

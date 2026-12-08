@@ -2193,3 +2193,66 @@ does the `silu(v/hc)` and the q8 of the low-rank output in one. Qwen4 17.5 -> 17
 20.7 -> 19.2 ms, tokens and top5 unchanged - including the pos-1 argmax (3177), which a first version
 with a different per-thread partition of the RMS sum changed, showing the fusion is exact only when the
 partition is reproduced.
+## Inkling-2-Mini loads and runs: the shipped files carry 15 GGML formats
+
+The ported engine knew F32/Q4_0/Q8_0/Q5_K/BF16/NVFP4 and its own repacked IQ2 forms. Both shipped
+conversions are in the GGUF's *own* formats (the IQ3_S file: Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS,
+IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0; the UD-Q2_K_XL file adds MXFP4 and NVFP4),
+so `Spec` raised on the unknown expert type and the loader sized the experts wrong.
+
+### The decoder: `kindi/inkling2_deq.h` (one row of any type -> fp32)
+
+`ikdeq_row(ty, src, y, cols)` implements every one of those formats from llama.cpp's own semantics,
+with the codebooks in `kindi/inkling2_grids.h` **generated from the installed gguf package**
+(`tools/gen_ik_inkling_grids.py`; 2048 x 8 IQ1_S, 512 x 4 IQ3_S/IQ2_S/..., the 128 ksigns, IQ4_NL
+levels) so the C and the reference share one source of truth.
+
+`hip_moe/test_ik_formats.py` decodes **real rows of real tensors out of the file** with the C decoder
+(`tools/ik_deq_test.c`) and with `gguf.quants.dequantize` and compares every value:
+
+```
+Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf: all 15 types  max|d| 0.000e+00  (bit-exact)
+Inkling-2-Mini-UD-Q2_K_XL.gguf   : all 15 types  max|d| 0.000e+00  (MXFP4, NVFP4 included)
+```
+
+### Engine wiring
+
+- dense GEMV: a generic branch that decodes each row of a 4-row group **once** and dots it with the
+  q8 activation per 32-value block (the specialised Q8_0/Q4_0/F32 paths are unchanged);
+- expert gate/up and down: generic branches that decode a row once per expert and dot it with every
+  token that picked that expert (`uniq_n` experts only - the router's selection is the work list);
+- the per-expert `.scale` tensors the UD files carry are applied in those branches (the IQ3_S file has
+  none, so it is unaffected);
+- `token_embd` is decoded by **its own type** (BF16 here, IQ4_XS in the UD file) instead of assuming Q8_0;
+- block geometry (`_BLK_PARAMS`, `wrap_mat`, the expert byte sizes) now comes from the real type.
+
+### Four bugs this shook out
+
+1. `rem` is the rows *remaining in the op*, not the 4-row group: the first generic dense loop decoded up
+   to 3072 rows into a 4-row buffer (the access violation that first looked like a hang).
+2. 64 KB stack scratch per worker exceeded Windows' stack guard page: a single-threaded run crashed,
+   the 12-thread pool lost a worker and waited forever. The scratch is now per-thread heap
+   (`mg_deq`, allocated with the pool).
+3. `token_embd` was read as Q8_0 blocks regardless of type - with BF16 weights every token started
+   from garbage bytes (the "all spaces" generation).
+4. The UD file's per-expert `.scale` tensors were ignored outside the NVFP4 path: the model produced
+   mixed-script noise until they were applied.
+
+### Result
+
+```
+Inkling-2-Mini-GSQ-RCO-IQ3_S (11.4 GB): prefill 0.39 s/token, decode ~0.9 s/token
+Inkling-2-Mini-UD-Q2_K_XL   ( 9.1 GB): prefill 0.27 s/token, decode ~0.9 s/token
+both, chat template "What is the capital of France?":
+  '<|message_model|><|content_thinking|>The user asks a simple factual ...'
+```
+
+Both quantizations produce the same continuation from the same prompt, which is the cross-check that
+the decoders are right: two different sets of types agree. The model wants to think first even with
+`enable_thinking=False` (it emits `<|content_thinking|>` itself), so the CLI's template handling is the
+next small item there.
+
+Speed is the open end: the raw formats run through a scalar decode-and-dot (0.9 s/token on 12 threads
+against 48 layer-evaluations a token). The fast route is the one the engine was built for: an int8
+decomposition of the grid formats for the expert kernels, or a repack of the experts to NVFP4/IQ2 for
+the GPU path (which streams only the usage plan's hot experts to the card).

@@ -10,19 +10,19 @@ import re
 
 import numpy as np
 
-F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0, MXFP4 = (
-    0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42, 39)
+F32, F16, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0, MXFP4 = (
+    0, 1, 6, 7, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42, 39)
 
 # type -> (values per block, bytes per block)
 BLOCK = {
-    F32: (1, 4), F16: (1, 2), BF16: (1, 2),
+    F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q5_0: (32, 22), Q5_1: (32, 24),
     Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18),
     Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
     108: (32, 34),        # Q8R: Q8_0 regrouped on the card (kindi/qwen4exp_gpu.py q8r_regroup), not a file type
     MXFP4: (32, 17),      # OCP MXFP4: one E8M0 shared scale + 16 packed E2M1 nibbles per 32 values
 }
-NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
+NAMES = {F32: "F32", F16: "F16", Q5_0: "Q5_0", Q5_1: "Q5_1", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
          IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0",
          MXFP4: "MXFP4"}
 
@@ -119,6 +119,33 @@ def _q8_0(b):
     return _f16(b, 0)[:, None] * b[:, 2:34].view(np.int8).astype(np.float32)
 
 
+def _q5_0(b):
+    """32 values: d(fp16) qh[4] qs[16]; value j = (qs[j]&15 | high_bit(j)) - 16, j+16 = the high nibble."""
+    d = _f16(b, 0)[:, None]
+    qh = b[:, 2:6].copy().view(np.uint32)[:, 0]
+    qs = b[:, 6:22].astype(np.int32)
+    hi = np.empty((b.shape[0], 32), np.int32)
+    for j in range(16):
+        bit = np.stack([(qh >> j) & 1, (qh >> (j + 16)) & 1], axis=1)          # value j and j+16
+        lo = np.stack([qs[:, j] & 15, qs[:, j] >> 4], axis=1)
+        hi[:, [j, j + 16]] = (lo | (bit << 4)) - 16
+    return d * hi.astype(np.float32)
+
+
+def _q5_1(b):
+    """32 values: d(fp16) m(fp16) qh[4] qs[16]; value = (nibble | high_bit) * d + m."""
+    d = _f16(b, 0)[:, None]
+    mm = _f16(b, 2)[:, None]
+    qh = b[:, 4:8].copy().view(np.uint32)[:, 0]
+    qs = b[:, 8:24].astype(np.int32)
+    q = np.empty((b.shape[0], 32), np.int32)
+    for j in range(16):
+        bit = np.stack([(qh >> j) & 1, (qh >> (j + 16)) & 1], axis=1)
+        lo = np.stack([qs[:, j] & 15, qs[:, j] >> 4], axis=1)
+        q[:, [j, j + 16]] = lo | (bit << 4)
+    return d * q.astype(np.float32) + mm
+
+
 def _iq4nl(b):
     qs = b[:, 2:18]
     q = np.concatenate([qs & 15, qs >> 4], axis=1)
@@ -204,7 +231,7 @@ def _mxfp4(b):
     return E2M1[codes] * scale[:, None]
 
 
-_DEC = {Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
+_DEC = {Q5_0: _q5_0, Q5_1: _q5_1, Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
         IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, MXFP4: _mxfp4}
 
 
