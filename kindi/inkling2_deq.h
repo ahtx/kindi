@@ -256,12 +256,15 @@ static void ikdeq_row(int ty, const uint8_t* src, float* y, int cols) {
                     }
                 }
             }
-        } else if (ty == 21) {                          /* IQ3_S: qs 64, qh 8, signs 32, scales 8 */
+        } else if (ty == 21) {                          /* IQ3_S: qs 64, qh 8, signs 32, scales 4.
+                                                           Follows gguf-py (which the Splash reference uses);
+                                                           llama.cpp's dequantize_row_iq3_s reads the qh
+                                                           bits differently - see docs/MOE_AMD_FINDINGS.md */
             const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
             const uint8_t* qs = blk + 2;
             const uint8_t* qh = blk + 66;
             const uint8_t* sg = blk + 74;
-            const uint8_t* sc = blk + 106;               /* 4 bytes = 8 nibbles, one per 32 values */
+            const uint8_t* sc = blk + 106;
             for (int s = 0; s < 8; s++) {
                 const int sn = (s & 1) ? (sc[s >> 1] >> 4) : (sc[s >> 1] & 0x0F);
                 const float db = d * (float)(1 + 2 * sn);
@@ -271,7 +274,8 @@ static void ikdeq_row(int ty, const uint8_t* src, float* y, int cols) {
                     const uint8_t sgb = sg[s * 4 + (g >> 1)];
                     for (int j = 0; j < 4; j++) {
                         const int vj = 4 * g + j;
-                        const float v = (float)ik_grid_iq3s[gi * 4 + j] * ikdeq_sgn[(sgb >> (vj & 7)) & 1];
+                        const float v = (float)ik_grid_iq3s[gi * 4 + j] *
+                                        (((sgb >> (vj & 7)) & 1) ? -1.f : 1.f);
                         o[s * 32 + vj] = db * v;
                     }
                 }

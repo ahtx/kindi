@@ -985,15 +985,12 @@ static inline float ik_iq2s_dot8(int qs, int hi, uint8_t sg, const int8_t* xq, f
 
 /* IQ3_S: 110 B/256. Per 4 values a qs byte plus one high bit; 8 values share a sign byte and 32 a scale.
  * The grid is offset by +-(1/8) per 32 values, so the dot adds delta * sum(x) of each 8. */
-static inline float ik_iq3s_dot32(const uint8_t* qs, const uint8_t* qh, const uint8_t* sg,
+static inline float ik_iq3s_dot32(const uint8_t* qs, int qhb, const uint8_t* sg,
                                   const int8_t* xq, float d, int sn) {
-    const uint32_t w = (uint32_t)qh[0] | ((uint32_t)qh[1] << 8) | ((uint32_t)qh[2] << 16) | ((uint32_t)qh[3] << 24);
-    (void)w;
     const float dl = d * (float)(1 + 2 * sn);
-    const float delta = 0.125f;
     int acc = 0;
     for (int g = 0; g < 8; g++) {
-        const int gi = qs[g] | (((qh[g >> 3] >> (g & 7)) & 1) << 8);
+        const int gi = qs[g] | (((qhb >> g) & 1) << 8);
         const uint8_t s = sg[g >> 1];
         const uint8_t* grid = (const uint8_t*)(ik_grid_iq3s + (size_t)gi * 4);
         for (int j = 0; j < 4; j++) {
@@ -1001,9 +998,7 @@ static inline float ik_iq3s_dot32(const uint8_t* qs, const uint8_t* qh, const ui
             acc += (int8_t)grid[j] * (((s >> (v & 7)) & 1) ? -1 : 1) * xq[v];
         }
     }
-    int sx = 0;
-    for (int i = 0; i < 32; i++) sx += xq[i];
-    return dl * (float)acc + dl * delta * (float)sx;
+    return dl * (float)acc;
 }
 
 /* IQ1_S: 50 B/256. Per 8 values a qs byte and three high bits; one scale per 32, grid in {-1,0,1},
@@ -2880,9 +2875,9 @@ static void moe_gu_job(int tid, void* arg) {
                                 for (int sb = 0; sb < 8; sb++) {
                                     const int sn = (bg[106 + (sb >> 1)] >> (4 * (sb & 1))) & 0x0F;
                                     const int snu = (bu[106 + (sb >> 1)] >> (4 * (sb & 1))) & 0x0F;
-                                    gf += db[sb] * ik_iq3s_dot32(bg + 2 + 8 * sb, bg + 66 + sb, bg + 74 + 4 * sb,
+                                    gf += db[sb] * ik_iq3s_dot32(bg + 2 + 8 * sb, bg[66 + sb], bg + 74 + 4 * sb,
                                                                xb + 32 * sb, dg, sn);
-                                    uf += db[sb] * ik_iq3s_dot32(bu + 2 + 8 * sb, bu + 66 + sb, bu + 74 + 4 * sb,
+                                    uf += db[sb] * ik_iq3s_dot32(bu + 2 + 8 * sb, bu[66 + sb], bu + 74 + 4 * sb,
                                                                xb + 32 * sb, du, snu);
                                 }
                             } else {

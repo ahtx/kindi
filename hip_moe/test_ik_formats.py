@@ -41,6 +41,37 @@ def build():
     subprocess.check_call(cmd)
 
 
+def build_grid(cls):
+    """a class's codebook as its (rows, width) signed table (the same data the C header holds)"""
+    cls.init_grid()
+    return np.asarray(cls.grid).reshape(cls.grid_shape).astype(np.int8)
+
+
+def iq3_s_decode(raw):
+    """llama.cpp's dequantize_row_iq3_s: bit i of qh[ib32] is the 9th bit of qs[i], no delta.
+    (gguf-py's IQ3_S variant uses 3-bit fields and a delta, and disagrees with it.)"""
+    grid = build_grid(GQ.IQ3_S)
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 110)
+    out = []
+    for blk in blocks:
+        d = blk[0:2].copy().view(np.float16)[0]
+        qs, qh, sg, sc = blk[2:66], blk[66:74], blk[74:106], blk[106:110]
+        y = np.zeros(256, np.float32)
+        for ib in range(8):
+            sn = (sc[ib // 2] >> 4) if (ib & 1) else (sc[ib // 2] & 0x0F)
+            db = np.float32(d) * np.float32(1 + 2 * int(sn))
+            for l in range(4):
+                i0, i1 = 2 * l, 2 * l + 1
+                for gi, part in ((qs[8 * ib + i0] | (((qh[ib] >> i0) & 1) << 8), 0),
+                                 (qs[8 * ib + i1] | (((qh[ib] >> i1) & 1) << 8), 4)):
+                    sgb = int(sg[4 * ib + l])
+                    for j in range(4):
+                        sign = -1.0 if (sgb >> (j + part)) & 1 else 1.0
+                        y[32 * ib + 8 * l + part + j] = db * np.float32(grid[gi, j]) * np.float32(sign)
+        out.append(y)
+    return np.concatenate(out)
+
+
 def q2_0_decode(raw):
     a = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
     d = a[:, 0:2].copy().view(np.float16).astype(np.float32)

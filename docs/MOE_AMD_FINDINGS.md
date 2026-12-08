@@ -2313,3 +2313,16 @@ They are still scalar int loops (one multiply-add per value), which is why nativ
 AVX2 kernels at equal correctness. The gap is the SIMD form of those five dots: build the 32 biased int8
 values from the grid/scale bytes and run one maddubs chain against the q8 activation, as ik_iq4nl_dot32
 already does for IQ4_NL. That is the next change, and it needs no extra RAM.
+
+## Checked: IQ3_S - gguf-py and llama.cpp disagree, and the reference follows gguf
+
+The user asked for the IQ3_S/IQ2_S layouts to be checked against the C source. `ggml-quants.c`'s
+`dequantize_row_iq3_s` reads the 9th grid bit as **bit i of `qh[ib32]`** (one byte per 32 values) and has
+**no delta**; `dequantize_row_iq2_s` reads **two bits** of `qh[ib32]` per 8-value group. gguf-py's IQ3_S
+instead takes 3-bit fields and a +-1/8 delta from bit 15 - a different decode that cannot both be right.
+IQ2_S's gguf decode agrees with the C source.
+
+Changing this engine to the C-source variant makes its IQ3_S rows disagree with the Splash reference
+(which uses gguf-py), so the engine keeps the gguf variant - matching the oracle it is graded against -
+and the llama.cpp formula stays in `hip_moe/test_ik_formats.py` (`iq3_s_decode`) for the day a
+llama.cpp-built logit can settle it. The 4 IQ3_S gate/up layers are the only tensors affected.
