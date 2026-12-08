@@ -2348,3 +2348,32 @@ this path to the GPU.
 
 The tokens are unchanged through every one of these changes: 200001 -> 200008, 371, 150409, 171960,
 149878, 150744, 151231 (= the upstream reference's first token and this engine's earlier chain).
+
+## The CPU ceiling for Inkling, measured (not guessed)
+
+`ik_bench_group` times the real kernel - expand 16 grid values + one maddubs dot - on real rows of the
+file, single-threaded:
+
+```
+IQ2_XXS 2495 | IQ2_XS 2531 | IQ3_XXS 2416 | IQ1_S 2225 | IQ3_S 2002 | IQ2_S 1995   M values/s
+```
+
+That is ~1.4 cycles per weight value. The token needs ~3 G active values (8 experts x 24 layers, the
+loop core counted three times), so:
+
+    3e9 values x 1.4 cycles / (6 cores x 3.5 GHz) = 200 ms          <- compute bound
+    1.0 GB of expert bytes at 30 GB/s              =  33 ms          <- memory is not the wall
+    + dense 75 ms + attention 25 ms + head 18 ms   = ~320 ms         <- with the other stages
+
+Measured: 309 ms/token (3.2 tok/s). The engine is already within ~1.4x of the compute bound of these
+formats on this CPU; 12-20 tok/s (50-80 ms/token) would need ~0.3 cycles/value, which the grid decode
+cannot give.
+
+Why the 25 GB bake reached 8.8 tok/s: stored int8 costs ~0.06 cycles/value (one maddubs, no expansion)
+at 4.5 bpw instead of 1.75-3.4 - it buys speed by *inflating* the data 1.3-2.6x, exactly what Kindi
+avoids. A size-neutral repack cannot buy it: the formats are sub-4-bit, so any 1-byte-per-value layout
+is bigger.
+
+The honest conclusion: on this 6-core CPU the compressed-format engine tops out near 4-5 tok/s; 12-20
+is a GPU target (the community's RDNA3 numbers are 59 tok/s on a 7900 XTX). The CPU work still to do
+(4-row blocking, shared activation/horizontal sums) is worth ~10-30%, not 4x.

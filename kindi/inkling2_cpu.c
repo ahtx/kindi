@@ -1254,6 +1254,40 @@ static int ik_expand_block(int ty, const uint8_t* blk, uint8_t* qb, float* sc, f
 #endif
 }
 
+/* test hook: time (expand 16 values + dot) over one real row; returns M values/s, 0 on failure */
+double ik_bench_group(int ty, const uint8_t* row, int cols, int iters) {
+#if IK_AVX2
+    ik_sign8_init();
+    const size_t rbf = ikdeq_row_bytes(ty, 256);
+    if (!rbf || cols % 256) return 0.0;
+    static int8_t xb[IKDEQ_MAX_COLS];
+    static int sxb[IKDEQ_MAX_COLS / 16];
+    for (int i = 0; i < cols; i++) xb[i] = (int8_t)(((i * 37 + 11) % 255) - 127);
+    ik_sx16(xb, cols, sxb);
+    const double t0 = now_sec();
+    float acc = 0.f;
+    for (int it = 0; it < iters; it++) {
+        for (int bk = 0; bk < cols / 256; bk++) {
+            const uint8_t* bg = row + (size_t)bk * rbf;
+            for (int g = 0; g < 16; g++) {
+                __m128i qv;
+                float sc, bi;
+                if (!ik_group16(ty, bg, g, &qv, &sc, &bi)) return 0.0;
+                const int sxi = bk * 16 + g;
+                acc = fmaf(sc, x_dot16(qv, xb + bk * 256 + 16 * g, sxb[sxi]), acc) + bi * (float)sxb[sxi];
+            }
+        }
+    }
+    const double dt = now_sec() - t0;
+    volatile float sink = acc;
+    (void)sink;
+    return (double)cols * iters / dt / 1e6;
+#else
+    (void)ty; (void)row; (void)cols; (void)iters;
+    return 0.0;
+#endif
+}
+
 /* test hook: the expander against ikdeq_row on one row; 0 = agrees (rel err < 1e-5) */
 int ik_selftest_row(int ty, const uint8_t* row, int cols) {
     ik_sign8_init();                                  /* the expanders' +-1 sign table */
