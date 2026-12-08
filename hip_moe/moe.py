@@ -215,3 +215,8 @@ class Kernels(object):
                                (qg, kx, vx, qn, kn, invf, np.int32(pos0), kc, vc, o,
                                 np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
                                 np.float32(eps), np.float32(scale), np.int32(T)))
+
+    def rmsT(self, x, w, y, n, T, eps):
+        """RMS norm of T rows in one launch."""
+        fence.need(x, 0, 4 * int(T) * int(n), "rmsT x"); fence.need(y, 0, 4 * int(T) * int(n), "rmsT y")
+        self.fn("k_moe_rmsT")((int(T),), (256,), (x, w, y, np.int32(n), np.float32(eps), np.int32(T)))

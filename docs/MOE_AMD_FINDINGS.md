@@ -990,3 +990,17 @@ So the batched prefill path is complete at the kernel level, all bit-exact again
 Remaining to a measured prefill: **assemble** the per-chunk loop (dense projections -> attention/GDN ->
 router/top-k -> expert batches -> combine) exactly as the token engine does, then a 4K read. And the
 same T=3 verify pass is what MTP needs.
+## Prefill piece: batched RMS norm (T rows, one launch)
+
+`k_moe_rmsT`: one 256-thread block per token, exact against 32 calls of the 1-row kernel:
+
+```
+rmsT vs 32x rms: rel = 0.0000000
+rmsT: 0.013 ms/chunk -> 2,468,374 tok/s
+```
+
+Negligible against the weight-bound blocks. The prefill assembly now has every kernel it needs:
+`gemm8c` (dense), `attnT`, `gdnT`, `gate_upT/downT/combineT`, `rmsT`, plus the glue (`addscale`,
+`silu_mul`, `addgated`, `topk`, `lookup`, `q8`). The remaining work is the per-chunk loop that drives
+them (host grouping of the T x 8 routed pairs by slot, then the same layer order as the token engine) and
+the 4K read measurement.

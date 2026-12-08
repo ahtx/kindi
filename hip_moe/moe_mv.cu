@@ -745,3 +745,17 @@ extern "C" __global__ void k_moe_attnT(const float* QG, const float* KX, const f
     }
     O[((long long)t * nh + h) * hd + j] = acc / (1.f + __expf(-gate));
 }
+
+/* RMS norm for T rows in one launch: one 256-thread block per token (the prefill chunk's mixer). */
+extern "C" __global__ void k_moe_rmsT(const float* X, const float* W, float* Y, int n, float eps, int T) {
+    __shared__ float s8[8];
+    const int t = blockIdx.x, j = threadIdx.x;
+    if (t >= T) return;
+    const float* x = X + (long long)t * n;
+    float* y = Y + (long long)t * n;
+    float v[8]; float s = 0.f;
+    for (int i = 0; i < 8; i++) { const int k = j * 8 + i; v[i] = (k < n) ? x[k] : 0.f; s = __fmaf_rn(v[i], v[i], s); }
+    s = block_sum8(s, s8, j);
+    const float r = rsqrtf(s / (float)n + eps);
+    for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < n) y[k] = v[i] * r * W[k]; }
+}
