@@ -1066,7 +1066,13 @@ static void ik_q4k_block_u8(const uint8_t* b, int q5, uint8_t* q, float* dd, flo
 }
 
 #if IK_AVX2
-/* the 128 ksigns patterns as 8 bytes of +-1, so a 16-value half takes two 8-byte loads */
+/* ---- the grid formats, expanded 16 values at a time into a register ----
+ *
+ * Every expander returns the 16 values as biased int8 (value + 128, signs folded in); the block scale
+ * and, for the IQ1_S/IQ3_S offsets, an additive bias come back through pointers. The dot is fed from
+ * the register (no per-row scratch), and ik_expand_block() stores the same vectors for the self-test,
+ * so the checked expansion and the one carrying the model are the same code.
+ */
 static int8_t ik_sign8[128][8];      /* indexed by a ksigns pattern (IQ2_XXS/IQ2_XS/IQ3_XXS) */
 static int8_t ik_sign8raw[256][8];   /* indexed by a raw sign mask (IQ2_S stores the bits itself) */
 static int ik_sign8_ready = 0;
@@ -1075,76 +1081,133 @@ static void ik_sign8_init(void) {
     for (int i = 0; i < 128; i++)
         for (int j = 0; j < 8; j++) ik_sign8[i][j] = ((ik_ksigns_iq2xs[i] >> j) & 1) ? -1 : 1;
     for (int i = 0; i < 256; i++)
-        for (int j = 0; j < 8; j++) ik_sign8raw[i][j] = ((unsigned)i >> j) & 1 ? -1 : 1;
+        for (int j = 0; j < 8; j++) ik_sign8raw[i][j] = (((unsigned)i >> j) & 1) ? -1 : 1;
     ik_sign8_ready = 1;
 }
 
-/* 16 IQ3_XXS values (4 grid entries of 4 + two sign bytes) as biased int8 */
-static inline void ik_iq3xxs16(const uint8_t* qs, uint32_t w2, uint8_t* out) {
-    uint32_t g0, g1, g2, g3;
-    memcpy(&g0, ik_grid_iq3xxs + (size_t)qs[0] * 4, 4);
-    memcpy(&g1, ik_grid_iq3xxs + (size_t)qs[1] * 4, 4);
-    memcpy(&g2, ik_grid_iq3xxs + (size_t)qs[2] * 4, 4);
-    memcpy(&g3, ik_grid_iq3xxs + (size_t)qs[3] * 4, 4);
-    const __m128i q = _mm_set_epi32((int)g3, (int)g2, (int)g1, (int)g0);
-    const __m128i sg = _mm_unpacklo_epi64(
-        _mm_loadl_epi64((const __m128i*)ik_sign8[(w2 >> 0) & 0x7F]),
-        _mm_loadl_epi64((const __m128i*)ik_sign8[(w2 >> 7) & 0x7F]));
-    _mm_storeu_si128((__m128i*)out, _mm_add_epi8(_mm_sign_epi8(q, sg), _mm_set1_epi8((char)0x80)));
+static inline __m128i ik_bias16(__m128i q) { return _mm_add_epi8(q, _mm_set1_epi8((char)0x80)); }
+static inline __m128i ik_sign_oraw(uint8_t s0, uint8_t s1) {
+    return _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)&ik_sign8raw[s0]),
+                              _mm_loadl_epi64((const __m128i*)&ik_sign8raw[s1]));
 }
-#endif
-
-/* the remaining grid formats, 16 values at a time into biased int8 (signs folded in) */
-#if IK_AVX2
-static inline __m128i ik_sign16(uint32_t w, int f0, int f1) {
-    return _mm_unpacklo_epi64(
-        _mm_loadl_epi64((const __m128i*)ik_sign8[(w >> f0) & 0x7F]),
-        _mm_loadl_epi64((const __m128i*)ik_sign8[(w >> f1) & 0x7F]));
-}
-static inline void ik_store16(uint8_t* out, __m128i q, __m128i sg) {
-    _mm_storeu_si128((__m128i*)out, _mm_add_epi8(_mm_sign_epi8(q, sg), _mm_set1_epi8((char)0x80)));
+static inline __m128i ik_g8(uint64_t g0, uint64_t g1) {
+    return _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
 }
 
-/* IQ2_XXS: 2 grid rows of 8, sign fields of the 32-bit word */
-static inline void ik_iq2xxs16(const uint8_t* qs, uint32_t w, uint8_t* out) {
+/* 16 values of a format whose grid rows are 8 values (IQ2_XXS/IQ2_XS/IQ2_S/IQ1_S) */
+static inline __m128i ik_iq2xxs16v(const uint8_t* qs, uint32_t w) {
     uint64_t g0, g1;
     memcpy(&g0, ik_grid_iq2xxs + (size_t)qs[0] * 8, 8);
     memcpy(&g1, ik_grid_iq2xxs + (size_t)qs[1] * 8, 8);
-    const __m128i q = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
-    ik_store16(out, q, ik_sign16(w, 0, 7));
+    const __m128i sg = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i*)ik_sign8[(w >> 0) & 0x7F]),
+        _mm_loadl_epi64((const __m128i*)ik_sign8[(w >> 7) & 0x7F]));
+    return ik_bias16(_mm_sign_epi8(ik_g8(g0, g1), sg));
 }
-
-/* IQ2_XS: two uint16 (9-bit grid index, 7-bit sign index) */
-static inline void ik_iq2xs16(uint16_t q0, uint16_t q1, uint8_t* out) {
+static inline __m128i ik_iq2xs16v(uint16_t q0, uint16_t q1) {
     uint64_t g0, g1;
     memcpy(&g0, ik_grid_iq2xs + (size_t)(q0 & 511) * 8, 8);
     memcpy(&g1, ik_grid_iq2xs + (size_t)(q1 & 511) * 8, 8);
-    const __m128i q = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
     const __m128i sg = _mm_unpacklo_epi64(
         _mm_loadl_epi64((const __m128i*)ik_sign8[q0 >> 9]),
         _mm_loadl_epi64((const __m128i*)ik_sign8[q1 >> 9]));
-    ik_store16(out, q, sg);
+    return ik_bias16(_mm_sign_epi8(ik_g8(g0, g1), sg));
 }
-
-/* IQ2_S: two 8-value groups (qs byte + two high bits, sign byte) */
-static inline void ik_iq2s16(int qs0, int hi0, uint8_t sg0, int qs1, int hi1, uint8_t sg1, uint8_t* out) {
-    /* IQ2_S's sign bytes are the eight sign bits themselves, not a ksigns index */
+static inline __m128i ik_iq2s16v(int qs0, int hi0, uint8_t sg0, int qs1, int hi1, uint8_t sg1) {
     uint64_t g0, g1;
     memcpy(&g0, ik_grid_iq2s + (size_t)(qs0 | (hi0 << 8)) * 8, 8);
     memcpy(&g1, ik_grid_iq2s + (size_t)(qs1 | (hi1 << 8)) * 8, 8);
-    const __m128i q = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
-    const __m128i sg = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)&ik_sign8raw[sg0]),
-                                           _mm_loadl_epi64((const __m128i*)&ik_sign8raw[sg1]));
-    ik_store16(out, q, sg);
+    return ik_bias16(_mm_sign_epi8(ik_g8(g0, g1), ik_sign_oraw(sg0, sg1)));
 }
-
-/* IQ1_S: two grid rows of 8 from the 2048-entry ternary grid (no signs; a +-1/8 delta follows) */
-static inline void ik_iq1s16(const uint8_t* qs, uint16_t h, uint8_t* out) {
+static inline __m128i ik_iq1s16v(const uint8_t* qs, uint16_t h) {
     uint64_t g0, g1;
     memcpy(&g0, ik_grid_iq1s + (size_t)(qs[0] | (((h >> 0) & 7) << 8)) * 8, 8);
     memcpy(&g1, ik_grid_iq1s + (size_t)(qs[1] | (((h >> 3) & 7) << 8)) * 8, 8);
-    const __m128i q = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
-    _mm_storeu_si128((__m128i*)out, _mm_add_epi8(q, _mm_set1_epi8((char)0x80)));
+    return ik_bias16(ik_g8(g0, g1));
+}
+/* 16 values of a format whose grid rows are 4 values (IQ3_XXS/IQ3_S) */
+static inline __m128i ik_iq3xxs16v(const uint8_t* qs, uint32_t w2) {
+    uint32_t g[4];
+    for (int i = 0; i < 4; i++) memcpy(&g[i], ik_grid_iq3xxs + (size_t)qs[i] * 4, 4);
+    const __m128i q = _mm_set_epi32((int)g[3], (int)g[2], (int)g[1], (int)g[0]);
+    const __m128i sg = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i*)ik_sign8[(w2 >> 0) & 0x7F]),
+        _mm_loadl_epi64((const __m128i*)ik_sign8[(w2 >> 7) & 0x7F]));
+    return ik_bias16(_mm_sign_epi8(q, sg));
+}
+static inline __m128i ik_iq3s16v(const uint8_t* qs, int qhb, uint8_t s0, uint8_t s1) {
+    uint32_t g[4];
+    for (int i = 0; i < 4; i++) {
+        const int gi = qs[i] | (((qhb >> i) & 1) << 8);
+        memcpy(&g[i], ik_grid_iq3s + (size_t)gi * 4, 4);
+    }
+    const __m128i q = _mm_set_epi32((int)g[3], (int)g[2], (int)g[1], (int)g[0]);
+    return ik_bias16(_mm_sign_epi8(q, ik_sign_oraw(s0, s1)));
+}
+
+static inline float x_dot16(__m128i q, const int8_t* x, int sx) {
+    __m128i p = _mm_maddubs_epi16(q, _mm_loadu_si128((const __m128i*)x));
+    p = _mm_madd_epi16(p, _mm_set1_epi16(1));
+    int32_t r[4];
+    _mm_storeu_si128((__m128i*)r, p);
+    return (float)(r[0] + r[1] + r[2] + r[3] - 128 * sx);
+}
+
+/* Expand one 16-value group (group index g = 0..15 within a 256-value superblock). Returns 0 when the
+ * type is not a grid format here. */
+static inline int ik_group16(int ty, const uint8_t* blk, int g, __m128i* qv, float* sc, float* bi) {
+    const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
+    const int half = g & 1, s32 = g >> 1;
+    *bi = 0.f;
+    if (ty == 16) {                                   /* IQ2_XXS */
+        const uint8_t* b = blk + 2 + 8 * s32;
+        uint32_t w;
+        memcpy(&w, b + 4, 4);
+        *qv = ik_iq2xxs16v(b + 2 * half, half ? (w >> 14) : w);
+        *sc = d * (0.5f + (float)((w >> 28) & 0xF)) * 0.25f;
+        return 1;
+    }
+    if (ty == 17) {                                   /* IQ2_XS */
+        uint16_t q0, q1;
+        const int k0 = 2 * g;
+        memcpy(&q0, blk + 2 + 2 * k0, 2);
+        memcpy(&q1, blk + 4 + 2 * k0, 2);
+        *qv = ik_iq2xs16v(q0, q1);
+        *sc = d * (0.5f + (float)((half ? (blk[66 + (g >> 1)] >> 4) : (blk[66 + (g >> 1)] & 0x0F)))) * 0.25f;
+        return 1;
+    }
+    if (ty == 22) {                                   /* IQ2_S */
+        const int k0 = 2 * g;
+        const int h0 = (blk[66 + (k0 >> 2)] >> (2 * (k0 & 3))) & 3;
+        const int h1 = (blk[66 + ((k0 + 1) >> 2)] >> (2 * ((k0 + 1) & 3))) & 3;
+        *qv = ik_iq2s16v(blk[2 + k0], h0, blk[34 + k0], blk[3 + k0], h1, blk[35 + k0]);
+        *sc = d * (0.5f + (float)((half ? (blk[74 + (g >> 1)] >> 4) : (blk[74 + (g >> 1)] & 0x0F)))) * 0.25f;
+        return 1;
+    }
+    if (ty == 18) {                                   /* IQ3_XXS */
+        const uint8_t* b = blk + 2 + 8 * s32;
+        uint32_t w;
+        memcpy(&w, blk + 66 + 4 * s32, 4);
+        *qv = ik_iq3xxs16v(b + 4 * half, half ? (w >> 14) : w);
+        *sc = d * (0.5f + (float)((w >> 28) & 0xF)) * 0.5f;
+        return 1;
+    }
+    if (ty == 21) {                                   /* IQ3_S (the gguf variant this engine uses) */
+        const int k = 8 * s32 + 4 * half;
+        *qv = ik_iq3s16v(blk + 2 + k, (int)blk[66 + s32] >> (4 * half),
+                         blk[74 + 4 * s32 + 2 * half], blk[74 + 4 * s32 + 2 * half + 1]);
+        *sc = d * (float)(1 + 2 * (((s32 & 1) ? (blk[106 + (s32 >> 1)] >> 4)
+                                             : (blk[106 + (s32 >> 1)] & 0x0F))));
+        return 1;
+    }
+    if (ty == 19) {                                   /* IQ1_S, its +-(1/8) offset as a bias */
+        const uint16_t h = (uint16_t)(blk[34 + 2 * s32] | (blk[35 + 2 * s32] << 8));
+        *qv = ik_iq1s16v(blk + 2 + 4 * s32 + 2 * half, half ? (h >> 6) : h);
+        *sc = d * (float)(2 * ((h >> 12) & 7) + 1);
+        *bi = *sc * ((h & 0x8000) ? -0.125f : 0.125f);
+        return 1;
+    }
+    return 0;
 }
 #endif
 
@@ -1178,91 +1241,17 @@ static inline float ik_q20_dot64(const uint8_t* blk, const int8_t* xq, const int
  * ikdeq_row() (the verified decoder) on real rows before it ever carries the model.
  */
 static int ik_expand_block(int ty, const uint8_t* blk, uint8_t* qb, float* sc, float* bi) {
-    const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
-    for (int i = 0; i < 16; i++) bi[i] = 0.f;
-    if (ty == 16) {                                  /* IQ2_XXS */
-        for (int s2 = 0; s2 < 8; s2++) {
-            const uint8_t* b = blk + 2 + 8 * s2;
-            uint32_t w;
-            memcpy(&w, b + 4, 4);
-            const float f = d * (0.5f + (float)((w >> 28) & 0xF)) * 0.25f;
-            sc[2 * s2] = sc[2 * s2 + 1] = f;
-            ik_iq2xxs16(b, w, qb + 32 * s2);
-            ik_iq2xxs16(b + 2, w >> 14, qb + 32 * s2 + 16);
-        }
-        return 1;
+#if IK_AVX2
+    for (int g = 0; g < 16; g++) {
+        __m128i qv;
+        if (!ik_group16(ty, blk, g, &qv, &sc[g], &bi[g])) return 0;
+        _mm_storeu_si128((__m128i*)(qb + 16 * g), qv);
     }
-    if (ty == 17) {                                  /* IQ2_XS */
-        for (int s2 = 0; s2 < 8; s2++) {
-            for (int half = 0; half < 2; half++) {
-                const int k0 = 4 * s2 + 2 * half;
-                uint16_t q0, q1;
-                memcpy(&q0, blk + 2 + 2 * k0, 2);
-                memcpy(&q1, blk + 4 + 2 * k0, 2);
-                const int sn = (half ? (blk[66 + (k0 >> 2)] >> 4) : (blk[66 + (k0 >> 2)] & 0x0F));
-                sc[2 * s2 + half] = d * (0.5f + (float)sn) * 0.25f;
-                ik_iq2xs16(q0, q1, qb + 32 * s2 + 16 * half);
-            }
-        }
-        return 1;
-    }
-    if (ty == 22) {                                  /* IQ2_S */
-        for (int s2 = 0; s2 < 8; s2++) {
-            for (int half = 0; half < 2; half++) {
-                const int k0 = 4 * s2 + 2 * half;
-                const int h0 = (blk[66 + (k0 >> 2)] >> (2 * (k0 & 3))) & 3;
-                const int h1 = (blk[66 + ((k0 + 1) >> 2)] >> (2 * ((k0 + 1) & 3))) & 3;
-                const int sn = (half ? (blk[74 + (k0 >> 2)] >> 4) : (blk[74 + (k0 >> 2)] & 0x0F));
-                sc[2 * s2 + half] = d * (0.5f + (float)sn) * 0.25f;
-                ik_iq2s16(blk[2 + k0], h0, blk[34 + k0], blk[3 + k0], h1, blk[35 + k0],
-                          qb + 32 * s2 + 16 * half);
-            }
-        }
-        return 1;
-    }
-    if (ty == 18) {                                  /* IQ3_XXS */
-        for (int s2 = 0; s2 < 8; s2++) {
-            const uint8_t* b = blk + 2 + 8 * s2;
-            uint32_t w;
-            memcpy(&w, blk + 66 + 4 * s2, 4);
-            const float f = d * (0.5f + (float)((w >> 28) & 0xF)) * 0.5f;
-            sc[2 * s2] = sc[2 * s2 + 1] = f;
-            ik_iq3xxs16(b, w, qb + 32 * s2);
-            ik_iq3xxs16(b + 4, w >> 14, qb + 32 * s2 + 16);
-        }
-        return 1;
-    }
-    if (ty == 21) {                                  /* IQ3_S (the gguf variant the engine decodes) */
-        for (int sb = 0; sb < 8; sb++) {
-            const float f = d * (float)(1 + 2 * (((sb & 1) ? (blk[106 + (sb >> 1)] >> 4)
-                                                          : (blk[106 + (sb >> 1)] & 0x0F))));
-            sc[2 * sb] = sc[2 * sb + 1] = f;
-            for (int g = 0; g < 8; g++) {
-                const int k = 8 * sb + g;
-                const int gi = blk[2 + k] | (((blk[66 + (k >> 3)] >> (k & 7)) & 1) << 8);
-                const uint8_t sgb = blk[74 + sb * 4 + (g >> 1)];
-                for (int j = 0; j < 4; j++) {
-                    const int vj = 4 * g + j;
-                    const int v = (int8_t)ik_grid_iq3s[gi * 4 + j] * (((sgb >> (vj & 7)) & 1) ? -1 : 1);
-                    qb[32 * sb + vj] = (uint8_t)(v + 128);
-                }
-            }
-        }
-        return 1;
-    }
-    if (ty == 19) {                                  /* IQ1_S, with its +-(1/8) offset as a bias */
-        for (int s2 = 0; s2 < 8; s2++) {
-            const uint16_t h = (uint16_t)(blk[34 + 2 * s2] | (blk[35 + 2 * s2] << 8));
-            const float dl = d * (float)(2 * ((h >> 12) & 7) + 1);
-            const float delta = (h & 0x8000) ? -0.125f : 0.125f;
-            sc[2 * s2] = sc[2 * s2 + 1] = dl;
-            bi[2 * s2] = bi[2 * s2 + 1] = dl * delta;
-            ik_iq1s16(blk + 2 + 4 * s2, h, qb + 32 * s2);
-            ik_iq1s16(blk + 4 + 4 * s2, h >> 6, qb + 32 * s2 + 16);
-        }
-        return 1;
-    }
+    return 1;
+#else
+    (void)ty; (void)blk; (void)qb; (void)sc; (void)bi;
     return 0;
+#endif
 }
 
 /* test hook: the expander against ikdeq_row on one row; 0 = agrees (rel err < 1e-5) */
@@ -2885,8 +2874,8 @@ static void moe_gu_job(int tid, void* arg) {
                 }
             } else if (pl->exp_gu_type == 16 || pl->exp_gu_type == 17 || pl->exp_gu_type == 18 ||
                        pl->exp_gu_type == 19 || pl->exp_gu_type == 21 || pl->exp_gu_type == 22) {
-                /* every grid format: one 256-value block expanded to int8 (scales/bias per 16), then maddubs */
-                ik_sign8_init();                     /* the +-1 sign table the expanders read */
+                /* every grid format, expanded 16 values at a time straight into the dot */
+                ik_sign8_init();
                 const int rbf = (int)ikdeq_row_bytes(pl->exp_gu_type, QK_K);
                 const size_t rbi = (size_t)(IK_D / QK_K) * (size_t)rbf;
                 int sx[IK_D / 16];
@@ -2901,24 +2890,18 @@ static void moe_gu_job(int tid, void* arg) {
                         const uint8_t* ru = w + (size_t)(IK_FF + r0 + r) * rbi;
                         float gf = 0.f, uf = 0.f;
                         for (int bk = 0; bk < IK_D / QK_K; bk++) {
-                            uint8_t qg[QK_K], qu[QK_K];
-                            float scg[16], big[16], scu[16], biu[16];
-                            if (!ik_expand_block(pl->exp_gu_type, rg + (size_t)bk * rbf, qg, scg, big)) break;
-                            ik_expand_block(pl->exp_gu_type, ru + (size_t)bk * rbf, qu, scu, biu);
-                            for (int b = 0; b < 8; b++) {
-                                const int xo = bk * QK_K + 32 * b;
-                                const int sb = bk * 16 + 2 * b;
-                                const float dg = dt[bk * 8 + b];
-                                float sg2 = scg[2 * b] * (float)ik_dot16(qg + 32 * b, xt + xo, sx[sb]) +
-                                            big[2 * b] * (float)sx[sb];
-                                sg2 += scg[2 * b + 1] * (float)ik_dot16(qg + 32 * b + 16, xt + xo + 16, sx[sb + 1]) +
-                                       big[2 * b + 1] * (float)sx[sb + 1];
-                                float su2 = scu[2 * b] * (float)ik_dot16(qu + 32 * b, xt + xo, sx[sb]) +
-                                            biu[2 * b] * (float)sx[sb];
-                                su2 += scu[2 * b + 1] * (float)ik_dot16(qu + 32 * b + 16, xt + xo + 16, sx[sb + 1]) +
-                                       biu[2 * b + 1] * (float)sx[sb + 1];
-                                gf = fmaf(dg, sg2, gf);
-                                uf = fmaf(dg, su2, uf);
+                            const uint8_t* bg = rg + (size_t)bk * rbf;
+                            const uint8_t* bu = ru + (size_t)bk * rbf;
+                            for (int g = 0; g < 16; g++) {
+                                const int xo = bk * QK_K + 16 * g;
+                                const int sxi = bk * 16 + g;
+                                const float dg = dt[bk * 8 + (g >> 1)];
+                                __m128i qg, qu;
+                                float scg, big, scu, biu;
+                                if (!ik_group16(pl->exp_gu_type, bg, g, &qg, &scg, &big)) break;
+                                ik_group16(pl->exp_gu_type, bu, g, &qu, &scu, &biu);
+                                gf = fmaf(dg, scg * x_dot16(qg, xt + xo, sx[sxi]) + big * (float)sx[sxi], gf);
+                                uf = fmaf(dg, scu * x_dot16(qu, xt + xo, sx[sxi]) + biu * (float)sx[sxi], uf);
                             }
                         }
                         ho[r] = situ_act(gf, uf);

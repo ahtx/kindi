@@ -2326,3 +2326,25 @@ Changing this engine to the C-source variant makes its IQ3_S rows disagree with 
 (which uses gguf-py), so the engine keeps the gguf variant - matching the oracle it is graded against -
 and the llama.cpp formula stays in `hip_moe/test_ik_formats.py` (`iq3_s_decode`) for the day a
 llama.cpp-built logit can settle it. The 4 IQ3_S gate/up layers are the only tensors affected.
+
+## Inkling CPU: fusing the expander into the dot did not move the MoE
+
+`ik_group16` now returns the 16 grid values as a register (biased int8, signs folded) plus the block
+scale and the IQ1_S/IQ3_S additive bias, and the gate/up path dots it immediately - no 256-byte scratch
+per row. `ik_expand_block` stores those same vectors, so `hip_moe/test_ik_simd.py` still checks the
+exact code the model runs (6/6 formats agree with the row decoder). Measured:
+
+```
+before (256-byte scratch):  attn 29  dense 79  moe 178  head 18  = 304 ms  3.29 tok/s
+after  (fused registers) :  attn 25  dense 75  moe 191  head 18  = 309 ms  3.23 tok/s
+```
+
+The scratch was not the bottleneck. With the activation already in registers the remaining cost per
+16 values is the horizontal `r0+r1+r2+r3` of each maddubs, the scale/bias float math and the
+`_mm_set_epi32` grid assembly - i.e. per-group *scalar* work that a single (row, 16 values) kernel
+cannot amortise. The next step that would: block four rows per activation (the engine's `_x4`
+convention) so the x-load, the horizontal sums and the scale math are shared by 4 rows, and/or move
+this path to the GPU.
+
+The tokens are unchanged through every one of these changes: 200001 -> 200008, 371, 150409, 171960,
+149878, 150744, 151231 (= the upstream reference's first token and this engine's earlier chain).
