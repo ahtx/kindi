@@ -1750,3 +1750,43 @@ at 1.00x or worse.
 Consequence: the routed experts' 77 ms is the floor for this arithmetic on this GPU. Getting past it needs
 fewer MACs (expert pruning / skipping low-weight experts, or a larger chunk where 32+ tokens share an
 expert), not another kernel mapping. RDNA2 has no int8 matrix path to fall back on.
+## IQ1_S would not unblock Inkling; the real gap is 8 formats. Survey of every un-run model.
+
+Type histograms read from the headers, against what each engine supports:
+
+| file | arch | types present | supported? | what is actually missing |
+|---|---|---|---|---|
+| Inkling UD-Q2_K_XL | inkling2_loop | 18,19,22,23,30,39,40,42 (+dense) | no | IQ3_XXS, IQ1_S, IQ2_S, IQ4_XS, NVFP4, Q2_0 (+BF16/MXFP4) |
+| Inkling GSQ-RCO-IQ3_S | inkling2_loop | 16,17,18,19,20,21,22,23,30,42 | partly | IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, Q2_0 |
+| K2-Horizon 36B | k2-horizon | 0,12,14 | **yes** | a `k2-horizon` engine (arch unknown here) |
+| Qwen3-Coder-53B | qwen3moe | 0,12,14 | **yes** | the engine port (arch is *simpler* than A3B) |
+| Qwen4-35B | qwen4exp | 0,6,8,12,13,14,30 | no | Q5_0 (type 6) + the 4-stream engine |
+| Whittle 27B | qwen4exp | 0,1,7,13,14,30 | no | Q5_1 (type 7) + the 4-stream engine |
+| Ornith-122B | qwen35moe | 0,8,12,14 | **yes** | dim parameterisation + disk tier only |
+| DeepSeek-V4-Flash | deepseek4-dspark | 32-tensor main shard | no | the dsv41 engine + shards |
+
+So the Inkling line needs eight codebooks (IQ1S alone is a 2048-entry 16 KB table) - a multi-day job for
+one 2B model, and it is not the best target. **Ornith-122B is the closest**: identical architecture to the
+three running models, every type already supported, and its reference (`qwen35moe_ref.py`) already states
+that the sectional rotary (11,11,10) takes the plain token position for text - so plain RoPE over 64 dims
+is correct. Its blockers are the hardcoded dimensions (qkv 8192 -> 2*nk*dk + nv*dv, beta/alpha 32 -> nv,
+fd 512 -> 1024) and the 79 GB file against 48 GB of RAM.
+
+## New CPU reference: qwen3moe (Qwen3-Coder-53B-A3B)
+
+`kindi/qwen3moe_ref.py`: the simplest MoE block in the repo - plain grouped-query attention with per-head
+Q/K RMS norms and rotary, then softmax-router top-k MoE with no shared expert, no GDN and no attention
+gate. Built on the shared `qwen4exp_ref.Weights` reader, so it decodes the same formats.
+
+First run (fp32, 12 threads, the real 53B file):
+
+```
+prompt "def fibonacci(n):\n    " -> 12 greedy tokens -> ' fib_sequence = [0, 1]\n     for i'
+H=2048 L=84 nh=32 nkv=4 hd=128 nexp=128 nused=10 fd=768, norm_topk=True
+```
+
+Coherent code out of a 53B model on the first read: the forward is right (including the router's
+renormalisation convention). 20 minutes for 12 tokens - it is a verification oracle, not a fast path.
+Its types (0/12/14) are all supported by the hip_moe kernels, so the card port is the simpler qwen3moe
+block: attention without the gate, `ffn_norm` instead of `post_attention_norm`, no shared expert,
+128 experts x top-10 at fd=768.
