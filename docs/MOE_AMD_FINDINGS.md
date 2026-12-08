@@ -1140,3 +1140,35 @@ bound, not arithmetic. Tried 8 warps per block (same per-warp code, 8x fewer blo
 (slot, row) looping the slot's contiguous pair range, and `combineT` widened from 8 blocks to T*K/256
 (it currently runs 8 blocks for the whole GPU - 23.5 ms).
 Current best prefill stays 110.0 tok/s (290.82 ms/chunk), verified at 11751.
+## Prefill: routing moved onto the device (no per-layer D2H), 110.0 -> 153.9 tok/s
+
+The per-layer `cp.asnumpy(idx/wt)` + Python pair sort forced 40 device syncs per chunk and was the
+`other ~110 ms`. Replaced by `k_moe_route` (one launch, one 256-thread block): histogram the resident
+slots, prefix-sum, stable scatter to (slot, token, weight) sorted by slot. Ascending slot order is
+exactly what the host sort produced, and within a slot a token appears at most once, so combineT's
+per-token fma order is unchanged:
+
+```
+prefill 5 ids -> last row argmax 11751  top5 [11751, 264, 271, 198, 279]   (bit-identical)
+prefill 256 tokens in 32-token chunks: 153.9 tok/s (207.99 ms/chunk)       (was 110.0 / 290.82 ms)
+```
+
+`combineT` also widened to one thread per (token, row) (T*K outputs, was K threads looping T): 8.6 ms
+per 40 layers instead of 23.5, same p-order fma per element.
+
+### Rejected: one lane per (pair, row) expert kernels
+
+Tried `k_moe_gate_upS`/`k_moe_downS` (lane sums the whole row serially, 4 pairs x 8 rows per warp,
+weights shared across a slot's pairs). Exact against the warp form (gate 2.7e-7, down 9.5e-8) but
+**much slower**, because a lane's chained block loop is latency-bound with no cross-lane parallelism:
+
+```
+                    old (warp per pair,row)   new (lane per pair,row)
+concentrated 8 slots      110.6 ms                 143.6 ms      (40 layers, gate+down)
+spread 200 slots          123.7 ms                 680.3 ms
+```
+
+Reverted to the warp-per-(pair,row) kernels. The lesson is recorded in the plan: on this GPU the
+lane-per-block form wins; expert time is now weight-traffic bound (spread 200 slots: 124 ms of which
+~50 ms is the unavoidable 19.4 GB/chunk at 384 GB/s), so the next lever is a larger chunk (weight
+reuse across more tokens), not a different per-row mapping.

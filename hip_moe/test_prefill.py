@@ -91,6 +91,7 @@ def main():
     pl = plan(spec, use, int(float(os.environ.get("KINDI_MOE_CARD_GB", "8.0")) * 1e9), min_card=nused)
     print("plan: %s" % pl.describe(), flush=True)
     slotmap = {}
+    slotd = {}
     for l in range(L):
         sets = pl.on(l, "card")
         for key, nm in (("wg", "ffn_gate_exps.weight"), ("wu", "ffn_up_exps.weight"), ("wd", "ffn_down_exps.weight")):
@@ -104,6 +105,7 @@ def main():
         for s, e in enumerate(sets):
             sm[int(e)] = s
         slotmap[l] = sm
+        slotd[l] = cp.asarray(sm)
     print("resident: %d experts, %.2f GB" % (sum(len(pl.on(l, "card")) for l in range(L)),
           sum(len(pl.on(l, "card")) * (w[l]["eb_g"] + w[l]["eb_u"] + w[l]["eb_d"]) for l in range(L)) / 1e9), flush=True)
 
@@ -120,6 +122,8 @@ def main():
                he=cp.zeros(T * nused * fd, cp.float32), hq=cp.zeros(T * nused * fd, cp.int8),
                hs=cp.zeros(T * nused * fd // 32, cp.float32), ha=cp.zeros(T * nused * fd // 32, cp.int32),
                parts=cp.zeros(T * nused * H, cp.float32), yexp=cp.zeros((T, H), cp.float32),
+               pslot=cp.zeros(T * nused, cp.int32), ptok=cp.zeros(T * nused, cp.int32),
+               pwt=cp.zeros(T * nused, cp.float32),
                shg=cp.zeros((T, fd), cp.float32), shu=cp.zeros((T, fd), cp.float32), shh=cp.zeros((T, fd), cp.float32),
                shq=cp.zeros(T * fd, cp.int8), shs=cp.zeros(T * fd // 32, cp.float32), sha=cp.zeros(T * fd // 32, cp.int32),
                ysh=cp.zeros((T, H), cp.float32), sg=cp.zeros((T, 1), cp.float32),
@@ -176,21 +180,14 @@ def main():
             K.q8_into(buf["h"], n * H, buf["xq"], buf["xs"], buf["xa"])
             gmv(d["router"], d["ty_router"], 256, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["r"], n, 256)
             K.topkT(buf["r"], 256, nused, buf["idx"], buf["wt"], n)
-            idxs, wts = cp.asnumpy(buf["idx"]), cp.asnumpy(buf["wt"])
-            pairs = []
-            for t in range(n):
-                for k in range(nused):
-                    sl = int(slotmap[l][int(idxs[t, k])])
-                    pairs.append((sl if sl >= 0 else 0, t, float(wts[t, k]) if sl >= 0 else 0.0))
-            pairs.sort()
-            np_ = len(pairs)
-            pslot = cp.asarray(np.array([p[0] for p in pairs], np.int32))
-            ptok = cp.asarray(np.array([p[1] for p in pairs], np.int32))
-            pwt = cp.asarray(np.array([p[2] for p in pairs], np.float32))
-            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, buf["xq"], buf["xs"], buf["xa"], pslot, ptok, np_, buf["he"])
+            np_ = n * nused
+            K.route(buf["idx"], slotd[l], buf["wt"], nused, n, buf["pslot"], buf["ptok"], buf["pwt"],
+                    len(pl.on(l, "card")))
+            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, buf["xq"], buf["xs"], buf["xa"],
+                       buf["pslot"], buf["ptok"], np_, buf["he"])
             K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
-            K.downT(d["ty_d"], d["wd"], H, fd, buf["hq"], buf["hs"], buf["ha"], pslot, np_, buf["parts"])
-            K.combineT(buf["parts"], pwt, ptok, np_, H, n, buf["yexp"])
+            K.downT(d["ty_d"], d["wd"], H, fd, buf["hq"], buf["hs"], buf["ha"], buf["pslot"], np_, buf["parts"])
+            K.combineT(buf["parts"], buf["pwt"], buf["ptok"], np_, H, n, buf["yexp"])
             gmv(d["sh_gate"], d["ty_sh_gate"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shg"], n, fd)
             gmv(d["sh_up"], d["ty_sh_up"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shu"], n, fd)
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)

@@ -186,18 +186,30 @@ class Kernels(object):
                                 (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))
 
     def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h):
+        """gate/up for the chunk's (token, slot) pairs: one warp per (pair, row), lane per block."""
         self.fn("k_moe_gate_upT")((int(np_) * int(fd),), (32,),
                                   (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa,
                                    pslot, ptok, np.int32(np_), h))
 
     def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts):
+        """down for the chunk's pairs: one warp per (pair, row), lane per block."""
         self.fn("k_moe_downT")((int(np_) * int(k),), (32,),
                                (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
                                 pslot, np.int32(np_), parts))
 
     def combineT(self, parts, wt, ptok, np_, k, T, y):
-        self.fn("k_moe_combineT")(((int(k) + 255) // 256,), (256,),
+        """one thread per (token, row): T*K outputs in one launch."""
+        nel = int(T) * int(k)
+        self.fn("k_moe_combineT")(((nel + 255) // 256,), (256,),
                                   (parts, wt, ptok, np.int32(np_), np.int32(k), np.int32(T), y))
+
+    def route(self, idx, slot, wt, nk, T, pslot, ptok, pwt, ns):
+        """top-k -> (slot, token, weight) pairs sorted by slot, in one device launch."""
+        fence.need(idx, 0, 4 * int(nk) * int(T), "route idx"); fence.need(wt, 0, 4 * int(nk) * int(T), "route wt")
+        fence.need(pslot, 0, 4 * int(nk) * int(T), "route pslot"); fence.need(ptok, 0, 4 * int(nk) * int(T), "route ptok")
+        fence.need(pwt, 0, 4 * int(nk) * int(T), "route pwt")
+        self.fn("k_moe_route")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
+                                              pslot, ptok, pwt, np.int32(ns)))
 
     def gdnT(self, qkv, z, b, a, cw, prev, kw, ssma, dtb, norm, s, o, nk, nv, dk, dv, c, eps, T):
         """T Gated DeltaNet tokens in one launch (state and conv history advance across the chunk)."""

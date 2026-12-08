@@ -91,15 +91,15 @@ static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
 /* MXFP4 (type 39): 2 x the E2M1 code is an integer 0..12, exact in int8 for sdot4. */
 __device__ __constant__ signed char E2M1_2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
-static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb, const signed char* xq,
-                                                    const float* xs, const int* xa, int lane) {
+static __device__ __forceinline__ float moe_row_sum(int ty, const u8* r, int nb, const signed char* xq,
+                                                    const float* xs, const int* xa, int lane, int step) {
     /* in-kernel fence: the row's true byte length from its type. A block whose offset would pass it is
        skipped (contributes 0) instead of reading out of bounds and taking the device down. */
     const long long wlim = moe_rb(ty, nb << 5);
     const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
     const int qoff = (ty == 12) ? 16 : 48;
     float acc = 0.f;
-    for (int b = lane; b < nb; b += 32) {
+    for (int b = lane; b < nb; b += step) {
         if (ty == 8) {               /* Q8_0: fp16 scale + 32 int8, exact sdot4 (also the expert down=8 case) */
             if ((long long)b * 34 + 34 > wlim) continue;
             const u8* qb = r + (long long)b * 34;
@@ -187,6 +187,13 @@ static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb,
         const float v = d * (float)sc * (float)S - dmin * (float)mn * (float)xa[b];
         acc = __fmaf_rn(xs[b], v, acc);
     }
+    return acc;
+}
+
+/* One row's dot, warp-reduced (the reference form used by every per-token kernel). */
+static __device__ __forceinline__ float moe_row_dot(int ty, const u8* r, int nb, const signed char* xq,
+                                                    const float* xs, const int* xa, int lane) {
+    float acc = moe_row_sum(ty, r, nb, xq, xs, xa, lane, 32);
     for (int off = 16; off; off >>= 1) acc += __shfl_down(acc, off, 32);
     return acc;
 }
@@ -449,6 +456,41 @@ extern "C" __global__ void k_moe_lookup(const int* IDX, const int* SLOT, int n, 
     WOUT[i] = (s >= 0) ? W[i] : 0.f;
 }
 
+/* top-k -> (slot, token, weight) pairs sorted by slot, entirely on the device: histogram the slots,
+ * prefix-sum, scatter. A counting sort gives ascending slot order (the order the host sort produced)
+ * and, within a slot, at most one pair per token, so combineT's per-token sum order is unchanged. */
+#define MOE_NS_MAX 1024
+extern "C" __global__ void k_moe_route(const int* IDX, const int* SLOT, const float* WT, int nk, int T,
+                                       int* PSLOT, int* PTOK, float* PWT, int ns) {
+    __shared__ int cnt[MOE_NS_MAX], cur[MOE_NS_MAX];
+    const int tid = threadIdx.x, bd = blockDim.x;
+    const int np = nk * T;
+    if (ns < 1) ns = 1;
+    if (ns > MOE_NS_MAX) ns = MOE_NS_MAX;
+    for (int i = tid; i < ns; i += bd) cnt[i] = 0;
+    __syncthreads();
+    for (int q = tid; q < np; q += bd) {
+        int s = SLOT[IDX[q]];
+        s = (s >= 0 && s < ns) ? s : 0;
+        atomicAdd(&cnt[s], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int i = 0; i < ns; i++) { const int c = cnt[i]; cur[i] = acc; acc += c; }
+    }
+    __syncthreads();
+    for (int q = tid; q < np; q += bd) {
+        int s = SLOT[IDX[q]];
+        const int ok = (s >= 0 && s < ns);
+        if (!ok) s = 0;
+        const int pos = atomicAdd(&cur[s], 1);
+        PSLOT[pos] = s;
+        PTOK[pos] = q / nk;
+        PWT[pos] = ok ? WT[q] : 0.f;
+    }
+}
+
 /* Q8_0 GEMV by integer dot: Y[r] = sum_c W[r,c] X[c], X quantized per 32 values (k_moe_q8).
  * w_i = d * q_i; sum(w x) = d * sum(q . q_x) * dx, the inner sum a single sdot4 chain. */
 extern "C" __global__ void k_moe_mv8i(const u8* W, int rows, int cols, const signed char* XQ,
@@ -606,16 +648,17 @@ extern "C" __global__ void k_moe_downT(int ty, const u8* Wd, int K, int Fd,
     if (lane == 0) PARTS[(long long)p * K + r] = a;
 }
 
+/* One thread per (token, row) of the chunk: T*K outputs in one launch (the old form ran K threads and
+ * looped T, i.e. 8 blocks for the whole GPU). Same p-order fma per element, so bit-identical. */
 extern "C" __global__ void k_moe_combineT(const float* PARTS, const float* WT, const int* PTOK,
                                           int np, int K, int T, float* Y) {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= K) return;
-    for (int t = 0; t < T; t++) {
-        float a = 0.f;
-        for (int p = 0; p < np; p++)
-            if (PTOK[p] == t) a = __fmaf_rn(WT[p], PARTS[(long long)p * K + r], a);
-        Y[(long long)t * K + r] = a;
-    }
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)T * K) return;
+    const int t = (int)(i / K), r = (int)(i % K);
+    float a = 0.f;
+    for (int p = 0; p < np; p++)
+        if (PTOK[p] == t) a = __fmaf_rn(WT[p], PARTS[(long long)p * K + r], a);
+    Y[(long long)t * K + r] = a;
 }
 
 /* T-token Gated DeltaNet: the same recurrence as k_moe_gdn, without the in-place history writes that
