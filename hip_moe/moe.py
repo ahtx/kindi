@@ -149,6 +149,8 @@ class Kernels(object):
         self.fn("k_moe_silu_mul")(((int(n) + 255) // 256,), (256,), (g, u, y, np.int32(n)))
 
     def f32mv(self, w, rows, cols, x, y):
+        fence.need(w, 0, 4 * rows * cols, "f32mv W"); fence.need(x, 0, 4 * cols, "f32mv x")
+        fence.need(y, 0, 4 * rows, "f32mv y")
         self.fn("k_moe_f32mv")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
 
     def topk(self, logits, n, k, idx, wt):

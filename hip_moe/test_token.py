@@ -56,6 +56,7 @@ def main():
     for l in range(L):
         pre = "blk.%d." % l
         d = {"attn_norm": f32(pre + "attn_norm.weight"), "post_norm": f32(pre + "post_attention_norm.weight"),
+             # small matrices the F32-only kernel uses: decode on the host whatever the file's type is
              "router": f32(pre + "ffn_gate_inp.weight"), "sh_g": f32(pre + "ffn_gate_inp_shexp.weight")}
         d["sh_gate"], d["ty_sh_gate"], _, _ = up(pre + "ffn_gate_shexp.weight")
         d["sh_up"], d["ty_sh_up"], _, _ = up(pre + "ffn_up_shexp.weight")
@@ -71,8 +72,8 @@ def main():
         else:
             d["qkv"], d["ty_qkv"], _, _ = up(pre + "attn_qkv.weight")
             d["agate"], d["ty_agate"], _, _ = up(pre + "attn_gate.weight")
-            d["beta"], d["beta_rows"], _, _ = up(pre + "ssm_beta.weight")
-            d["alpha"], d["alpha_rows"], _, _ = up(pre + "ssm_alpha.weight")
+            d["beta"] = f32(pre + "ssm_beta.weight")
+            d["alpha"] = f32(pre + "ssm_alpha.weight")
             d["cw"] = cp.asarray(m.w.get(pre + "ssm_conv1d.weight").float().numpy().reshape(-1))
             d["ssma"], d["dtb"] = f32(pre + "ssm_a"), f32(pre + "ssm_dt.bias")
             d["ssm_norm"] = f32(pre + "ssm_norm.weight")
