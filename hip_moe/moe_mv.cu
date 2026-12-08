@@ -17,6 +17,8 @@
  *   k_moe_mv8  output  248320x2048 Q8_0 1.85-1.94 ms 278-292 GB/s
  */
 typedef unsigned char u8;
+typedef unsigned int uint32_t;
+typedef signed char int8_t;
 
 /* fp16 bits -> float, exact for normals/subnormals/inf/NaN; independent of the compiler's
  * _Float16 handling (the CUDA shim's union pun compiles to 0.0 under hipRTC on gfx1031). */
@@ -88,7 +90,149 @@ static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
     if (ty == 39) return (long long)(cols >> 5) * 17;
     if (ty == 6) return (long long)(cols >> 5) * 22;          /* Q5_0: d + qh[4] + qs[16] */
     if (ty == 7) return (long long)(cols >> 5) * 24;          /* Q5_1: d + m + qh[4] + qs[16] */
+    if (ty == 11) return (long long)(cols >> 8) * 110;        /* Q3_K */
+    if (ty == 16) return (long long)(cols >> 8) * 66;         /* IQ2_XXS */
+    if (ty == 17) return (long long)(cols >> 8) * 74;         /* IQ2_XS */
+    if (ty == 18) return (long long)(cols >> 8) * 98;         /* IQ3_XXS */
+    if (ty == 19) return (long long)(cols >> 8) * 50;         /* IQ1_S */
+    if (ty == 21) return (long long)(cols >> 8) * 110;        /* IQ3_S */
+    if (ty == 22) return (long long)(cols >> 8) * 82;         /* IQ2_S */
+    if (ty == 23) return (long long)(cols >> 8) * 136;        /* IQ4_XS */
     return (long long)(cols >> 8) * ((ty == 12) ? 144 : (ty == 13) ? 176 : 210);
+}
+
+/* IQ/Q3 expert blocks: decode one 32-value group and dot it with the q8 activation. The grid tables are
+   device globals from moe_iq_grids.h (prepended by hip_moe/moe.py). This is the correctness-first path:
+   a scalar decode per block; the expert arithmetic is <1 ms/token, the link is the bottleneck. */
+static __device__ __forceinline__ int moe_iq_bytes(int ty) {
+    return ty == 11 ? 110 : ty == 16 ? 66 : ty == 17 ? 74 : ty == 18 ? 98 :
+           ty == 19 ? 50 : ty == 21 ? 110 : ty == 22 ? 82 : ty == 23 ? 136 : 0;
+}
+
+static __device__ __forceinline__ float moe_iq_dot32(int ty, const u8* r, int b, const signed char* xq) {
+    const int s = b & 7, sb = b >> 3;
+    const u8* blk = r + (long long)sb * moe_iq_bytes(ty);
+    float w[32];
+    const signed char* x = xq + ((long long)b << 5);
+    if (ty == 11) {                                   /* Q3_K */
+        const float d = h2f_bits((unsigned short)(blk[108] | (blk[109] << 8)));
+        uint32_t aux[4];
+        memcpy(aux, blk + 96, 12);
+        aux[3] = 0;
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        aux[0] = (aux[0] & 0x0F0F0F0Fu) | (((tmp >> 0) & 0x03030303u) << 4);
+        aux[1] = (aux[1] & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4);
+        const int8_t* sc = (const int8_t*)aux;
+        const int half = s >> 2, sh = 2 * (s & 3), m = 1 << s;
+        const u8* q = blk + 32 + 32 * half;
+        const float dl0 = d * (float)(sc[2 * s] - 32);
+        const float dl1 = d * (float)(sc[2 * s + 1] - 32);
+        for (int j = 0; j < 32; j++) {
+            const int qv = (q[j] >> sh) & 3;
+            const int hb = blk[j] & m;
+            w[j] = (j < 16 ? dl0 : dl1) * (float)(qv - (hb ? 0 : 4));
+        }
+    } else if (ty == 16) {                            /* IQ2_XXS */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8))) * 0.25f;
+        const u8* q = blk + 2 + 8 * s;
+        const uint32_t lo = (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+        const uint32_t hi = (uint32_t)q[4] | ((uint32_t)q[5] << 8) | ((uint32_t)q[6] << 16) | ((uint32_t)q[7] << 24);
+        const float db = d * (0.5f + (float)(hi >> 28));
+        for (int g = 0; g < 4; g++) {
+            const int gi = (lo >> (8 * g)) & 255, si = (hi >> (7 * g)) & 127;
+            const u8 sg = ikdeq_ksigns[si];
+            for (int j = 0; j < 8; j++)
+                w[8 * g + j] = db * (float)ik_grid_iq2xxs[gi * 8 + j] * (((sg >> j) & 1) ? -1.f : 1.f);
+        }
+    } else if (ty == 17) {                            /* IQ2_XS */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8))) * 0.25f;
+        const u8* q = blk + 2;
+        const u8* sc = blk + 66;
+        for (int g = 0; g < 4; g++) {
+            const int k = 4 * s + g;
+            const int qq = q[2 * k] | (q[2 * k + 1] << 8);
+            const int sn = ((k >> 1) & 1) ? (sc[k >> 2] >> 4) : (sc[k >> 2] & 15);
+            const float db = d * (0.5f + (float)sn);
+            const u8 sg = ikdeq_ksigns[qq >> 9];
+            for (int j = 0; j < 8; j++)
+                w[8 * g + j] = db * (float)ik_grid_iq2xs[(qq & 511) * 8 + j] * (((sg >> j) & 1) ? -1.f : 1.f);
+        }
+    } else if (ty == 18) {                            /* IQ3_XXS */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        const u8* q = blk + 2;
+        const u8* sc = blk + 66 + 4 * s;
+        const uint32_t word = (uint32_t)sc[0] | ((uint32_t)sc[1] << 8) | ((uint32_t)sc[2] << 16) | ((uint32_t)sc[3] << 24);
+        const float db = d * (0.5f + (float)(word >> 28)) * 0.5f;
+        for (int g = 0; g < 8; g++) {
+            const u8 sg = ikdeq_ksigns[(word >> (7 * (g >> 1))) & 127];
+            const int gi = q[8 * s + g];
+            for (int j = 0; j < 4; j++) {
+                const int vj = 4 * g + j;
+                w[vj] = db * (float)ik_grid_iq3xxs[gi * 4 + j] * (((sg >> (vj & 7)) & 1) ? -1.f : 1.f);
+            }
+        }
+    } else if (ty == 19) {                            /* IQ1_S */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        const u8* qs = blk + 2;
+        const u8* qh = blk + 34;
+        const int h = qh[2 * s] | (qh[2 * s + 1] << 8);
+        const float dl = d * (float)(2 * ((h >> 12) & 7) + 1);
+        const float delta = (h & 0x8000) ? -0.125f : 0.125f;
+        for (int g = 0; g < 4; g++) {
+            const int gi = qs[4 * s + g] | (((h >> (3 * g)) & 7) << 8);
+            for (int j = 0; j < 8; j++) w[8 * g + j] = dl * ((float)ik_grid_iq1s[gi * 8 + j] + delta);
+        }
+    } else if (ty == 21) {                            /* IQ3_S */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        const u8* qs = blk + 2;
+        const u8* qh = blk + 66;
+        const u8* sg = blk + 74;
+        const u8* sc = blk + 106;
+        const int sn = (s & 1) ? (sc[s >> 1] >> 4) : (sc[s >> 1] & 15);
+        const float db = d * (float)(1 + 2 * sn);
+        for (int g = 0; g < 8; g++) {
+            const int k = 8 * s + g;
+            const int gi = qs[k] | (((qh[k >> 3] >> (k & 7)) & 1) << 8);
+            const u8 sgb = sg[s * 4 + (g >> 1)];
+            for (int j = 0; j < 4; j++) {
+                const int vj = 4 * g + j;
+                w[vj] = db * (float)ik_grid_iq3s[gi * 4 + j] * (((sgb >> (vj & 7)) & 1) ? -1.f : 1.f);
+            }
+        }
+    } else if (ty == 22) {                            /* IQ2_S */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        const u8* qs = blk + 2;
+        const u8* sg = blk + 34;
+        const u8* qh = blk + 66;
+        const u8* sc = blk + 74;
+        for (int g = 0; g < 4; g++) {
+            const int k = 4 * s + g;
+            const int sn = ((k >> 1) & 1) ? (sc[k >> 2] >> 4) : (sc[k >> 2] & 15);
+            const float db = d * (0.5f + (float)sn) * 0.25f;
+            const int gi = qs[k] | (((qh[s] >> (2 * g)) & 3) << 8);
+            const u8 sgb = sg[k];
+            for (int j = 0; j < 8; j++)
+                w[8 * g + j] = db * (float)ik_grid_iq2s[gi * 8 + j] * (((sgb >> j) & 1) ? -1.f : 1.f);
+        }
+    } else if (ty == 23) {                            /* IQ4_XS */
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        const int h = blk[2] | (blk[3] << 8);
+        const u8* sl = blk + 4;
+        const u8* q = blk + 8 + 16 * s;
+        const int ls = (((sl[s >> 1] >> (4 * (s & 1))) & 15) | (((h >> (2 * s)) & 3) << 4));
+        const float dl = d * (float)((int8_t)(ls - 32));
+        for (int j = 0; j < 32; j++) {
+            const int v = j < 16 ? (q[j] & 15) : ((q[j - 16] >> 4) & 15);
+            w[j] = dl * (float)ik_kv_iq4nl[v];
+        }
+    } else {
+        for (int j = 0; j < 32; j++) w[j] = 0.f;
+    }
+    float acc = 0.f;
+    for (int j = 0; j < 32; j++) acc = __fmaf_rn(w[j], (float)x[j], acc);
+    return acc;
 }
 
 /* MXFP4 (type 39): 2 x the E2M1 code is an integer 0..12, exact in int8 for sdot4. */
@@ -165,6 +309,11 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
         if (ty == 6) return __fmaf_rn(d * xs[b], (float)S, acc);
         const float mm = h2f_bits((unsigned short)(qb[2] | (qb[3] << 8)));
         return __fmaf_rn(d * xs[b], (float)S, __fmaf_rn(mm * xs[b], (float)xa[b], acc));
+    }
+    if (ty == 11 || (ty >= 16 && ty <= 23)) {          /* Q3_K / IQ2 / IQ1 / IQ3 / IQ4_XS, inline decode */
+        const int ib = moe_iq_bytes(ty);
+        if ((long long)(b >> 3) * ib + ib > wlim) return acc;
+        return __fmaf_rn(xs[b], moe_iq_dot32(ty, r, b, xq), acc);
     }
     if ((long long)(b >> 3) * bb + bb > wlim) return acc;
     const u8* sb = r + (long long)(b >> 3) * bb;

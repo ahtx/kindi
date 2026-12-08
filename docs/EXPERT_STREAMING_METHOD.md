@@ -126,3 +126,49 @@ is host RAM, not the SSD:
 - The host-arena prototype in `hip_moe/test_ornith122.py` is not the final policy; it will be reworked
   into the all-experts-in-RAM store with a small VRAM LRU before it is committed.
 - GPU IQ dot kernels in `hip_moe/moe_mv.cu` are the next gating item.
+
+
+## Measured IQ2 pass on the RX 6700 XT
+
+The 42 GB file now runs on the GPU. `moe_block_acc` decodes Q3_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S,
+IQ3_S, IQ2_S and IQ4_XS inline; `hip_moe/test_iq_gpu.py` validates each type on real GGUF rows against
+the q8-exact CPU dot (max rel <= 1.2e-6). `fence.BLOCK` carries the row sizes.
+
+Prompt `[760, 6511, 314, 9338, 369]` gives `314, 279, 369, 11751`, and `11751 -> 13`; the Q4_K chain
+matches. Per-token bytes are **4.369 GB** (experts 1.112, dense 2.543, shared 0.285, head 0.429),
+versus 8.15 GB for Q4_K_M.
+
+A 64-token calibration (`kindi/ornith122-experts.json`) shows the routing skew that makes the host
+arena work:
+
+| top-K/layer | 8 | 16 | 24 | 32 | 48 | 64 | 96 | 128 | 158 | 200 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| mean pick coverage | 35.7% | 52.1% | 62.6% | 70.1% | 80.4% | 87.3% | 95.3% | 98.5% | 99.9% | 100% |
+
+Measured decode with `MODE=stream`, a 7 GB VRAM plan (4.8 GB resident, 83.6% of picks) and a 28 GB
+pinned host arena (200 experts/layer): **0.25-0.33 s/token** (3.1-4 tok/s). Windows refuses a 32 GB
+pinned allocation; 28 GB is the ceiling (this box). Cold experts now stream through scratch instead
+of evicting the hot set.
+
+The 0.3 s/token is engine overhead, not bandwidth. `KINDI_NOEXP=1` removes only the IQ expert kernels:
+0.28-0.33 -> 0.20-0.22 s/token, so the scalar IQ dot is **60-80 ms/token**. The rest is the per-layer
+`cp.asnumpy` router round-trip plus per-layer `FAST.sync()` and eager launches (~55 ms), dense ~18 ms,
+and ~35 ms of cold-expert SSD for the prompt-specific experts outside the calibrated top-200.
+
+The three specialist memos converge on this target table for the 12/8 GB tiers (after the integer dot,
+the async router mailbox and graph replay):
+
+| tier | IQ2 decode | note |
+|---|---:|---|
+| 12+48 | **30-33 tok/s** | 8.6 GB VRAM hot set (h 0.6-0.8), 28 GB pinned host |
+| 8+48 | **26-28 tok/s** | 4.3 GB VRAM hot set, 28 GB pinned host |
+| 8+32 | **20-26 tok/s** | 22 GB pinned host covers top-158 (99.9% of picks) |
+| 8+16 | **~7-12 tok/s** | 9 GB pinned host covers top-64 (87.3%); cold tail on SSD |
+| 8+16, 35B | **40-60 tok/s** | the 16 GB fast model |
+
+40 tok/s is a 24 GB-VRAM (or >85-90% hot-set) corner, not a 12 GB guarantee. The unorthodox route to
+it on 12 GB is base 30-33 plus MTP (only if the 4-token expert union <=2.2x), measured, not assumed.
+
+Next engine work, in order: (1) integer sdot4 IQ dot (60-80 ms -> 4-9 ms), (2) async pinned router
+mailbox and two HIP graphs per layer (remove the 48 full-stream syncs), (3) all-experts host tier with
+the cold tail in the OS page cache (no SSD per token), (4) rot4 KV and expert-major prefill.

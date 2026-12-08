@@ -11,6 +11,7 @@ import ctypes
 import os
 import sys
 import time
+from collections import OrderedDict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -46,7 +47,9 @@ USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "ornith122-exp
 BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "6.0")) * 1e9)
 TRACE = None
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
+NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "256"))
+HOST_GB = float(os.environ.get("KINDI_HOST_CACHE_GB", "0"))
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
@@ -137,6 +140,77 @@ class FastRead(object):
         self.sync_each = int(os.environ.get("KINDI_FAST_SYNC", "0"))
         self.n = 0
         self.bytes = 0
+        # host-RAM expert arena: one LRU slot pool per layer, all reads land here once
+        self.host = None
+        self.host_nslots = 0
+        self.host_map = [dict() for _ in range(L)]
+        self.host_lru = [OrderedDict() for _ in range(L)]
+        self.host_free = [0] * L
+        self.host_layer_off = [0] * L
+        self.host_slot_bytes = [0] * L
+        self.host_hits = self.host_misses = 0
+        self.host_preload_s = 0.0
+        self.n_ssd = 0
+        self.t_ssd = self.t_h2d = 0.0
+
+    def setup_host(self, budget_bytes):
+        if budget_bytes <= 0:
+            return 0
+        per_slot = sum(2 * d["ebg"] + d["ebd"] + 4 * 4096 for d in layers)
+        n = int(budget_bytes // per_slot)
+        n = max(nused, min(n_exp, n))
+        if n < nused:
+            return 0
+        off = 0
+        for l, d in enumerate(layers):
+            self.host_layer_off[l] = off
+            self.host_slot_bytes[l] = 2 * d["ebg"] + d["ebd"] + 4 * 4096
+            off += n * self.host_slot_bytes[l]
+        self.host = cp.cuda.alloc_pinned_memory(off)
+        self.host_nslots = n
+        print("host cache: %d slots/layer, %.2f GB pinned" % (n, off / 1e9), flush=True)
+        return n
+
+    def _read_to(self, dst, mm, off, k):
+        delta = (off & 4095) if self.direct else 0
+        got = self._read(dst - delta, mm, off, k)
+        if got != delta:
+            raise RuntimeError("host read alignment %d != %d" % (got, delta))
+
+    def preload(self, l, experts):
+        if self.host is None:
+            return
+        t0 = time.perf_counter()
+        for e in experts:
+            self._host_get(l, int(e))
+        self.host_preload_s += time.perf_counter() - t0
+
+    def _host_get(self, l, e):
+        d = layers[l]
+        m = self.host_map[l]
+        slot = m.get(e)
+        if slot is not None:
+            self.host_hits += 1
+            self.host_lru[l].move_to_end(e)
+            return slot
+        self.host_misses += 1
+        if self.host_free[l] >= self.host_nslots:
+            return -1                      # cold: stream through scratch, never evict the hot set
+        slot = self.host_free[l]
+        self.host_free[l] += 1
+        base = self.host.ptr + self.host_layer_off[l] + slot * self.host_slot_bytes[l]
+        ebg, ebd = d["ebg"], d["ebd"]
+        regions = (("gg", base + 4096, ebg), ("ggu", base + 4096 + ebg + 4096, ebg),
+                   ("ggd", base + 4096 + 2 * ebg + 2 * 4096, ebd))
+        t0 = time.perf_counter()
+        for mmk, dst, eb in regions:
+            mm, tbase = d[mmk]
+            self._read_to(dst, mm, tbase + e * eb, eb)
+        self.t_ssd += time.perf_counter() - t0
+        self.n_ssd += 1
+        m[e] = slot
+        self.host_lru[l][e] = slot
+        return slot
 
     def _read(self, ptr, mm, off, k):
         if self.k32 is not None:
@@ -167,6 +241,23 @@ class FastRead(object):
 
     def enqueue(self, l, e, s):
         d = layers[l]
+        slot = self._host_get(l, e) if self.host is not None else -1
+        if slot >= 0:
+            base = self.host.ptr + self.host_layer_off[l] + slot * self.host_slot_bytes[l]
+            ebg, ebd = d["ebg"], d["ebd"]
+            t0 = time.perf_counter()
+            for key, src, eb in (("wg", base + 4096, ebg), ("wu", base + 4096 + ebg + 4096, ebg),
+                                 ("wd", base + 4096 + 2 * ebg + 2 * 4096, ebd)):
+                dst = int(d[key].data.ptr) + s * eb
+                rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst), ctypes.c_void_p(src),
+                                             ctypes.c_size_t(eb), HIP_MEMCPY_HOST_TO_DEVICE,
+                                             ctypes.c_void_p(self.st.ptr))
+                self.rt.check(rc, "hipMemcpyAsync")
+                self.bytes += eb
+            self.t_h2d += time.perf_counter() - t0
+            if self.sync_each:
+                self.st.synchronize()
+            return
         for mmk, key, eb in (("gg", "wg", d["ebg"]), ("ggu", "wu", d["ebg"]), ("ggd", "wd", d["ebd"])):
             mm, base = d[mmk]
             j = self.n & 3
@@ -242,6 +333,19 @@ def setup_plan():
     print("resident: %d experts, %.2f GB, uploaded in %.1f s, free %.1f GB" % (
         total, total * (2 * layers[0]["ebg"] + layers[0]["ebd"]) / 1e9, time.perf_counter() - t0,
         torch.cuda.mem_get_info()[0] / 1e9), flush=True)
+    nhost = FAST.setup_host(int(HOST_GB * 1e9))
+    if nhost:
+        t0 = time.perf_counter()
+        for l in range(L):
+            counts = use.counts.get(l)
+            if counts is None or len(counts) != n_exp:
+                top = np.arange(min(nhost, n_exp))
+            else:
+                top = np.argsort(-np.asarray(counts, np.float64))[:nhost]
+            FAST.preload(l, top)
+        print("host preload: %d experts/layer, %.2f s, hits %d misses %d" % (
+            nhost, time.perf_counter() - t0, FAST.host_hits, FAST.host_misses), flush=True)
+        FAST.host_hits = FAST.host_misses = 0
 
 
 def ensure(l, e, pinned):
@@ -362,10 +466,13 @@ def step(tok, pos):
             print("      L0 picks %s slots %s |h| %.4f" % (ids, slots, float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
         if MODE != "plan":
             FAST.sync()
-        K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
-        K.q8_into(he, nused * fd, hq, hs, ha)
-        K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
-        K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
+        if NOEXP:
+            yexp[...] = 0
+        else:
+            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
+            K.q8_into(he, nused * fd, hq, hs, ha)
+            K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
+            K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
             print("  MoE: |yexp|=%.5f" % float(np.linalg.norm(cp.asnumpy(yexp))), flush=True)
@@ -401,6 +508,8 @@ if __name__ == "__main__":
         print("pos %d tok %d -> argmax %d  %.2f s/token, %d uploads" % (
             pos, tk, int(np.argmax(lg)), dt, uploads[0]), flush=True)
     print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
+    print("host hits %d misses %d ssd %d (%.1f s) h2d-enqueue %.2f s" % (
+        FAST.host_hits, FAST.host_misses, FAST.n_ssd, FAST.t_ssd, FAST.t_h2d), flush=True)
     toks = []
     for i in range(int(os.environ.get("KINDI_GEN", "2"))):
         tk = int(np.argmax(lg)); toks.append(tk)

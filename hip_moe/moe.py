@@ -17,6 +17,9 @@ class Kernels(object):
         import cupy as cp
         self.cp = cp
         code = open(os.path.join(HERE, source), encoding="utf-8").read()
+        grids = os.path.join(HERE, "moe_iq_grids.h")
+        if os.path.exists(grids):
+            code = open(grids, encoding="utf-8").read() + "\n" + code
         self.mod = cp.RawModule(code=code, options=("-std=c++17",))
         self._fn = {}
 
