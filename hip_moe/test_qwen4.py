@@ -229,11 +229,9 @@ def rms_g(src, w, dst):
 
 def mixer(nw, divec, upv, injv, want_wr=True):
     """x = mixer branch input of the streams h; the write gates go to WR"""
-    rms_g(h, nw, hn)
-    K.q8_into(hn, hc * H, nq, nsq, naq)
+    K.rmsq8g(h, nw, hn, H, hc, eps, nq, nsq, naq)
     gmv(divec[0], divec[1], divec[2], divec[3], nq, nsq, naq, hn, md, 256)
-    K.silu_scale(md, divec[2], 1.0 / hc)
-    K.q8_into(md, divec[2], mq, msq, maq)
+    K.silu_q8(md, divec[2], 1.0 / hc, mq, msq, maq)
     gmv(upv[0], upv[1], upv[2], upv[3], mq, msq, maq, md, G, hc * H)
     K.hc_mix(G, hn, x, hc, H)
     if want_wr:

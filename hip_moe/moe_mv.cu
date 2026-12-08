@@ -628,6 +628,64 @@ extern "C" __global__ void k_moe_silu_scale(float* V, int n, float s) {
     V[i] = x / (1.f + __expf(-x));
 }
 
+/* hc grouped RMS norms (one block per stream) with the per-32 q8 quantisation of the result fused in:
+ * the 5 launches of rms x hc + q8 as one. The arithmetic is k_moe_rms's per stream and k_moe_q8's per
+ * block, in the same order, so Y / XQ / XS / XA are the same bits. */
+extern "C" __global__ void k_moe_rmsq8g(const float* X, const float* W, float* Y, int H, int hc, float eps,
+                                        signed char* XQ, float* XS, int* XA) {
+    __shared__ float s8[8];
+    const int g = blockIdx.x, j = threadIdx.x, warps = blockDim.x >> 5, lane = j & 31;
+    const float* x = X + (long long)g * H;
+    float* y = Y + (long long)g * H;
+    /* k_moe_rms's own partition and sum order: v[8] holds values 8j..8j+7, the tail strides the block */
+    float v[8];
+    float s = 0.f;
+    for (int i = 0; i < 8; i++) {
+        const int k = j * 8 + i;
+        v[i] = (k < H) ? x[k] : 0.f;
+        s = __fmaf_rn(v[i], v[i], s);
+    }
+    for (int k = 2048 + j; k < H; k += blockDim.x) { const float u = x[k]; s = __fmaf_rn(u, u, s); }
+    const float r = rsqrtf(block_sum_w(s, s8, j, warps) / (float)H + eps);
+    for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < H) y[k] = v[i] * r * W[(long long)g * H + k]; }
+    for (int k = 2048 + j; k < H; k += blockDim.x) y[k] = x[k] * r * W[(long long)g * H + k];
+    __syncthreads();
+    const int nb = H >> 5;
+    for (int b = j >> 5; b < nb; b += warps) {
+        const float v = y[(long long)b * 32 + lane];
+        float amax = fabsf(v);
+        for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        const float dx = amax / 127.0f;
+        const int q = (dx > 0.f) ? (int)rintf(v / dx) : 0;
+        XQ[(long long)g * H + (long long)b * 32 + lane] = (signed char)q;
+        int t = q;
+        for (int o = 16; o; o >>= 1) t += __shfl_xor(t, o);
+        if (lane == 0) { XS[(long long)g * nb + b] = dx; XA[(long long)g * nb + b] = t; }
+    }
+}
+
+/* V[i] = silu(V[i] * s) followed by the per-32 q8 quantisation (the mixer's low-rank output) */
+extern "C" __global__ void k_moe_silu_q8(float* V, int n, float s, signed char* XQ, float* XS, int* XA) {
+    const int j = threadIdx.x, warps = blockDim.x >> 5, lane = j & 31;
+    for (int i = j; i < n; i += blockDim.x) {
+        const float x = V[i] * s;
+        V[i] = x / (1.f + __expf(-x));
+    }
+    __syncthreads();
+    const int nb = n >> 5;
+    for (int b = j >> 5; b < nb; b += warps) {
+        const float v = V[(long long)b * 32 + lane];
+        float amax = fabsf(v);
+        for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        const float dx = amax / 127.0f;
+        const int q = (dx > 0.f) ? (int)rintf(v / dx) : 0;
+        XQ[(long long)b * 32 + lane] = (signed char)q;
+        int t = q;
+        for (int o = 16; o; o >>= 1) t += __shfl_xor(t, o);
+        if (lane == 0) { XS[b] = dx; XA[b] = t; }
+    }
+}
+
 /* GATE[g] = sqrt(max(|d|, 1e-6)) * sign(d), d = (KEY[g] . QRY[g]) / sqrt(H): the PLE branch's gate */
 extern "C" __global__ void k_moe_ple_gate(const float* KEY, const float* QRY, float* GATE, int hc, int H) {
     const int g = blockIdx.x, j = threadIdx.x;

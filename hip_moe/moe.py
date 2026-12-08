@@ -251,6 +251,20 @@ class Kernels(object):
         """v[i] = silu(v[i] * s) in place."""
         self.fn("k_moe_silu_scale")(((int(n) + 255) // 256,), (256,), (v, np.int32(n), np.float32(s)))
 
+    def rmsq8g(self, x, w, y, H, hc, eps, xq, xs, xa):
+        """hc grouped RMS norms with the q8 quantisation of y fused: rms_g + q8_into in one launch."""
+        n = int(hc) * int(H)
+        fence.need(x, 0, 4 * n, "rmsq8g x"); fence.need(y, 0, 4 * n, "rmsq8g y")
+        fence.need(xq, 0, n, "rmsq8g xq"); fence.need(xs, 0, 4 * (n // 32), "rmsq8g xs")
+        self.fn("k_moe_rmsq8g")((int(hc),), (256,),
+                                (x, w, y, np.int32(H), np.int32(hc), np.float32(eps), xq, xs, xa))
+
+    def silu_q8(self, v, n, s, xq, xs, xa):
+        """silu(v*s) in place, then the per-32 q8 quantisation of the result."""
+        fence.need(v, 0, 4 * int(n), "silu_q8 v"); fence.need(xq, 0, int(n), "silu_q8 xq")
+        fence.need(xs, 0, 4 * (int(n) // 32), "silu_q8 xs")
+        self.fn("k_moe_silu_q8")((1,), (256,), (v, np.int32(n), np.float32(s), xq, xs, xa))
+
     def ple_gate(self, key, qry, gate, hc, H):
         """gate[g] = sqrt(max(|key.qry|/sqrt(H), 1e-6)) * sign(...): the PLE branch's gate."""
         fence.need(key, 0, 4 * int(hc) * int(H), "ple_gate KEY"); fence.need(qry, 0, 4 * int(hc) * int(H), "ple_gate QRY")

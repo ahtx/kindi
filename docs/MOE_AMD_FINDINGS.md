@@ -2170,3 +2170,26 @@ End to end, same tokens everywhere:
 
 The wrapper (`Kernels.topk`) picks the block-wide kernel for n <= 256 and K <= 32 and keeps the serial
 one as the fallback; `topkT` (the prefill form) is untouched.
+### Where a qwen4 token's 17 ms goes (measured, and what is left)
+
+Probes (`KINDI_NOEXP`, `KINDI_NOSH`, `KINDI_NOMOE`, graph path, 40 layers) at 18.9 ms before the topk
+fix: routed experts 3.5 ms (736 MB => 210 GB/s), shared expert 1.5 ms (132 MB => 88 GB/s), the router
+block 2.9 ms (of which the serial topk was 2.6), the mixers + attention/GDN 11.0 ms (1.8 GB => 164 GB/s),
+plus ~2.5 ms of head, PLE and prep. After the topk fix the same token is 17.5 ms; the mixer fusion below
+takes it to 17.1 (57 tok/s).
+
+Inside a captured graph a launch costs ~0.5 us, so the remaining time is *kernel* time, and every kernel
+is memory-bound at 90-210 GB/s against the card's measured 278-300 GB/s. The cause is the size of the
+individual matrices: the mixer's low-rank pair is 2.2 MB, the shared expert 1.05 MB, `ssm_beta/alpha`
+64 KB - each is a short burst whose ramp is a large fraction of its run. The next real step is fusing
+more of a layer into one launch (the whole mixer is now 2 launches instead of 7); the 8192- and
+12288-row matrices are already at 210 GB/s, so there is no win left in their kernels themselves.
+
+### The mixer chain: 5 launches -> 2, bit-identical
+
+`k_moe_rmsq8g` does the hc grouped RMS norms (one block per stream, `k_moe_rms`'s own 8-strided
+partition and sum order) and the per-32 q8 quantisation of its output in one launch; `k_moe_silu_q8`
+does the `silu(v/hc)` and the q8 of the low-rank output in one. Qwen4 17.5 -> 17.1 ms, Whittle
+20.7 -> 19.2 ms, tokens and top5 unchanged - including the pos-1 argmax (3177), which a first version
+with a different per-thread partition of the RMS sum changed, showing the fusion is exact only when the
+partition is reproduced.
