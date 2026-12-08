@@ -2586,6 +2586,7 @@ Measured on the RX 6700 XT, 12 threads, greedy, ctx 2048 (`hip_moe/test_ik_full_
 |---|---|---|
 | 20-token prompt | 0.16 s / **126.3 tok/s** | 23 steps / **28.51 tok/s** |
 | 512-token prompt | 2.97 s / **172.1 tok/s** | 15 steps / **25.25 tok/s** |
+| 512-token prompt, 128 generated (mean of 3) | **171.4 tok/s** | **25.1 tok/s** |
 
 Both runs reproduce the reference chain exactly (`200001, 200008, 371, 150409, ...`). For comparison, the
 quoted GTX 1080 numbers are 120.9 prefill / 19.8 decode and the RTX 3080 523 / 29.4. Load time is 5.8-10 s
