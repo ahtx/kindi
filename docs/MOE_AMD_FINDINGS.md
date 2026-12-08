@@ -754,3 +754,16 @@ after the sectional RoPE + parameterisation.
 
 T=1 exact (rel 0.00e+00, S rel 0); T=2 token 0 exact, token 1 rel 9.13e-01, S rel 0.93. The divergence
 is the t>=1 conv / norm handoff, not the recurrence. Unused; k_moe_gdn stays the oracle.
+## gdnT fixed: the conv tap order was mirrored (exact at T=1..8)
+
+`gdn_convT` used `pos = t - 1 - u` for tap u; the chronological distance back is `(kw-1) - u`. Token 0
+passed only because its history was zeros. With `pos = t - (kw - 1 - u)`:
+
+```
+T=1 per-token rel=['0.0e+00']  S rel=0.0000000
+T=2 per-token rel=['0.0e+00', '0.0e+00']  S rel=0.0000000
+T=4 per-token rel=['0.0e+00' x4]  S rel=0.0000000
+T=8 per-token rel=['0.0e+00' x8]  S rel=0.0000000
+```
+
+So the 30 GDN layers can now run as one launch per chunk, bit-identical to the per-token oracle.

@@ -583,8 +583,8 @@ static __device__ __forceinline__ float gdn_convT(const float* PREV, const float
                                                   const float* cw, int kw, int c, int C) {
     float s = 0.f;
     for (int u = 0; u < kw - 1; u++) {
-        const int idx = t - 1 - u;
-        const float x = (idx >= 0) ? QKV[(long long)idx * C + c] : PREV[(long long)(kw - 1 + idx) * C + c];
+        const int pos = t - (kw - 1 - u);          /* tap u reads the (kw-1-u)-th token back */
+        const float x = (pos >= 0) ? QKV[(long long)pos * C + c] : PREV[(long long)(kw - 1 + pos) * C + c];
         s = __fmaf_rn(x, cw[c * kw + u], s);
     }
     s = __fmaf_rn(QKV[(long long)t * C + c], cw[c * kw + kw - 1], s);
