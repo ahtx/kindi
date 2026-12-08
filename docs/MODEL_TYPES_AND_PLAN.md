@@ -82,6 +82,8 @@ that:
    Both are the same 35B shape, so the token engine applies unchanged.
 2. Tiel MTP-APEX: **base model done** (f16mv/bf16mv, oracle-verified). **Drafter forward done**
    (`hip_moe/test_mtp.py`: blk.40 as (h, id, pos) -> logits, argmax 13 on the real hidden state, matching
+   `mtp_logits`; identical top5 on a random h; single-step acceptance 4/6 = 67%). Next: the K-draft +
+   T=3 verify loop inside the decode engine and its end-to-end tok/s.
    `mtp_logits`; identical top5 on a random h). Next: the K-draft + T=3 verify loop and its acceptance rate.
 3. Parameterise the engine from the GGUF (H, L, Fd, nv, heads, rope sections) and implement the
    **sectional RoPE [11,11,10,0]**; then Ornith-122B with the disk tier.

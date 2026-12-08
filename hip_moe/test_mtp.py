@@ -239,3 +239,23 @@ if __name__ == "__main__":
                 print("       %-11s rel %.3e   |g| %.4f |o| %.4f" % (
                     nm, float(np.linalg.norm(g_ - o_) / (np.linalg.norm(o_) + 1e-9)),
                     float(np.linalg.norm(g_)), float(np.linalg.norm(o_))))
+            # acceptance: draft after each oracle-generated token, compare to the model's own next token
+            st = m.new_state()
+            sts = []
+            lg0 = m.logits(PROMPT, last_n=1, streams=sts, state=st)
+            h_cur = np.asarray(sts[-1][-1])
+            tok = int(np.argmax(lg0.numpy()[-1]))
+            hits = 0
+            N = int(os.environ.get("KINDI_MTP_STEPS", "6"))
+            for step in range(N):
+                posd[...] = step
+                d, _, _ = draft(cp.asarray(h_cur), tok)
+                sts2 = []
+                lg1 = m.logits([tok], last_n=1, streams=sts2, state=st)
+                nxt_true = int(np.argmax(lg1.numpy()[-1]))
+                hit = (d == nxt_true)
+                hits += int(hit)
+                print("       step %d: draft %-7d true %-7d %s" % (step, d, nxt_true, "HIT" if hit else "miss"), flush=True)
+                h_cur = np.asarray(sts2[-1][-1])
+                tok = nxt_true
+            print("       acceptance %d/%d = %.0f%%" % (hits, N, 100.0 * hits / N), flush=True)

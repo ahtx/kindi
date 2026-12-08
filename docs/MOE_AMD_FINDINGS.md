@@ -1530,3 +1530,21 @@ quantised activations and still reproduces the reference tokens), so the *argmax
 
 What is left for MTP: the loop (propose K drafts, run the T=3 verify pass through the accepted-token
 forward, accept/reject on the device) and the acceptance measurement.
+## Drafter acceptance on a real continuation: 4/6 (67%)
+
+The drafter runs sequentially over the oracle-generated continuation (its own KV cache advancing, exactly
+as MTP will use it), each step fed the previous token's real hidden state and that token's id:
+
+```
+step 0: draft 13    true 13    HIT      step 3: draft 13    true 13    HIT
+step 1: draft 198   true 198   HIT      step 4: draft 561   true 2912  miss
+step 2: draft 760   true 32    miss     step 5: draft 198   true 198   HIT
+acceptance 4/6 = 67%
+```
+
+That is the number MTP trades on: with K=1 draft and a 2-token verify pass a 67% acceptance is a real
+speedup, and it also says the drafter's q8 activations (1e-2 per stage) are good enough - the two misses
+are draft errors, not numerical noise (the oracle drafter agrees with the GPU one on every tested input).
+
+Caveat: the hidden states here are the CPU oracle's; the engine's own h will differ by ~1e-2, so this is
+an upper-bound estimate until the loop runs end-to-end inside the decode engine.
