@@ -1679,3 +1679,50 @@ Tiel UD-Q5_K 32 tokens: 178.8 -> 193.6 tok/s
 The decode engine is untouched (it calls `f32mv` per token, not `gmv`). The MTP break-even measured
 earlier shifts with this: a 3-token chunk drops from 67.3 to ~50 ms (the fixed F32 rows were a large part
 of it), still above the 3 x 15.6 ms break-even, so the conclusion on the loop stands.
+## Routed experts: two more forms measured, both rejected - the per-pair kernel is the floor
+
+The one form not yet tried (no accumulator array at all) and the exact-tree dedup form:
+
+```
+S1: 8 rows x 4 pairs per warp, one lane per (row,pair), serial full-row dot
+    T=32  gate 9.4 -> 81.1 ms   down 8.9 -> 62.3 ms        (8.6x slower)
+L : one warp per (slot,row), looping the slot's pairs through the exact per-pair dot (rel 0.00e+00)
+    T=32   gate 9.4 -> 11.4 ms  down 8.9 -> 16.1 ms
+    T=128  gate 34.9 -> 36.8 ms down 30.2 -> 50.8 ms       (serialising pairs costs more
+                                                            parallelism than the shared row saves)
+```
+
+That is six expert forms measured against the same per-pair kernel (slot-major acc[8], 4 rows per warp,
+lane-per-row, same-slot pairs, no-acc serial, exact-tree dedup): every one is slower, at both 1.4 and 5.6
+pairs/slot. The per-pair kernel - one warp per (pair,row), one lane per 32-value block, warp tree - is the
+floor for this GPU and this decode. Its 77 ms in the 4K chunk scales with np x rows and is dominated by
+per-block memory latency that the restructurings do not touch; the remaining route past it is a different
+execution model (a staged SGEMM over gathered pairs), not another mapping.
+
+4K chunk after all of this: experts 77 + attention 36.6 + head 6.8 + dense/gdn/norms/routing ~20 = ~140 ms
+per 32 tokens, which is what the 243.3 tok/s read measures. The chunk is at its structural floor.
+## Expert kernel forms: the complete measured table
+
+Every form was measured at np=256 (1.4 pairs/slot) and np=1024 (5.6 pairs/slot) against the same
+per-pair kernel (one warp per (pair,row), one lane per 32-value block, warp tree), on layer-0 weights with
+183 resident slots:
+
+| form | T=32 | T=128 | verdict |
+|---|---|---|---|
+| slot-major 8 rows x 4 pairs, dynamic acc[8] | 3.4x slower | 2.0x slower | rejected |
+| four rows of one pair per warp | 1.07x slower | 1.32x slower | rejected |
+| one lane per (pair,row), serial full-row dot | 5-9x slower | 4.5x slower | rejected |
+| same-slot paired (bit-identical) | 1.08x slower | 1.08x slower | rejected |
+| no accumulator array, 8 rows x 4 pairs (S1) | 8.6x slower | 4.5x slower | rejected |
+| one warp per (slot,row), exact tree dedup (L) | 1.2x / 1.8x slower | 1.05x / 1.7x slower | rejected |
+| two pairs per warp, 16-lane halves (H16) | 1.00x rel 1.3e-7 | 1.00x | break-even |
+
+Seven mappings, one winner: the per-pair warp. The halved-warp forms trade warp count against per-lane
+blocks and gain exactly nothing, which says the kernel is not bounded by warps or by weight traffic but by
+the per-block latency of the quantised decode - the same 40-odd byte loads per 32 values - and that cost
+is identical in every mapping that keeps the same per-output block count.
+
+So the routed experts' 77 ms in the 4K chunk is this engine's floor for the current execution model.
+A meaningful step past it needs a staged SGEMM over gathered pairs (shared-memory weight tiles, one tile
+serving many rows and tokens, no per-block byte-gather), which is a different kernel class rather than
+another mapping of the same one.
