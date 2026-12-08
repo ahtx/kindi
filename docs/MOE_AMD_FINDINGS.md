@@ -2390,3 +2390,18 @@ by nature. That matches the bench (2.0-2.5 G values/s/thread) and the arithmetic
 section: this 6-core CPU tops out near 4-5 tok/s for the compressed formats, and 12-20 tok/s is a GPU
 target. The CPU path stays as the correctness/general engine; the speed work moves to a native-HIP MoE
 backend on the 6700 XT (the path the other five models already use).
+
+### Pivot taken: the grid tables and a row dot run on the 6700 XT
+
+`hip_moe/test_ik_gpu.py` compiles `kindi/inkling2_grids.h` into a hipRTC kernel and dots an IQ2_XXS
+row with a q8 activation on the card:
+
+```
+device: [61.0898, -105.5203, -35.7559, -6.7716]
+host  : [61.0898, -105.5203, -35.7559, -6.7715]     max rel 1.55e-06
+```
+
+So the GPU backend can carry the same verified codebooks (no second copy of the tables) and the
+grid-expansion arithmetic ports to the device unchanged. That is the foundation the MoE hook needs:
+next is the real kernel (a warp per (row, 32 values) or a block per expert row-block, four rows per
+activation like `k_*_x4`), batched over the 8 selected experts, then `ik_set_gpu_hooks` wired to it.
