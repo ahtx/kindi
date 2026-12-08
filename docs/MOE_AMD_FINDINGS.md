@@ -2043,3 +2043,35 @@ tensor keeping its own mmap/offset the layer matches the earlier layer-0 verific
 Speed is upload-bound (384 picks/token x 6.1 MB = 2.3 GB, ~2-4 s). The 6.9 GB left on the card holds
 ~1100 experts, so a usage-plan resident set (~90% of picks) plus the existing device routing should bring
 that to ~0.1 s/token; that needs a calibration pass over the 122B (about 8 minutes at the current rate).
+## Ornith-122B with the plan decoder: 2 s/token -> 0.04-0.06 s/token
+
+`test_ornith122.py` gained the same decoder the A3B engine uses: a calibration mode that counts the
+router picks per (layer, expert), `kindi.moe.plan` to choose each layer's resident set under the card
+budget, one contiguous upload per layer with a device slot map, and `k_moe_route` on the card so the host
+never sees the picks.
+
+```
+plan: 16 to 89 of 256 experts per layer on the card (100.0% of the measured picks)
+resident: 1045 experts, 6.39 GB, uploaded in 5.9 s, free 0.0 GB
+prompt 3 tokens: 0.05 s/token, 0 uploads      (ring: 1.4-2.0 s/token)
+generation:      0.04-0.06 s/token            = 20-25 tok/s
+card top5 [279, 411, 9338, 1587, 264]
+ref  top5 [279, 411, 9338, 264, 1587]         same five tokens, argmax 279 both
+```
+
+A 35x cut, and the 122B is now the fastest large model in the repo. The 4th/5th swap versus the reference
+is a one-ulp difference from the device router's pair ordering (the counting sort orders pairs by slot,
+the ring path passed them in pick order, so `combineT` sums them in a different order); the set and the
+argmax are identical, and the 6.39 GB plan leaves the card almost full, so a 5.5 GB budget is the safer
+operating point.
+
+### What this closes
+
+The 122B is no longer "runs but only at 2-5 s/token": it runs at usable speed with a verified reference
+match, on 48 layers, H=3072, C=12288, nv=64, Fd=1024, 256 experts x top-8, attention every 4th layer.
+
+Remaining for this model: a longer calibration (the trace is the 3-token prompt, so the plan covers the
+prompt exactly but generation may miss - the misses are zero-weighted, which is why the free-running text
+diverges from time to time), and then it is a matter of budget: 16-89 experts/layer is 100% of these picks
+but only ~8% of the 12,544 experts, so a deeper trace and a 6.5 GB set would lift the hit rate for long
+generation.

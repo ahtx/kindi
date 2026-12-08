@@ -37,6 +37,10 @@ C = 2 * nk * dk + nv * dv
 n_exp, nused, kw, eps = m.n_exp, m.n_used, 4, m.eps
 fd = int(W.t["blk.0.ffn_gate_exps.weight"][2][1])
 SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
+MODE = os.environ.get("KINDI_MODE", "ring")          # ring | calib | plan
+USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "ornith122-experts.json"))
+BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "6.0")) * 1e9)
+TRACE = None
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 scale = 1.0 / hd ** 0.5
@@ -88,10 +92,13 @@ for l in range(L):
     d["gg"] = (mmg, baseg)        # each tensor keeps its own mmap/offset for the ring uploads
     d["ggu"] = (mmu, baseu)
     d["ggd"] = (mmd, based)
-    d["wg"] = cp.zeros(d["ebg"] * SLOTS, np.uint8)
-    d["wu"] = cp.zeros(d["ebg"] * SLOTS, np.uint8)
-    d["wd"] = cp.zeros(d["ebd"] * SLOTS, np.uint8)
+    nsl0 = SLOTS if MODE in ("ring", "calib") else 1
+    d["wg"] = cp.zeros(d["ebg"] * nsl0, np.uint8)
+    d["wu"] = cp.zeros(d["ebg"] * nsl0, np.uint8)
+    d["wd"] = cp.zeros(d["ebd"] * nsl0, np.uint8)
+    d["nsl"] = nsl0
     d["map"] = {}; d["slot_of"] = {}; d["next"] = 0
+    d["sm"] = cp.asarray(np.full(n_exp, -1, np.int32))
     layers.append(d)
 out_w, out_ty, out_rows, out_cols = tens("output.weight")
 out_norm = vec("output_norm.weight")
@@ -117,6 +124,36 @@ shq = cp.zeros(fd, cp.int8); shs = cp.zeros(fd // 32, cp.float32); sha = cp.zero
 ysh = cp.zeros(H, cp.float32); sg = cp.zeros(1, cp.float32)
 logits = cp.zeros(out_rows, cp.float32)
 uploads = [0]
+ss = cp.zeros(n_exp + 1, cp.int32); sl = cp.zeros(n_exp, cp.int32)
+
+
+def setup_plan():
+    """usage-plan resident set: contiguous slots per layer, device slot map, one upload of the set"""
+    from kindi.moe import MoESpec, Usage, plan
+    eb = {l: 2 * layers[l]["ebg"] + layers[l]["ebd"] for l in range(L)}
+    spec = MoESpec(range(L), n_exp, nused, eb)
+    use = Usage.load(spec, USAGE)
+    pl = plan(spec, use, BUDGET, min_card=nused)
+    print("plan: %s" % pl.describe(), flush=True)
+    t0 = time.perf_counter(); total = 0
+    for l in range(L):
+        d = layers[l]
+        sets = [int(e) for e in pl.on(l, "card")]
+        nsl = len(sets); d["nsl"] = nsl; total += nsl
+        d["wg"] = cp.zeros(d["ebg"] * nsl, np.uint8)
+        d["wu"] = cp.zeros(d["ebg"] * nsl, np.uint8)
+        d["wd"] = cp.zeros(d["ebd"] * nsl, np.uint8)
+        sm = np.full(n_exp, -1, np.int32)
+        for i, e in enumerate(sets):
+            sm[e] = i
+            for key, mmk, ebk in (("wg", "gg", d["ebg"]), ("wu", "ggu", d["ebg"]), ("wd", "ggd", d["ebd"])):
+                mm, base = d[mmk]
+                d[key][i * ebk:(i + 1) * ebk] = cp.asarray(np.frombuffer(mm, np.uint8, ebk, base + e * ebk))
+        d["sm"][...] = cp.asarray(sm)
+    cp.cuda.runtime.deviceSynchronize()
+    print("resident: %d experts, %.2f GB, uploaded in %.1f s, free %.1f GB" % (
+        total, total * (2 * layers[0]["ebg"] + layers[0]["ebd"]) / 1e9, time.perf_counter() - t0,
+        torch.cuda.mem_get_info()[0] / 1e9), flush=True)
 
 
 def ensure(l, e, pinned):
@@ -178,11 +215,17 @@ def step(tok, pos):
         K.q8_into(h, H, hq8, hs8, ha8)
         gmv(d["router"][0], d["router"][1], n_exp, H, hq8, hs8, ha8, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
-        ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
-        pinned = set()
-        slots = [ensure(l, e, pinned) for e in ids]
-        for i in range(nused):
-            pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
+        if MODE == "plan":
+            K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
+        else:
+            ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
+            if TRACE is not None:
+                for e in ids:
+                    TRACE[l][e] += 1.0
+            pinned = set()
+            slots = [ensure(l, e, pinned) for e in ids]
+            for i in range(nused):
+                pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
         if DEBUG and l == 0:
             torch.cuda.synchronize()
             print("      L0 picks %s slots %s |h| %.4f" % (ids, slots, float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
@@ -210,6 +253,10 @@ def step(tok, pos):
 
 
 if __name__ == "__main__":
+    if MODE == "calib":
+        TRACE = {l: np.zeros(n_exp, np.float64) for l in range(L)}
+    if MODE == "plan":
+        setup_plan()
     lg = None
     for pos, tk in enumerate(PROMPT):
         t0 = time.perf_counter()
@@ -224,6 +271,14 @@ if __name__ == "__main__":
         t0 = time.perf_counter()
         lg = step(tk, len(PROMPT) + i)
         print("gen %d -> %d  %.2f s/token" % (i, tk, time.perf_counter() - t0), flush=True)
+    if MODE == "calib":
+        from kindi.moe import MoESpec, Usage
+        eb = {l: 2 * layers[l]["ebg"] + layers[l]["ebd"] for l in range(L)}
+        spec = MoESpec(range(L), n_exp, nused, eb)
+        u = Usage(spec)
+        u.counts = {l: [float(x) for x in TRACE[l]] for l in range(L)}
+        u.save(USAGE)
+        print("usage saved to %s" % USAGE, flush=True)
     if os.environ.get("KINDI_REF"):
         t0 = time.perf_counter()
         rl = m.logits(PROMPT, last_n=1).numpy()[-1]
