@@ -49,6 +49,11 @@ def main():
         cols, rows = int(ne[0]), int(ne[1])
         return cp.asarray(np.frombuffer(mm, np.uint8, Q.nbytes(ty, cols) * rows, base)), ty, rows, cols
 
+    def upv(name):                      # a 1-D tensor kept in the file's type (no decode)
+        mm, base, ne, ty = m.w.t[name]
+        n = Q.nbytes(ty, ne[0])
+        return cp.asarray(np.frombuffer(mm, np.uint8, n, base)), ty, int(ne[0])
+
     def f32(name):
         return cp.asarray(m.w.get(name).float().numpy().reshape(-1))
 
@@ -56,8 +61,9 @@ def main():
     for l in range(L):
         pre = "blk.%d." % l
         d = {"attn_norm": f32(pre + "attn_norm.weight"), "post_norm": f32(pre + "post_attention_norm.weight"),
-             # small matrices the F32-only kernel uses: decode on the host whatever the file's type is
-             "router": f32(pre + "ffn_gate_inp.weight"), "sh_g": f32(pre + "ffn_gate_inp_shexp.weight")}
+             }
+        d["router"], d["ty_router"], _, _ = up(pre + "ffn_gate_inp.weight")
+        d["sh_g"], d["ty_sh_g"], _ = upv(pre + "ffn_gate_inp_shexp.weight")
         d["sh_gate"], d["ty_sh_gate"], _, _ = up(pre + "ffn_gate_shexp.weight")
         d["sh_up"], d["ty_sh_up"], _, _ = up(pre + "ffn_up_shexp.weight")
         d["sh_down"], d["ty_sh_down"], _, _ = up(pre + "ffn_down_shexp.weight")
@@ -72,8 +78,8 @@ def main():
         else:
             d["qkv"], d["ty_qkv"], _, _ = up(pre + "attn_qkv.weight")
             d["agate"], d["ty_agate"], _, _ = up(pre + "attn_gate.weight")
-            d["beta"] = f32(pre + "ssm_beta.weight")
-            d["alpha"] = f32(pre + "ssm_alpha.weight")
+            d["beta"], d["ty_beta"], _, _ = up(pre + "ssm_beta.weight")
+            d["alpha"], d["ty_alpha"], _, _ = up(pre + "ssm_alpha.weight")
             d["cw"] = cp.asarray(m.w.get(pre + "ssm_conv1d.weight").float().numpy().reshape(-1))
             d["ssma"], d["dtb"] = f32(pre + "ssm_a"), f32(pre + "ssm_dt.bias")
             d["ssm_norm"] = f32(pre + "ssm_norm.weight")
@@ -192,8 +198,8 @@ def main():
             else:
                 dmv(d, "qkv", 8192, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qkv"])
                 dmv(d, "agate", nv * dv, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["z"])
-                K.f32mv(d["beta"], 32, H, buf["x"], buf["b"])
-                K.f32mv(d["alpha"], 32, H, buf["x"], buf["a"])
+                dmv(d, "beta", 32, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["b"])
+                dmv(d, "alpha", 32, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["a"])
                 if os.environ.get("KINDI_MOE_DEBUG") and l < 3:
                     cp.cuda.runtime.deviceSynchronize()
                     print("    gdn l%d: |qkv| %.3f |z| %.3f |b| %.3f |a| %.3f |cw| %.3f" % (
@@ -211,7 +217,8 @@ def main():
                     cp.cuda.runtime.deviceSynchronize(); print("    l%d ssm_out |y| %.3f" % (l, float(cp.linalg.norm(buf["y"]))))
             K.addscale(buf["h"], buf["y"], buf["x"], H, 1.0)
             K.rms(buf["x"], d["post_norm"], buf["h"], H, eps)
-            K.f32mv(d["router"], 256, H, buf["h"], buf["r"])
+            K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
+            dmv(d, "router", 256, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["r"])
             K.topk(buf["r"], 256, nused, buf["idx"], buf["wt"])
             if TRACE["on"]:
                 ids = cp.asnumpy(buf["idx"])
@@ -250,7 +257,6 @@ def main():
                     part = cpu.forward(l, cp.asnumpy(buf["h"])[None], mi, mw)
                     buf["cpu_part"][...] = cp.asarray(part[0])
                     K.addscale(buf["yexp"], buf["cpu_part"], buf["yexp"], H, 1.0)
-            K.q8_into(buf["h"], H, buf["xq"], buf["xs"], buf["xa"])
             K.gate_up_into(d["ty_g"], d["wg"], d["wu"], buf["slot"], nused, fd, H, buf["xq"], buf["xs"], buf["xa"], buf["he"])
             K.q8_into(buf["he"], nused * fd, buf["hq"], buf["hs"], buf["ha"])
             if os.environ.get("KINDI_MOE_DEBUG") and l < 2:
@@ -264,7 +270,7 @@ def main():
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], fd)
             K.q8_into(buf["shh"], fd, buf["shq"], buf["shs"], buf["sha"])
             dmv(d, "sh_down", H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"], buf["ysh"])
-            K.f32mv(d["sh_g"], 1, H, buf["h"], buf["sg"])
+            dmv(d, "sh_g", 1, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["sg"])
             K.addgated(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H)
             K.addscale(buf["x"], buf["y"], buf["h"], H, 1.0)
             if os.environ.get("KINDI_MOE_DEBUG") and (l < 3 or l == L - 1):
