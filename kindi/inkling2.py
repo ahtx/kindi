@@ -227,6 +227,10 @@ def _compile_cpu():
     lib.ik_selftest_rowdot.restype = ctypes.c_int
     lib.ik_bench_group.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     lib.ik_bench_group.restype = ctypes.c_double
+    lib.ik_get_moe_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
+    lib.ik_get_moe_split.restype = None
+    lib.ik_get_dense_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
+    lib.ik_get_dense_split.restype = None
     lib.ik_max_batch.argtypes = []
     lib.ik_max_batch.restype = ctypes.c_int
     lib.ik_n_threads.argtypes = []
@@ -920,6 +924,12 @@ class Engine(object):
         tm = (ctypes.c_double * 6)()
         self.lib.ik_get_profile(cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)), tm)
         d = {"emb": tm[0], "attn": tm[1], "dense": tm[2], "moe": tm[3], "head": tm[4], "total": tm[5]}
+        ms = (ctypes.c_double * 3)()
+        self.lib.ik_get_moe_split(ms)
+        d["moe_gu"], d["moe_q8"], d["moe_dn"] = ms[0], ms[1], ms[2]
+        ds = (ctypes.c_double * 2)()
+        self.lib.ik_get_dense_split(ds)
+        d["dense_wo"], d["dense_prep"] = ds[0], ds[1]
         if reset:
             self.lib.ik_reset_timers()
         return cnt, d

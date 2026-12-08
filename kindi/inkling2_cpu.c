@@ -1151,6 +1151,52 @@ static inline float hsum256(__m256 v) {
     return (r[0] + r[1] + r[2] + r[3]) + (r[4] + r[5] + r[6] + r[7]);
 }
 
+/* Q4_K (144 B) / Q5_K (176 B) row dot straight from the packed fields: 32 values per maddubs,
+ * one fmadd per 32-value group, one horizontal sum per row. value = dd*q - dm. */
+static float ik_q4k_row_dot(const uint8_t* row, int cols, const int8_t* xq, const float* xd,
+                            const int* sx, int q5) {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i m10 = _mm256_set1_epi8(0x10);
+    __m256 vacc = _mm256_setzero_ps();
+    float accm = 0.f;
+    const int nb = cols / QK_K;
+    const size_t bs = q5 ? 176u : 144u;
+    for (int bk = 0; bk < nb; bk++) {
+        const uint8_t* b = row + (size_t)bk * bs;
+        const float d = ikdeq_h2f((uint16_t)(b[0] | (b[1] << 8)));
+        const float dmin = ikdeq_h2f((uint16_t)(b[2] | (b[3] << 8)));
+        int sc[8], mn[8];
+        ikdeq_k_scale_min(b + 4, sc, mn);
+        const uint8_t* qs = b + (q5 ? 48 : 16);
+        const uint8_t* qh = q5 ? b + 16 : NULL;
+        const int8_t* xt = xq + (size_t)bk * QK_K;
+        const float* dt = xd + (size_t)bk * 8;
+        for (int g = 0; g < 8; g++) {
+            __m256i v = _mm256_loadu_si256((const __m256i*)(qs + 32 * (g >> 1)));
+            v = (g & 1) ? _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f)
+                        : _mm256_and_si256(v, m0f);
+            if (q5) {
+                __m256i hm = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)qh),
+                                              _mm256_set1_epi8((char)(1u << g)));
+                hm = (g < 4) ? _mm256_sll_epi16(hm, _mm_cvtsi32_si128(4 - g))
+                             : _mm256_srl_epi16(hm, _mm_cvtsi32_si128(g - 4));
+                v = _mm256_or_si256(v, _mm256_and_si256(hm, m10));
+            }
+            const __m256i p = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(v, _mm256_loadu_si256((const __m256i*)(xt + 32 * g))), ones);
+            const int sb = bk * 16 + 2 * g;
+            const float ddt = dt[g];
+            vacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p),
+                                   _mm256_set1_ps(ddt * d * (float)sc[g]), vacc);
+            accm = fmaf(ddt * dmin * (float)mn[g], (float)(sx[sb] + sx[sb + 1]), accm);
+        }
+    }
+    return hsum256(vacc) - accm;
+}
+
+/* Q6_K (210 B) row dot: fused fields-to-dot disabled (qh bit-extraction bug in the vector path) */
+
 static inline float x_dot16(__m128i q, const int8_t* x, int sx) {
     __m128i p = _mm_maddubs_epi16(q, _mm_loadu_si128((const __m128i*)x));
     p = _mm_madd_epi16(p, _mm_set1_epi16(1));
@@ -1162,6 +1208,14 @@ static inline float x_dot16(__m128i q, const int8_t* x, int sx) {
 /* Expand one 16-value group (group index g = 0..15 within a 256-value superblock). Returns 0 when the
  * type is not a grid format here. */
 static inline float ik_block_d(const uint8_t* blk) { return ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8))); }
+
+/* wall-clock split of the MoE stage: gate/up, the post-gu quantize, down (instrumentation for tuning) */
+static double g_moe_split[3];
+void ik_get_moe_split(double* out) { out[0] = g_moe_split[0]; out[1] = g_moe_split[1]; out[2] = g_moe_split[2]; }
+
+/* and the dense's two halves: the attention-output projection, and the FFN pre-MoE prep */
+static double g_dense_split[2];
+void ik_get_dense_split(double* out) { out[0] = g_dense_split[0]; out[1] = g_dense_split[1]; }
 
 static inline int ik_group16(int ty, float d, const uint8_t* blk, int g, __m128i* qv, float* sc, float* bi) {
     const int half = g & 1, s32 = g >> 1;
@@ -1342,6 +1396,34 @@ int ik_selftest_rowdot(int ty, const uint8_t* row, int cols) {
     if (getenv("IK_ST_DEBUG"))
         fprintf(stderr, "  rowdot ty %d: per-16 %g lane %g rel %.3e\n", ty, a, b, rel);
     return rel < 1e-4f ? 0 : 1;
+#else
+    (void)ty; (void)row; (void)cols;
+    return 2;
+#endif
+}
+
+/* test hook: the fused Q4_K/Q5_K/Q6_K row dot against the verified row decoder; 0 = agree */
+int ik_selftest_rowdot_km(int ty, const uint8_t* row, int cols) {
+#if IK_AVX2
+    ik_sign8_init();
+    static int8_t xq[IKDEQ_MAX_COLS];
+    static int sx[IKDEQ_MAX_COLS / 16];
+    static float rowd[IKDEQ_MAX_COLS];
+    float xd[IKDEQ_MAX_COLS / 32];
+    for (int i = 0; i < cols; i++) xq[i] = (int8_t)(((i * 37 + 11) % 255) - 127);
+    for (int i = 0; i < cols / 32; i++) xd[i] = 0.011f + 0.017f * (float)(i % 13);
+    ik_sx16(xq, cols, sx);
+    float got;
+    if (ty == 12 || ty == 13) got = ik_q4k_row_dot(row, cols, xq, xd, sx, ty == 13);
+    else if (ty == 14) got = 0.f;  /* Q6_K fast path disabled */
+    else return 2;
+    ikdeq_row(ty, row, rowd, cols);
+    double ref = 0.0;
+    for (int i = 0; i < cols; i++) ref += (double)rowd[i] * (double)xq[i] * (double)xd[i / 32];
+    const double rel = fabs((double)got - ref) / (fabs(ref) + 1e-9);
+    if (getenv("IK_ST_DEBUG"))
+        fprintf(stderr, "  km rowdot ty %d: fast %.6f ref %.6f rel %.3e\n", ty, (double)got, ref, rel);
+    return rel < 1e-4 ? 0 : 1;
 #else
     (void)ty; (void)row; (void)cols;
     return 2;
@@ -1876,7 +1958,7 @@ static void gemv_job(int t, void* a) {
                     }
                 }
             } else if (m->type == 12 || m->type == 13) {
-                /* Q4_K / Q5_K dense: block decode + maddubs, with the min term on sum(x) */
+                /* Q4_K / Q5_K dense: fused fields-to-dot kernel (the decode-to-bytes form is the fallback) */
                 const size_t rb = ikdeq_row_bytes(m->type, m->cols);
                 const int grp = rem < 4 ? rem : 4;
                 const int q5 = (m->type == 13);
@@ -1885,6 +1967,12 @@ static void gemv_job(int t, void* a) {
                     const int8_t* xt = op->xq + (size_t)tt * op->xs;
                     const float* dt = op->xd + (size_t)tt * (op->xs / QK_Q8);
                     ik_sx16(xt, m->cols, sx);
+#if IK_AVX2
+                    for (int j = 0; j < grp; j++)
+                        op->y[(size_t)tt * op->ys + r + j] =
+                            ik_q4k_row_dot(m->data + (size_t)(r + j) * rb, m->cols, xt, dt, sx, q5);
+                    continue;
+#endif
                     for (int j = 0; j < grp; j++) {
                         const uint8_t* row = m->data + (size_t)(r + j) * rb;
                         float acc = 0.f;
@@ -1905,7 +1993,7 @@ static void gemv_job(int t, void* a) {
                     }
                 }
             } else if (m->type == 14) {
-                /* Q6_K dense: block decode to biased int8 + maddubs dots (16 values per instruction) */
+                /* Q6_K dense: fused fields-to-dot kernel disabled (qh bit-extraction bug) */
                 const size_t rb = ikdeq_row_bytes(m->type, m->cols);
                 const int grp = rem < 4 ? rem : 4;
                 int sx[IKDEQ_MAX_COLS / 16];
@@ -3354,8 +3442,10 @@ static void run_moe_cpu(int ip, int T, const float* x_in, const int8_t* xq, cons
         return;
     }
 
+    const double ts0 = now_sec();
     atomic_store(&MW.next, 0);
     kp_run(moe_gu_job, NULL);
+    const double ts1 = now_sec();
 
     if (__builtin_expect(g_imat && g_imat->enabled, 0)) {
         for (int u = 0; u < MO.uniq_n; u++) {
@@ -3372,8 +3462,13 @@ static void run_moe_cpu(int ip, int T, const float* x_in, const int8_t* xq, cons
         if (pl->exp_dn_type == TY_NVFP4)
             q8_to_nv(MO.hq + (size_t)p * IK_FF, IK_FF, MO.hnv + (size_t)p * IK_FF);
     }
+    const double ts2 = now_sec();
     atomic_store(&MW.next, 0);
     kp_run(moe_dn_job, NULL);
+    const double ts3 = now_sec();
+    g_moe_split[0] += ts1 - ts0;
+    g_moe_split[1] += ts2 - ts1;
+    g_moe_split[2] += ts3 - ts2;
 }
 
 int ik_cpu_moe_slots(int il, int ip, int T, const float* x_in, const int* sel, const uint8_t* skip_mask, float* slot_outs) {
@@ -3581,6 +3676,7 @@ static void run_layer(int il, int ip, int T, int pos0, float* cur, float* blks[]
 
     double t4 = now_sec();
     M.timers[2] += t4 - t3;
+    g_dense_split[0] += t4 - t3;
 
     do_convolve(M.buf_o, IK_D, T, pl->attn_post_conv, NULL, hist_slot, trace_slot, 2 * IK_GQADIM);
 
@@ -3640,6 +3736,7 @@ static void run_layer(int il, int ip, int T, int pos0, float* cur, float* blks[]
 
     double t5 = now_sec();
     M.timers[2] += t5 - t4;
+    g_dense_split[1] += t5 - t4;
 
     if (M.gpu.moe_start)
         M.gpu.moe_start(M.gpu.ctx, ip, T, M.buf_ffnin, M.buf_xq, M.buf_xd, sel, wsel, on_gpu_mask);
@@ -3984,7 +4081,7 @@ void ik_get_profile(uint64_t* exp_counts, double* timers6) {
     if (exp_counts) memcpy(exp_counts, M.exp_counts, sizeof(M.exp_counts));
     if (timers6) memcpy(timers6, M.timers, sizeof(M.timers));
 }
-void ik_reset_timers(void) { memset(M.timers, 0, sizeof(M.timers)); }
+void ik_reset_timers(void) { memset(M.timers, 0, sizeof(M.timers)); memset(g_moe_split, 0, sizeof(g_moe_split)); memset(g_dense_split, 0, sizeof(g_dense_split)); }
 int ik_n_threads(void) { return KP.n; }
 int ik_max_batch(void) { return IK_MAXB; }
 float* ik_conv_hist_ptr(void) { return M.conv_hist; }

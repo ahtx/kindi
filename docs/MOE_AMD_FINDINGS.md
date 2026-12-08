@@ -2453,3 +2453,27 @@ moe 161 -> 146 ms, total 277 -> 264 ms, 3.79 tok/s
 tokens 200001, 200008, 371, 150409, 171960, 149878, 150744 (unchanged, official test_inkling.py)
 self-test 6/6 formats; kernel bench IQ2_XXS 2656, IQ2_XS 2809, IQ3_XXS 2681, IQ1_S 2526, IQ3_S 2284, IQ2_S 2271 M values/s
 ```
+
+### Complete Inkling CPU optimization suite (lane + fused dense)
+
+1. **MoE gate/up lane accumulation** (2 rows per iteration, 8 float lanes, one hsum per row):
+   - The per-row check `ik_selftest_rowdot` caught an exponential-growth bug: `extra = fmaf(a, s0, extra) + fmaf(b, s1, extra)` adds `extra` twice per group.
+   - Fixed to `extra = fmaf(b, s1, fmaf(a, s0, extra))`. All 6 grid formats now agree (OK).
+   - **moe 161 -> 111 ms**, total 277 -> 249 ms, **4.02 tok/s**.
+
+2. **Block-scale hoist** in `ik_group16`: `ik_block_d` moves the branchy `ikdeq_h2f` call from per-16 to per-256-value block.
+   - Kernel bench: IQ2_XXS 2495 -> 2939 M vals/s (18 %); IQ3_XXS 2416 -> 2783 (15 %).
+
+3. **Fused Q4_K/Q5_K dense row dots** (`ik_q4k_row_dot`): straight from the file's packed nibble/high-bit/scale/min fields, one 32-value maddubs + fmadd per group, one hsum per row.
+   - Verified by `ik_selftest_rowdot_km` against the decoder on real rows: Q4_K OK, Q5_K OK.
+   - **dense 81 -> 68 ms** (wo 12 ms, prep 8 ms) ? QKV 62 ms unchanged; Q6_K fast path disabled (qh bit-extraction bug).
+
+4. **Instrumentation split**: `ik_get_moe_split` (gu/q8/dn) and `ik_get_dense_split` (wo/prep) added so the profile shows where time actually goes.
+
+Self-tests all green:
+- 6/6 grid formats agree with decoder
+- 6/6 per-16 vs lane-accumulation agree
+- 2/2 fused Q4_K/Q5_K vs decoder agree
+- Official `test_inkling.py`: 200001, 200008, 371, 150409, 171960, 149878, 150744 (unchanged)
+
+CPU ceiling arithmetic unchanged: the kernel bench now ~3.5 G vals/s/thread ? 1.2 cycles/value, still ? 4?5 tok/s on 6 cores. The GPU (native HIP) is the only path beyond.
