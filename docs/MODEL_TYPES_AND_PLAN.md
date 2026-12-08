@@ -137,23 +137,25 @@ launch) replaced the per-key block reduction: 99.3 -> 36.6 ms per 10 layers at p
 `k_moe_attn` had `sc[512]` and `k_moe_attnT` `sc[1024]`, so decode past position 512 and prefill past
 1024 were writing past the score array. 4K read: 153.4 -> 166.6 tok/s.
 
-### Current 4K chunk budget (Ornith, T=32, measured by omission)
+### Current 4K chunk budget (Ornith, measured by omission, before the f32mvT fix)
 
 ```
-chunk with experts    180.50 ms   (177.3 tok/s)
-chunk without         105.45 ms   (303.5 tok/s)
-routed experts         75.05 ms
-attention              36.6  ms   (measured at pos 4096)
-dense + gdn + norms + head + routing + glue  68.9 ms
+chunk with experts    180.5 ms (177.3 tok/s)   -> now 142.5 ms (224.5 tok/s) at T=32
+routed experts         77.1 ms
+shared expert          25.0 ms   (7 ms of GEMMs + ~18 ms of the F32 gate row through gemmT32)
+head                    6.8 ms
+attention              36.6 ms at a 4K prefix
 ```
 
-4K read: 177.3 (T=32) / 183.5 (T=64) / **182.5 tok/s (T=128)**, all ending on the same last-chunk argmax
-(6481). 256 tokens: 192.2 tok/s. Decode: 60.20 / 73.83 / 59.89 tok/s, tokens 11751 -> 13.
+`k_moe_gemmT32` spent ~0.24 ms per call regardless of rows (dynamic `acc[32]` in scratch) and every F32
+product used it: router, shared gate, ssm_beta/alpha. Replaced by `k_moe_f32mvT` (one warp per
+(row, token), bit-identical to f32mv), which took the 4K read from 182.5 to **243.3 tok/s** (T=128) and
+the 256-token read from 192 to 250.9 tok/s.
 
-The chunk graph is implemented (position read from a device scalar, kernel-only `chunk_dev`) but is
-neutral on the batched path and 1.5x slower when a dense matrix is per-row (8k graph nodes), so it is off
-by default. The host is already hidden behind device work, so launch overhead is not a lever here.
+MTP: the verify-chunk break-even was measured (T=1 45.7 / T=2 57.3 / T=3 67.3 / T=8 116.0 ms against
+15.6 ms per decoded token); even after this fix a 3-token chunk (~50 ms) is above 3 x 15.6 ms, so the loop
+only pays as a batched verify inside the weight-resident decode engine (~20% ceiling). Drafter and the
+bit-exact T=3 verify chunk are ready for that.
 
-Next in cost order: the routed expert block scheduling (75 ms, issue-bound per-warp with 524k warps per
-layer at np=256) and attention (36.6 ms at a 4K prefix), then the dense/gdn 69 ms; then the remaining
-open items (MTP, f16mv, 122B, qwen4exp, Inkling, DSV4, K2).
+Next in cost order: the routed experts (77 ms), attention (36.6 ms at 4K), the shared expert's remaining
+~18 ms, then the wider open items (122B, qwen4exp, Inkling IQ1_S, DSV4/K2).

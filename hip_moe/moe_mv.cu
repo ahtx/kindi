@@ -448,6 +448,22 @@ extern "C" __global__ void k_moe_bf16mv(const u8* W, int rows, int cols, const f
     if (lane == 0) Y[row] = a;
 }
 
+/* Batched F32 row dot: one warp per (row, token), the same lane-strided sum and warp tree as f32mv, so it
+ * is bit-identical to calling f32mv once per token - but one launch covers the whole chunk and the cost
+ * scales with rows instead of a single warp sweeping every token (the router and the shared-expert gate
+ * are exactly this shape: few rows, many columns). */
+extern "C" __global__ void k_moe_f32mvT(const float* W, int rows, int cols, const float* X, float* Y,
+                                        int T, int ldy) {
+    const int r = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+    if (r >= rows || t >= T) return;
+    const float* w = W + (long long)r * cols;
+    const float* x = X + (long long)t * cols;
+    float a = 0.f;
+    for (int c = lane; c < cols; c += 32) a = __fmaf_rn(w[c], x[c], a);
+    for (int o = 16; o; o >>= 1) a += __shfl_down(a, o, 32);
+    if (lane == 0) Y[(long long)t * ldy + r] = a;
+}
+
 /* softmax over n, then the K largest (by value, lowest index on a tie), renormalized */
 extern "C" __global__ void k_moe_topk(const float* L, int n, int K, int* IDX, float* Wt) {
     __shared__ float s[256];

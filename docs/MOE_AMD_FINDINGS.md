@@ -1645,3 +1645,37 @@ as a batched verify inside the weight-resident decode engine, and even there the
 streams 8 experts/layer, three tokens up to 24, dedup ~1.5x at 67% agreement => ~2x a step, not 1x).
 Recorded rather than built. The drafter forward, its 67% engine-state acceptance and the bit-exact T=3
 verify chunk are ready if that ~20% is prioritised.
+## Found and fixed the 4K chunk's hidden cost: gemmT32's scratch accumulator
+
+`k_moe_gemmT32` (the batched F32 row dot) is one warp per row with `acc[32]` indexed by a *dynamic* token
+index. The compiler puts that array in scratch, so the warp sweeps `cols/32` blocks x 32 tokens of
+load/fma/store, and the cost is almost independent of the row count:
+
+```
+gemmT32 rows=1   cols=2048 T=32 : 0.2377 ms
+gemmT32 rows=256 cols=2048 T=32 : 0.2666 ms
+```
+
+Four F32 matrices per GDN layer go through it - `ffn_gate_inp` (router), `ffn_gate_inp_shexp` (shared
+gate), `ssm_beta`, `ssm_alpha` - i.e. 80-140 calls per chunk at ~0.24 ms each. That is the ~41 ms the
+omission probes could not attribute to real work (the shared-expert block's GEMMs were only 7 ms of the
+25 ms it "cost"; the rest was its gate row).
+
+`k_moe_f32mvT` replaces it: one warp per (row, token), the same lane-strided sum and warp tree as
+`f32mv`, so it is **bit-identical** to calling f32mv once per token, in one launch. `gmv` now routes
+every F32 product through it.
+
+### Verified
+
+```
+Ornith 4K:  T=32  174.4 -> 224.5 tok/s (183.4 -> 142.5 ms/chunk)
+            T=64  183.5 -> 239.1 tok/s
+            T=128 182.5 -> 243.3 tok/s (701.5 -> 526.2 ms/chunk)   <- new best 4K read
+Ornith 256 tokens: 192 -> 250.9 tok/s
+Tiel UD-Q5_K 32 tokens: 178.8 -> 193.6 tok/s
+5-id check on Ornith / Qwen3.5 / Tiel / Tiel-APEX: 11751 with unchanged top5
+```
+
+The decode engine is untouched (it calls `f32mv` per token, not `gmv`). The MTP break-even measured
+earlier shifts with this: a 3-token chunk drops from 67.3 to ~50 ms (the fixed F32 rows were a large part
+of it), still above the 3 x 15.6 ms break-even, so the conclusion on the loop stands.

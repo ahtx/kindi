@@ -274,6 +274,12 @@ class Kernels(object):
         self.fn("k_moe_gemmT8")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), xq, xs, y,
                                                      np.int32(T), np.int32(ldy)))
 
+    def f32mvT(self, w, rows, cols, x, y, T, ldy):
+        """batched F32 row dot, one warp per (row, token); bit-equal to f32mv per token."""
+        fence.need(w, 0, 4 * int(rows) * int(cols), "f32mvT W"); fence.need(x, 0, 4 * int(T) * int(cols), "f32mvT x")
+        self.fn("k_moe_f32mvT")((int(rows), int(T)), (32,),
+                                (w, np.int32(rows), np.int32(cols), x, y, np.int32(T), np.int32(ldy)))
+
     def gemmT32(self, w, rows, cols, x, y, T, ldy):
         """batched F32 GEMM, bit-equal to f32mv."""
         fence.need(w, 0, 4 * int(rows) * int(cols), "gemmT32 W"); fence.need(x, 0, 4 * int(T) * int(cols), "gemmT32 x")

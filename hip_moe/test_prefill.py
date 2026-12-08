@@ -147,8 +147,7 @@ def main():
                 K.gemmT8(wt_, rows, cols, xq[b0 * cols:], xs[b0 * nb:], y[b0:], min(32, n - b0), ldy)
             return
         if ty == 0:
-            for b0 in range(0, n, 32):
-                K.gemmT32(wt_, rows, cols, xf[b0 * cols:], y[b0:], min(32, n - b0), ldy)
+            K.f32mvT(wt_, rows, cols, xf, y, n, ldy)
             return
         for t in range(n):
             yr = y[t] if getattr(y, 'ndim', 2) == 2 else y[t * ldy:t * ldy + rows]
