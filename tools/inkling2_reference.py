@@ -304,11 +304,15 @@ class InklingModel:
         data = tensor.data if rows is None else tensor.data[rows]
         if int(tensor.tensor_type) == 42:
             # Q2_0: 64 values in 18 bytes, d(fp16) + 16 bytes of 2-bit codes, value = d * (code - 1)
-            blocks = np.asarray(data, dtype=np.uint8).reshape(-1, 18)
+            raw = np.asarray(data, dtype=np.uint8)
+            # the reader keeps (leading dims..., bytes of a row); one Q2_0 block is 18 bytes for 64 values
+            lead = raw.shape[:-1]
+            blocks = raw.reshape(-1, 18)
             d = blocks[:, 0:2].copy().view(np.float16).astype(np.float32).reshape(-1)
             qs = blocks[:, 2:18]
             q = np.stack([(qs >> (2 * k)) & 3 for k in range(4)], axis=2).reshape(-1, 64)
-            return (d[:, None] * (q.astype(np.float32) - 1.0)).reshape(-1).astype(np.float32)
+            out = (q.astype(np.float32) - 1.0) * d[:, None]
+            return out.reshape(tuple(lead) + (raw.shape[-1] // 18 * 64,)).astype(np.float32)
         return np.asarray(gguf.dequantize(data, tensor.tensor_type), dtype=np.float32)
 
     def weight(self, layer: int, name: str) -> np.ndarray:
