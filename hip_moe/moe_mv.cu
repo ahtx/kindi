@@ -428,9 +428,11 @@ extern "C" __global__ void k_moe_rms(const float* X, const float* W, float* Y, i
     float v[8];
     float s = 0.f;
     for (int i = 0; i < 8; i++) { const int k = j * 8 + i; v[i] = (k < n) ? X[k] : 0.f; s = __fmaf_rn(v[i], v[i], s); }
+    for (int k = 2048 + j; k < n; k += blockDim.x) { const float u = X[k]; s = __fmaf_rn(u, u, s); }
     s = block_sum8(s, s8, j);
     const float r = rsqrtf(s / (float)n + eps);
     for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < n) Y[k] = v[i] * r * W[k]; }
+    for (int k = 2048 + j; k < n; k += blockDim.x) Y[k] = X[k] * r * W[k];
 }
 
 extern "C" __global__ void k_moe_addscale(const float* A, const float* B, float* Y, int n, float s) {
@@ -1047,9 +1049,11 @@ extern "C" __global__ void k_moe_rmsT(const float* X, const float* W, float* Y, 
     float* y = Y + (long long)t * n;
     float v[8]; float s = 0.f;
     for (int i = 0; i < 8; i++) { const int k = j * 8 + i; v[i] = (k < n) ? x[k] : 0.f; s = __fmaf_rn(v[i], v[i], s); }
+    for (int k = 2048 + j; k < n; k += blockDim.x) { const float u = x[k]; s = __fmaf_rn(u, u, s); }
     s = block_sum8(s, s8, j);
     const float r = rsqrtf(s / (float)n + eps);
     for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < n) y[k] = v[i] * r * W[k]; }
+    for (int k = 2048 + j; k < n; k += blockDim.x) y[k] = x[k] * r * W[k];
 }
 
 /* Fused RMS norm + Q8 activation: one block per row computes the norm (the same block_sum8 reduction

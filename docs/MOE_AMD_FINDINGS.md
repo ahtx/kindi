@@ -1989,3 +1989,27 @@ Where the 15.6 ms/token of the A3B decoder goes: the head 1.5, the expert weight
 about 6 ms of DRAM traffic - and the remaining ~10 ms is the 40-layer chain of small kernels running
 below DRAM rate, the same inefficiency that defeated eight expert mappings and two attention forms on the
 prefill side.
+## Ornith-122B layer 0 runs and verifies; the blocker was a width cap in the norm kernels
+
+`hip_moe/test_ornith122_layer.py` runs one GDN layer of the 122B at its real dimensions - H=3072,
+C = 2*nk*dk + nv*dv = 12288 (nk=16, dk=128, nv=64, dv=128), experts Fd=1024, 256 x top-8, conv kw=4 -
+with all 256 of that layer's experts resident (2.1 GB) and compares against `kindi/qwen35moe_ref.py`:
+
+```
+proj qkv 2.5e-3   proj beta 4.1e-3   gdn 2.95e-3   moe 9.7e-3   layer hidden 2.87e-3
+```
+
+### The bug it exposed
+
+`k_moe_rms` and `k_moe_rmsT` give each of 256 threads 8 consecutive values - two thousand and forty-eight
+values per row. The 122B's H is 3072, so the top 1024 values of every normalised row were **never written**
+(x kept whatever the buffer held). Every projection was therefore wrong for that model (qkv rel 0.22, the
+tiny 64-row beta 0.31), while the 35B (H=2048) was exact, which is why it had gone unnoticed. Both kernels
+now take a strided tail (`for k = 2048 + tid; k < n; k += 256`), leaving n <= 2048 **bit-identical** - the
+four 35B-family models still give 11751 with unchanged top5s and Ornith still decodes 11751 -> 13 at
+59.69 tok/s.
+
+This was the prerequisite for the 122B: its kernels now handle the dims. What still stands between the
+layer test and the model is capacity, not arithmetic - the dense weights alone are ~9.3 GB against a 12 GB
+card, so the whole-model design is a CPU-dense (or layer-streamed) split with the expert plan decoder, and
+that is the next piece of work rather than a dim parameterisation.
