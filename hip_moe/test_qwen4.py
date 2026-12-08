@@ -307,6 +307,9 @@ def body():
             gmv(d["so"][0], d["so"][1], H, nv * dv, oq, os_, oa_, o, y, H)
         K.hc_write(h, y, WR, hc, H)
         mixer(d["fn"], d["fd"], d["fu"], d["fi"])
+        if NOMOE:
+            K.hc_write(h, y, WR, hc, H)
+            continue
         K.q8_into(x, H, hq8, hs8, ha8)
         gmv(d["router"][0], d["router"][1], n_exp, H, hq8, hs8, ha8, x, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
@@ -321,17 +324,24 @@ def body():
             slots = [ensure(l, e, pinned) for e in ids]
             for i in range(nused):
                 pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
-        K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
-        K.q8_into(he, nused * fd, hq, hs, ha)
-        K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
-        K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
-        for nm, rows_, buf, ldy in (("shg", fd, shg, fd), ("shu", fd, shu, fd)):
-            gmv(d[nm][0], d[nm][1], rows_, H, hq8, hs8, ha8, x, buf, ldy)
-        K.silu_mul(shg, shu, shh, fd)
-        K.q8_into(shh, fd, shq, shs, sha)
-        gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
-        gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, x, sg, 1)
-        K.addgatedT(yexp, ysh, sg, y, H, 1)
+        if NOEXP:
+            yexp[...] = 0.0
+        else:
+            K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
+            K.q8_into(he, nused * fd, hq, hs, ha)
+            K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
+            K.combineT(parts, pwt, ptok, nused, H, 1, yexp)
+        if NOSH:
+            K.addscale(yexp, yexp, y, H, 0.0)
+            K.addscale(yexp, yexp, y, H, 1.0)
+        else:
+            for nm, rows_, buf, ldy in (("shg", fd, shg, fd), ("shu", fd, shu, fd)):
+                gmv(d[nm][0], d[nm][1], rows_, H, hq8, hs8, ha8, x, buf, ldy)
+            K.silu_mul(shg, shu, shh, fd)
+            K.q8_into(shh, fd, shq, shs, sha)
+            gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
+            gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, x, sg, 1)
+            K.addgatedT(yexp, ysh, sg, y, H, 1)
         K.hc_write(h, y, WR, hc, H)
         if (DEBUG or TAP is not None) and not GRAPHING:
             torch.cuda.synchronize()
@@ -406,6 +416,12 @@ def make_graphs():
 TAP = None
 REFLOG = None
 GRAPHING = False
+NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))     # probe: skip the routed experts
+NOSH = int(os.environ.get("KINDI_NOSH", "0"))      # probe: skip the shared expert
+NOMOE = int(os.environ.get("KINDI_NOMOE", "0"))    # probe: skip the whole MoE
+NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))     # probe: skip the routed experts
+NOSH = int(os.environ.get("KINDI_NOSH", "0"))      # probe: skip the shared expert
+NOMOE = int(os.environ.get("KINDI_NOMOE", "0"))    # probe: skip the whole MoE
 if __name__ == "__main__":
     TAPF = os.path.join(os.environ.get("TEMP", "."), "qwen4-tap.npz")
     if os.environ.get("KINDI_TAP"):

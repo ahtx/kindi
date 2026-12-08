@@ -154,6 +154,10 @@ class Kernels(object):
         self.fn("k_moe_f32mv")((int(rows),), (32,), (w, np.int32(rows), np.int32(cols), x, y))
 
     def topk(self, logits, n, k, idx, wt):
+        """softmax + top-K + renormalise; the block-wide version when it fits (bit-identical output)."""
+        if int(n) <= 256 and int(k) <= 32:
+            self.fn("k_moe_topk_par")((1,), (256,), (logits, np.int32(n), np.int32(k), idx, wt))
+            return
         self.fn("k_moe_topk")((1,), (256,), (logits, np.int32(n), np.int32(k), idx, wt))
 
     def addgated(self, a, b, sg, y, n):

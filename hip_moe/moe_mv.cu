@@ -553,6 +553,46 @@ extern "C" __global__ void k_moe_addgated(const float* A, const float* B, const 
     if (k < n) Y[k] = __fmaf_rn(1.f / (1.f + __expf(-SG[0])), B[k], A[k]);
 }
 
+/* The same softmax + top-K as k_moe_topk (which is one thread: 65 us per call on the 6700 XT, 40 calls a
+ * token), with every pick a block-wide max. Ties go to the lowest index, as the serial scan's `s[i] > bv`
+ * does, and the weights are normalised by the picks' sum, so IDX/Wt are bit-identical to the serial kernel.
+ * n <= 256, K <= 32. */
+extern "C" __global__ void k_moe_topk_par(const float* L, int n, int K, int* IDX, float* Wt) {
+    __shared__ float s[256], red[8], val[32], ssum;
+    __shared__ int bi;
+    const int j = threadIdx.x, warps = blockDim.x >> 5;
+    const float x = (j < n) ? L[j] : -1e30f;
+    const float mx = block_max_w(x, red, j, warps);
+    s[j] = (j < n) ? __expf(x - mx) : 0.f;
+    __syncthreads();
+    /* the softmax denominator is summed sequentially in one thread (n <= 256 adds), so the divisions
+       are the serial kernel's own and the weights come out bit-identical, not merely equal */
+    if (j == 0) {
+        float t = 0.f;
+        for (int i = 0; i < n; i++) t += s[i];
+        ssum = t;
+    }
+    __syncthreads();
+    s[j] = (j < n) ? (s[j] / ssum) : -1.f;
+    __syncthreads();
+    for (int k = 0; k < K; k++) {
+        const float c = s[j];
+        const float m = block_max_w(c, red, j, warps);
+        if (j == 0) bi = n;
+        __syncthreads();
+        if (c == m) atomicMin(&bi, j);
+        __syncthreads();
+        if (j == 0) { IDX[k] = bi; val[k] = m; }
+        if (j == bi) s[j] = -1.f;
+        __syncthreads();
+    }
+    if (j == 0) {
+        float tk = 0.f;
+        for (int k = 0; k < K; k++) tk += val[k];
+        for (int k = 0; k < K; k++) Wt[k] = (tk > 0.f) ? (val[k] / tk) : 0.f;
+    }
+}
+
 /* ---- qwen4exp glue: hyper-connection mixers over hc streams of H, PLE branch, gated GDN ---- */
 /* X[h] = (1/hc) sum_g sigmoid(G[g*H + h]) * HN[g*H + h]   (the mixer's branch input) */
 extern "C" __global__ void k_moe_hc_mix(const float* G, const float* HN, float* X, int hc, int H) {

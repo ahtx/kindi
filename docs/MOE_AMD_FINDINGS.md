@@ -2146,3 +2146,27 @@ own type. `lr` is now taken from `hc_attn_down`'s row count instead of being har
 `KINDI_MODE=plan KINDI_GRAPH=1 KINDI_USAGE=...` is the fast path; the usage file comes from
 `KINDI_MODE=calib` over the prompt plus 12 generated tokens. Captures are 0.1 s; replays advance the
 position through `posd` and the PLE history through the two captured graphs.
+## k_moe_topk was one thread: 65 us per call, 2.6 ms of every token
+
+The router's softmax+top-K ran entirely in thread 0 of a 256-thread block: 256 `__expf` calls and 8
+scans of all 256 values, serial. Measured inside a captured graph it is **64.8 us per call**, which is
+2.6 ms of a 40-layer token - more than the routed experts' own 3.5 ms. `k_moe_topk_par` does the eight
+picks as block-wide maxima and keeps the serial kernel's arithmetic exactly: the softmax denominator is
+summed sequentially by thread 0 (256 adds), every value is divided by it, and the weights are
+normalised by the picks' own sum. Ties resolve to the lowest index, as the serial `s[i] > bv` scan did.
+
+```
+equivalence  200 random cases (n = 256/180, ties, scaled logits): 0 mismatches, idx and weights bit-equal
+timing       64.76 us -> 9.05 us per call (7.2x)
+```
+
+End to end, same tokens everywhere:
+
+| engine | before | after |
+|---|---|---|
+| Qwen4-35B (plan+graph) | 19.0 ms | 17.5 ms (57 tok/s) |
+| Ornith-35B A3B (graph, 11751 -> 13) | 16.6 ms, 60.20 tok/s | 15.9 ms, **62.89 tok/s** |
+| Ornith-122B (plan) | 0.04-0.06 s | 0.04-0.06 s, top5 unchanged |
+
+The wrapper (`Kernels.topk`) picks the block-wide kernel for n <= 256 and K <= 32 and keeps the serial
+one as the fallback; `topkT` (the prefill form) is untouched.
