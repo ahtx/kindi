@@ -168,8 +168,8 @@ def main():
                 gmv(d["q"], d["ty_q"], 2 * nh * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qg"], n, 2 * nh * hd)
                 gmv(d["k"], d["ty_k"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["kk"], n, nkv * hd)
                 gmv(d["v"], d["ty_v"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["vv"], n, nkv * hd)
-                K.attnT(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, pos0, d["kc"], d["vc"],
-                        buf["o"], nh, nkv, hd, rdim, eps, scale, n)
+                K.attnT2(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, pos0, d["kc"], d["vc"],
+                         buf["o"], nh, nkv, hd, rdim, eps, scale, n, CTX)
                 K.q8_into(buf["o"], n * nh * hd, buf["oq"], buf["os"], buf["oa"])
                 gmv(d["o"], d["ty_o"], H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"], n, H)
             else:

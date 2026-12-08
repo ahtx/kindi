@@ -224,7 +224,6 @@ class Kernels(object):
                                np.float32(eps), np.int32(T)))
 
     def attnT(self, qg, kx, vx, qn, kn, invf, pos0, kc, vc, o, nh, nkv, hd, rdim, eps, scale, T):
-        """batched chunked-causal attention, one block per (head, token)."""
         fence.need(qg, 0, 4 * T * 2 * nh * hd, "attnT qg"); fence.need(kx, 0, 4 * T * nkv * hd, "attnT kx")
         fence.need(o, 0, 4 * T * nh * hd, "attnT O")
         fence.need(kc, 0, 4 * (pos0 + T) * nkv * hd, "attnT KC"); fence.need(vc, 0, 4 * (pos0 + T) * nkv * hd, "attnT VC")
@@ -232,6 +231,19 @@ class Kernels(object):
                                (qg, kx, vx, qn, kn, invf, np.int32(pos0), kc, vc, o,
                                 np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
                                 np.float32(eps), np.float32(scale), np.int32(T)))
+
+    def attnT2(self, qg, kx, vx, qn, kn, invf, pos0, kc, vc, o, nh, nkv, hd, rdim, eps, scale, T, cap):
+        """tiled chunked attention: KV rows written by their own launch, then a warp per key."""
+        fence.need(qg, 0, 4 * T * 2 * nh * hd, "attnT2 qg"); fence.need(kx, 0, 4 * T * nkv * hd, "attnT2 kx")
+        fence.need(vx, 0, 4 * T * nkv * hd, "attnT2 vx"); fence.need(o, 0, 4 * T * nh * hd, "attnT2 O")
+        fence.need(kc, 0, 4 * (pos0 + T) * nkv * hd, "attnT2 KC"); fence.need(vc, 0, 4 * (pos0 + T) * nkv * hd, "attnT2 VC")
+        self.fn("k_moe_attnKV")((int(nkv), int(T)), (int(hd),),
+                                (kx, vx, kn, invf, np.int32(pos0), kc, vc, np.int32(nkv), np.int32(hd),
+                                 np.int32(rdim), np.float32(eps), np.int32(T), np.int32(cap)))
+        self.fn("k_moe_attnT2")((int(nh), int(T)), (int(hd),),
+                                (qg, qn, invf, np.int32(pos0), kc, vc, o, np.int32(nh), np.int32(nkv),
+                                 np.int32(hd), np.int32(rdim), np.float32(eps), np.float32(scale),
+                                 np.int32(T), np.int32(cap)))
 
     def rmsT(self, x, w, y, n, T, eps):
         """RMS norm of T rows in one launch."""

@@ -1267,3 +1267,50 @@ scratch memory, and the 1.4x lane waste never repays it. Removed from the source
 The per-pair expert cost is ~2.3 ms/layer (94 ms of a 32-token chunk) and scales linearly with np - it is
 issue-bound on the quantised block decode, not on weight traffic, which is why larger chunks give only a
 few percent.
+## Tiled attention: 2.7x faster at 4K, and a latent shared-memory overflow fixed
+
+`k_moe_attnT2` replaces the per-key block-wide reduction with one warp per key (lane holds hd/32 dims),
+scores land in shared for a block-wide softmax, and the KV rows of the chunk are written by their own
+launch (`k_moe_attnKV`) so no block ever reads a row another block is writing.
+
+Verified against the per-token kernel (per-token = oracle, cache identical, K/V rows written by both):
+
+```
+pos0=   0 T=  2/8/32/128   O rel 5e-8 .. 1.8e-7    K rel 1e-8    V rel 0
+pos0=3968 T=  2/8/32/128   O rel 1.4e-6           K rel 1e-8    V rel 0
+```
+
+(the 1.4e-6 at long pos is the different summation order of a 4096-term softmax, not an error)
+
+Timing, 10 layers, T=32:
+
+```
+pos0=   0   old 0.6 ms   tiled 0.7 ms      (launch bound)
+pos0=2048   old 50.6 ms  tiled 18.1 ms
+pos0=4064   old 99.3 ms  tiled 36.6 ms
+```
+
+### The bug this uncovered
+
+`k_moe_attn` (per-token decode) had `__shared__ float sc[512]` and `k_moe_attnT` had `sc[1024]`: every
+decode beyond position 512, and every prefill chunk beyond 1024, wrote past the score array into other
+shared memory. Both are now sized to the engine's 4096 context. The first "tiled attention is wrong at
+pos 4096" result was this: the oracle was the broken one, not the new kernel.
+
+### Engine result
+
+```
+4096 tokens, Ornith-35B:  T=32  161.4 tok/s (198.30 ms/chunk)   was 145.7
+                          T=128 166.7 tok/s (767.81 ms/chunk)   was 153.4
+                          256 tokens: 175.5 tok/s                (no regression)
+5-id check at every size: 11751, top5 [11751, 264, 271, 198, 279]
+```
+
+### Next limit, measured
+
+Attention is now 36.6 ms of the 198 ms chunk. Per (head, token) block the kernel reads the whole K and V
+range (8 MB at pos=4096), and with nh/nkv = 8 heads sharing a KV head that is ~20 GB per 10 layers - L2
+bandwidth bound (625 GB/s -> ~32 ms), which is exactly what is measured. The fix is 4 query tokens per
+block with a warp per key and an online softmax: K and V then serve four queries, cutting that traffic 4x
+(estimated 36.6 -> ~10 ms per 10 layers). Shared memory is not a constraint in that form (no full score
+array needed).
