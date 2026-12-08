@@ -1,9 +1,9 @@
-# Intel Arc A770 support on Kindi 0.9.0
+# Intel Arc A770 support on Kindi 0.9.6
 
 Status: **experimental probe and decode path, not an M3 support claim.** This branch rebases the
-measured Arc work onto Kindi 0.9.0. The probes and CPU tests run here; no A770 hardware run was made
-during the rebase, and the installer, multi-card/tandem path, backend registry/catalog integration
-and the M3 `kindi verify` gate remain open.
+measured Arc work onto Kindi 0.9.6 and carries the latest resident/5-trit speed pass. The CPU suite
+and a real A770 server run are recorded below; the installer, multi-card/tandem path, backend
+registry/catalog integration and the M3 `kindi verify` gate remain open.
 
 The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` is set.
 
@@ -19,6 +19,14 @@ The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` i
   `feed`/`step`/`reset` and `M`/`conv`/`Kc`/`Vc` contract. `engine.make_engine` routes
   `KINDI_DEVICE=intel` to `ArcEngine` for dense Bonsai packs and refuses other families instead of
   silently falling back to the CPU.
+- **Resident server path**: the server builds the resident layer loop by default
+  (`KINDI_INTEL_SERVER_RESIDENT=1`) with device attention and a lazy host f16 K/V mirror. Saved
+  openings and turns work through `begin_restore`/`state_restored`; `KINDI_INTEL_SERVER_RESIDENT=0`
+  keeps the older host-attention path.
+- **5-trit pack**: `kindi convert --trit-pack 5` writes 26 code bytes per 128 weights; `pack_gemv5`
+  reads it directly. The server gate accepts the measured base-source 5-trit 27B pack and refuses
+  other 5-trit sources. The resident pass adds the fused norm/silu/GDN folds, four-row work-group
+  GEMV, grouped launches, the 28-part phase split and short-context attention work-groups.
 - **Prompt cache hand-off**: `kindi/cache.py` calls an engine's optional `state_restored` hook after
   restoring an opening, turn, branch or parked state, so the Arc engine uploads its device-side
   recurrent state before the next token.
@@ -43,6 +51,8 @@ The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` i
 | q8_0 K/V | 285,212,672 bytes vs 536,870,912 at 8,192 context (53.1%), same 16 tokens, ~3-4% more ms/step | [2026-11-29 q8 K/V](benchmarks/2026-11-29-i7-8086k-arc-a770-q8-kv/README.md) |
 | Dory Q5_K + Q6_K | 2.0 s at loops=1 and 4.6 s at loops=4 vs 61.6/163.1 s host; k=1 gate 3/4 | [2026-11-30 Dory Q6](benchmarks/2026-11-30-i7-8086k-arc-a770-dory-q6/README.md) |
 | 27B server/cache | 2/2 A770 tests passed in 151.99 s; real HTTP `/v1/models` and one-token completion | [2026-12-04 server](benchmarks/2026-12-04-i7-8086k-arc-a770-bonsai27b-server/README.md) |
+| 27B resident decode | 55.025 ms/token median, 18.17 tok/s, 2.16x the measured starting speed | earlier evidence, not committed on this branch |
+| 27B 5-trit server | 20.34 tok/s median (8-token warm), 0.93-0.95 s prompt read; 16.95 tok/s sustained over 64 tokens | [2026-12-08 server](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md) |
 | Dory Q6_V reference | latest shared-context trace and gate | [2026-12-04 Dory P2](benchmarks/2026-12-04-i7-8086k-arc-a770-dory-p2-q6v/README.md) |
 
 These are the previously measured results from the fork's A770 test rig. They are not re-measured by
@@ -76,15 +86,18 @@ kernels.
   adapter.
 - Dory still has no engine: the reference tool and metadata refusal are present, not a served Dory.
 - Multi-card and CPU+Arc tandem are not implemented; `KINDI_INTEL_DEVICES` must name one device.
-- The server path requires host attention and f16 K/V; q8_0/k8v4 and device attention remain probe
-  modes.
+- The server path requires f16 K/V. The default resident path uses device attention with a host
+  K/V mirror; q8_0/k8v4 caches remain `intel-step` probe modes.
 
 ## Validation
 
 ```text
 python -m pytest -q
-310 passed, 8 skipped
+381 passed, 13 skipped
 ```
 
-The skips are the hardware-gated A770 tests (`KINDI_ARC_PACK` and `KINDI_DORY_GGUF`) and the
-platform-specific probes; no model weights or secrets are included in this branch.
+A real A770 server run on the 5-trit pack is recorded in the
+[2026-12-08 page](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md): 20.34 tok/s median
+over six eight-token requests and 16.95 tok/s over four 64-token requests, with a 0.93-0.95 s warm
+prompt read. The skips are the hardware-gated A770 tests (`KINDI_ARC_PACK` and `KINDI_DORY_GGUF`)
+and the platform-specific probes; no model weights or secrets are included in this branch.
