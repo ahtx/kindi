@@ -180,3 +180,10 @@ class Kernels(object):
                               (qkv, z, b, a, cw, prev, np.int32(kw), ssma, dtb, norm, s, o,
                                np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c),
                                np.float32(eps), np.int32(T)))
+
+    def attnT(self, qg, kx, vx, qn, kn, invf, pos0, kc, vc, o, nh, nkv, hd, rdim, eps, scale, T):
+        """batched chunked-causal attention, one block per (head, token)."""
+        self.fn("k_moe_attnT")((int(nh), int(T)), (int(hd),),
+                               (qg, kx, vx, qn, kn, invf, np.int32(pos0), kc, vc, o,
+                                np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
+                                np.float32(eps), np.float32(scale), np.int32(T)))

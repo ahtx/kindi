@@ -767,3 +767,18 @@ T=8 per-token rel=['0.0e+00' x8]  S rel=0.0000000
 ```
 
 So the 30 GDN layers can now run as one launch per chunk, bit-identical to the per-token oracle.
+## Batched attention: written, NOT working (recorded, disabled)
+
+`k_moe_attnT` (one block per (head, token), chunked causal over the cache) compiles but fails at run:
+first `hipError 719` (unspecified launch failure) on the D2H after the chunk, then, on the retry,
+`hipModuleLoadData failed with error 209` (no kernel image for the device) - the module cache holds an
+artifact that does not load, so the failure is in the compile/load of this kernel, not in the caller.
+It is unused and unverified; `k_moe_attn` (T=1, exact) remains the attention path.
+
+Prime suspects for the next pass: the static shared footprint of the new kernel (sq 256 + skv 256 +
+sc 1024 + s8 floats) together with `__launch_bounds__`-less 256-thread blocks; and the module-cache
+entry keyed on a source that also changed `gdnT` - clear `~/.cache/kindi/*.hsaco` (or
+KINDI_HIP_CACHE=0) and rerun T=1 first, then T=2, before trusting any timing.
+
+With gdnT now exact and the batched expert kernels exact, attention is the last block of the prefill
+path; the 4K/900+ measurement still does not exist.

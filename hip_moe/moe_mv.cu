@@ -642,3 +642,64 @@ extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const fl
         for (int u = 0; u < kw - 1; u++) PREV[u * C + cv] = QKV[(long long)(T - kw + 1 + u) * C + cv];
     }
 }
+
+/* Batched chunked-causal attention: one block (hd threads) per (head, token). qg/k/v are the chunk's
+ * projections [T][...], the cache holds positions 0 .. pos0+T-1; block (h, t) writes its k/v once per
+ * KV group and attends over 0 .. pos0+t. Same numerics as k_moe_attn. */
+extern "C" __global__ void k_moe_attnT(const float* QG, const float* KX, const float* VX,
+                                       const float* QN, const float* KN, const float* INVF, int pos0,
+                                       float* KC, float* VC, float* O, int nh, int nkv, int hd, int rdim,
+                                       float eps, float scale, int T) {
+    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    if (t >= T) return;
+    const int rep = nh / nkv, kv = h / rep;
+    __shared__ float sq[256], skv[256], sc[1024], s8[8];
+    const int pos = pos0 + t;
+    const float gate = QG[((long long)t * nh + h) * 2 * hd + hd + j];
+    float q = QG[((long long)t * nh + h) * 2 * hd + j];
+    float k = KX[((long long)t * nkv + kv) * hd + j];
+    const float v = VX[((long long)t * nkv + kv) * hd + j];
+    q *= rsqrtf(block_sum8(q * q, s8, j) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum8(k * k, s8, j) / (float)hd + eps) * KN[j];
+    sq[j] = q; skv[j] = k;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), sn = __sinf(ang);
+        if (j < half) {
+            nq = sq[j] * c - sq[j + half] * sn;
+            nk = skv[j] * c - skv[j + half] * sn;
+        } else {
+            nq = sq[j] * c + sq[j - half] * sn;
+            nk = skv[j] * c + skv[j - half] * sn;
+        }
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    const long long base = (long long)pos * nkv * hd + (long long)kv * hd;
+    if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
+    for (int u = 0; u <= pos; u++) {
+        const float* kt = KC + (long long)u * nkv * hd + (long long)kv * hd;
+        const float s = block_sum8(sq[j] * kt[j], s8, j);
+        if (j == 0) sc[u] = s * scale;
+    }
+    __syncthreads();
+    if (j == 0) {
+        float mx = sc[0];
+        for (int u = 1; u <= pos; u++) mx = fmaxf(mx, sc[u]);
+        float sum = 0.f;
+        for (int u = 0; u <= pos; u++) { sc[u] = __expf(sc[u] - mx); sum += sc[u]; }
+        const float r = 1.f / sum;
+        for (int u = 0; u <= pos; u++) sc[u] *= r;
+    }
+    __syncthreads();
+    float acc = 0.f;
+    for (int u = 0; u <= pos; u++) {
+        const float* vt = VC + (long long)u * nkv * hd + (long long)kv * hd;
+        acc = __fmaf_rn(sc[u], vt[j], acc);
+    }
+    O[((long long)t * nh + h) * hd + j] = acc / (1.f + __expf(-gate));
+}
