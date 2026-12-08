@@ -597,3 +597,30 @@ The rewrite (history read from the chunk's rows instead of shifted in place) did
 `rel = 1.084` over two chunks against 64x k_moe_gdn. It stays out of the engine; k_moe_gdn (rel 2e-7
 over two stateful steps) is the only exact GDN. Diffing the state (conv rows, S, and the per-token
 output) against the oracle is the way in.
+## Kindi's streaming store compiles on Windows; the nvme path fails in fn_cpu's library load
+
+`KINDI_A3B_EXPERTS=nvme KINDI_XS_GB=2` on the CPU engine failed before any expert read:
+
+```
+FileNotFoundError: Could not find module 'C:\Users\rr\.cache\kindi\fncpu_d5f215ff5145.so'
+```
+
+The hash is the build key and it changed with the nvme/byte-budget flags, so this is a missing build,
+not a runtime fault of the store. Direct check with the same MinGW gcc this repo uses:
+
+```
+gcc -O2 -std=gnu11 -mavx2 -mfma -Ikindi -c kindi/xstore.c
+exit 0, object 102450 bytes
+```
+
+So `xstore.c` (O_DIRECT routed-only reads, RAM budget, pinned hot set, aged eviction, prefetch,
+promotion) **is Windows-portable today** - the include of `windows_port.h` is not aspirational. What is
+missing is the combined `fncpu` + `xstore` build under the name `fn_cpu.py` loads, or calling the store
+directly from this engine.
+
+Recommended order:
+1. Build the combined library with MinGW (`gcc -shared -O2 -mavx2 -mfma -Ikindi fncpu.c xstore.c
+   -o %USERPROFILE%\.cache\kindi\fncpu_<key>.so`) and rerun the nvme mode -> the first real
+   oversized-model streaming measurement on this box.
+2. Then point the card engine's miss path at the same store (slot acquire -> pinned async H2D), which
+   replaces the pageable `cp.asarray` that makes 16-slot streaming 1.93 tok/s.
