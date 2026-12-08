@@ -1088,3 +1088,19 @@ sequencing (slot-grouped expert pairs, GDN history, KV cache) was never at fault
 Interim performance: `gmv` dispatches ty 8 -> `mv8i` per row, ty 0 -> `f32mv`, 12/13/14/39 -> `mv4k`
 per row, so 25.1 tok/s. The typed **batched** GEMM (gemm8c with a ty, bit-equal to mv8i) replaces the
 per-row loop and is the prefill optimisation; then the 4K read.
+## Prefill: batched Q8_0 and F32 GEMMs, bit-equal, 76.0 tok/s
+
+`k_moe_gemmT8` and `k_moe_gemmT32` use the per-row kernel's exact arithmetic for every token (same lane
+strides, same sdot4 chain, same fma per block, same warp reduce) and read the weight row/block once for
+all T tokens:
+
+```
+prefill 5 ids -> last row argmax 11751  top5 [11751, 264, 271, 198, 279]   (bit-equal)
+prefill 256 tokens in 32-token chunks: 76.0 tok/s (421.14 ms/chunk)
+```
+
+25.1 -> 63.6 (gemmT8) -> 76.0 (gemmT32). The 4K/900+ target is not met: 421 ms per 32-token chunk is
+~40 layers x ~10 ms, and the remaining hot spots to profile with flow_trace are the head (248320 rows x
+32 tokens in one launch), the expert batches (gate_upT/downT), and the per-layer host work (32 topk
+launches + the pair grouping + one D2H per layer). None of these is a correctness issue: the chunk
+verifies against the token engine at every step.

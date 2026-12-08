@@ -128,6 +128,12 @@ def main():
     def gmv(wt_, ty, rows, cols, xq, xs, xa, xf, y, n, ldy):
         """dense product by type: Q8_0 on the batched kernel, everything else row by row (interim)."""
         nb = cols // 32
+        if ty == 8:
+            K.gemmT8(wt_, rows, cols, xq, xs, y, n, ldy)
+            return
+        if ty == 0:
+            K.gemmT32(wt_, rows, cols, xf, y, n, ldy)
+            return
         for t in range(n):
             yr = y[t] if getattr(y, 'ndim', 2) == 2 else y[t * ldy:t * ldy + rows]
             if ty == 0:

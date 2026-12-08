@@ -769,3 +769,51 @@ extern "C" __global__ void k_moe_addgatedT(const float* A, const float* B, const
         Y[o] = __fmaf_rn(1.f / (1.f + __expf(-SG[t])), B[o], A[o]);
     }
 }
+
+/* Batched Q8_0 GEMM, bit-equal to mv8i: per token the block order (b = lane, lane+32, ...), the 8-deep
+ * sdot4 chain and the one fma per block are identical; only the weight block is loaded once for all T. */
+extern "C" __global__ void k_moe_gemmT8(const u8* W, int rows, int cols, const signed char* XQ,
+                                        const float* XS, float* Y, int T, int ldy) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const long long rb = (long long)(cols >> 5) * 34;
+    const u8* r = W + (long long)row * rb;
+    const int nb = cols >> 5;
+    int S[32]; float acc[32];
+    for (int t = 0; t < T; t++) { S[t] = 0; acc[t] = 0.f; }
+    for (int b = lane; b < nb; b += 32) {
+        const u8* blk = r + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < T; t++) {
+            const int* xq = (const int*)(XQ + (long long)t * cols + ((long long)b << 5));
+            int s2 = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) s2 = sdot4(q[i], xq[i], s2);
+            acc[t] = __fmaf_rn(d * XS[(long long)t * nb + b], (float)s2, acc[t]);
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        float a = acc[t];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)t * ldy + row] = a;
+    }
+}
+
+/* Batched F32 GEMM, bit-equal to f32mv: the same lane-strided accumulate and warp reduce per token. */
+extern "C" __global__ void k_moe_gemmT32(const float* W, int rows, int cols, const float* X, float* Y, int T, int ldy) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const float* r = W + (long long)row * cols;
+    float acc[32];
+    for (int t = 0; t < T; t++) acc[t] = 0.f;
+    for (int c = lane; c < cols; c += 32) {
+        const float wv = r[c];
+        for (int t = 0; t < T; t++) acc[t] = __fmaf_rn(wv, X[(long long)t * cols + c], acc[t]);
+    }
+    for (int t = 0; t < T; t++) {
+        float a = acc[t];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)t * ldy + row] = a;
+    }
+}
