@@ -233,6 +233,28 @@ static __device__ __forceinline__ float block_sum8(float v, float* red, int j) {
     return t;
 }
 
+/* Block reductions that adapt to the actual number of warps: the attention kernels launch hd threads,
+ * so hd=128 means four warps and reading red[4..7] would mix in whatever shared memory held. With
+ * warps = blockDim.x/32 these are identical to block_sum8/block_max8 for the 256-thread case. */
+static __device__ __forceinline__ float block_sum_w(float v, float* red, int j, int warps) {
+    for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o);
+    __syncthreads();
+    if ((j & 31) == 0) red[j >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int w = 0; w < warps; w++) t += red[w];
+    return t;
+}
+static __device__ __forceinline__ float block_max_w(float v, float* red, int j, int warps) {
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor(v, o));
+    __syncthreads();
+    if ((j & 31) == 0) red[j >> 5] = v;
+    __syncthreads();
+    float t = red[0];
+    for (int w = 1; w < warps; w++) t = fmaxf(t, red[w]);
+    return t;
+}
+
 /* Full attention for one token (10 of the 40 layers). QG/KX/VX are the projections (q and its gate
  * interleaved per head, "head" layout); QN/KN the q/k RMS norms; INVF the RoPE frequencies; KC/VC the
  * KV cache ([cap][nkv][hd]); O the gated attention output (nh*hd, before attn_output). One block
@@ -248,8 +270,8 @@ extern "C" __global__ void k_moe_attn(const float* QG, const float* KX, const fl
     const float gate = QG[(long long)h * 2 * hd + hd + j];
     float q = QG[(long long)h * 2 * hd + j];
     float k = KX[kv * hd + j], v = VX[kv * hd + j];
-    q *= rsqrtf(block_sum8(q * q, s8, j) / (float)hd + eps) * QN[j];
-    k *= rsqrtf(block_sum8(k * k, s8, j) / (float)hd + eps) * KN[j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, blockDim.x >> 5) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
     sq[j] = q; skv[j] = k;
     __syncthreads();
     float nq = q, nk = k;
@@ -270,10 +292,16 @@ extern "C" __global__ void k_moe_attn(const float* QG, const float* KX, const fl
     __syncthreads();
     const long long base = (long long)pos * nkv * hd + (long long)kv * hd;
     if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
-    for (int t = 0; t <= pos; t++) {
+    /* the cached positions strictly before this token; the diagonal is taken from this block's own k/v,
+       so no block ever reads a cache row another block is writing (h % rep != 0 never writes it) */
+    for (int t = 0; t < pos; t++) {
         const float* kt = KC + (long long)t * nkv * hd + (long long)kv * hd;
-        const float s = block_sum8(sq[j] * kt[j], s8, j);
+        const float s = block_sum_w(sq[j] * kt[j], s8, j, blockDim.x >> 5);
         if (j == 0) sc[t] = s * scale;
+    }
+    {
+        const float s = block_sum_w(sq[j] * skv[j], s8, j, blockDim.x >> 5);
+        if (j == 0) sc[pos] = s * scale;
     }
     __syncthreads();
     if (j == 0) {                       /* softmax over 0..pos */
@@ -286,10 +314,11 @@ extern "C" __global__ void k_moe_attn(const float* QG, const float* KX, const fl
     }
     __syncthreads();
     float acc = 0.f;
-    for (int t = 0; t <= pos; t++) {
+    for (int t = 0; t < pos; t++) {
         const float* vt = VC + (long long)t * nkv * hd + (long long)kv * hd;
         acc = __fmaf_rn(sc[t], vt[j], acc);
     }
+    acc = __fmaf_rn(sc[pos], v, acc);      /* the diagonal from this block's own v */
     O[h * hd + j] = acc / (1.f + __expf(-gate));
 }
 
@@ -815,8 +844,8 @@ extern "C" __global__ void k_moe_attnT(const float* QG, const float* KX, const f
     float q = QG[((long long)t * nh + h) * 2 * hd + j];
     float k = KX[((long long)t * nkv + kv) * hd + j];
     const float v = VX[((long long)t * nkv + kv) * hd + j];
-    q *= rsqrtf(block_sum8(q * q, s8, j) / (float)hd + eps) * QN[j];
-    k *= rsqrtf(block_sum8(k * k, s8, j) / (float)hd + eps) * KN[j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, blockDim.x >> 5) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
     sq[j] = q; skv[j] = k;
     __syncthreads();
     float nq = q, nk = k;
@@ -839,7 +868,7 @@ extern "C" __global__ void k_moe_attnT(const float* QG, const float* KX, const f
     if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
     for (int u = 0; u <= pos; u++) {
         const float* kt = KC + (long long)u * nkv * hd + (long long)kv * hd;
-        const float s = block_sum8(sq[j] * kt[j], s8, j);
+        const float s = block_sum_w(sq[j] * kt[j], s8, j, blockDim.x >> 5);
         if (j == 0) sc[u] = s * scale;
     }
     __syncthreads();
@@ -870,6 +899,66 @@ static __device__ __forceinline__ float block_max8(float v, float* red, int j) {
     return t;
 }
 
+/* Full attention for one token, qwen3moe layout: q is nh*hd with no interleaved gate and the output is
+ * not gated. Everything else (per-head q/k RMS norms, plain rotary over rdim, causal cache) is identical
+ * to k_moe_attn, so a qwen3moe layer runs on the same code with this kernel in place. */
+extern "C" __global__ void k_moe_attn_ng(const float* QG, const float* KX, const float* VX,
+                                         const float* QN, const float* KN, const float* INVF, const int* POS,
+                                         float* KC, float* VC, float* O, int nh, int nkv, int hd, int rdim,
+                                         float eps, float scale) {
+    const int h = blockIdx.x, j = threadIdx.x;
+    const int pos = *POS;
+    const int rep = nh / nkv, kv = h / rep;
+    __shared__ float sq[256], skv[256], sc[4096], s8[8];
+    float q = QG[(long long)h * hd + j];
+    float k = KX[kv * hd + j], v = VX[kv * hd + j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, blockDim.x >> 5) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
+    sq[j] = q; skv[j] = k;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), s = __sinf(ang);
+        if (j < half) { nq = sq[j] * c - sq[j + half] * s; nk = skv[j] * c - skv[j + half] * s; }
+        else { nq = sq[j] * c + sq[j - half] * s; nk = skv[j] * c + skv[j - half] * s; }
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    const long long base = (long long)pos * nkv * hd + (long long)kv * hd;
+    if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
+    /* the cached positions strictly before this token; the diagonal is taken from this block's own k/v,
+       so no block ever reads a cache row another block is writing (h % rep != 0 never writes it) */
+    for (int t = 0; t < pos; t++) {
+        const float* kt = KC + (long long)t * nkv * hd + (long long)kv * hd;
+        const float s = block_sum_w(sq[j] * kt[j], s8, j, blockDim.x >> 5);
+        if (j == 0) sc[t] = s * scale;
+    }
+    {
+        const float s = block_sum_w(sq[j] * skv[j], s8, j, blockDim.x >> 5);
+        if (j == 0) sc[pos] = s * scale;
+    }
+    __syncthreads();
+    if (j == 0) {
+        float mx = sc[0];
+        for (int t = 1; t <= pos; t++) mx = fmaxf(mx, sc[t]);
+        float sum = 0.f;
+        for (int t = 0; t <= pos; t++) { sc[t] = __expf(sc[t] - mx); sum += sc[t]; }
+        const float r = 1.f / sum;
+        for (int t = 0; t <= pos; t++) sc[t] *= r;
+    }
+    __syncthreads();
+    float acc = 0.f;
+    for (int t = 0; t < pos; t++) {
+        const float* vt = VC + (long long)t * nkv * hd + (long long)kv * hd;
+        acc = __fmaf_rn(sc[t], vt[j], acc);
+    }
+    acc = __fmaf_rn(sc[pos], v, acc);        /* the diagonal from this block's own v */
+    O[h * hd + j] = acc;
+}
+
 /* Write the chunk's own k/v rows (norm + RoPE) to the cache. Separate launch so the attention kernel
  * only ever reads rows that are already final - no block reads a row another block is writing. */
 extern "C" __global__ void k_moe_attnKV(const float* KX, const float* VX, const float* KN,
@@ -881,7 +970,7 @@ extern "C" __global__ void k_moe_attnKV(const float* KX, const float* VX, const 
     __shared__ float sk[256], s8[8];
     float k = KX[((long long)t * nkv + kv) * hd + j];
     const float v = VX[((long long)t * nkv + kv) * hd + j];
-    k *= rsqrtf(block_sum8(k * k, s8, j) / (float)hd + eps) * KN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
     sk[j] = k;
     __syncthreads();
     float nk = k;
@@ -910,7 +999,7 @@ extern "C" __global__ void k_moe_attnT2(const float* QG, const float* QN, const 
     __shared__ float sq[256], ssc[MOE_CTX_MAX], s8[8], s8b[8];
     const float gate = QG[((long long)t * nh + h) * 2 * hd + hd + j];
     float q = QG[((long long)t * nh + h) * 2 * hd + j];
-    q *= rsqrtf(block_sum8(q * q, s8, j) / (float)hd + eps) * QN[j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, blockDim.x >> 5) / (float)hd + eps) * QN[j];
     sq[j] = q;
     __syncthreads();
     float nq = q;

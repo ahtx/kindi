@@ -223,6 +223,13 @@ class Kernels(object):
                                np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c),
                                np.float32(eps), np.int32(T)))
 
+    def attn_ng(self, qg, kx, vx, qn, kn, invf, posd, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
+        """one token, qwen3moe layout: q is nh*hd, no interleaved gate, ungated output."""
+        self.fn("k_moe_attn_ng")((int(nh),), (int(hd),),
+                                 (qg, kx, vx, qn, kn, invf, posd, kc, vc, o, np.int32(nh),
+                                  np.int32(nkv), np.int32(hd), np.int32(rdim), np.float32(eps),
+                                  np.float32(scale)))
+
     def attnT(self, qg, kx, vx, qn, kn, invf, pos0, kc, vc, o, nh, nkv, hd, rdim, eps, scale, T):
         fence.need(qg, 0, 4 * T * 2 * nh * hd, "attnT qg"); fence.need(kx, 0, 4 * T * nkv * hd, "attnT kx")
         fence.need(o, 0, 4 * T * nh * hd, "attnT O")

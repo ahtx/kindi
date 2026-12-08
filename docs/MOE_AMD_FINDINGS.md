@@ -1790,3 +1790,40 @@ renormalisation convention). 20 minutes for 12 tokens - it is a verification ora
 Its types (0/12/14) are all supported by the hip_moe kernels, so the card port is the simpler qwen3moe
 block: attention without the gate, `ffn_norm` instead of `post_attention_norm`, no shared expert,
 128 experts x top-10 at fd=768.
+## A real attention bug found by the 53B: block reductions assumed eight warps
+
+`block_sum8` always sums `red[0..7]`, but the attention kernels launch **hd threads**. For hd=256 (every
+model the engine had run) that is exactly eight warps. For qwen3moe hd=128 it is four, so `red[4..7]` held
+whatever shared memory contained - corrupting the q/k RMS norms *and* every attention score. That is why
+the first qwen3moe layer came out 51% off while its projections matched to 0.2%.
+
+Fix: `block_sum_w` / `block_max_w` take the warp count (`blockDim.x >> 5`); all attention kernels use them.
+For 256 threads they are arithmetically identical, so the four verified models are unchanged:
+
+```
+Ornith 11751 top5 [11751,264,271,198,279] | Qwen3.5 11751 [11751,264,198,1076,7172]
+Tiel   11751 [11751,264,271,279,198]      | Tiel-APEX 11751 [11751,264,198,271,279]
+decode Ornith 11751 -> 13 at 59.73 tok/s; prefill 32 tok 227.9 tok/s
+```
+
+The same sweep fixed a second latent bug in the per-token attention: the *diagonal* key and value were
+read from the KV cache at `pos`, a row that only the head with `h % rep == 0` writes - every other head
+could read it before the write landed. Both kernels now take the diagonal from the block's own k/v
+(scores and values), so no block reads a row another block may be writing. Decode and prefill re-verified
+bit-identically after the change, so the race had not been biting in practice, but it was real.
+
+## qwen3moe layer 0 on the card vs its reference
+
+`k_moe_attn_ng` (attention without the interleaved gate, qwen3moe's layout) plus the existing kernels:
+
+```
+k rel 2.6e-3   v rel 6.3e-3   o rel 6.1e-3   attn out rel 4.0e-3
+MoE out rel 3.5e-3   layer hidden rel 2.97e-3
+gpu top5 [709, 1465, 621, 1107, 345] == ref top5   (identical)
+```
+
+0.3% is the integer-dot path's level (Q4_K/Q6_K experts, q8 activations); the argmax is identical, and
+the rotary is the full head (128) - a 64-dim rotary test gave 3.3e-1, so `rope_dim = hd` is confirmed.
+
+What remains for the 53B: the full 84-layer loop plus the resident expert set (~13.7 GB of experts, 8 GB
+resident, 0.55 GB dense - it fits the 12 GB card), then the token check against `qwen3moe_ref`.

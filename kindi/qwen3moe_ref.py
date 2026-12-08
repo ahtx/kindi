@@ -36,8 +36,9 @@ class Model(object):
         self.n_exp, self.n_used = g("expert_count"), g("expert_used_count")
         self.fd = g("expert_feed_forward_length")
         self.norm_topk = os.environ.get("KINDI_QWEN3MOE_NORM_TOPK", "1") == "1"
-        self.inv_freq = 1.0 / (self.rope_base ** (torch.arange(0, self.hd, 2, dtype=torch.float64)
-                                                  / self.hd))
+        self.rope_dim = int(os.environ.get("KINDI_QWEN3MOE_ROPE_DIM", "0")) or self.hd
+        self.inv_freq = 1.0 / (self.rope_base ** (torch.arange(0, self.rope_dim, 2, dtype=torch.float64)
+                                                  / self.rope_dim))
 
     @staticmethod
     def new_state():
@@ -45,11 +46,12 @@ class Model(object):
 
     def rope(self, x, pos):
         """plain rotary over the head dim (qwen3moe has no sections)"""
-        half = self.hd // 2
+        half = self.rope_dim // 2
         ang = pos[:, None].float() * self.inv_freq.float()[None, :]
         c, s = ang.cos()[:, None, :], ang.sin()[:, None, :]
-        x1, x2 = x[..., :half], x[..., half:]
-        return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+        x1, x2 = x[..., :half], x[..., half:2 * half]
+        rot = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+        return rot if self.rope_dim == self.hd else torch.cat([rot, x[..., 2 * half:]], dim=-1)
 
     def attn(self, l, x, st=None):
         W = self.w
