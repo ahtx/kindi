@@ -125,6 +125,21 @@ def main():
                ysh=cp.zeros((T, H), cp.float32), sg=cp.zeros((T, 1), cp.float32),
                logits=cp.zeros((T, out_rows), cp.float32))
 
+    def gmv(wt_, ty, rows, cols, xq, xs, xa, xf, y, n, ldy):
+        """dense product by type: Q8_0 on the batched kernel, everything else row by row (interim)."""
+        nb = cols // 32
+        for t in range(n):
+            yr = y[t] if getattr(y, 'ndim', 2) == 2 else y[t * ldy:t * ldy + rows]
+            if ty == 0:
+                K.f32mv(wt_, rows, cols, cp.ascontiguousarray(xf[t]), yr)
+            elif ty == 8:
+                K.mv8i(wt_, rows, cols, cp.ascontiguousarray(xq[t * cols:(t + 1) * cols]),
+                       cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]), yr)
+            else:
+                K.mv4k(ty, wt_, rows, cols, cp.ascontiguousarray(xq[t * cols:(t + 1) * cols]),
+                       cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]),
+                       cp.ascontiguousarray(xa[t * nb:(t + 1) * nb]), yr)
+
     def chunk(ids, pos0):
         n = len(ids)
         emb = m.w.rows("token_embd.weight", list(ids)).float().numpy()
@@ -134,26 +149,26 @@ def main():
             K.rmsT(buf["h"], d["attn_norm"], buf["x"], H, n, eps)
             K.q8_into(buf["x"], n * H, buf["xq"], buf["xs"], buf["xa"])
             if l in attn_layers:
-                K.gemm8c(d["q"], 2 * nh * hd, H, buf["xq"], buf["xs"], buf["qg"], n, 2 * nh * hd)
-                K.gemm8c(d["k"], nkv * hd, H, buf["xq"], buf["xs"], buf["kk"], n, nkv * hd)
-                K.gemm8c(d["v"], nkv * hd, H, buf["xq"], buf["xs"], buf["vv"], n, nkv * hd)
+                gmv(d["q"], d["ty_q"], 2 * nh * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qg"], n, 2 * nh * hd)
+                gmv(d["k"], d["ty_k"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["kk"], n, nkv * hd)
+                gmv(d["v"], d["ty_v"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["vv"], n, nkv * hd)
                 K.attnT(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, pos0, d["kc"], d["vc"],
                         buf["o"], nh, nkv, hd, rdim, eps, scale, n)
                 K.q8_into(buf["o"], n * nh * hd, buf["oq"], buf["os"], buf["oa"])
-                K.gemm8c(d["o"], H, nh * hd, buf["oq"], buf["os"], buf["y"], n, H)
+                gmv(d["o"], d["ty_o"], H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"], n, H)
             else:
-                K.gemm8c(d["qkv"], 8192, H, buf["xq"], buf["xs"], buf["qkv"], n, 8192)
-                K.gemm8c(d["agate"], nv * dv, H, buf["xq"], buf["xs"], buf["z"], n, nv * dv)
-                K.gemm8c(d["beta"], 32, H, buf["xq"], buf["xs"], buf["b"], n, 32)
-                K.gemm8c(d["alpha"], 32, H, buf["xq"], buf["xs"], buf["a"], n, 32)
+                gmv(d["qkv"], d["ty_qkv"], 8192, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qkv"], n, 8192)
+                gmv(d["agate"], d["ty_agate"], nv * dv, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["z"], n, nv * dv)
+                gmv(d["beta"], d["ty_beta"], 32, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["b"], n, 32)
+                gmv(d["alpha"], d["ty_alpha"], 32, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["a"], n, 32)
                 K.gdnT(buf["qkv"], buf["z"], buf["b"], buf["a"], d["cw"], d["prev"], kw, d["ssma"], d["dtb"],
                        d["ssm_norm"], d["S"], buf["o"], nk, nv, dk, dv, 8192, eps, n)
                 K.q8_into(buf["o"], n * nv * dv, buf["oq"], buf["os"], buf["oa"])
-                K.gemm8c(d["ssm_out"], H, nv * dv, buf["oq"], buf["os"], buf["y"], n, H)
+                gmv(d["ssm_out"], d["ty_ssm_out"], H, nv * dv, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"], n, H)
             K.addscale(buf["h"], buf["y"], buf["x"], n * H, 1.0)
             K.rmsT(buf["x"], d["post_norm"], buf["h"], H, n, eps)
             K.q8_into(buf["h"], n * H, buf["xq"], buf["xs"], buf["xa"])
-            K.gemm8c(d["router"], 256, H, buf["xq"], buf["xs"], buf["r"], n, 256)
+            gmv(d["router"], d["ty_router"], 256, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["r"], n, 256)
             ti, tw = cp.zeros(nused, cp.int32), cp.zeros(nused, cp.float32)
             for t in range(n):
                 K.topk(cp.ascontiguousarray(buf["r"][t]), 256, nused, ti, tw)
@@ -174,17 +189,17 @@ def main():
             K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
             K.downT(d["ty_d"], d["wd"], H, fd, buf["hq"], buf["hs"], buf["ha"], pslot, np_, buf["parts"])
             K.combineT(buf["parts"], pwt, ptok, np_, H, n, buf["yexp"])
-            K.gemm8c(d["sh_gate"], fd, H, buf["xq"], buf["xs"], buf["shg"], n, fd)
-            K.gemm8c(d["sh_up"], fd, H, buf["xq"], buf["xs"], buf["shu"], n, fd)
+            gmv(d["sh_gate"], d["ty_sh_gate"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shg"], n, fd)
+            gmv(d["sh_up"], d["ty_sh_up"], fd, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["shu"], n, fd)
             K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)
             K.q8_into(buf["shh"], n * fd, buf["shq"], buf["shs"], buf["sha"])
-            K.gemm8c(d["sh_down"], H, fd, buf["shq"], buf["shs"], buf["ysh"], n, H)
-            K.gemm8c(d["sh_g"], 1, H, buf["xq"], buf["xs"], buf["sg"], n, 1)
+            gmv(d["sh_down"], d["ty_sh_down"], H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"], buf["ysh"], n, H)
+            gmv(d["sh_g"], d["ty_sh_g"], 1, H, buf["xq"], buf["xs"], buf["xa"], buf["h"], buf["sg"], n, 1)
             K.addgatedT(buf["yexp"], buf["ysh"], buf["sg"], buf["y"], H, n)
             K.addscale(buf["x"], buf["y"], buf["h"], n * H, 1.0)
         K.rmsT(buf["h"], out_norm, buf["x"], H, n, eps)
         K.q8_into(buf["x"], n * H, buf["xq"], buf["xs"], buf["xa"])
-        K.gemm8c(out_w, out_rows, H, buf["xq"], buf["xs"], buf["logits"], n, out_rows)
+        gmv(out_w, out_ty, out_rows, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["logits"], n, out_rows)
         lg = cp.asnumpy(buf["logits"][n - 1])
         return int(np.argmax(lg)), lg
 

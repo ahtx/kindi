@@ -1070,3 +1070,21 @@ is wrong for every MXFP4/Q5_K/Q6_K dense matrix - the same class of bug the toke
 The fix is the one queued: a **type-dispatching batched GEMM** (`gemm8c(ty, ...)` using the `moe_row_dot`
 semantics with T accumulators), or, as an interim, dispatch ty 8 -> gemm8c, ty 0 -> f32mv per row,
 12/13/14/39 -> mv4k per row. The latter is correct but slow; the former is the prefill path.
+## Batched prefill VERIFIED: 5 ids -> 11751, top5 identical to the token engine
+
+`hip_moe/test_prefill.py` runs a T-token chunk through the whole model with every kernel matched to the
+token engine's arithmetic:
+
+```
+prefill 5 ids -> last row argmax 11751 (reference 11751)
+top5 [11751, 264, 271, 198, 279]
+prefill 5 tokens: 25.1 tok/s (interim: per-row kernels, see below)
+```
+
+Bisect that got here: n=1 gave 241139 (dense dispatch), then 303 (per-row typed kernels, mv8i vs
+gemm8c differ ~1.7e-7), then 11751 once every type used the token engine's own kernel. The chunk
+sequencing (slot-grouped expert pairs, GDN history, KV cache) was never at fault.
+
+Interim performance: `gmv` dispatches ty 8 -> `mv8i` per row, ty 0 -> `f32mv`, 12/13/14/39 -> `mv4k`
+per row, so 25.1 tok/s. The typed **batched** GEMM (gemm8c with a ty, bit-equal to mv8i) replaces the
+per-row loop and is the prefill optimisation; then the 4K read.
