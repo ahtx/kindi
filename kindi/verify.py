@@ -82,12 +82,28 @@ def top2_gap(v):
     return float(a[1] - a[0])
 
 
-def near_tie(ref_gap, kindi_gap, limit, inclusive=False):
+def near_tie(ref_gap, kindi_gap, limit, inclusive=False, witness=None, kindi_token=None):
     """a miss is a near-tie when EITHER engine's top-2 gap at it is within the family's limit (Amir, 2026-11-29):
-    the reference's (llama.cpp's) gap, or Kindi's own gap at the same position"""
+    the reference's (llama.cpp's) gap, or Kindi's own gap at the same position. Third witness (lead, 2026-12-03):
+    witness = the exact fp32 reference's entry at this position (witness_rows), when one is stored; its top-2 margin
+    within the limit makes the miss a near-tie if Kindi's token is one of the fp32 top-2"""
     def within(g):
         return g is not None and (abs(g) <= limit if inclusive else abs(g) < limit)
+    if witness is not None and within(witness["margin"]) and (
+            kindi_token is None or kindi_token in [t for t, _ in witness["top2"]]):
+        return True
     return within(ref_gap) or within(kindi_gap)
+
+
+def witness_rows(reference_path):
+    """{(prompt, pos): entry} of the exact fp32 reference's margins stored beside a gate reference
+    (REFERENCE.fp32-witness.json, e.g. kindi/reference-ornith-1.5-35b-a3b.fp32-witness.json); {} when there is none"""
+    import json
+    base = reference_path[:-len(".jsonl")] if reference_path.endswith(".jsonl") else os.path.splitext(reference_path)[0]
+    p = base + ".fp32-witness.json"
+    if not os.path.exists(p):
+        return {}
+    return {(r["prompt"], r["pos"]): r for r in json.load(open(p))["rows"]}
 
 
 def gaps_text(ref_gap, kindi_gap, who="llama.cpp"):
@@ -122,6 +138,10 @@ def gap_after(eng, seq):
 
 
 def run(cfg, log=print):
+    man0 = json.load(open(os.path.join(cfg["pack"], "kindi_pack.json")))
+    if man0.get("backend") in ("kindi_arc", "kindi_arc_inkling"):      # the Intel Arc engine (no CUDA)
+        from .arc.arcverify import run as arc_verify
+        return arc_verify(cfg, man0, log=log)
     try:
         import cupy as cp
     except ImportError:
@@ -158,7 +178,8 @@ def run(cfg, log=print):
     log("pack files: %s" % ("%d checked (size and sha256)" % n if n else "no record (a pack from before 0.7.0; "
                                                                           "kindi convert --force adds it)"))
     cl = os.path.join(pack, "head_clusters.npz")
-    eng = make_engine(pack, ctx=1024, clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log)
+    need = max(len(r["ids"]) + len(r["expected"]) for r in ref["prompts"])   # the long-prompt row (1.0) needs > 1024
+    eng = make_engine(pack, ctx=max(1024, -(-need // 256) * 256), clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log)
     ok_all, tok, dt, ties = True, 0, 0.0, 0
     for i, r in enumerate(ref["prompts"]):
         sync = (lambda: cp.cuda.Device().synchronize()) if cp is not None and hasattr(eng, "k") else (lambda: None)

@@ -106,6 +106,20 @@ change again. Do these checks:
 Another process holds the card's memory. The message lists the processes (pid, name, MiB). Stop them and start
 Kindi again. Kindi does not move to the CPU by itself; set `KINDI_DEVICE=cpu` if you want the CPU. The exit code is 3.
 
+## `kindi bench` or `kindi verify` stops with "not enough GPU memory" while the server runs
+
+`kindi bench` and `kindi verify` load their own engine. A running Kindi server holds most of its card's memory, so
+the second engine cannot fit. Stop the server (`docker stop kindi`, or the container name that the installer gave),
+run the command, then start the server again (`docker start kindi`). `kindi bench` prints a note when a Kindi server
+answers on the configured port.
+
+## `kindi use` and `KINDI_PACK`
+
+The installer's containers set `KINDI_PACK` to the pack of the model that you installed. `kindi use MODEL` in such a
+container records its choice in `kindi-use.json` next to the packs. After a restart, that choice wins over
+`KINDI_PACK` while `KINDI_PACK` has the same value. A new install removes the record. The server log
+(`pack ..., selected by ...`) and `kindi info` say which setting selected the pack.
+
 ## `Failed to find CUDA headers` with a native CuPy install (not Docker)
 
 The Docker images carry their own CUDA toolkit. If you run Kindi from a Python environment of your own, CuPy compiles Kindi's

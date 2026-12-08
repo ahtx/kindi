@@ -1917,6 +1917,59 @@ int fm_rollback(fm_model* M, int nt, int keep) {
     M->pos -= nt - keep;
     return 0;
 }
+/* ------------------------------------------------------------------ the sequence state as bytes (1.0 R1: saved sessions)
+   fm_state_bytes: the size fm_state_save writes for the current position; fm_state_save: the state into buf (the
+   attention caches up to pos, the Gated DeltaNet and conv states, the PLE n-gram states, the MTP head's cache up to
+   its position); fm_state_load: back from such bytes (after fm_reset, which allocates the caches). The header holds
+   the build's sizes, so a state from another model or another build is refused (-2). Returns bytes / 0, or < 0. */
+#define FM_SMAGIC 0x4b53314dL   /* "M1SK" */
+static long fm_state_walk(fm_model* M, char* buf, const char* in, long cap) {
+    const long hdr[16] = {FM_SMAGIC, M->L, M->has_mtp, GV, GD, QKVW, AKV, AD, ID, HH, QSA_R, M->ctx, M->pos,
+                          M->mtp_pos, M->prev1, M->prev2};
+    long off = sizeof(hdr);
+    if (in) {
+        const long* h = (const long*)in;
+        if (cap < (long)sizeof(hdr) || h[0] != FM_SMAGIC) return -1;
+        for (int i = 1; i < 11; i++) if (h[i] != hdr[i]) return -2;
+        if (h[12] > M->ctx || h[13] > M->ctx) return -3;
+        M->pos = (int)h[12]; M->mtp_pos = (int)h[13]; M->prev1 = (int)h[14]; M->prev2 = (int)h[15];
+    } else if (buf) {
+        if (cap < (long)sizeof(hdr)) return -1;
+        memcpy(buf, hdr, sizeof(hdr));
+    }
+#define FM_SPART(ptr, nbytes) do { const size_t nb_ = (size_t)(nbytes); \
+        if ((ptr) && nb_) { if (buf || in) { if (off + (long)nb_ > cap) return -1; \
+            if (in) memcpy((ptr), in + off, nb_); else memcpy(buf + off, (ptr), nb_); } off += (long)nb_; } } while (0)
+    for (int l = 0; l < M->L + M->has_mtp; l++) {
+        fm_layer* L = M->l + l;
+        const size_t P = (size_t)(l == M->L ? M->mtp_pos : M->pos);
+        if (L->attn) {
+            FM_SPART(L->kc, sizeof(float) * P * AKV * AD);
+            FM_SPART(L->vc, sizeof(float) * P * AKV * AD);
+            FM_SPART(L->ikc, sizeof(float) * P * ID);
+            FM_SPART(L->bk, sizeof(float) * (P / QSA_R) * ID);
+        } else {
+            FM_SPART(L->S, sizeof(float) * GV * GD * GD);
+            FM_SPART(L->convst, sizeof(float) * 3 * QKVW);
+        }
+        if (L->ple) FM_SPART(L->pst, sizeof(float) * 9 * HH);
+    }
+#undef FM_SPART
+    return off;
+}
+long fm_state_bytes(fm_model* M) { return fm_state_walk(M, NULL, NULL, 0); }
+long fm_state_save(fm_model* M, char* buf, long cap) { return fm_state_walk(M, buf, NULL, cap); }
+long fm_state_load(fm_model* M, const char* in, long n) {
+    const long* h = (const long*)in;
+    if (n < 16 * (long)sizeof(long) || h[0] != FM_SMAGIC) return -1;
+    const int pos = M->pos, mp = M->mtp_pos, p1 = M->prev1, p2 = M->prev2;
+    M->pos = (int)h[12]; M->mtp_pos = (int)h[13];              /* (the sizes of the parts follow these) */
+    const long need = fm_state_walk(M, NULL, NULL, 0);
+    M->pos = pos; M->mtp_pos = mp; M->prev1 = p1; M->prev2 = p2;
+    if (need != n) return -4;
+    return fm_state_walk(M, NULL, in, n) == n ? 0 : -5;
+}
+
 /* the barrier statistics since the last call: out[0] mean and out[1] max over threads of the cycles spent waiting,
    out[2] barriers per thread (thread 0); then cleared */
 void fm_barrier_stats(double* out) {

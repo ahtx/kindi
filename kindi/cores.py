@@ -69,6 +69,9 @@ def _read(path):
         return f.read().strip()
 
 
+_ARM = __import__("platform").machine().lower() in ("aarch64", "arm64")
+
+
 def _topology(root=_SYS, cpuinfo="/proc/cpuinfo"):
     """{logical cpu: (package, core)} from sysfs, else from /proc/cpuinfo; {} when neither says"""
     topo = {}
@@ -77,8 +80,11 @@ def _topology(root=_SYS, cpuinfo="/proc/cpuinfo"):
             if name.startswith("cpu") and name[3:].isdigit():
                 t = os.path.join(root, name, "topology")
                 try:
-                    topo[int(name[3:])] = (int(_read(os.path.join(t, "physical_package_id"))),
-                                           int(_read(os.path.join(t, "core_id"))))
+                    key = (int(_read(os.path.join(t, "physical_package_id"))), int(_read(os.path.join(t, "core_id"))))
+                    if _ARM and os.path.exists(os.path.join(t, "cluster_id")):
+                        # AArch64 numbers core_id within a cluster (RK3588: cpu4 and cpu6 are both core 0)
+                        key = key + (int(_read(os.path.join(t, "cluster_id"))),)
+                    topo[int(name[3:])] = key
                 except (OSError, ValueError):
                     pass
     except OSError:
@@ -145,6 +151,91 @@ def _windows_cores():
         return None
 
 
+def big_cpus(allowed, root="/sys/devices/system/cpu", devices="/sys/devices", cpuinfo="/proc/cpuinfo", machine=None):
+    """the allowed CPUs on the big cores of a CPU with two kinds of core, since the per-token barriers wait for the
+    slowest core; otherwise allowed unchanged. KINDI_LITTLE_CORES=1 keeps every core.
+    AArch64 big.LITTLE (Linux cpu_capacity, e.g. RK3588: 4x A76 at 1024 and 4x A55 at 414): the highest capacity.
+    x86 Intel hybrid (Alder / Raptor / Arrow Lake, P + E cores; 1.0 R1, unmeasured): the P cores of
+    /sys/devices/cpu_core/cpus; where that is hidden (containers), and only when /proc/cpuinfo has the hybrid_cpu flag,
+    the cores whose cpufreq maximum is above the lowest (the E cores share the lowest maximum; a non-hybrid CPU with
+    favoured cores has no hybrid_cpu flag, so it is never split)."""
+    import platform
+    m = (machine or platform.machine()).lower()
+    if os.environ.get("KINDI_LITTLE_CORES") == "1":
+        return list(allowed)
+    if m in ("x86_64", "amd64", "i686", "i386"):
+        return _intel_p_cores(allowed, root, devices, cpuinfo)
+    if m not in ("aarch64", "arm64"):
+        return list(allowed)
+    cap = {}
+    for c in allowed:
+        try:
+            with open(os.path.join(root, "cpu%d" % c, "cpu_capacity")) as f:
+                cap[c] = int(f.read().strip())
+        except (OSError, ValueError):
+            return list(allowed)
+    top = max(cap.values()) if cap else 0
+    # cores within 5% of the top (RK3588 reports 1002 and 1024 for its two A76 clusters)
+    return sorted(c for c in allowed if cap[c] >= 0.95 * top) or list(allowed)
+
+
+def _intel_p_cores(allowed, root, devices, cpuinfo):
+    allowed = list(allowed)
+    try:
+        core = set(parse_list(_read(os.path.join(devices, "cpu_core", "cpus"))))
+        atom = set(parse_list(_read(os.path.join(devices, "cpu_atom", "cpus"))))
+        if core and atom:
+            return sorted(c for c in allowed if c in core) or allowed
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(cpuinfo) as f:
+            flags = next((l.split(":", 1)[1].split() for l in f if l.startswith("flags")), [])
+    except OSError:
+        return allowed
+    if "hybrid_cpu" not in flags:
+        return allowed
+    mx = {}
+    for c in allowed:
+        try:
+            mx[c] = int(_read(os.path.join(root, "cpu%d" % c, "cpufreq", "cpuinfo_max_freq")))
+        except (OSError, ValueError):
+            return allowed
+    lo = min(mx.values()) if mx else 0
+    return sorted(c for c in allowed if mx[c] > lo) or allowed
+
+
+def _capacity(c, root="/sys/devices/system/cpu"):
+    try:
+        with open(os.path.join(root, "cpu%d" % c, "cpu_capacity")) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def little_order(allowed):
+    """KINDI_LITTLE_CORES=1 on AArch64 big.LITTLE: every allowed CPU, fastest first (the OpenMP places order), or None"""
+    import platform
+    if platform.machine().lower() not in ("aarch64", "arm64") or os.environ.get("KINDI_LITTLE_CORES") != "1":
+        return None
+    cap = {c: _capacity(c) for c in allowed}
+    if None in cap.values() or len(set(cap.values())) < 2:
+        return None
+    return sorted(allowed, key=lambda c: (-cap[c], c))
+
+
+def thread_weights(n):
+    """GEMV row weights per OpenMP thread when the little cores are on (little_order): the measured int8-dot speed
+    ratio on an RK3588 (A76 4.6 GB/s, A55 1.7 GB/s per core at 1.8 GHz) scaled by cpu_capacity; KINDI_LITTLE_SHARE
+    (percent of a big core, default 37) overrides. None when every thread has the same weight."""
+    order = little_order(_allowed())
+    if not order or n != len(order):
+        return None
+    top = max(_capacity(c) for c in order)
+    share = float(os.environ.get("KINDI_LITTLE_SHARE", "37")) / 100.0
+    return [100 if _capacity(c) >= 0.95 * top else max(1, int(round(100 * share))) for c in order]
+
+
 def physical_cpus(node=None, topo=None, allowed=None, nodes=None):
     """one logical CPU per physical core (the lowest sibling), within the affinity, sorted; node: only the cores of
     that NUMA node (its index among the nodes that have CPUs). [] when the topology is unknown."""
@@ -152,7 +243,7 @@ def physical_cpus(node=None, topo=None, allowed=None, nodes=None):
     allowed = _allowed() if allowed is None else allowed
     if not topo:
         return []
-    ok = set(allowed)
+    ok = set(big_cpus(allowed))
     if node is not None:
         nodes = _node_cpus() if nodes is None else nodes
         if node >= len(nodes):
@@ -251,6 +342,16 @@ def set_omp_default(threads=None):
         os.environ["OMP_NUM_THREADS"] = str(int(threads))
     elif not os.environ.get("OMP_NUM_THREADS"):
         os.environ["OMP_NUM_THREADS"] = str(default_omp_threads())
+        big = big_cpus(_allowed())
+        lit = little_order(_allowed())
+        if lit and "OMP_PLACES" not in os.environ:
+            os.environ["OMP_NUM_THREADS"] = str(len(lit))
+            os.environ["OMP_PLACES"] = ",".join("{%d}" % c for c in lit)     # big cores first, then the little ones
+        elif len(big) < len(_allowed()) and "OMP_PLACES" not in os.environ:
+            # pin to the big cores, one place per physical core (an Intel P-core's SMT sibling is not a second place:
+            # OMP_NUM_THREADS counts physical cores, and binding "close" over both siblings would use half the cores)
+            phys = [c for c in physical_cpus() if c in set(big)] or big
+            os.environ["OMP_PLACES"] = ",".join("{%d}" % c for c in phys)
         os.environ.setdefault("OMP_PLACES", "cores")
         os.environ.setdefault("OMP_PROC_BIND", "close")
     return int(os.environ["OMP_NUM_THREADS"])

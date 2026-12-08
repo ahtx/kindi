@@ -16,7 +16,7 @@ The cuda image holds two Pythons. Python 3.6 with CuPy 9.6 and NVRTC 10.2 runs t
 Nanbeige, Inkling, Lightning and the rest) on every card from Kepler on, with the 470 driver too. A venv with Python 3.11
 and PyTorch for CUDA 12.4 (NVRTC 12.4) runs the qwen engines (Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-27B).
 The entry point picks the Python by the model: a qwen GGUF or pack starts the second Python, if the driver supports
-CUDA 12 and every visible card is Pascal (sm_60) to Hopper (sm_90). Otherwise it stops with one line that names the
+CUDA 12 and every visible card is Maxwell (sm_50) to Hopper (sm_90). Otherwise it stops with one line that names the
 reason. Each path logs the NVRTC it uses.
 
 KINDI_VERIFY_ON_START=1 runs `kindi verify` once for each pack and kind of GPU before the server starts, and stops
@@ -272,7 +272,7 @@ def qwen_target(args, spec, data):
 
 
 def new_path_refusal():
-    """None when the qwen path can run here (a driver for CUDA 12 and Pascal to Hopper cards, or no card: the CPU
+    """None when the qwen path can run here (a driver for CUDA 12 and Maxwell to Hopper cards, or no card: the CPU
     engine), else the reason in one line"""
     try:
         cu = ctypes.CDLL("libcuda.so.1")
@@ -294,8 +294,8 @@ def new_path_refusal():
         cu.cuDeviceGetAttribute(ctypes.byref(b), 76, d)       # ... _MINOR
         cu.cuDeviceGetName(name, 100, d)
         sm = a.value * 10 + b.value
-        if sm < 60:
-            return ("card %d (%s) is sm_%d; the qwen engines need Pascal (sm_60) or newer"
+        if sm < 50:            # Maxwell is in: the image's PyTorch 2.6 (cu124) has sm_50 kernels and qx_gpu emulates dp4a
+            return ("card %d (%s) is sm_%d; the qwen engines need Maxwell (sm_50) or newer"
                     % (i, name.value.decode(errors="replace"), sm))
         if sm >= 100:
             return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA 12.4) has no kernels for it: use "

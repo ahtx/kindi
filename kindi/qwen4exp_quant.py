@@ -12,16 +12,17 @@ import numpy as np
 
 F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0 = (
     0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42)
+Q3_K = 11                                                   # routed experts only (Ornith-1.5 K1 mixed file)
 
 # type -> (values per block, bytes per block)
 BLOCK = {
     F32: (1, 4), F16: (1, 2), BF16: (1, 2),
     Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18),
-    Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
+    Q3_K: (256, 110), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
     108: (32, 34),        # Q8R: Q8_0 regrouped on the card (kindi/qwen4exp_gpu.py q8r_regroup), not a file type
 }
-NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
+NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q3_K: "Q3_K", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
          IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0"}
 
 # the 16 levels of IQ4_NL / IQ4_XS (a non-uniform 4-bit code)
@@ -113,6 +114,23 @@ def _q6k(b):
     return out
 
 
+def _q3k(b):
+    """Q3_K, 110 bytes per 256 values: hmask [32], qs [64], 12 bytes of 6-bit scales, d (fp16). Value 32k + l
+    (sub-block k = 0 .. 7, l = 0 .. 31): code (2 bits of qs [32 (k // 4) + l] at bit 2 (k % 4), plus 4 if bit k of
+    hmask [l] is set) - 4, times d * (scale [2k + l // 16] - 32)."""
+    hm, qs, sb = b[:, 0:32].astype(np.int32), b[:, 32:96].astype(np.int32), b[:, 96:108].astype(np.int32)
+    d = _f16(b, 108)
+    sc = np.empty((b.shape[0], 16), np.int32)
+    for s in range(16):
+        sc[:, s] = ((sb[:, s & 7] >> (4 * (s >> 3))) & 15) | (((sb[:, 8 + (s & 3)] >> (2 * (s >> 2))) & 3) << 4)
+    out = np.empty((b.shape[0], 256), np.float32)
+    for k in range(8):
+        q = ((qs[:, 32 * (k >> 2):32 * (k >> 2) + 32] >> (2 * (k & 3))) & 3) | (((hm >> k) & 1) << 2)
+        s = np.repeat(sc[:, 2 * k:2 * k + 2] - 32, 16, axis=1).astype(np.float32)
+        out[:, 32 * k:32 * k + 32] = d[:, None] * s * (q - 4).astype(np.float32)
+    return out
+
+
 def _q8_0(b):
     return _f16(b, 0)[:, None] * b[:, 2:34].view(np.int8).astype(np.float32)
 
@@ -189,7 +207,7 @@ def _iq2s(b):
     return (d[:, None, None] * (0.5 + s) * 0.25 * vals * sign).reshape(-1, 256)
 
 
-_DEC = {Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
+_DEC = {Q3_K: _q3k, Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
         IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s}
 
 

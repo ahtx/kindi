@@ -74,7 +74,8 @@ FMA_ISAS = ("avx2-fma-f16c", "avx2-fma")
 
 
 class Mat(ctypes.Structure):
-    _fields_ = [("W", PU8), ("S", PF), ("R", ctypes.c_int), ("C", ctypes.c_int)]
+    _fields_ = [("W", PU8), ("S", PF), ("R", ctypes.c_int), ("C", ctypes.c_int), ("npu", ctypes.c_int),
+                ("fmt", ctypes.c_int)]
 
 
 class Layer(ctypes.Structure):
@@ -151,7 +152,8 @@ def _build_cmd(src, so, win=None, native_fma=None, isa=None):
         win = os.name == "nt"
     if isa is not None and isa not in ISA_BUILDS:
         raise ValueError("unknown CPU ISA tier %r" % isa)
-    march = list(ISA_BUILDS[isa]) if isa is not None else ["-march=native"]
+    march = list(ISA_BUILDS[isa]) if isa is not None else (
+        ["-mcpu=native"] if not win and _arm64() else ["-march=native"])                # gcc on AArch64: -mcpu
     if not win:
         return ["gcc", "-O3"] + march + ["-fopenmp", "-fno-math-errno", "-shared", "-fPIC",
                                           "-o", so, src, "-lm"]
@@ -216,6 +218,13 @@ def _cache_key(isa=None):
     else:
         native_fma = isa in FMA_ISAS
     parts.append(" ".join(_build_cmd("kcpu.c", "libkcpu", native_fma=native_fma, isa=isa)))
+    # the source itself (1.0 R1): two trees with different kcpu.c share one cache directory; keyed by the command and
+    # the mtime check alone, the second tree loaded the first tree's library (a missing kc_prefill on one test host)
+    try:
+        with open(os.path.join(HERE, "kcpu.c"), "rb") as f:
+            parts.append(hashlib.sha256(f.read()).hexdigest())
+    except OSError:
+        pass
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
@@ -253,6 +262,8 @@ def _lib():
     lib.kindi_kernel = lib.kc_kernel_name().decode("ascii")    # avx2 | sse41 | scalar, picked at run time
     lib.kc_step.argtypes = [ctypes.POINTER(Model), ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.kc_step.restype = ctypes.c_int
+    lib.kc_prefill_b.argtypes = [ctypes.POINTER(Model), ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    lib.kc_prefill_b.restype = ctypes.c_int
     lib.kc_embed.argtypes = [ctypes.POINTER(Model), ctypes.c_int]
     lib.kc_layer.argtypes = [ctypes.POINTER(Model), ctypes.c_int, ctypes.c_int]
     lib.kc_layer.restype = ctypes.c_int
@@ -262,6 +273,16 @@ def _lib():
     lib.kc_gemv.restype = ctypes.c_int
     lib.kc_head.argtypes = [ctypes.POINTER(Model)]
     lib.kc_head.restype = ctypes.c_int
+    lib.kc_layout.restype = ctypes.c_int
+    if hasattr(lib, "kc_gemm"):                                    # AArch64 builds: the batched (prompt) GEMM
+        lib.kc_gemm.argtypes = [ctypes.POINTER(Model), ctypes.POINTER(Mat), PF, ctypes.c_int, PF]
+        lib.kc_gemm.restype = ctypes.c_int
+        lib.kc_prefill.argtypes = [ctypes.POINTER(Model), ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int]
+        lib.kc_prefill.restype = ctypes.c_int
+        lib.kc_prefill_all.argtypes = [ctypes.POINTER(Model), ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, PF]
+        lib.kc_prefill_all.restype = ctypes.c_int
+    lib.kc_set_weights.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     assert lib.kc_sizeof_model() == ctypes.sizeof(Model) and lib.kc_sizeof_layer() == ctypes.sizeof(Layer)
     return lib
 
@@ -377,6 +398,10 @@ def _x86():
     return platform.machine().lower() in ("x86_64", "amd64", "x86", "i386", "i686")
 
 
+def _arm64():
+    return platform.machine().lower() in ("aarch64", "arm64")
+
+
 def select_isa(report=None, forced=None):
     """The ISA tier to load: the best one this CPU supports, or KINDI_CPU_ISA / `forced`.
 
@@ -384,6 +409,8 @@ def select_isa(report=None, forced=None):
     compile-time gates in kcpu.c are the authority. A forced tier that this CPU explicitly does
     not support is an error: loading it would execute an illegal instruction.
     """
+    if _arm64():
+        return None                 # AArch64: one -mcpu=native build; kcpu.c picks sdot when the CPU has dotprod
     report = feature_report() if report is None else report
     flags = report["features"]
     choice = os.environ.get("KINDI_CPU_ISA", "auto") if forced is None else forced
@@ -523,19 +550,118 @@ def paircodes(codes, R, C, chunk=4096):
     return out
 
 
+def q2codes(codes, R, C, chunk=2048):
+    """Pack bytes [C/4][R] (base-3, 4 trits each) -> uint8 [R/8][C/128][256], the AArch64 sdot layout (kcpu.c, KC_Q2):
+    per 16-column chunk k two 16-byte vectors (rows 0-3, 4-7); byte 4i+j, bits 2s..2s+1 = trit (weight + 1) of row i,
+    column 16k + 4s + j."""
+    G = C // 128
+    out = np.empty((R // 8, G, 256), dtype=np.uint8)
+    codes = codes.reshape(C // 4, R)
+    for r0 in range(0, R, chunk):
+        r1 = min(R, r0 + chunk)
+        n = r1 - r0
+        b = np.asarray(codes[:, r0:r1]).T.astype(np.uint8)                  # [rows][C/4], one byte per 4 columns
+        t = np.stack([b % 3, b // 3 % 3, b // 9 % 3, b // 27 % 3], axis=2)  # [rows][C/4][j]
+        t = t.reshape(n // 8, 2, 4, G, 8, 4, 4)                             # rb, h, i, g, k, s, j
+        v = t[:, :, :, :, :, 0] | (t[:, :, :, :, :, 1] << 2) | (t[:, :, :, :, :, 2] << 4) | (t[:, :, :, :, :, 3] << 6)
+        out[r0 // 8:r1 // 8] = v.transpose(0, 3, 4, 1, 2, 5).reshape(n // 8, G, 256)
+    return out
+
+
+HUGE = 2 << 20
+
+
+def _huge_arena(nbytes, log=None):
+    """One anonymous 2 MiB hugetlb mapping for the packed weights (Linux; MAP_HUGETLB), or None.
+
+    On an RK3588 (kernel without transparent huge pages) the GEMV streams 15% faster from 2 MiB pages (fewer TLB
+    walks) in a 40 MB microbenchmark. The pages must be reserved first: `sysctl vm.nr_hugepages=N` (N = weights / 2 MiB; the loader says how
+    many). Off unless KINDI_HUGEPAGES=1: on the full 4B model the token rate was the same (14.3 vs 14.1 tok/s)."""
+    want = os.environ.get("KINDI_HUGEPAGES", "")
+    if want != "1" or not sys.platform.startswith("linux"):
+        return None
+    import mmap
+    size = (int(nbytes) + HUGE - 1) // HUGE * HUGE
+    try:
+        mm = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x40000)      # MAP_HUGETLB
+    except OSError:
+        if log:
+            log("kindi-cpu: no huge pages for the weights (%d x 2 MiB needed: sysctl vm.nr_hugepages=%d); 4 KiB pages"
+                % (size // HUGE, size // HUGE))
+        return None
+    return np.frombuffer(mm, dtype=np.uint8)
+
+
+_Q5_POW = np.array([81, 27, 9, 3, 1], dtype=np.uint32)
+
+
+def q5codes(codes, R, C, chunk=1024):
+    """Pack bytes [C/4][R] (base-3, 4 trits each) -> uint8 [R/8][C/128][208], the AArch64 compact layout (kcpu.c q5):
+    the 64 sdot operands of q2codes (o = 8k + 4h + s, lane 4i + j) as o = 5v + p; byte (v, lane) = ceil(256 u / 243),
+    u = sum_p t[5v + p] 3^(4 - p), operand 64 padded with zeros."""
+    G = C // 128
+    out = np.empty((R // 8, G, 208), dtype=np.uint8)
+    codes = codes.reshape(C // 4, R)
+    for r0 in range(0, R, chunk):
+        r1 = min(R, r0 + chunk)
+        n = r1 - r0
+        b = np.asarray(codes[:, r0:r1]).T.astype(np.uint8)
+        t = np.stack([b % 3, b // 3 % 3, b // 9 % 3, b // 27 % 3], axis=2)  # [rows][C/4][j]
+        t = t.reshape(n // 8, 2, 4, G, 8, 4, 4)                             # rb, h, i, g, k, s, j
+        t = t.transpose(0, 3, 4, 1, 5, 2, 6).reshape(n // 8, G, 64, 16)     # rb, g, o=(k,h,s), lane=(i,j)
+        t = np.concatenate([t, np.zeros((n // 8, G, 1, 16), np.uint8)], axis=2).reshape(n // 8, G, 13, 5, 16)
+        u = np.einsum("rgvpl,p->rgvl", t.astype(np.uint32), _Q5_POW)
+        out[r0 // 8:r1 // 8] = ((u * 256 + 242) // 243).astype(np.uint8).reshape(n // 8, G, 208)
+    return out
+
+
+def _mlock_all(arrays):
+    """Pin the packed weights in RAM (Linux mlock; KINDI_MLOCK=0 skips it). Board images that swap to zram with
+    swappiness 100 (Orange Pi) otherwise compress parts of the weights once the NPU's copies take memory: the 9B wrote
+    5.3 tok/s instead of 7.5. Returns the bytes locked (0 when not permitted)."""
+    if os.environ.get("KINDI_MLOCK") == "0" or not sys.platform.startswith("linux"):
+        return 0
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    except OSError:
+        return 0
+    libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    done = 0
+    for a in arrays:
+        if a.nbytes and libc.mlock(a.ctypes.data, a.nbytes) == 0:
+            done += a.nbytes
+    return done
+
+
 def _p(a, t: Any = PF) -> Any:
     return a.ctypes.data_as(t)
 
 
 class Engine(object):
     def __init__(self, pack, ctx=4096, clusters=None, log=print, threads=None, layers=None, embed=True, head=True,
-                 head_rows=None):
+                 head_rows=None, npu=True):
         t0 = time.time()
         from .cores import set_omp_default
         self.threads = set_omp_default(threads)  # OMP_NUM_THREADS, else the physical cores (kindi.cores)
         self.lib = _lib()
         self.isa = getattr(self.lib, "kindi_isa", "native")          # the tier compiled
         self.kernel = getattr(self.lib, "kindi_kernel", "?")          # the GEMV kernel picked at run time
+        pack_w = q2codes if self.lib.kc_layout() == 1 else paircodes     # AArch64: q2 sdot order
+        self.compact = False
+        if pack_w is q2codes:
+            # q5 (5 weights a byte, fp16 scales) when q2 would not leave 1 GB: Bonsai 2.5 27B on an 8 GB board.
+            # KINDI_CPU_COMPACT=1 forces it, 0 never; same bits as q2, about 2.4x the decode work per weight.
+            want = os.environ.get("KINDI_CPU_COMPACT", "auto")
+            from .npu import mem_available_mb
+            q2_mb = sum(r["rows"] * r["ne0"] for r in load_json(os.path.join(pack, "bcodes_index.json"))["tensors"].values()) * (
+                0.25 + 4.0 / 128) / 1048576
+            self.compact = want == "1" or (want != "0" and q2_mb > mem_available_mb() - 1024)
+            if self.compact:
+                pack_w = q5codes
+        from .cores import thread_weights
+        tw = thread_weights(self.threads)               # big.LITTLE with the little cores on: GEMV rows by core speed
+        if tw:
+            self.lib.kc_set_weights(len(tw), (ctypes.c_int * len(tw))(*tw))
         self.ctx = int(ctx)
         man = load_json(os.path.join(pack, "kindi_pack.json"))
         d = self.dims = dict(DEFAULT_DIMS, **man.get("dimensions", {}))
@@ -573,8 +699,14 @@ class Engine(object):
         interval = d["full_attention_interval"]
         idx = load_json(os.path.join(pack, "index.json"))["tensors"]
         bi = load_json(os.path.join(pack, "bcodes_index.json"))["tensors"]
-        bc = np.memmap(os.path.join(pack, "bcodes.bin"), dtype=np.uint8, mode="r")
-        dp = np.memmap(os.path.join(pack, "dpm.bin"), dtype=np.float16, mode="r")
+        q5i = os.path.join(pack, "q5_index.json")      # a compact pack (tools/arm_compact_pack.py): q5 codes ready to load
+        q5x = load_json(q5i)["tensors"] if os.path.exists(q5i) and pack_w is not paircodes else None
+        if q5x is not None:
+            self.compact, pack_w = True, q5codes
+            bc = dp = None
+        else:
+            bc = np.memmap(os.path.join(pack, "bcodes.bin"), dtype=np.uint8, mode="r")
+            dp = np.memmap(os.path.join(pack, "dpm.bin"), dtype=np.float16, mode="r")
         self.keep = []                    # every array the C side points at
 
         def keep(a):
@@ -596,25 +728,61 @@ class Engine(object):
 
         mats = {}
         self._mat_arrays = {}
+        need = sum(((rec["rows"] if not (name == self.head_name and self.head_rows) else
+                     self.head_rows[1] - self.head_rows[0]) * rec["ne0"] // 4 + 63) // 64 * 64
+                   for name, rec in bi.items() if _wanted(name))
+        arena, aoff = _huge_arena(need, log), 0
+        self.huge = arena is not None
+        if arena is not None:
+            self.keep.append(arena)
+
+        def place(W):
+            """the packed matrix in the hugetlb arena when there is one (same bytes, 64-byte aligned)"""
+            nonlocal aoff
+            if arena is None:
+                return W
+            v = arena[aoff:aoff + W.nbytes].view(W.dtype).reshape(W.shape)
+            v[...] = W
+            aoff += (W.nbytes + 63) // 64 * 64
+            return v
         for name, rec in bi.items():
             if not _wanted(name):
                 continue
             R, C = rec["rows"], rec["ne0"]
             ns, G = C // 4, C // 128
+            if q5x is not None:
+                if self.head_rows is not None and name == self.head_name:
+                    raise SystemExit("kindi: a compact pack cannot split the head")
+                x = q5x[name]
+                W = keep(place(np.fromfile(os.path.join(pack, "q5codes.bin"), dtype=np.uint8, count=x["w_bytes"],
+                                           offset=x["w_off"]).reshape(R // 8, G, 208)))
+                S = keep(np.fromfile(os.path.join(pack, "q5scales.bin"), dtype=np.float16, count=x["s_bytes"] // 2,
+                                     offset=x["s_off"]).reshape(R // 8, G, 8))
+                mats[name] = Mat(_p(W, PU8), _p(S, PF), R, C, 0, 1)
+                self._mat_arrays[name] = (W, S)
+                continue
             o, q = rec["bc_off"], rec["dpm_off"] // 2
             if name == self.head_name and self.head_rows is not None:
                 r0, r1 = self.head_rows
                 b = np.ascontiguousarray(np.asarray(bc[o:o + ns * R]).reshape(ns, R)[:, r0:r1])
                 s = np.asarray(dp[q:q + G * R]).reshape(G, R // 8, 8)[:, r0 // 8:r1 // 8, :].transpose(1, 0, 2)
-                W = keep(paircodes(b, r1 - r0, C))
-                S = keep(np.ascontiguousarray(s.astype(F32)))
-                mats[name] = Mat(_p(W, PU8), _p(S), r1 - r0, C)
+                W = keep(place(pack_w(b, r1 - r0, C)))
+                S = keep(np.ascontiguousarray(s.astype(np.float16 if self.compact else F32)))
+                mats[name] = Mat(_p(W, PU8), _p(S, PF), r1 - r0, C, 0, int(self.compact))
                 self._mat_arrays[name] = (W, S)
                 continue
-            W = keep(paircodes(bc[o:o + ns * R], R, C))
-            S = keep(np.ascontiguousarray(np.asarray(dp[q:q + G * R]).reshape(G, R // 8, 8).transpose(1, 0, 2).astype(F32)))
-            mats[name] = Mat(_p(W, PU8), _p(S), R, C)
+            W = keep(place(pack_w(bc[o:o + ns * R], R, C)))
+            S = keep(np.ascontiguousarray(np.asarray(dp[q:q + G * R]).reshape(G, R // 8, 8).transpose(1, 0, 2).astype(
+                np.float16 if self.compact else F32)))
+            mats[name] = Mat(_p(W, PU8), _p(S, PF), R, C, 0, int(self.compact))
             self._mat_arrays[name] = (W, S)
+        self.locked = _mlock_all([a for pair in self._mat_arrays.values() for a in pair])
+        self.npu = {}
+        if pack_w is q2codes and npu:                  # AArch64 q2: the optional NPU for prompt reading (kindi/npu.py)
+            from . import npu as _npu
+            self.npu = _npu.attach(self.lib, self._mat_arrays, skip=("token_embd.weight", self.head_name), log=log)
+            for name, nid in self.npu.items():
+                mats[name].npu = nid
         fl = keep(np.fromfile(os.path.join(pack, "f32.bin"), dtype=F32))
 
         def f(name):
@@ -688,12 +856,21 @@ class Engine(object):
         self.hsl, self.shortlist = None, 0
         self.shortlist = 0
         self.vocab = load_json(os.path.join(pack, "vocab.json"))
-        (log or (lambda *a: None))("kindi-cpu ready: %s, %s build, %s kernel, %s threads, ctx %d (%.1fs)" % (
-            man.get("model"), self.isa, self.kernel, self.threads, self.ctx, time.time() - t0))
+        (log or (lambda *a: None))("kindi-cpu ready: %s, %s build, %s kernel%s, %s threads, ctx %d%s (%.1fs)" % (
+            man.get("model"), self.isa, self.kernel, " (compact q5)" if self.compact else "", self.threads, self.ctx,
+            ", huge pages" if self.huge else "",
+            time.time() - t0))
 
     def reset(self):
         for a in self.M + self.conv + self.Kc + self.Vc:
             a.fill(0)
+        self.kv_changed()
+
+    def kv_changed(self):
+        """the K/V cache was cleared or written from outside (prompt cache restore): forget the NPU's copies"""
+        if getattr(self, "npu", None):
+            from .npu import kv_changed
+            kv_changed()
 
     def begin(self, tok):
         """Embed one token into self.hidden; the next layer() call starts layer 0."""
@@ -739,6 +916,43 @@ class Engine(object):
         tok = int(self.lib.kc_head(ctypes.byref(self.m)))
         return tok + self.head_off if self.head_rows is not None else tok
 
+    def prefill(self, toks, pos0, head=True, chunk=None):
+        """Prompt tokens at positions pos0.. in chunks (KINDI_PF_CHUNK, default 512) through kc_prefill; returns the
+        greedy token after the last one (head) or -1. Same state as feed() per token (bit for bit with the NPU off)."""
+        chunk = int(chunk or os.environ.get("KINDI_PF_CHUNK", "512"))
+        toks = list(toks)
+        if pos0 + len(toks) > self.ctx:
+            raise OverflowError("position %d is past the context (%d)" % (pos0 + len(toks) - 1, self.ctx))
+        best = -1
+        for i in range(0, len(toks), chunk):
+            part = toks[i:i + chunk]
+            last = i + chunk >= len(toks)
+            arr = (ctypes.c_int * len(part))(*part)
+            best = self.lib.kc_prefill(ctypes.byref(self.m), arr, len(part), pos0 + i, int(head and last))
+            if best < -1:
+                raise RuntimeError("kindi: kc_prefill failed (%d)" % best)
+        return best + self.head_off if (head and self.head_rows is not None and best >= 0) else best
+
+    def prefill_logits(self, toks, pos0):
+        """the logits after every token of `toks` (one chunk, positions pos0..): [len][vocab rows]"""
+        out = np.empty((len(toks), self.m.head.R), dtype=F32)
+        arr = (ctypes.c_int * len(toks))(*toks)
+        if self.lib.kc_prefill_all(ctypes.byref(self.m), arr, len(toks), pos0, _p(out)) < -1:
+            raise RuntimeError("kindi: kc_prefill_all failed")
+        return out
+
+    def gemm(self, name, X):
+        """Y [M][R] = the loaded matrix `name` applied to X [M][C] (AArch64: NPU when it holds the matrix, else the
+        batched NEON GEMM)."""
+        W, S = self._mat_arrays[name]
+        R, C = W.shape[0] * 8, S.shape[1] * 128
+        X = np.ascontiguousarray(X, dtype=F32).reshape(-1, C)
+        Y = np.empty((X.shape[0], R), dtype=F32)
+        A = Mat(_p(W, PU8), _p(S, PF), R, C, self.npu.get(name, 0), int(self.compact))
+        if self.lib.kc_gemm(ctypes.byref(self.m), ctypes.byref(A), _p(X), X.shape[0], _p(Y)):
+            raise ValueError("kindi: kc_gemm failed for %s" % name)
+        return Y
+
     def gemv_rows(self, name, rows, x):
         """One loaded ternary matrix over a row range, with the complete input vector."""
         r0, r1 = (int(rows[0]), int(rows[1]))
@@ -751,11 +965,32 @@ class Engine(object):
             raise ValueError("kindi: input has shape %r, expected (%d,)" % (x.shape, C))
         w = np.ascontiguousarray(W[r0 // 8:r1 // 8])
         s = np.ascontiguousarray(S[r0 // 8:r1 // 8])
-        A = Mat(_p(w, PU8), _p(s), r1 - r0, C)
+        A = Mat(_p(w, PU8), _p(s, PF), r1 - r0, C, 0, int(getattr(self, "compact", False)))
         y = np.empty(r1 - r0, dtype=F32)
         if self.lib.kc_gemv(ctypes.byref(self.m), ctypes.byref(A), _p(x), _p(y)):
             raise ValueError("kindi: the CPU row GEMV rejected %s" % name)
         return y
+
+    # batched prompt reading (1.0 R1, kcpu.c kc_prefill): the Runner reads prompt tokens through feed_batch in
+    # batches of up to batch_max; KINDI_CPU_PREFILL=0 reads them one at a time through feed()
+    batch_max = int(os.environ.get("KINDI_CPU_PREFILL_BATCH", "256"))
+
+    def feed_batch(self, toks, pos):
+        toks = [int(t) for t in toks]
+        if pos + len(toks) > self.ctx:
+            raise OverflowError("position %d is past the context (%d)" % (pos + len(toks), self.ctx))
+        if os.environ.get("KINDI_CPU_PREFILL", "1") == "0" or self.head_rows is not None or len(toks) < 2:
+            for i, t in enumerate(toks):
+                self.feed(t, pos + i)
+            return
+        if hasattr(self.lib, "kc_gemm"):               # AArch64 builds: the layer loop with the NPU / NEON GEMM
+            self.prefill(toks, pos, head=False)
+            return
+        for i in range(0, len(toks), 256):             # elsewhere: kc_prefill_b (the batched AVX2 / scalar path)
+            c = toks[i:i + 256]
+            arr = (ctypes.c_int * len(c))(*c)
+            if self.lib.kc_prefill_b(ctypes.byref(self.m), len(c), arr, int(pos + i)) != 0:
+                raise RuntimeError("kindi: the CPU prompt batch failed")
 
     def feed(self, tok, pos):
         if pos >= self.ctx:
@@ -786,8 +1021,7 @@ class Engine(object):
 
     def generate(self, ids, n):
         self.reset()
-        for i, t in enumerate(ids[:-1]):
-            self.feed(t, i)
+        self.feed_batch(ids[:-1], 0)                   # (the batched prompt path; KINDI_CPU_PREFILL=0: token by token)
         pos = len(ids)
         out = [self.step(ids[-1], pos - 1)]
         while len(out) < n:

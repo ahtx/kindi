@@ -130,7 +130,7 @@ In fast mode the drafted output is not token-identical to plain output. On the e
 
 ## Qwen4-35B-A3B
 
-Kindi 0.9.5 runs Qwen4-35B-A3B (Qwen, Apache-2.0), text only. It has the architecture of Qwen3.8-Flash-Next at a
+Kindi runs Qwen4-35B-A3B (Qwen, Apache-2.0), text only. It has the architecture of Qwen3.8-Flash-Next at a
 smaller size: 40 layers (30 Gated DeltaNet, 10 sparse attention), four residual streams of 2,048, an n-gram embedding
 table, and 256 experts of which the router picks 8, plus a shared expert. Kindi runs it with the Flash-Next engine.
 
@@ -142,23 +142,25 @@ The file: `ggml-org/Qwen4-35B-A3B-GGUF`, the Q4_K_M GGUF in 3 shards (32.9 GB in
 shard's sha256, runs `kindi verify`, and installs the service `kindi-qwen4.service` on `127.0.0.1:8105`. The model id
 is `qwen4-35b-a3b`. Use 48 GB of RAM or more: the n-gram table (12 GB) stays in host memory.
 
+Kindi 1.0 uses higher-precision math for the experts. This applies to NVIDIA RTX 30-series and newer cards, AMD RDNA3
+and RDNA4 cards, Intel Arc and the CPU. We ran an agent test with 62 tasks on one RTX 3090. Tool-call errors fell from
+11.5 to 7.5 a run, and no run went into a loop.
+
 `kindi verify` reads 9 prompts and 194 generated tokens teacher-forced against a reference run of llama.cpp on the same
-file. The release file gives 185 of 194 on an RTX 3090 and 186 of 194 on an RTX 3060; every miss is a near-tie.
+file. Kindi 1.0 gives 186 of 194 on an RTX 3090 and 186 of 194 on an RTX 3060; every miss is a near-tie.
 
-Speeds, in tokens per second, from the same `Q4_K_M` file in both engines at 20,480 context, on cloud-based test systems (llama.cpp on the RTX 3060 uses `--n-cpu-moe 22`):
+Speeds are in tokens per second. Both engines use the same `Q4_K_M` file and a context of 20,480 tokens, on
+cloud-based test systems. llama.cpp is build 66f43d5; on the RTX 3060 it uses `--n-cpu-moe 22`.
 
-| | RTX 3060 12 GB, 40 CPU threads: Kindi | llama.cpp | RTX 3090 24 GB: Kindi | llama.cpp |
-|---|---|---|---|---|
-| Writing | 57.4 | 50.6 | 122.0 | 112.4 |
-| Reading a 2,048-token prompt | 1,165 | 583 | 3,777 | 3,296 |
-| Reading an 8,192-token prompt | 1,257 | 672 | 3,860 | 3,678 |
-
-Known limit: greedy output can differ from other engines after the first tokens on some prompts; higher-precision expert math is planned for 1.0.
-
+- RTX 3090 24 GB: Kindi writes at 117.6 (llama.cpp 114.6). It reads a 2,048-token prompt at 3,444 (llama.cpp 3,289).
+- RTX 3060 12 GB with 40 CPU threads for the experts: Kindi writes at 56.1 (llama.cpp 51.8). It reads a
+  2,048-token prompt at 1,114 (llama.cpp 584) and an 8,192-token prompt at 1,270 (llama.cpp 673).
+- AMD Radeon AI PRO R9700: Kindi writes at 67.0 (llama.cpp ROCm 63.3). AMD Radeon 780M: 17.9 (llama.cpp 17.2).
+- Intel Arc B70 32 GB, context of 32,768 tokens: Kindi writes at 68.0 (llama.cpp SYCL 49.1).
 Thinking is on by default. `"chat_template_kwargs": {"enable_thinking": false}` turns it off. Tool calls use the
 model's chat template; Kindi returns them as OpenAI `tool_calls`.
 
-Not in 0.9.5: image input, the MTP head (drafting), and AMD and Intel cards.
+Not in 1.0: image input and the MTP head.
 
 ## Licenses
 

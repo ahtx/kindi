@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.0.0 (2026-12-08)
+
+### New hardware
+
+- Intel Arc B-series cards run Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. Install with `install.sh --gpu arc`. The installer downloads the kernel binaries from the release (`kindi-arc-bin-1.0.0.tar.gz`) and checks them against their `.sha256`. You do not need `ocloc`. Our tests ran on the B70. The release also has builds for the B580, B570 and B60, without tests. Kindi refuses Alchemist cards with a clear message. See [docs/INSTALL.md](docs/INSTALL.md).
+- AMD cards run Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. RDNA4 cards (gfx1200 and gfx1201) run them too. `install.sh` builds a slim container image for them (16,384-token context). See [docs/AMD.md](docs/AMD.md).
+- Arm boards with the Rockchip RK3588 NPU (Orange Pi 5 class) run Ternary Bonsai 2 with the NPU. On an Orange Pi 5 (RK3588S, 8 GB), Bonsai 2 4B reads a 4,096-token prompt at 80.59 tokens/s and writes at 13.21. llama.cpp on the same board and file reads at 5.94 and writes at 3.85. Prompt reading is 6x faster than 0.9.0 on the same board (12.52). Bonsai 2 9B reads at 20.21 and writes at 7.62 (llama.cpp: 3.17 and 2.44).
+
+### Qwen4-35B-A3B
+
+- Qwen4-35B-A3B now uses higher-precision math for its experts. This applies to NVIDIA RTX 30-series and newer cards, AMD RDNA3 and RDNA4 cards, Intel Arc and the CPU. On the exact path, the reply now agrees token by token with a second read of the same text. We ran an agent test with 62 tasks on one RTX 3090 (32,768-token context, two runs each). Tool-call errors fell from 11.5 to 7.5 a run. No run went into a loop (before: one run of 880 turns).
+- On an RTX 3090, `kindi verify` matches 186 of 194 reference tokens (0.9.5: 185). The 8 differences are near-ties.
+- Intel Arc B70 32 GB cards run Qwen4-35B-A3B, and the Arc installer offers it (`--model qwen4`). At 32,768 tokens of context, it writes at 68.0 tokens/s (llama.cpp SYCL on the same card and file: 49.1). `kindi verify` matches 187 of 194 (7 near-ties).
+- AMD cards with 23 GB or more of card memory and 48 GB of RAM run Qwen4-35B-A3B, and `install.sh` offers it. On a Radeon AI PRO R9700, it writes at 67.0 tokens/s (llama.cpp ROCm on the same card and file: 63.3). On a Radeon 780M, it writes at 17.9 (llama.cpp 17.2). `kindi verify` matches 184 of 194 on both cards (186 on the exact path).
+
+### Speed
+
+Same file, same context and same card or CPU for each pair of numbers. Tokens per second.
+
+- Qwen4-35B-A3B on an RTX 3090 24 GB (20,480 context): write 117.6 (llama.cpp 114.6). Read 3,444 for a 2,048-token prompt (llama.cpp 3,289).
+- Qwen4-35B-A3B on an RTX 3060 12 GB with 40 CPU threads for the experts (20,480 context): write 56.1 (llama.cpp 51.8, with `--n-cpu-moe 22`). Read 1,114 for a 2,048-token prompt (llama.cpp 584) and 1,270 for an 8,192-token prompt (llama.cpp 673).
+- On one RTX 3090, Qwen3.8-27B Q4_K_M reads a prompt at 971 tokens/s (2,048 tokens), 1,035 (8,192) and 971 (16,384). 0.9.0 read at about 25 to 28. The token gate matches 204 of 206 (the 2 differences are near-ties).
+- On an Intel Arc B70 32 GB, Qwen3.8-27B Q4_K_M reads at 889 tokens/s (2,048 tokens), 905 (4,096), 766 (16,384) and 635 (32,768). It writes at 56.5 (2,048 context), 47.9 (16,384) and 43.7 (32,768). llama.cpp SYCL on the same card writes at 28.6, 25.9 and 22.9. The gate matches 301 of 302.
+- Ornith-1.5-35B-A3B on two Quadro K1200 4 GB cards with the CPU for the experts reads a 16,384-token prompt at 96.2 tokens/s. The gate matches 188 of 194 (6 near-ties).
+- Inkling 2 Mini Q4_K_M on an RTX 3090 (cloud-based test system) writes at 99 tokens/s plain and 92.7 after an 11,000-token prompt. tqLLM 1.9.4 on the same system writes at 91 and 78.5. It reads an 11,000-token prompt at 3,025 tokens/s (tqLLM 2,794). The engine suite matches 526 of 528 tokens.
+- DeepSeek V4.1 Flash reads an 8,192-token prompt at about 309 tokens/s through the server. The system has an RTX 3060 12 GB, a Quadro M4000 8 GB and two Xeon E5-2673 v4. 0.9.0 on the same system and path read at 110 to 124.
+- Ternary Bonsai 2 4B writes at 206 tokens/s and 9B at 133 on an RTX 3080 (before the new decode kernel: 161 and 99).
+
+See [docs/SPEED.md](docs/SPEED.md) for the conditions.
+
+### Checks
+
+- On an RTX 3090, `kindi verify` matches 192 of 194 tokens for Qwen3.6-35B-A3B and 204 of 206 for Qwen3.8-27B. It matches 198 of 206 for Ornith-1.5-35B-A3B and 174 of 174 for Qwen3.8-Flash-Next. The differences are near-ties. Inkling 2 Mini matches 527 of 528. Ternary Bonsai 2B and 9B match token for token. The 4B matches 4 of 5 prompts token for token and ends the fifth at a llama.cpp tie. The same Bonsai checks pass on an RTX 3080.
+- Intel Arc B70: Qwen3.6-35B-A3B 189 of 194, Ornith-1.5 198 of 206, Inkling 2 Mini 521 of 528.
+- AMD Radeon 780M: Qwen3.6-35B-A3B 193 of 194, Ornith-1.5 197 of 206, Qwen3.8-27B 204 of 206, Inkling 2 Mini 524 of 528 (2 near-ties).
+- A gate can have a third reference, an fp32 witness. It counts a miss as a near-tie when the fp32 margin is below 0.35 and Kindi's token is in the fp32 top two. Gates without a witness file stay the same.
+
+### Fixes
+
+- The server read Qwen-family prompts (Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B) with the wrong word split. It cut words at case changes, so `toLowerCase` became three pieces. The model then read its own code back in pieces that it never wrote, and it changed text that had no error. The server now splits words as these models expect.
+- Kindi 1.0.0 includes every fix of 0.9.6. Tool-call values keep their newlines. A reply cut inside a tool call keeps the call. The server logs every engine error. A CUDA out-of-memory error during a prompt read frees the kept state, and the server reads the prompt again.
+- An AMD install on a machine without a `render` or `video` group no longer exits with code 2.
+- The context fit counts the card memory that the tensor-core decode graphs use (#92). A start with too many decode slots now lowers the slot count and writes a log line. Before, it ran out of memory.
+
+### Usability
+
+- `kindi use` takes precedence over the `KINDI_PACK` environment variable (#91).
+- The installer works on Arch and Manjaro (python3 check).
+- The card table lists the Tesla P40 and K80.
+- `kindi bench` runs while a server is up.
+- Kindi Monitor 1.0.0 (Windows) shows the Kindi servers on your network in one dashboard. It shows read and write speeds with their peaks, and the use, memory, temperature and power of each card. `/health` now gives these card values (the `gpu_*` fields) and an id for each server process.
+- `--slots` (`KINDI_SLOTS`) on an engine without decode slots now writes one log line that says that the engine ignores the setting (#89).
+- Kindi reports a model or card that it does not support with a clear message.
+- The code generates `docs/CONFIGURATION-REFERENCE.md`, as in 0.9.0.
+
+### Known limits
+
+- Qwen3.8-27B on two or more cards: up to 2,048 tokens of context in 1.0; longer in 1.0.1.
+- Qwen4-35B-A3B on NVIDIA cards older than the RTX 30 series and on AMD cards without WMMA (RDNA2 and older) keeps the expert math of 0.9.5.
+- Qwen4-35B-A3B on Pascal and Turing NVIDIA cards (for example the Tesla P40) is not yet tuned.
+- Qwen4-35B-A3B in fast mode (the default): the reply can differ from a second read of the same text at near-ties. `KINDI_FAST=0` gives the exact path.
+
 ## 0.9.6 (2026-12-05)
 
 ### Fixes

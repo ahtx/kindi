@@ -395,7 +395,7 @@ def _qwen_dense_types():
     return {0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42}     # kindi/qwen4exp_quant.py BLOCK
 
 
-QX_EXPERTS = {12, 13, 14, 18, 20, 21, 22, 23, 42}                   # kindi/qx_cpu.c QX_TYPES, kindi/qx_gpu.cu
+QX_EXPERTS = {11, 12, 13, 14, 18, 20, 21, 22, 23, 42}                   # kindi/qx_cpu.c QX_TYPES, kindi/qx_gpu.cu
 ENGINES = {
     "ternary": {"what": "Kindi ternary engine (kindi.cu; CPU engine cpu/)",
                 "card": {"*": {143, 0, 30}}, "cpu": {"*": {143, 0, 30}}},

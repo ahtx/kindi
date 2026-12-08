@@ -63,6 +63,8 @@ def _mtp_file(path):
 class Model(F.Model):
     """qwen35moe on the CPU: the interface of kindi.fn_cpu.Model (forward, logits, drafted, prof)"""
 
+    DRAFT_PMIN = 0.5      # the CPU drafter's confidence threshold (R1 sweep: +2.6% write, replies the same)
+
     def __init__(self, path, ctx=8192, cpus=None, log=print, mtp=None):
         from .gguf import GGUF
         from . import qwen4exp_quant as Q
@@ -116,7 +118,7 @@ class Model(F.Model):
         log("A3B CPU: routed experts %s" % {"ram": "repacked into RAM", "file": "read in place from the mapped file",
                                             "nvme": "streamed from the file into a RAM cache (expert store)"}[
                                                 self.experts])
-        Q4K, Q6K = 12, 14
+        Q3K, Q4K, Q6K = 11, 12, 14
 
         def tensor(name, tt=t):
             ty, ne, mm, off = tt[name]
@@ -124,7 +126,7 @@ class Model(F.Model):
             key = name.split(".")[-2] if name.endswith(".weight") else ""
             if key == "ffn_gate_inp" and EXACT_ROUTER:
                 T = F.Tensor.exact(ty, raw(name, tt), R, C)
-            elif E > 1 and self.experts != "ram" and ty in (Q4K, Q6K) and tt is t:
+            elif E > 1 and self.experts != "ram" and ty in (Q3K, Q4K, Q6K) and tt is t:
                 T = F.Tensor.file(ty, raw(name, tt), R, C, E)
             else:
                 T = F.Tensor(ty, raw(name, tt), R, C, E)
@@ -252,7 +254,7 @@ class Model(F.Model):
     def _finish_mtp(self, emb, hid, nemb, nhid, onorm, log, what):
         draft, ids = self._draft_head()
         self.L.fm_set_mtp(self.m, emb.h, hid.h, None, None, draft.h, nemb, nhid, onorm, ids.ctypes.data, len(ids))
-        self.has_mtp = True
+        self.has_mtp, self.draft_n = True, len(ids)
         log("A3B CPU: MTP head (%s), draft vocabulary %d tokens" % (what, len(ids)))
         return emb.bytes + hid.bytes + draft.bytes
 

@@ -47,6 +47,8 @@ extern "C" __global__ void k_ma_wait(unsigned char* box, const unsigned* seq, fl
         while (*(volatile unsigned*)(box + MA_DONE) != want) {
 #if __CUDA_ARCH__ >= 700
             __nanosleep(200);                      /* sm_70+; older cards poll without the pause */
+#elif defined(QX_HIP) && QX_HIP
+            __builtin_amdgcn_s_sleep(4);           /* AMD: about 256 clocks */
 #endif
             if (clock64() - t0 > 40000000000LL) { *(volatile unsigned*)(box + MA_ERR) = 1u; go = 0; break; }
         }

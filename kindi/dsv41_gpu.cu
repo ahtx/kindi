@@ -564,6 +564,99 @@ __global__ void __launch_bounds__(128) k_q8_mma(const int8_t* __restrict__ W, co
     }
 }
 
+/* k_q8_mma's values (the same int32 block sums from the same mma, the same fma per block in block order: the same
+   bits) with the activations staged in shared memory: a thread block of 8 warps makes 128 rows x 64 tokens; the 64
+   tokens' Q8 rows and scales of Q8M2_KB blocks at a time arrive by cp.async (two stages; padded rows: no bank
+   conflicts on the B fragment reads) and serve all 8 warps, which k_q8_mma re-read per warp. The weights' A
+   fragments are read as in k_q8_mma, a stage's words up front. Needs: the block's 8 row groups share one input
+   segment (seg_rows 0 or a multiple of 128) and the blocks a multiple of Q8M2_KB. */
+#define Q8M2_R 128
+#define Q8M2_T 64
+#define Q8M2_KB 8
+#define Q8M2_XS (Q8M2_KB * QK + 16)
+__device__ __forceinline__ void q8m2_cp16(void* s, const void* g, int bytes) {
+    const unsigned sa = (unsigned)__cvta_generic_to_shared(s);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(g), "r"(bytes));
+}
+__device__ __forceinline__ void q8m2_cp4(void* s, const void* g, int bytes) {
+    const unsigned sa = (unsigned)__cvta_generic_to_shared(s);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(sa), "l"(g), "r"(bytes));
+}
+__global__ void __launch_bounds__(256) k_q8_mma2(const int8_t* __restrict__ W, const __half* __restrict__ S, int rows,
+        int cols, const int8_t* __restrict__ X, const float* __restrict__ XD, int xs, int seg_rows, int seg_cols, int T,
+        float* __restrict__ Y, int ys) {
+    __shared__ __align__(16) int8_t sx[2][Q8M2_T][Q8M2_XS];
+    __shared__ float sd[2][Q8M2_T][Q8M2_KB];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int g = blockIdx.x * (Q8M2_R / 16) + warp, t0 = blockIdx.y * Q8M2_T, nb = cols / QK, ns = nb / Q8M2_KB;
+    const bool live = g * 16 < rows;
+    const int g0 = blockIdx.x * (Q8M2_R / 16);       /* the block's first row group: its input segment */
+    const int xoff = seg_rows ? ((g0 * 16) / seg_rows) * seg_cols : 0;
+    auto load = [&](int st, int buf) {
+        for (int q = tid; q < Q8M2_T * Q8M2_KB * 2; q += 256) {
+            const int t = q / (Q8M2_KB * 2), c = q % (Q8M2_KB * 2), tk = t0 + t;
+            const int8_t* src = X + (size_t)(tk < T ? tk : 0) * xs + xoff + (size_t)st * Q8M2_KB * QK + c * 16;
+            q8m2_cp16(&sx[buf][t][c * 16], src, tk < T ? 16 : 0);
+        }
+        for (int q = tid; q < Q8M2_T * Q8M2_KB; q += 256) {
+            const int t = q / Q8M2_KB, kk = q % Q8M2_KB, tk = t0 + t;
+            q8m2_cp4(&sd[buf][t][kk], XD + (size_t)(tk < T ? tk : 0) * (xs / QK) + xoff / QK + st * Q8M2_KB + kk, tk < T ? 4 : 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    const int8_t* wg = W + (size_t)(live ? g : 0) * nb * 16 * QK;
+    const __half* sg = S + (size_t)(live ? g : 0) * nb * 16;
+    float acc[Q8M2_T / 8][4];
+#pragma unroll
+    for (int n = 0; n < Q8M2_T / 8; n++) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+    load(0, 0);
+    for (int st = 0; st < ns; st++) {
+        const int buf = st & 1;
+        if (st + 1 < ns) { load(st + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        int a[Q8M2_KB][4];
+        float w0[Q8M2_KB], w1[Q8M2_KB];
+#pragma unroll
+        for (int kk = 0; kk < Q8M2_KB; kk++) {
+            const int b = st * Q8M2_KB + kk;
+            const int8_t* wb = wg + (size_t)b * 16 * QK;
+            a[kk][0] = __ldg((const int*)(wb + gid * QK + tig * 4)); a[kk][1] = __ldg((const int*)(wb + (gid + 8) * QK + tig * 4));
+            a[kk][2] = __ldg((const int*)(wb + gid * QK + 16 + tig * 4)); a[kk][3] = __ldg((const int*)(wb + (gid + 8) * QK + 16 + tig * 4));
+            w0[kk] = __half2float(sg[(size_t)b * 16 + gid]); w1[kk] = __half2float(sg[(size_t)b * 16 + gid + 8]);
+        }
+        __syncthreads();
+        if (live) {
+#pragma unroll
+            for (int kk = 0; kk < Q8M2_KB; kk++) {
+#pragma unroll
+                for (int n = 0; n < Q8M2_T / 8; n++) {
+                    const int8_t* xp = &sx[buf][n * 8 + gid][kk * QK];
+                    const int b0 = *(const int*)(xp + tig * 4), b1 = *(const int*)(xp + 16 + tig * 4);
+                    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                                 "{%0,%1,%2,%3};\n"
+                                 : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                                 : "r"(a[kk][0]), "r"(a[kk][1]), "r"(a[kk][2]), "r"(a[kk][3]), "r"(b0), "r"(b1));
+                    const int la = n * 8 + tig * 2;
+                    const float xa = sd[buf][la][kk], xb = sd[buf][la + 1][kk];
+                    acc[n][0] = __fmaf_rn((float)c0, w0[kk] * xa, acc[n][0]);
+                    acc[n][1] = __fmaf_rn((float)c1, w0[kk] * xb, acc[n][1]);
+                    acc[n][2] = __fmaf_rn((float)c2, w1[kk] * xa, acc[n][2]);
+                    acc[n][3] = __fmaf_rn((float)c3, w1[kk] * xb, acc[n][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!live) return;
+#pragma unroll
+    for (int n = 0; n < Q8M2_T / 8; n++) {
+        const int ta = t0 + n * 8 + tig * 2, r0 = g * 16 + gid, r1 = r0 + 8;
+        if (ta < T) { if (r0 < rows) Y[(size_t)ta * ys + r0] = acc[n][0]; if (r1 < rows) Y[(size_t)ta * ys + r1] = acc[n][2]; }
+        if (ta + 1 < T) { if (r0 < rows) Y[(size_t)(ta + 1) * ys + r0] = acc[n][1]; if (r1 < rows) Y[(size_t)(ta + 1) * ys + r1] = acc[n][3]; }
+    }
+}
+
 /* ---- GEMV kernels with more loads / threads in flight (bit-identical to k_q8 / k_q8w / k_q8ws / k_f32) ----
    k_q8p (single tokens): every weight byte of a thread block requested at once (cp.async into a ring of shared-memory
    stages), RPC rows of one 16-row group per thread block, thread (rr, l) = lane l of row rr (k_q8's mapping).
@@ -729,7 +822,13 @@ static void q8_launch(const GMat* m, const int8_t* xq, const float* xd, int xs, 
     }
     static int gemm = -1;
     if (gemm < 0) gemm = getenv("KINDI_DSV_GEMM") ? atoi(getenv("KINDI_DSV_GEMM")) : 1;
-    if (gemm == 1 && T > GEMM_MIN_T)
+    /* KINDI_DSV_Q8MMA2 (default 1): k_q8_mma2 where its tiles fit (the same bits) */
+    static int q8m2 = -1;
+    if (q8m2 < 0) q8m2 = !getenv("KINDI_DSV_Q8MMA2") || atoi(getenv("KINDI_DSV_Q8MMA2")) != 0;
+    if (gemm == 1 && T > GEMM_MIN_T && q8m2 && (m->cols / QK) % Q8M2_KB == 0 && (!seg_rows || seg_rows % Q8M2_R == 0))
+        k_q8_mma2<<<dim3((m->rows + Q8M2_R - 1) / Q8M2_R, (T + Q8M2_T - 1) / Q8M2_T), 256, 0, st>>>(m->q, m->s, m->rows,
+            m->cols, xq, xd, xs, seg_rows, seg_cols, T, y, ys);
+    else if (gemm == 1 && T > GEMM_MIN_T)
         k_q8_mma<<<dim3(((m->rows + 15) / 16 + 3) / 4, (T + MMA_TOK - 1) / MMA_TOK), 128, 0, st>>>(m->q, m->s, m->rows,
             m->cols, xq, xd, xs, seg_rows, seg_cols, T, y, ys);
     else if (gemm && T > GEMM_MIN_T)

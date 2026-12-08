@@ -1,4 +1,4 @@
-"""Decode slots (F7, docs/dev/F7-SLOTS.md): N conversations in one plan engine, one batched pass per written token.
+"""Decode slots (F7; `--slots N` in docs/CONFIGURATION.md, measurements in docs/BENCHMARKS.md): N conversations in one plan engine, one batched pass per written token.
 
 KINDI_SLOTS=N (N >= 2) on one card with the tensor-core plans (KINDI_TC=1): the engine keeps N state sets (GDN state,
 conv state, K/V cache) and builds every single-sequence plan once per slot; activate(k) points the shard and the
@@ -20,7 +20,10 @@ import numpy as np
 import cupy as cp
 
 STATE = ("M", "conv", "Kq", "Kd", "Vq", "Vd")
-PLAN_MB = 72                                          # card memory of one slot's plans (58 MiB on the 27B)
+PLAN_MB = 72                                          # card memory of one slot's plans (58 MiB on the 27B, RTX 3090)
+MIN_CTX = 8192                                        # fewer slots rather than less context than this per slot
+SLOT_GRAPHS = 10                                      # graphs per extra slot: T = 1 .. 8 without the head, T = 1 with it,
+                                                      # the chunk plan (the fit counts each at the measured graph size)
 PLANS = ("tc_plans", "tc_commit", "plan_chunk")
 
 

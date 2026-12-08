@@ -619,6 +619,9 @@ static struct {
                    const int*, int (*)(int, int, const float*, const int*, const float*, float*), float*, int, float*);
     int (*forward2)(int, int, int, const void*, const void*, int (*)(int, int, const float*, const int*, const float*, float*),
                     float*, int);
+    int (*forwardK)(int, int, int, int, const void*, int (*)(int, int, const float*, const int*, const float*, float*),
+                    float*, int);
+    int (*lm_default)(void);
     int (*forward_split)(int, int, int, int, const void*, const void*,
                          int (*)(int, int, const float*, const int*, const float*, float*), float*);
     int (*dspark_init)(const void*, int (*)(int, int, const float*, const int*, const float*, float*));
@@ -645,7 +648,8 @@ static int gpu_open(void) {
     GPU.init = dlsym(h, "dg_init"); GPU.mat_q8 = dlsym(h, "dg_mat_q8"); GPU.mat_f32 = dlsym(h, "dg_mat_f32");
     GPU.gemv = dlsym(h, "dg_gemv"); GPU.vram_used = dlsym(h, "dg_vram_used");
     GPU.model_init = dlsym(h, "dg_model_init"); GPU.forward = dlsym(h, "dg_forward"); GPU.forward2 = dlsym(h, "dg_forward2");
-    GPU.forward_split = dlsym(h, "dg_forward_split");
+    GPU.forward_split = dlsym(h, "dg_forward_split"); GPU.forwardK = dlsym(h, "dg_forwardK");
+    GPU.lm_default = dlsym(h, "dg_lm_default");
     GPU.dspark_init = dlsym(h, "dg_dspark_init"); GPU.dspark_push = dlsym(h, "dg_dspark_push");
     GPU.dspark_draft = dlsym(h, "dg_dspark_draft");
     GPU.set_expert_src = dlsym(h, "dg_set_expert_src"); GPU.set_combine = dlsym(h, "dg_set_combine");
@@ -670,6 +674,11 @@ static struct {
     int (*has)(int, int);
     int (*start)(int, int, const int8_t*, const float*, const int*, const uint8_t*);
     int (*finish)(float*);
+    int (*pinit)(int, int);
+    int (*pstart)(int, int, const float*, const int*, const uint8_t*, int, const int*, const uint8_t* const*,
+                  void (*)(const float*, int, int8_t*, float*));
+    int (*pfinish)(float*);
+    void (*pstats)(double*);
     double (*gpu_ms)(void);
     int (*swap)(int, int, int, const uint8_t*, const uint8_t*, const uint8_t*);
     int (*poll)(int*, int);
@@ -708,7 +717,14 @@ static int xc_open(void) {
         XC[nXC].finish = dlsym(h, "dx_finish"); XC[nXC].gpu_ms = dlsym(h, "dx_gpu_ms"); XC[nXC].dev = atoi(q);
         XC[nXC].swap = dlsym(h, "dx_swap"); XC[nXC].poll = dlsym(h, "dx_poll");
         XC[nXC].ready = dlsym(h, "dx_ready"); XC[nXC].stop = dlsym(h, "dx_stop");
+        XC[nXC].pinit = dlsym(h, "dx_pinit"); XC[nXC].pstart = dlsym(h, "dx_pstart");
+        XC[nXC].pfinish = dlsym(h, "dx_pfinish"); XC[nXC].pstats = dlsym(h, "dx_pstats");
         if (!XC[nXC].init || !XC[nXC].start || XC[nXC].init(XC[nXC].dev)) return -1;
+        /* KINDI_XC_PREFILL=N (P5 lever B, opt-in): the card's prompt-path buffers now, before its hot experts fill it */
+        if (getenv("KINDI_XC_PREFILL") && atoi(getenv("KINDI_XC_PREFILL")) > 0 && XC[nXC].pinit &&
+            XC[nXC].pinit(getenv("KINDI_XC_PREFILL_TOKENS") ? atoi(getenv("KINDI_XC_PREFILL_TOKENS")) : 1024,
+                          getenv("KINDI_XC_PREFILL_PAIRS") ? atoi(getenv("KINDI_XC_PREFILL_PAIRS")) : 2048))
+            fprintf(stderr, "dsv41: expert card %d: no room for the prompt path (KINDI_XC_PREFILL off for it)\n", XC[nXC].dev);
         nXC++;
     }
     if (nXC) atexit(xc_report);
@@ -2582,11 +2598,73 @@ static void early_parts(int l, int T, const float* x, const int* sel, const uint
     int nu_ = moe_forward_parts(M.L[l].moe, T, x, NS, sel, skip, parts);
     if (nu_ > 0) dsv_union_total += nu_;
 }
+/* P5 lever B (KINDI_XC_PREFILL=N, opt-in): in a prompt chunk the first expert card takes the N most used experts of
+   the pairs the main card left (at least KINDI_XC_PREFILL_MIN pairs each, default 2), streamed over its own PCIe
+   link and computed with the main card's arithmetic (k_x_mxb); the host computes the rest at the same time. Which
+   experts the card takes depends on the chunk only (the counts), so the values do too. Returns 1 when started. */
+static long xp_calls, xp_pairs, xp_all;
+static void xp_report(void) {
+    double st[3] = {0, 0, 0};
+    if (nXC && XC[0].pstats) XC[0].pstats(st);
+    fprintf(stderr, "dsv41: expert card prompt share: %ld calls, %ld of %ld host pairs (%.1f %%), %.0f experts, card %.1f s\n",
+            xp_calls, xp_pairs, xp_all, xp_all ? 100.0 * xp_pairs / xp_all : 0.0, st[1], st[2] / 1e3);
+}
+static int xp_start(int l, int T, const float* x, const int* sel, const uint8_t* skip, uint8_t* skip2) {
+    static int n = -1, minp = 2;
+    if (n < 0) {
+        n = getenv("KINDI_XC_PREFILL") ? atoi(getenv("KINDI_XC_PREFILL")) : 0;
+        if (n > 64) n = 64;
+        if (getenv("KINDI_XC_PREFILL_MIN")) minp = atoi(getenv("KINDI_XC_PREFILL_MIN"));
+        if (n > 0) atexit(xp_report);
+    }
+    if (n <= 0 || !nXC || !XC[0].pstart || T <= 8) return 0;
+    static int cnt[NE];
+    for (int e = 0; e < NE; e++) cnt[e] = 0;
+    for (int i = 0; i < T * NS; i++) if (!(skip && skip[i])) { cnt[sel[i]]++; xp_all++; }
+    int ex[64], ne = 0;
+    static int used[NE];
+    for (int e = 0; e < NE; e++) used[e] = 0;
+    while (ne < n) {                              /* the most used first; ties to the lower expert index */
+        int best = -1;
+        for (int e = 0; e < NE; e++) if (!used[e] && cnt[e] >= minp && (best < 0 || cnt[e] > cnt[best])) best = e;
+        if (best < 0) break;
+        used[best] = 1; ex[ne++] = best;
+    }
+    if (!ne) return 0;
+    const size_t gb = (size_t)FF * (D / QK) * 17, db = (size_t)D * (FF / QK) * 17;
+    const uint8_t* src[3 * 64];
+    for (int j = 0; j < ne; j++) {
+        src[3 * j] = (const uint8_t*)find("blk.%d.ffn_gate_exps.weight", l)->p + ex[j] * gb;
+        src[3 * j + 1] = (const uint8_t*)find("blk.%d.ffn_up_exps.weight", l)->p + ex[j] * gb;
+        src[3 * j + 2] = (const uint8_t*)find("blk.%d.ffn_down_exps.weight", l)->p + ex[j] * db;
+    }
+    for (int i = 0; i < T * NS; i++) skip2[i] = (skip && skip[i]) || used[sel[i]];
+    static uint8_t* take;
+    static int cap;
+    if (T > cap) { free(take); take = malloc((size_t)T * NS); cap = T; }
+    for (int i = 0; i < T * NS; i++) take[i] = !(skip && skip[i]) && used[sel[i]];
+    const int np = XC[0].pstart(l, T, x, sel, take, ne, ex, src, quant_q8);
+    if (np <= 0) return 0;                        /* (-1: does not fit: the host takes them) */
+    xp_calls++; xp_pairs += np;
+    return 1;
+}
+
 static int gpu_moe_parts(int l, int T, const float* x, const int* sel, const uint8_t* skip, float* parts) {
     double t0 = now();
     kp_park(1);
     if (!xs_pf_after()) xs_predict(l, T, x);
     moe_trace(l, T, sel);
+    if (T > 8) {                                  /* a prompt chunk: the expert card's share (KINDI_XC_PREFILL) */
+        static uint8_t* skip2;
+        static int cap2;
+        if (T > cap2) { free(skip2); skip2 = malloc((size_t)T * NS); cap2 = T; }
+        const int xp = xp_start(l, T, x, sel, skip, skip2);
+        early_parts(l, T, x, sel, xp ? skip2 : skip, parts);
+        if (xs_pf_after()) xs_predict(l, T, x);
+        if (xp && XC[0].pfinish(parts)) return -1;
+        M.t_moe += now() - t0;
+        return 0;
+    }
     uint8_t skip2[8 * NS];
     int any = xc_start(l, T, x, sel, skip, skip2);
     if (any < 0) return -1;
@@ -2720,8 +2798,10 @@ static int forward_gpu(const int32_t* tok, int T, float* logits, int all_logits,
 
 /* the inputs of one chunk for the card (positions M.pos .. M.pos + T - 1); set k of two (pipelined chunks) */
 typedef struct { const float *cs, *emb; const int8_t* eq; const float *ed, *cs_lat; const int *latg, *nlat; } DgIn;
+#define DSV_KMAX 8                /* dg_forwardK's DG_KMAX */
 static void gpu_inputs(const int32_t* tok, int T, int k, DgIn* in, int* nlat) {
-    static float *cs[2], *emb[2], *ed2[2], *csl[2]; static int8_t* eq2[2]; static int* lg[2]; static int cap_t[2];
+    static float *cs[DSV_KMAX], *emb[DSV_KMAX], *ed2[DSV_KMAX], *csl[DSV_KMAX]; static int8_t* eq2[DSV_KMAX];
+    static int* lg[DSV_KMAX]; static int cap_t[DSV_KMAX];
     if (T > cap_t[k]) {
         free(cs[k]); free(emb[k]); free(eq2[k]); free(ed2[k]); free(csl[k]); free(lg[k]);
         cs[k] = zalloc((size_t)T * 2 * RD * 4); emb[k] = zalloc((size_t)T * D * 4);
@@ -2778,6 +2858,33 @@ int dsv_forward2(const int32_t* tok, int T, float* logits) {
     int r = GPU.forward2(p0, T, M.flags, &a, &b, gpu_moe, logits, logits ? 1 : 0);
     if (r) { fprintf(stderr, "dsv41: GPU forward2 failed (%d)\n", r); return -2; }
     M.pos = p0 + 2 * T;
+    M.t_total += now() - t_start;
+    return 0;
+}
+
+/* K prompt chunks of T tokens each (tok[0 .. K T)), layer-major in two groups (dg_forwardK, KINDI_DSV_LM = K): the
+   host's routed experts of K / 2 chunks at once per layer. Logits of the last token. Returns 1 when not available. */
+/* KINDI_DSV_LM's default for this engine: 4 when the whole layer is on an sm_80+ card, else 2 */
+int dsv_lm_default(void) { return GPU.full && !M.cpu_only && GPU.lm_default ? GPU.lm_default() : 2; }
+
+int dsv_forwardK(const int32_t* tok, int T, int K, float* logits) {
+    if (K == 2) return dsv_forward2(tok, T, logits);
+    if (!(GPU.full && !M.cpu_only && GPU.forwardK) || K < 4 || K > DSV_KMAX || (K & 1) || T <= 8 || T > M.tmax ||
+        M.pos + K * T > M.cap)
+        return 1;
+    double t_start = now();
+    static DgIn in[DSV_KMAX];
+    static int nl[DSV_KMAX][NL];
+    const int p0 = M.pos;
+    for (int k = 0; k < K; k++) {
+        M.pos = p0 + k * T;
+        gpu_inputs(tok + (size_t)k * T, T, k, &in[k], nl[k]);
+    }
+    M.pos = p0;
+    int r = GPU.forwardK(p0, T, K, M.flags, in, gpu_moe, logits, logits ? 1 : 0);
+    if (r == 1) return 1;                 /* not available (VRAM, sizes): nothing ran, the caller reads by pairs */
+    if (r) { fprintf(stderr, "dsv41: GPU forwardK failed (%d)\n", r); return -2; }
+    M.pos = p0 + K * T;
     M.t_total += now() - t_start;
     return 0;
 }

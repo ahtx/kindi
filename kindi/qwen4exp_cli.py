@@ -94,14 +94,27 @@ def reference(model_id=MODEL_ID):
     return os.path.join(here, "reference-%s.jsonl" % model_id)
 
 
-def gate(model, rows, log=print, tie=TIE):
-    """teacher-forced top-1 agreement with the reference rows; returns the summary dict"""
+def gate(model, rows, log=print, tie=TIE, witness=None):
+    """teacher-forced top-1 agreement with the reference rows; returns the summary dict. witness: the exact fp32
+    reference's margins stored beside the reference ({(row, pos): entry}, verify.witness_rows; the third witness)"""
     agree = total = ties = 0
-    for r in rows:
+    witness = witness or {}
+    for ri, r in enumerate(rows):
         ids, gen = r["ids"], r["gen"]
         seq = ids + [g["id"] for g in gen]
         t1 = time.time()
-        lg = model.logits(seq[:-1], last_n=len(gen))
+        pc = getattr(model, "prompt_chunk", 0) or 8192
+        if len(seq) - len(gen) > min(pc, 8192) and hasattr(model, "new_state"):
+            # a row longer than one prompt chunk goes through a state, as a served prompt does: the prompt in the
+            # engine's chunks (so a later chunk's attention to the earlier chunks' keys is checked: a chunk that saw
+            # only its own keys passed the one-call path), then the generated tokens' rows (one call of a long
+            # sequence would also hold all its activations at once)
+            import torch
+            st, n = model.new_state(), len(gen)
+            first = model.logits(seq[:-n], last_n=1, state=st)            # the row of gen[0]
+            lg = torch.cat([first[-1:], model.logits(seq[-n:-1], last_n=n - 1, state=st)]) if n > 1 else first[-1:]
+        else:
+            lg = model.logits(seq[:-1], last_n=len(gen))
         mine = lg.argmax(-1).cpu().tolist()
         miss = []
         for i, (g, k) in enumerate(zip(gen, mine)):
@@ -113,9 +126,11 @@ def gate(model, rows, log=print, tie=TIE):
             gap = (top[0][1] - top[1][1]) if len(top) >= 2 and None not in (top[0][1], top[1][1]) else None
             from .verify import gaps_text, near_tie, top2_gap
             kg = top2_gap(lg[i])
-            t = near_tie(gap, kg, tie, inclusive=True)
+            wt = witness.get((ri, i))
+            t = near_tie(gap, kg, tie, inclusive=True, witness=wt, kindi_token=k)
             ties += t
-            miss.append("token %d (%s%s)" % (i, gaps_text(gap, kg, "reference"), ", a near-tie" if t else ""))
+            miss.append("token %d (%s%s%s)" % (i, gaps_text(gap, kg, "reference"), (", fp32 margin %.4f" % wt["margin"])
+                                               if wt else "", ", a near-tie" if t else ""))
         log("prompt %-40r %s  %d/%d tokens  (%.1fs)%s" % (r.get("prompt", "")[:40], "PASS" if not miss else (
             "TIE" if all("near-tie" in x for x in miss) else "FAIL"), len(gen) - len(miss), len(gen),
             time.time() - t1, ("  " + "; ".join(miss)) if miss else ""))
@@ -124,15 +139,17 @@ def gate(model, rows, log=print, tie=TIE):
 
 def verify(cfg, man, log=print):
     rp = reference(man.get("model_id") or MODEL_ID)
-    if not os.path.exists(rp):
-        log("no reference for this model in this version of Kindi")
-        return 2
     check_shards(man)
     try:                                         # the reference is for one file: say so when this is another one
         from .fingerprint import _pack_file, classify
         fp, _ident = _pack_file(man)
         if fp is not None:
             _fam, ref, must, _may = classify(fp)
+            # a family variant made from exactly this header (kindi/families.json: e.g. the Ornith-1.5 K1 Q3_K file)
+            # brings its own reference
+            own = ref and not must and ref.get("reference") and fp["header_sha256"] == ref.get("header_sha256") and                 os.path.join(os.path.dirname(os.path.abspath(__file__)), ref["reference"])
+            if own and own.endswith(".jsonl") and os.path.exists(own):
+                rp = own
             if not ref or must or ref.get("reference") != os.path.basename(rp) or (
                     fp["header_sha256"] != ref.get("header_sha256")):
                 log("note: %s is not the file this reference was made from (%s); a miss can come from the other "
@@ -140,6 +157,10 @@ def verify(cfg, man, log=print):
                                                           ref.get("file") if ref else "?"))
     except Exception:
         pass
+    if not os.path.exists(rp):
+        log("no reference for this model in this version of Kindi")
+        return 2
+    log("reference: %s" % os.path.basename(rp))
     rows = [json.loads(l) for l in open(rp) if l.strip()]
     # verify checks the exact path against the reference: fast mode (the default) is off here unless set explicitly
     os.environ.setdefault("KINDI_FAST", "0")
@@ -150,7 +171,8 @@ def verify(cfg, man, log=print):
         model = CPUDecode(man["model_path"], ctx=max(int(cfg["ctx"]), needed), log=log).model
     else:
         model = Engine(man["model_path"], ctx=0, log=log).gm
-    s = gate(model, rows, log=log)
+    from .verify import witness_rows
+    s = gate(model, rows, log=log, witness=witness_rows(rp))
     log("%s: %d of %d tokens the reference's top-1, %d misses at near-ties (%.0f s)" % (
         "PASS" if s["pass"] else "FAIL", s["agree"], s["total"], s["near_tie_misses"], time.time() - t0))
     return 0 if s["pass"] else 1

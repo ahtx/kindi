@@ -238,6 +238,8 @@ class NanbeigeBackend(object):
             raise ContextOverflow(len(ids), self.eng.ctx)
         if req.get("_kindi_check"):                       # Kindi.check_prompt(): the prompt is valid, nothing to run
             return ids
+        from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)
+        ids = _text_match(self, ids, [self.cached], self.tok, log=self.log)
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
         temperature = float(g("temperature", cfg["temperature"]))
         top_p = float(g("top_p", cfg["top_p"]))

@@ -161,8 +161,17 @@ def _select(cfg, pack, log):
                 os.remove(tmp)
             os.symlink(pack, tmp); os.replace(tmp, link)
             log("KINDI_PACK (%s) now points to %s" % (link, pack))
-        else:
-            log("note: KINDI_PACK=%s is set in the environment and wins over the config file" % env)
+        else:                                                    # a folder (the installer's containers): record the
+            from .config import SELECTION, pack_home            # choice next to it; it wins while KINDI_PACK is unchanged
+            sel = os.path.join(pack_home(env), SELECTION)
+            rec = {"model": os.path.basename(os.path.normpath(pack)), "pack": os.path.abspath(pack),
+                   "replaces_pack": env, "replaces_model_name": os.environ.get("KINDI_MODEL_NAME")}
+            tmp = sel + ".new"
+            with open(tmp, "w") as f:
+                json.dump(rec, f, indent=1)
+            os.replace(tmp, sel)
+            log("KINDI_PACK=%s is set in the environment. %s records this choice; it wins over KINDI_PACK=%s "
+                "until KINDI_PACK changes (delete %s to go back)" % (env, sel, env, sel))
 
 
 def use(cfg, mid, gguf=None, log=print):

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Kindi runtime image for AMD GPUs (ROCm 6.3). The host
+# Kindi runtime image for AMD GPUs (ROCm 6.3 for the CuPy engines, PyTorch 2.9.1+rocm6.4 for the 1.0 engines). The host
 # needs only the amdgpu kernel driver (in the Linux kernel) and Docker: ROCm 6.3, Python and CuPy are in the image.
 # For the Radeon 780M (gfx1103), also set HSA_OVERRIDE_GFX_VERSION=11.0.2 and boot with amdgpu.cwsr_enable=0
 # (see docs/AMD.md).
@@ -27,6 +27,11 @@ RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir "setuptools==84.2.1" "wheel==0.48.0" "Cython==3.3.0" "fastrlock==0.8.4" "numpy==2.5.4" \
     && /opt/venv/bin/pip install --no-cache-dir --no-build-isolation "cupy==14.2.0" \
     && /opt/venv/bin/pip install --no-cache-dir "fastapi==0.115.6" "uvicorn==0.32.1" "Jinja2==3.1.4" "MarkupSafe==3.0.2"
+# PyTorch for ROCm 6.4 (its own HIP runtime and hipRTC, about 3.5 GB) for the 1.0 engines on AMD: Qwen3.6-35B-A3B,
+# Ornith-1.5, Qwen3.8-27B (qwen4exp / qx_gpu, kernels compiled at run time by hipRTC for the card's gfx: RDNA2, RDNA3,
+# RDNA 3.5 and RDNA4) and Inkling 2 Mini (its HIP path pins to PyTorch's runtime). The CuPy engines above keep ROCm
+# 6.3.3; a server process runs one engine family, so one HIP runtime per process.
+RUN /opt/venv/bin/pip install --no-cache-dir "torch==2.9.1" --index-url https://download.pytorch.org/whl/rocm6.4
 ENV PATH=/opt/venv/bin:$PATH
 
 # a fixed non-root user (1000:1000, in the video and render groups) owns /data. Ubuntu 24.04's own 'ubuntu' user has
@@ -41,6 +46,8 @@ COPY kindi /opt/kindi/kindi
 WORKDIR /opt/kindi
 # /data holds the models (models/), the packs (packs/ or pack/) and the cache (state/); see docs/DOCKER.md
 ENV KINDI_PACK=/data/pack KINDI_STATE_DIR=/data/state KINDI_HOST=0.0.0.0 CUPY_CACHE_DIR=/data/state/cupy HOME=/home/kindi
+# MIOpen's kernel cache (the prompt's GDN conv) on the data volume: compiled once, not in every container's first prompt
+ENV MIOPEN_USER_DB_PATH=/data/state/miopen MIOPEN_CUSTOM_CACHE_DIR=/data/state/miopen
 VOLUME ["/data"]
 EXPOSE 8093
 USER 1000:1000

@@ -273,13 +273,49 @@ def amd_cards(root="/sys/class/kfd/kfd/topology/nodes"):
     return out
 
 
-def inventory(runner=None, driver_bw=None, amd_root="/sys/class/kfd/kfd/topology/nodes"):
+# Intel discrete GPUs by PCI device id. The Arc engine (kindi/arc) needs Xe2 (Battlemage): its kernels use the
+# 2-D block reads and DPAS of that generation. Tested: 0xe223 (Arc Pro B70, BMG-G31, 32 GB).
+INTEL_NAMES = {0xe20b: ("Intel Arc B580", 12288), 0xe20c: ("Intel Arc B570", 10240),
+               0xe211: ("Intel Arc Pro B60", 24576), 0xe212: ("Intel Arc Pro B50", 16384),
+               0xe223: ("Intel Arc Pro B70", 32768)}
+INTEL_TESTED = {0xe223}
+
+
+def intel_cards(root="/sys/class/drm"):
+    """the Intel GPUs with a render node (xe or i915 driver): Battlemage (device ids 0xe2xx) runs the Arc engine,
+    Alchemist (0x56xx) and integrated graphics do not"""
+    out = []
+    for d in sorted(glob.glob(os.path.join(root, "renderD*"))):
+        dv = os.path.join(d, "device")
+        try:
+            if open(os.path.join(dv, "vendor")).read().strip() != "0x8086":
+                continue
+            did = int(open(os.path.join(dv, "device")).read().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        name, mib = INTEL_NAMES.get(did, (None, None))
+        drv = os.path.basename(os.path.realpath(os.path.join(dv, "driver")))
+        if 0xe200 <= did <= 0xe2ff:
+            ok, why = True, "Xe2 (Battlemage), Arc engine (preview: kindi arc)" + (
+                "" if did in INTEL_TESTED else "; untested device id")
+        elif 0x5690 <= did <= 0x56ff:
+            ok, why = False, "Arc A-series (Alchemist): the Arc engine needs Xe2 (Battlemage) 2-D block reads"
+        else:
+            ok, why = False, "integrated or unknown Intel GPU"
+        out.append({"index": len(out), "vendor": "intel", "name": name or "Intel GPU 0x%04x" % did,
+                    "device_id": "0x%04x" % did, "vram_mib": mib, "free_mib": None, "driver": drv,
+                    "render": "/dev/dri/" + os.path.basename(d), "bus": os.path.basename(os.path.realpath(dv)),
+                    "sm": None, "verdict": "arc" if ok else "no", "why": why})
+    return out
+
+
+def inventory(runner=None, driver_bw=None, amd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm"):
     cards = nvidia_cards(runner, driver_bw)
     wsl = os.path.exists("/dev/dxg")
     if wsl:
         for c in cards:
             c["pcie"] = c["pcie"] or "wsl2"
-    return {"nvidia": cards, "amd": amd_cards(amd_root), "wsl2": wsl}
+    return {"nvidia": cards, "amd": amd_cards(amd_root), "intel": intel_cards(drm_root), "wsl2": wsl}
 
 
 def table(inv):
@@ -296,6 +332,10 @@ def table(inv):
     for c in inv["amd"]:
         rows.append(("amd%d" % c["index"], c["name"], c["gfx"], "%d MiB" % c["vram_mib"], "-", "-", "-", "-",
                      ("supported: " if c["verdict"] == "amd" else "not supported: ") + c["why"]))
+    for c in inv.get("intel", ()):
+        rows.append(("arc%d" % c["index"], c["name"], c["device_id"],
+                     "%d MiB" % c["vram_mib"] if c.get("vram_mib") else "?", "-", "-", "-", c.get("driver") or "-",
+                     ("supported: " if c["verdict"] == "arc" else "not supported: ") + c["why"]))
     if len(rows) == 1:
         return "no GPU found (or no driver): Kindi runs the Bonsai models on the CPU"
     w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]

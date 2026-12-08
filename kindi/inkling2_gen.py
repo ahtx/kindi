@@ -14,6 +14,7 @@ the short-conv history and the sliding-window KV rings), so a prompt that contin
 reply (the client re-renders the assistant turn differently) goes back there and reads from that point."""
 import codecs
 import json
+import re
 import os
 import time
 import uuid
@@ -46,7 +47,7 @@ def _lcp(a, b):
     return i
 
 
-def parse_call(header, body, names):
+def parse_call(header, body, names, call_id=None):
     """one tool call: the message header (the tool name) and its JSON body {"name": ..., "args": {...}} -> an OpenAI
     tool call, or None when it is not a call of an offered tool"""
     try:
@@ -64,16 +65,80 @@ def parse_call(header, body, names):
             return None
     if not isinstance(args, dict) or (names and name not in names):
         return None
-    return {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+    return {"id": call_id or "call_" + uuid.uuid4().hex[:24], "type": "function",
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+_NAME_RE = re.compile(r'"name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_ARGS_RE = re.compile(r'"(?:args|arguments)"\s*:\s*(?=\{)')
+
+
+class CallStream(object):
+    """the OpenAI tool_calls deltas of one call while its JSON body {"name": ..., "args": {...}} is written: the
+    first delta (id, type, name) once the name is known, then the text of the args object as it grows, up to its
+    closing brace (strings and nesting tracked). Arguments given as a JSON string are not streamed; the final
+    parse sends them (rest())."""
+
+    def __init__(self, index, header, names):
+        self.index, self.header, self.names = index, header.strip(), names
+        self.id = "call_" + uuid.uuid4().hex[:24]
+        self.body, self.started, self.a0, self.sent, self.done = "", False, -1, 0, False
+        self.depth, self.in_str, self.esc = 0, False, False
+
+    def feed(self, piece):
+        self.body += piece
+        out = []
+        if not self.started:
+            m = _NAME_RE.search(self.body)
+            name = json.loads('"%s"' % m.group(1)) if m else None
+            a = _ARGS_RE.search(self.body)
+            if name is None and a is not None:
+                name = self.header or None                 # (the name in the header only)
+            if name is None or (self.names and name not in self.names):
+                return out
+            self.started = True
+            out.append({"index": self.index, "id": self.id, "type": "function",
+                        "function": {"name": name, "arguments": ""}})
+        if self.a0 < 0:
+            a = _ARGS_RE.search(self.body)
+            if a is None:
+                return out
+            self.a0 = self.sent = a.end()
+        if self.done:
+            return out
+        end = len(self.body)
+        for i in range(self.sent, len(self.body)):
+            c = self.body[i]
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif c == "\\":
+                    self.esc = True
+                elif c == '"':
+                    self.in_str = False
+            elif c == '"':
+                self.in_str = True
+            elif c in "{[":
+                self.depth += 1
+            elif c in "}]":
+                self.depth -= 1
+                if self.depth == 0:
+                    end, self.done = i + 1, True
+                    break
+        if end > self.sent:
+            out.append({"index": self.index, "function": {"arguments": self.body[self.sent:end]}})
+            self.sent = end
+        return out
 
 
 class Reply(object):
     """sorts the reply's tokens into reasoning, text and tool calls, one token at a time. feed() returns the pieces to
     stream as (kind, text); ended is True after a token that ends the reply."""
 
-    def __init__(self, tok, names):
+    def __init__(self, tok, names, stream_calls=False):
         self.tok, self.names = tok, names
+        self.stream_calls = stream_calls  # tool calls also as ("tool_call", OpenAI delta) pieces while written
+        self.cs, self.n_streams = None, 0
         self.sid = {s: tok.sid[s] for s in (MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING, INVOKE_JSON, END_MESSAGE)
                     + TURN_ENDS + (INVOKE_TEXT,) if s in tok.sid}
         self.ends = {self.sid[s] for s in TURN_ENDS if s in self.sid}
@@ -99,16 +164,24 @@ class Reply(object):
             return []
         if t in (s.get(INVOKE_JSON), s.get(INVOKE_TEXT)):
             self.kind, self.body = "call", ""
+            self.cs = CallStream(self.n_streams, self.header, self.names) if self.stream_calls else None
             return []
         if t == s.get(END_MESSAGE):
+            out = []
             if self.kind == "call":
-                c = parse_call(self.header, self.body, self.names)
+                cs = self.cs if (self.cs is not None and self.cs.started) else None
+                c = parse_call(self.header, self.body, self.names, call_id=cs.id if cs else None)
                 if c is not None:
                     self.calls.append(c)
+                    if cs is not None and cs.a0 < 0:     # (arguments as a JSON string: sent whole, now)
+                        out.append(("tool_call", {"index": cs.index, "function": {"arguments": c["function"]["arguments"]}}))
                 else:
                     self.bad.append(self.header + self.body)
+                if cs is not None:
+                    self.n_streams += 1
+                self.cs = None
             self.kind = "between"
-            return []
+            return out
         if t in self.tok.special:
             return []                 # another control token: not text
         piece = self.dec.decode(self.tok.decode_bytes(t))
@@ -116,6 +189,8 @@ class Reply(object):
             self.header += piece
         elif self.kind == "call":
             self.body += piece
+            if self.cs is not None and piece:
+                return [("tool_call", d) for d in self.cs.feed(piece)]
         elif self.kind in ("text", "reasoning") and piece:
             return [(self.kind, piece)]
         return []
@@ -124,12 +199,14 @@ class Reply(object):
 class InklingBackend(object):
     name = "Inkling"
 
-    def __init__(self, man, cfg, log=print):
-        from .inkling2 import Engine
+    def __init__(self, man, cfg, log=print, engine=None):
         from .inkling2_tokenizer import Inkling2Tokenizer
         self.log = log
         self.path = man["model_path"]
-        self.eng = Engine(self.path, ctx=int(cfg["ctx"]), log=log)
+        if engine is None:                 # (engine: another engine with this interface, e.g. kindi/arc/inkserve.py)
+            from .inkling2 import Engine
+            engine = Engine(self.path, ctx=int(cfg["ctx"]), log=log)
+        self.eng = engine
         self.tok = Inkling2Tokenizer(self.eng.gguf.kv)
         self.tok.tokens = self.tok.vocab
         self.tok.stop_ids = {self.tok.sid[s] for s in TURN_ENDS if s in self.tok.sid}
@@ -159,6 +236,8 @@ class InklingBackend(object):
             try:
                 self.eng.attach_dspark_gpu(draft)
                 self.spec = True
+                # (DFlash 2 drafts a block of 8, but verifying 8 tokens costs ~2.8 steps on a 3090: k=3 was fastest,
+                # 12-01 session 8, so both drafters keep the default)
             except Exception as e:  # noqa: BLE001 - drafting is optional; plain decoding goes on
                 self.log("Inkling: no speculative decoding (%s)" % e)
         if os.environ.get("KINDI_INKLING_SELFCHECK", "1") != "0":
@@ -177,14 +256,24 @@ class InklingBackend(object):
             except ValueError:
                 effort = effort.strip().lower()
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
-        return render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
+        text = render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
                       reasoning_effort=effort)
+        if not thinking and not tools:
+            # thinking off: the reply starts in the text channel (the model writes no thought message at all). Not with
+            # tools: a tool call is its own model message (<|message_model|>NAME<|content_invoke_tool_json|>...), so a
+            # forced text channel would leave the model no way to call one (the template's effort 0 still applies)
+            text += MESSAGE_MODEL + CONTENT_TEXT
+        return text
 
     def _draft_path(self, man):
         p = os.environ.get("KINDI_INKLING_DRAFT") or man.get("draft_path")
         if p:
             return p if os.path.exists(p) else None
         d = os.path.dirname(os.path.abspath(self.path))
+        # a DFlash 2 folder (config.json + model.safetensors) next to the model wins over a DSpark GGUF
+        for sub in ("dflash2", "Inkling-2-Mini-DFlash2"):
+            if os.path.isfile(os.path.join(d, sub, "model.safetensors")):
+                return os.path.join(d, sub)
         try:
             hits = sorted(f for f in os.listdir(d) if f.startswith("dspark-") and f.endswith(".gguf"))
         except OSError:
@@ -212,12 +301,19 @@ class InklingBackend(object):
         self.cached = []                                   # (until the read is done)
         body, last = ids[start:-1], ids[-1]
         if body:
+            busy = getattr(self, "_busy", None)
+            if busy is not None:
+                busy.update(cached=start, read=0)
+            done = (lambda n: busy.update(read=n)) if busy is not None else None
             if spec:
-                eng.ds_prefill(body, start)                # (also fills the draft head's cache)
+                eng.ds_prefill(body, start, progress=done)  # (also fills the draft head's cache)
             else:
-                eng.prefill(body, start)
+                eng.prefill(body, start, progress=done)
         else:
             eng.pos = start
+        # the state before the last token is the one kept (engine.snapshot): a later prompt that continues ids[:-1],
+        # including the same prompt again, goes back there and reads only its new tokens (at least the last one)
+        self.snap_state, self.snap = eng.snapshot(), list(ids[:-1])
         if spec:
             row, greedy = None, eng.ds_prefill([last])     # one token, as step() reads it
         elif want_logits:
@@ -227,7 +323,6 @@ class InklingBackend(object):
             row = None
             greedy = eng.step(last)
         self.cached = list(ids)
-        self.snap_state, self.snap = eng.snapshot(), list(ids)
         return greedy, row, start
 
     # ---- parked conversations
@@ -374,7 +469,7 @@ class InklingBackend(object):
         seed = req.get("seed")
         rng = np.random.RandomState(seed if seed is not None else int(time.time() * 1000) % 2 ** 31)
         names = {(t.get("function") or t).get("name") for t in tools} if tools else set()
-        reply = Reply(self.tok, names)
+        reply = Reply(self.tok, names, stream_calls=bool(tools) and bool(req.get("_stream_tool_deltas")))
         started = time.time()
         K.busy.update(active=True, phase="prompt", prompt_tokens=len(ids), cached=0, read=0, generated=0,
                       started=started)
@@ -384,12 +479,14 @@ class InklingBackend(object):
         reuse = 0
         spec_it, fed, spec_st = None, [], {}
         try:
+            # live read progress for /health: tokens of the prompt computed so far (reused ones not counted)
+            self._busy = K.busy
             use_spec = self.spec and not want_logits
             greedy, row, reuse = self._read(ids, want_logits, spec=use_spec)
             if use_spec:
                 fed, spec_st = [], {}
                 spec_it = self.eng.ds_tokens(greedy, max_new, k=self.spec_k, stats=spec_st, fed=fed)
-            K.busy.update(read=len(ids), cached=reuse, phase="generating")
+            K.busy.update(read=len(ids) - reuse, cached=reuse, phase="generating")
             prompt_done = time.time()
             for n in range(max_new):
                 if cancel is not None and cancel.is_set():
@@ -418,6 +515,9 @@ class InklingBackend(object):
                     self.cached.append(token)
                 hit = False
                 for kind, part in pieces:
+                    if kind == "tool_call":           # (a delta of a tool call being written; not text)
+                        yield kind, part
+                        continue
                     text += part
                     got[kind].append(part)
                     yield kind, part

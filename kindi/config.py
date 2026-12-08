@@ -111,9 +111,41 @@ def _bonsai25_mtp(cfg):
         os.environ.setdefault(k, v)
 
 
+SELECTION = "kindi-use.json"      # written by `kindi use` next to packs/ when KINDI_PACK in the environment is a folder
+
+
+def pack_home(pack):
+    """the folder that holds models/ and packs/ for PACK (/data for /data/pack-27b and for /data/packs/ID)"""
+    base = os.path.dirname(os.path.normpath(os.path.expanduser(pack)))
+    if os.path.basename(base) == "packs":
+        base = os.path.dirname(base)
+    return base or "."
+
+
+def _use_selection(env_pack, env_name):
+    """the `kindi use` choice that replaces KINDI_PACK=ENV_PACK, or None.
+
+    A container keeps the KINDI_PACK that the installer gave it, so `kindi use` cannot change the environment. It
+    records the pack it selected and the KINDI_PACK value it replaces in PACK_HOME/kindi-use.json. That choice wins only
+    while KINDI_PACK still has that value: a new KINDI_PACK (a new install, or a container made again) wins over it."""
+    path = os.path.join(pack_home(env_pack), SELECTION)
+    try:
+        with open(path) as f:
+            sel = json.load(f)
+    except (OSError, ValueError):
+        return None
+    norm = lambda p: os.path.abspath(os.path.expanduser(p or ""))
+    if norm(sel.get("replaces_pack")) != norm(env_pack) or not os.path.isfile(os.path.join(sel.get("pack", ""),
+                                                                                           "kindi_pack.json")):
+        return None
+    sel["path"] = path
+    sel["keep_name"] = env_name is not None and env_name != sel.get("replaces_model_name")
+    return sel
+
+
 def load(explicit=None, overrides=None):
     vals = dict(DEFAULTS)
-    source = None
+    source, file_pack = None, False
     for p in _candidates(explicit):
         if p and os.path.exists(p):
             cp = configparser.ConfigParser()
@@ -123,17 +155,30 @@ def load(explicit=None, overrides=None):
                     if k not in DEFAULTS:
                         raise SystemExit("kindi: unknown config key %r in %s" % (k, p))
                     vals[k] = v
+            file_pack = cp.has_option("kindi", "pack")
             source = p
             break
         if explicit:
             raise SystemExit("kindi: config file not found: %s" % p)
+    pack_source = "config file %s" % source if file_pack else "built-in default"
     for k in DEFAULTS:
         e = os.environ.get("KINDI_" + k.upper())
         if e is not None:
             vals[k] = e
+    if "KINDI_PACK" in os.environ:
+        pack_source = "KINDI_PACK in the environment"
+        sel = _use_selection(os.environ["KINDI_PACK"], os.environ.get("KINDI_MODEL_NAME"))
+        if sel:
+            vals["pack"] = sel["pack"]
+            if not sel["keep_name"]:
+                vals["model_name"] = "auto"
+            pack_source = "kindi use %s (%s), which replaces KINDI_PACK=%s" % (sel.get("model", "?"), sel["path"],
+                                                                              os.environ["KINDI_PACK"])
     for k, v in (overrides or {}).items():
         if v is not None:
             vals[k] = str(v)
+            if k == "pack":
+                pack_source = "--pack on the command line"
     cfg = Config()
     for k, v in vals.items():
         v = v.strip()
@@ -168,4 +213,5 @@ def load(explicit=None, overrides=None):
     if cfg["head"] not in ("exact", "fast"):
         raise SystemExit("kindi: head must be exact or fast, not %r" % cfg["head"])
     cfg["source"] = source or "(built-in defaults)"
+    cfg["pack_source"] = pack_source
     return cfg

@@ -476,3 +476,178 @@ int dx_finish(float* parts) {
 }
 
 }
+
+/* ---------------------------------------------------------------- prompt chunks (P5 lever B, KINDI_XC_PREFILL)
+   In a prompt chunk the host gives this card a list of experts (the next most used ones after the main card's share)
+   and the pairs they hold. A thread of this library quantizes the chunk's inputs (moe_cpu's Q8, as quant_q8 for
+   the decode path), stages each expert's raw rows (page cache -> pinned -> DMA over this card's own PCIe link),
+   re-lays them out into a ring of slots and computes their pairs with k_x_mxb (k_mx_mma's arithmetic: a pair has the
+   main card's bits whichever card computes it), SwiGLU + Q8 per pair (k_x_act_pairs: the main card's k_act_pairs),
+   then the rows go to the host. dx_pfinish waits and writes them into the host's parts [T][NS][D]. */
+#include "dsv41_mxb.cuh"
+#define XP_SLOTS 4
+
+__global__ void k_x_act_pairs(const float* gu, int np, int8_t* hq, float* hd) {
+    const int p = blockIdx.x;
+    if (p >= np) return;
+    const float* g = gu + (size_t)p * 2 * FF;
+    const int lane = threadIdx.x & 31;
+    for (int b = (threadIdx.x >> 5) * 32; b < FF; b += (blockDim.x >> 5) * 32) {
+        float gt = g[b + lane], up = g[FF + b + lane];
+        if (gt > 10.f) gt = 10.f;
+        if (up > 10.f) up = 10.f;
+        if (up < -10.f) up = -10.f;
+        float v = gt / (1.f + d_expf(-gt)) * up;
+        float am = warp_max(fabsf(v));
+        float id = am != 0.f ? 127.f / am : 0.f;
+        int i = __float2int_rn(v * id);
+        hq[(size_t)p * FF + b + lane] = (int8_t)(i > 127 ? 127 : (i < -128 ? -128 : i));
+        if (lane == 0) hd[(size_t)p * (FF / QK) + b / QK] = f16r(am / 127.f);
+    }
+}
+
+typedef void (*xp_quant_fn)(const float* x, int n, int8_t* q, float* d);
+static struct {
+    int on, maxt, maxp;
+    uint8_t *slot_q[XP_SLOTS], *slot_s[XP_SLOTS], *raw_d[2], *raw_h[2];
+    cudaEvent_t raw_ev[2];
+    int8_t *xq_d, *xq_h, *hq;
+    float *xd_d, *xd_h, *gu, *hd, *vp, *vp_h;
+    int *xrow_d, *xrow_h, *ident_d, *pts;
+    cudaStream_t st;
+    /* the job */
+    pthread_t th;
+    int busy, l, T, ne, np, rc;
+    const float* x;
+    int e[64], off[65];
+    const uint8_t* src[64][3];
+    xp_quant_fn quant;
+    double gpu_ms;
+    long pairs, experts;
+} XP;
+
+static int xp_alloc(int maxt, int maxp) {
+    const size_t gq = (size_t)FF * (D / QK) * 16, gs = (size_t)FF * (D / QK);   /* one FF x D matrix, card layout */
+    const size_t eb = (size_t)3 * FF * (D / QK) * 17;                              /* one expert, GGUF bytes */
+    for (int i = 0; i < XP_SLOTS; i++) {
+        CK(cudaMalloc(&XP.slot_q[i], 3 * gq)); CK(cudaMalloc(&XP.slot_s[i], 3 * gs));
+    }
+    for (int k = 0; k < 2; k++) {
+        CK(cudaMalloc(&XP.raw_d[k], eb)); CK(cudaMallocHost(&XP.raw_h[k], eb));
+        CK(cudaEventCreateWithFlags(&XP.raw_ev[k], cudaEventDisableTiming));
+    }
+    CK(cudaMalloc(&XP.xq_d, (size_t)maxt * D)); CK(cudaMalloc(&XP.xd_d, (size_t)maxt * (D / QK) * 4));
+    CK(cudaMallocHost(&XP.xq_h, (size_t)maxt * D)); CK(cudaMallocHost(&XP.xd_h, (size_t)maxt * (D / QK) * 4));
+    CK(cudaMalloc(&XP.gu, (size_t)maxp * 2 * FF * 4)); CK(cudaMalloc(&XP.hq, (size_t)maxp * FF));
+    CK(cudaMalloc(&XP.hd, (size_t)maxp * (FF / QK) * 4)); CK(cudaMalloc(&XP.vp, (size_t)maxp * D * 4));
+    CK(cudaMallocHost(&XP.vp_h, (size_t)maxp * D * 4));
+    CK(cudaMalloc(&XP.xrow_d, (size_t)maxp * 4)); CK(cudaMallocHost(&XP.xrow_h, (size_t)maxp * 4));
+    CK(cudaMalloc(&XP.ident_d, (size_t)maxp * 4));
+    {
+        int* id = (int*)malloc((size_t)maxp * 4);
+        for (int i = 0; i < maxp; i++) id[i] = i;
+        CK(cudaMemcpy(XP.ident_d, id, (size_t)maxp * 4, cudaMemcpyHostToDevice));
+        free(id);
+    }
+    XP.pts = (int*)malloc((size_t)maxp * 4);
+    CK(cudaStreamCreateWithFlags(&XP.st, cudaStreamNonBlocking));
+    X.bytes += 3 * (gq + gs) * XP_SLOTS + 2 * eb + (size_t)maxt * (D + D / QK * 4) +
+               (size_t)maxp * (2 * FF * 4 + FF + FF / QK * 4 + D * 4 + 8);
+    XP.maxt = maxt; XP.maxp = maxp; XP.on = 1;
+    return 0;
+}
+
+static void* xp_main(void* a) {
+    (void)a;
+    cuCtxSetCurrent(X.ctx);
+    const char* cs = getenv("KINDI_XC_PREFILL_CPU");
+    const int cpu = cs ? atoi(cs) : 56;
+    if (cpu >= 0 && cpu < (int)sysconf(_SC_NPROCESSORS_ONLN)) {
+        cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    }
+    const int T = XP.T;
+    for (int t = 0; t < T; t++) XP.quant(XP.x + (size_t)t * D, D, XP.xq_h + (size_t)t * D, XP.xd_h + (size_t)t * (D / QK));
+    cudaMemcpyAsync(XP.xq_d, XP.xq_h, (size_t)T * D, cudaMemcpyHostToDevice, XP.st);
+    cudaMemcpyAsync(XP.xd_d, XP.xd_h, (size_t)T * (D / QK) * 4, cudaMemcpyHostToDevice, XP.st);
+    cudaMemcpyAsync(XP.xrow_d, XP.xrow_h, (size_t)XP.np * 4, cudaMemcpyHostToDevice, XP.st);
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0, XP.st);
+    const size_t gb = (size_t)FF * (D / QK) * 17, db = (size_t)D * (FF / QK) * 17;
+    const size_t gq = (size_t)FF * (D / QK) * 16, gs = (size_t)FF * (D / QK);
+    const int ng = FF * (D / QK), nd = D * (FF / QK);
+    for (int i = 0; i < XP.ne; i++) {
+        const int k = i & 1, q = i % XP_SLOTS, o = XP.off[i], n = XP.off[i + 1] - o;
+        cudaEventSynchronize(XP.raw_ev[k]);                 /* the staging buffer's last DMA is done */
+        memcpy(XP.raw_h[k], XP.src[i][0], gb);
+        memcpy(XP.raw_h[k] + gb, XP.src[i][1], gb);
+        memcpy(XP.raw_h[k] + 2 * gb, XP.src[i][2], db);
+        cudaMemcpyAsync(XP.raw_d[k], XP.raw_h[k], 2 * gb + db, cudaMemcpyHostToDevice, XP.st);
+        cudaEventRecord(XP.raw_ev[k], XP.st);
+        uint8_t *q0 = XP.slot_q[q], *s0 = XP.slot_s[q];
+        k_x_relayout<<<(ng + 255) / 256, 256, 0, XP.st>>>(XP.raw_d[k], FF, D / QK, q0, s0);
+        k_x_relayout<<<(ng + 255) / 256, 256, 0, XP.st>>>(XP.raw_d[k] + gb, FF, D / QK, q0 + gq, s0 + gs);
+        k_x_relayout<<<(nd + 255) / 256, 256, 0, XP.st>>>(XP.raw_d[k] + 2 * gb, D, FF / QK, q0 + 2 * gq, s0 + 2 * gs);
+        const dim3 gg((FF + MXB_R - 1) / MXB_R, (n + MXB_P - 1) / MXB_P), gd((D + MXB_R - 1) / MXB_R, (n + MXB_P - 1) / MXB_P);
+        k_x_mxb<<<gg, 256, 0, XP.st>>>(q0, s0, FF, D, XP.xq_d, XP.xd_d, D, XP.xrow_d + o, n, XP.gu + (size_t)o * 2 * FF, 2 * FF, 0);
+        k_x_mxb<<<gg, 256, 0, XP.st>>>(q0 + gq, s0 + gs, FF, D, XP.xq_d, XP.xd_d, D, XP.xrow_d + o, n, XP.gu + (size_t)o * 2 * FF, 2 * FF, FF);
+        k_x_act_pairs<<<n, 256, 0, XP.st>>>(XP.gu + (size_t)o * 2 * FF, n, XP.hq + (size_t)o * FF, XP.hd + (size_t)o * (FF / QK));
+        k_x_mxb<<<gd, 256, 0, XP.st>>>(q0 + 2 * gq, s0 + 2 * gs, D, FF, XP.hq + (size_t)o * FF, XP.hd + (size_t)o * (FF / QK), FF,
+                                         XP.ident_d, n, XP.vp + (size_t)o * D, D, 0);
+    }
+    cudaMemcpyAsync(XP.vp_h, XP.vp, (size_t)XP.np * D * 4, cudaMemcpyDeviceToHost, XP.st);
+    cudaEventRecord(e1, XP.st);
+    XP.rc = cudaStreamSynchronize(XP.st) == cudaSuccess ? 0 : -1;
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, e0, e1);
+    XP.gpu_ms += ms;
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return NULL;
+}
+
+extern "C" {
+/* the prompt path's buffers (max tokens of a call, max pairs of a call); call before dx_add so the hot experts leave
+   room. 0 = ready */
+int dx_pinit(int maxt, int maxp) {
+    if (XP.on) return 0;
+    CtxGuard guard;
+    return xp_alloc(maxt, maxp);
+}
+/* start the pairs of experts e[0 .. ne) (src: their gate, up, down raw rows) of layer l: pair i = t * NS + s of the
+   chunk is this card's when take[i]; x [T][D] the chunk's expert inputs (quant: moe_cpu's Q8). Returns the pairs
+   started (0: nothing to wait for), -1 when they do not fit. */
+int dx_pstart(int l, int T, const float* x, const int* sel, const uint8_t* take, int ne, const int* e,
+              const uint8_t* const* src, xp_quant_fn quant) {
+    if (!XP.on || T > XP.maxt || ne > 64 || XP.busy) return -1;
+    int np = 0;
+    for (int i = 0; i < T * NS; i++) np += take[i] != 0;
+    if (!np) return 0;
+    if (np > XP.maxp) return -1;
+    XP.off[0] = 0;
+    for (int j = 0; j < ne; j++) {                    /* pair lists by expert, in pair order */
+        int n = XP.off[j];
+        for (int i = 0; i < T * NS; i++)
+            if (take[i] && sel[i] == e[j]) { XP.xrow_h[n] = i / NS; XP.pts[n] = i; n++; }
+        XP.off[j + 1] = n;
+        XP.e[j] = e[j];
+        XP.src[j][0] = src[3 * j]; XP.src[j][1] = src[3 * j + 1]; XP.src[j][2] = src[3 * j + 2];
+    }
+    if (XP.off[ne] != np) return -1;                 /* a taken pair of an expert not in the list */
+    XP.l = l; XP.T = T; XP.ne = ne; XP.np = np; XP.x = x; XP.quant = quant; XP.rc = 0;
+    if (pthread_create(&XP.th, NULL, xp_main, NULL)) return -1;
+    XP.busy = 1;
+    XP.pairs += np; XP.experts += ne;
+    return np;
+}
+/* wait for dx_pstart's pairs and write their rows into parts [T][NS][D] */
+int dx_pfinish(float* parts) {
+    if (!XP.busy) return 0;
+    pthread_join(XP.th, NULL);
+    XP.busy = 0;
+    if (XP.rc) { fprintf(stderr, "dsv41_gpu2: prompt pairs failed\n"); return -1; }
+    for (int p = 0; p < XP.np; p++) memcpy(parts + (size_t)XP.pts[p] * D, XP.vp_h + (size_t)p * D, D * 4);
+    return 0;
+}
+/* the prompt path's counters: pairs, experts, card ms */
+void dx_pstats(double* out) { out[0] = (double)XP.pairs; out[1] = (double)XP.experts; out[2] = XP.gpu_ms; }
+}

@@ -87,6 +87,8 @@ def lib():
         # KINDI_QX_VDEC: the code decodes (qx_cpu.c qx_vdec; bit 0 vector Q2_0, bit 1 gathered i-quant grids)
         # KINDI_QX_DN: the down input's activation block, 32 or 64 (item G; the card reads the same variable)
         ctypes.c_int.in_dll(L, "qx_dn").value = int(os.environ.get("KINDI_QX_DN", "32"))
+        # KINDI_QXG_FACT_CPU (set by the card model for Qwen4-35B-A3B): K-quant experts on float activations
+        ctypes.c_int.in_dll(L, "qx_fact").value = int(os.environ.get("KINDI_QXG_FACT_CPU", "0") == "1")
         if os.environ.get("KINDI_QX_ONE"):            # 0: no one-vector kernels (qx_one, A/B)
             ctypes.c_int.in_dll(L, "qx_one").value = int(os.environ["KINDI_QX_ONE"])
         if os.environ.get("KINDI_QX_VDEC"):
@@ -212,6 +214,8 @@ class Experts(object):
     def __init__(self, path, cpu_list=None, xs_gb=None, locked=0):
         from .qwen4exp_ref import shards
         L = lib()
+        # (the card model may set KINDI_QXG_FACT_CPU after the library was first loaded)
+        ctypes.c_int.in_dll(L, "qx_fact").value = int(os.environ.get("KINDI_QXG_FACT_CPU", "0") == "1")
         cl = cpus(cpu_list or os.environ.get("KINDI_QX_CPUS") or _default_cpus())
         self.files, t = [], {}
         for p in shards(path):
@@ -286,6 +290,7 @@ class Experts(object):
             _pool = len(order)
             self.numa = (n0, n1) if split else None
         self.threads = _pool
+        self.tensors = t                    # name -> (host address in the mapping, shape, type): the P5 card share
         self.layer, self.types = {}, {}
         l = 0
         while "blk.%d.ffn_gate_exps.weight" % l in t:
@@ -313,7 +318,8 @@ class Experts(object):
         # KINDI_FN_FCPU=1 (0.8 C1): the experts repacked into fncpu.c's forms and computed by its kernels (the
         # mailbox step and forward_parts use them); the file mapping stays for the card's cache
         self.fc = {}
-        if os.environ.get("KINDI_FN_FCPU", "0") == "1" and not self.xs:
+        # (not with KINDI_QXG_FACT_CPU: fncpu.c has only the int8 activation forms)
+        if os.environ.get("KINDI_FN_FCPU", "0") == "1" and not self.xs and                 os.environ.get("KINDI_QXG_FACT_CPU", "0") != "1":
             import time as _t
             t0, fb = _t.time(), 0
             for l in range(len(self.layer)):

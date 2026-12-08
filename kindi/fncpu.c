@@ -50,7 +50,7 @@ void moe_pool_barrier(void);
 int moe_pool_threads(void);
 int moe_pool_node_of(int t);
 
-enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
+enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
        T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42 };
 enum { META_SUP = 0, META_H32 = 1 };
 #define FC_TMAX 8                       /* tokens per product call on the decode kernels */
@@ -92,6 +92,12 @@ static void scale_min_k(const uint8_t* sc, uint8_t* d, uint8_t* m) {
     }
 }
 
+/* Q3_K (110 bytes: hmask [32], qs [64], 12 bytes of 6-bit scales, d): 6-bit scale s (0 .. 15), the low 4 bits in
+   byte s % 8 (s >= 8: its high nibble), the high 2 bits in byte 8 + s % 4 at bit 2 * (s / 4) */
+static inline int q3k_scale(const uint8_t* sc, int s) {
+    return ((sc[s & 7] >> (4 * (s >> 3))) & 15) | (((sc[8 + (s & 3)] >> (2 * (s >> 2))) & 3) << 4);
+}
+
 /* one block of type ty at b -> B (values per block: 256, except IQ4_NL / Q8_0 32 and Q2_0 64) */
 static int decode_block(int ty, const uint8_t* b, blk_t* B) {
     switch (ty) {
@@ -109,6 +115,14 @@ static int decode_block(int ty, const uint8_t* b, blk_t* B) {
                 B->c[r * 32 + j] = (int8_t)q;
             }
         }
+        return 256;
+    }
+    case T_Q3_K: {                      /* codes (q | h << 2) - 4 (q: 2 bits of qs, h: bit k of hmask), scale - 32 per 16 */
+        B->d = f16(b + 108); B->dmin = 0;
+        for (int k = 0; k < 8; k++)
+            for (int j = 0; j < 32; j++)
+                B->c[32 * k + j] = (int8_t)((((b[32 + 32 * (k >> 2) + j] >> (2 * (k & 3))) & 3) | (((b[j] >> k) & 1) << 2)) - 4);
+        for (int s16 = 0; s16 < 16; s16++) B->m16[s16] = (int8_t)(q3k_scale(b + 96, s16) - 32);
         return 256;
     }
     case T_Q6_K: {
@@ -212,7 +226,7 @@ static int decode_block(int ty, const uint8_t* b, blk_t* B) {
 
 static int block_bytes(int ty) {
     switch (ty) {
-    case T_Q4_K: return 144; case T_Q5_K: return 176; case T_Q6_K: return 210; case T_Q8_0: return 34;
+    case T_Q3_K: return 110; case T_Q4_K: return 144; case T_Q5_K: return 176; case T_Q6_K: return 210; case T_Q8_0: return 34;
     case T_IQ4_NL: return 18; case T_IQ4_XS: return 136; case T_Q2_0: return 18; case T_IQ3_XXS: return 98;
     case T_IQ3_S: return 110; case T_IQ2_S: return 82;
     }
@@ -292,7 +306,7 @@ fc_tensor* fc_new(int ty, int R, int C, int E) {
                                                                                                                 : META_SUP;
     if (T->meta == META_SUP && C % 256) { free(T); return NULL; }
     T->nsb = T->meta == META_SUP ? C / 256 : 0;
-    T->per16 = ty == T_Q6_K || ty == T_IQ2_S;
+    T->per16 = ty == T_Q6_K || ty == T_Q3_K || ty == T_IQ2_S;
     T->mins = ty == T_Q4_K || ty == T_Q5_K;
     T->Rp = T->kind == 4 ? (R + 1) & ~1 : R;
     memcpy(T->lut, lut, 16); memcpy(T->lut + 16, lut, 16);
@@ -579,8 +593,20 @@ static inline const uint8_t* kf_row(const fc_tensor* T, int e, int r) {
     const uint8_t* b = T->eptr && T->eptr[e] ? T->eptr[e] : T->fraw + (size_t)e * T->R * T->frb;
     return b + (size_t)r * T->frb;
 }
+/* the per-16 multiplier s (0 .. 15) and the scale d of a Q6_K / Q3_K block */
+static inline int kf_m16(int ty, const uint8_t* b, int s) {
+    return ty == T_Q3_K ? q3k_scale(b + 96, s) - 32 : ((const int8_t*)b)[192 + s];
+}
+static inline float kf_d16(int ty, const uint8_t* b) { return f16(b + (ty == T_Q3_K ? 108 : 208)); }
 /* sub-block k (32 values) of the 256-value block at b: its int8 codes */
 static inline __attribute__((always_inline)) __m256i kf_codes(int ty, const uint8_t* b, int k) {
+    if (ty == T_Q3_K) {
+        __m256i q = _mm256_loadu_si256((const __m256i*)(b + 32 + 32 * (k >> 2)));
+        q = _mm256_and_si256(_mm256_srlv_epi32(q, _mm256_set1_epi32(2 * (k & 3))), _mm256_set1_epi8(3));
+        __m256i h = _mm256_loadu_si256((const __m256i*)b);
+        h = _mm256_and_si256(_mm256_srlv_epi32(h, _mm256_set1_epi32(k)), _mm256_set1_epi8(1));
+        return _mm256_sub_epi8(_mm256_or_si256(q, _mm256_slli_epi16(h, 2)), _mm256_set1_epi8(4));
+    }
     if (ty == T_Q4_K) {
         const __m256i v = _mm256_loadu_si256((const __m256i*)(b + 16 + (k >> 1) * 32));
         return _mm256_and_si256(k & 1 ? _mm256_srli_epi16(v, 4) : v, _mm256_set1_epi8(15));
@@ -596,7 +622,7 @@ static inline __attribute__((always_inline)) __m256i kf_codes(int ty, const uint
 }
 static void kf_rows(const fc_tensor* T, int e, int r0, int r1, int nt, const int8_t* q, const float* dx,
                     const float* fx, float* y, long ys) {
-    const int C = T->C, ty = T->src, bb = ty == T_Q4_K ? 144 : 210;
+    const int C = T->C, ty = T->src, bb = block_bytes(ty);
     for (int r = r0; r < r1; r++) {
         const uint8_t* row = kf_row(T, e, r);
         __m256 acc[FC_TMAX];
@@ -607,13 +633,13 @@ static void kf_rows(const fc_tensor* T, int e, int r0, int r1, int nt, const int
             uint8_t sc[8], mn[8];
             float d, dmin = 0;
             if (ty == T_Q4_K) { d = f16(b); dmin = f16(b + 2); scale_min_k(b + 4, sc, mn); }
-            else d = f16(b + 208);
+            else d = kf_d16(ty, b);
             for (int k = 0; k < 8; k++) {
                 const __m256i c = kf_codes(ty, b, k);
                 __m256i mv;
                 if (ty == T_Q4_K) mv = _mm256_set1_epi16(sc[k]);
-                else mv = _mm256_set_m128i(_mm_set1_epi16(((const int8_t*)b)[192 + 2 * k + 1]),
-                                           _mm_set1_epi16(((const int8_t*)b)[192 + 2 * k]));
+                else mv = _mm256_set_m128i(_mm_set1_epi16((short)kf_m16(ty, b, 2 * k + 1)),
+                                           _mm_set1_epi16((short)kf_m16(ty, b, 2 * k)));
                 const __m256i a = _mm256_abs_epi8(c);
                 const int bk = sb * 8 + k;
                 for (int t = 0; t < nt; t++) {
@@ -634,10 +660,10 @@ static void kf_rows(const fc_tensor* T, int e, int r0, int r1, int nt, const int
 }
 /* a matrix (or E experts) of type ty read in place from src (its file's bytes, which must stay mapped) */
 fc_tensor* fc_file(int ty, const uint8_t* src, int R, int C, int E) {
-    if ((ty != T_Q4_K && ty != T_Q6_K) || C % 256) return NULL;
+    if ((ty != T_Q4_K && ty != T_Q6_K && ty != T_Q3_K) || C % 256) return NULL;
     fc_tensor* T = calloc(1, sizeof(*T));
     T->R = R; T->C = C; T->E = E; T->src = ty; T->kind = 16; T->Rp = R;
-    T->nb = C / 32; T->nsb = C / 256; T->per16 = ty == T_Q6_K; T->mins = ty == T_Q4_K;
+    T->nb = C / 32; T->nsb = C / 256; T->per16 = ty == T_Q6_K || ty == T_Q3_K; T->mins = ty == T_Q4_K;
     T->meta = META_SUP;
     T->fraw = src; T->frb = (long)(C / 256) * block_bytes(ty);
     T->eptr = calloc((size_t)E, sizeof(*T->eptr));
@@ -690,7 +716,7 @@ static void gm_decode(const fc_tensor* T, int e, int r, int nr, int b0, int nbk,
         const int row = r + i;
         const size_t gr = (size_t)e * T->Rp + row;
         if (T->kind == 16) {                      /* (in place: the same values as the repacked forms) */
-            const int ty = T->src, bb = ty == T_Q4_K ? 144 : 210;
+            const int ty = T->src, bb = block_bytes(ty);
             const uint8_t* rp = kf_row(T, e, row);
             for (int b = b0; b < b0 + nbk; b++) {
                 const uint8_t* blk = rp + (size_t)(b / 8) * bb;
@@ -703,8 +729,8 @@ static void gm_decode(const fc_tensor* T, int e, int r, int nr, int b0, int nbk,
                     s0 = s1 = f16(blk) * sc[k];
                     mn = f16(blk + 2) * m[k];
                 } else {
-                    const float d = f16(blk + 208);
-                    s0 = d * ((const int8_t*)blk)[192 + 2 * k]; s1 = d * ((const int8_t*)blk)[192 + 2 * k + 1];
+                    const float d = kf_d16(ty, blk);
+                    s0 = d * kf_m16(ty, blk, 2 * k); s1 = d * kf_m16(ty, blk, 2 * k + 1);
                 }
                 const __m128i lo = _mm256_castsi256_si128(c), hi = _mm256_extracti128_si256(c, 1);
                 const __m256 vs0 = _mm256_set1_ps(s0), vs1 = _mm256_set1_ps(s1), vm = _mm256_set1_ps(mn);

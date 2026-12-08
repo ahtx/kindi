@@ -38,7 +38,8 @@ IK_FF2 = 2304
 IK_NE = 128
 IK_NU = 8
 IK_V_UNPAD = 200058
-IK_MAXB = 128
+IK_MAXB = 4096   # tokens per forward call on the whole-GPU paths (= IK_MAXB of inkling2_gpu.cu): a prompt chunk of
+                 # 4,096 gives each expert ~256 tokens (11K read on a 3090: 2,911 -> 3,123 tok/s vs 2,048 chunks)
 
 TY_F32, TY_Q4_0, TY_Q8, TY_Q5K, TY_BF16, TY_NVFP4, TY_IQ2XXS_128, TY_IQ2XS_128 = 0, 2, 8, 13, 30, 40, 116, 117
 _BLK_PARAMS = {
@@ -148,13 +149,15 @@ def _extra_flags(cc, arch):
     return []
 
 
-def _compile_cpu():
+def _compile_cpu(maxb=None):
+    """maxb: the build's IK_MAXB (tokens per forward call; the whole-GPU modes read prompts in chunks of IK_MAXB),
+    else the C default (512 on AArch64, 128 elsewhere)"""
     src_path = os.path.join(HERE, "inkling2_cpu.c")
     tbl_path = os.path.join(HERE, "inkling2_iq2_tables.h")
     src = open(src_path, "rb").read()
     tbl = open(tbl_path, "rb").read() if os.path.exists(tbl_path) else b""
     cc, arch = _cc(), _arch_flag()
-    extra = _extra_flags(cc, arch)
+    extra = _extra_flags(cc, arch) + (["-DIK_MAXB=%d" % int(maxb)] if maxb else [])
     h = hashlib.sha256(src + tbl + " ".join(extra).encode()).hexdigest()[:16]
     cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "kindi")
     os.makedirs(cache_dir, exist_ok=True)
@@ -314,6 +317,12 @@ def _probe_gpus():
         return []
     if os.environ.get("KINDI_INKLING2_MODE", "").strip().lower() == "cpu":
         return []
+    from . import inkling2_hip
+    if inkling2_hip.enabled():         # AMD (ROCm): the HIP runtime through ctypes, no CuPy
+        try:
+            return [g[:5] for g in inkling2_hip.probe()]
+        except Exception:
+            return []
     try:
         import cupy as cp
         out = []
@@ -389,7 +398,9 @@ class Engine(object):
         n_threads = int(env_th) if env_th else physical_cores()   # one thread per physical core (kindi.cores)
         self.n_threads = n_threads
 
-        self.lib = _compile_cpu()
+        # the whole-GPU modes: tokens per prompt chunk sized to the card's free memory (and the context clamped to it)
+        self.maxb_plan = self._plan_chunk(vram_mb) if self.mode in ("gpu_full", "gpu_full_multi") else None
+        self.lib = _compile_cpu(self.maxb_plan)
         self.on_gpu = np.zeros((IK_NL_PHYS, IK_NE), dtype=np.uint8)
         self.gpu_ctx = None
         zero_copy_gpu_mem = 0
@@ -418,6 +429,14 @@ class Engine(object):
                 from . import inkling2_gpu as _ik_gpu
                 gpu_mod = _ik_gpu
             except ImportError:
+                gpu_mod = None
+            if gpu_mod is None or not self.gpus:
+                # no GPU library or no card found (e.g. cupy missing): a GPU placement with no card attached
+                # crashed the CPU forward pass, so the whole model runs on the CPU instead
+                if gpu_mod is not None:
+                    log("Inkling-2: mode %s asked for, but no CUDA card was found (is cupy installed?); "
+                        "running on the CPU" % self.mode)
+                gpu_mod = None
                 self.mode = "cpu"
                 self.on_gpu.fill(0)
                 zero_copy_gpu_mem = 0
@@ -443,9 +462,9 @@ class Engine(object):
             self.gpu_ctx = gpu_mod.attach(self, usage, log=log)
 
         self.pos = 0
-        # tokens per forward call: the C build's IK_MAXB (512 on AArch64) on the CPU path; 128, what the GPU paths
-        # are sized for, whenever a GPU takes part
-        self.maxb = int(self.lib.ik_max_batch()) if self.gpu_ctx is None else IK_MAXB
+        # tokens per forward call: the C build's IK_MAXB (512 on AArch64; the whole-GPU modes build it with 512), at
+        # most what the GPU paths are sized for whenever a GPU takes part
+        self.maxb = int(self.lib.ik_max_batch()) if self.gpu_ctx is None else min(IK_MAXB, int(self.lib.ik_max_batch()))
         self._state_sz = int(self.lib.ik_state_bytes())
         self.dspark = None
         self.dspark_path = None
@@ -455,6 +474,40 @@ class Engine(object):
         self._is_full_gpu = (self.gpu_ctx is not None and self.mode not in ("cpu", "hetero_k420"))
         self.log("loaded Inkling-2-Mini (%s, %d CPU threads, ctx %d) in %.1f s" % (
             self.mode, self.lib.ik_n_threads(), self.ctx, time.time() - t0))
+
+    # the card memory a whole-GPU engine needs, in MiB (12-03 3090 measurements: an 11,323-token read at ctx 16,384 and
+    # 4,096-token chunks peaked at 20,370 MiB without a drafter): per chunk token ~0.9 (activation buffers, the grouped
+    # expert rows, the sliding-window ring slack of 40 layers, the drafter's feature rows), per context token 1/32 (the
+    # 8 global layers' fp16 K/V), the rings' 1,024 base slots, the CUDA context and kernel modules, a drafter
+    PLAN_PER_TOKEN_MB = 0.9
+    PLAN_RESERVE_MB = 2000
+    PLAN_DRAFTER_MB = 1000
+
+    def _plan_chunk(self, vram_mb):
+        """the largest prompt chunk (4,096 .. 128 tokens) that fits next to the weights, the context's K/V and a
+        drafter on the card; when even 128 does not fit, the context shrinks. KINDI_INKLING_CHUNK forces a size."""
+        forced = os.environ.get("KINDI_INKLING_CHUNK")
+        if forced:
+            return max(16, min(IK_MAXB, int(forced)))
+        if not self.gpus:
+            return IK_MAXB
+        if self.mode == "gpu_full_multi":
+            return 1024                  # (two cards share the weights; the split leaves less room per card)
+        free = next((g[3] for g in self.gpus if g[0] == self.device), self.gpus[0][3])
+        fixed = vram_mb + self.PLAN_RESERVE_MB + self.PLAN_DRAFTER_MB + 40 * 1024 * 4096 / float(1 << 20)
+        for mb in (4096, 2048, 1024, 512, 256, 128):
+            if mb > IK_MAXB:
+                continue
+            if fixed + mb * self.PLAN_PER_TOKEN_MB + self.ctx / 32.0 <= free:
+                self.log("Inkling: prompt chunks of %d tokens (card %d MiB free, ctx %d)" % (mb, free, self.ctx))
+                return mb
+        room = free - fixed - 128 * self.PLAN_PER_TOKEN_MB
+        ctx_fit = max(512, int(room * 32) // 1024 * 1024)
+        if ctx_fit < self.ctx:
+            self.log("Inkling: context %d does not fit next to the weights on this card (%d MiB free); using %d" % (
+                self.ctx, free, ctx_fit))
+            self.ctx = ctx_fit
+        return 128
 
     def attach_dspark(self, gguf_path, threads=None):
         """Attach a CPU DSpark drafter (Q8_0, zero VRAM) to accelerate greedy decoding."""
@@ -484,6 +537,8 @@ class Engine(object):
         if self._is_full_gpu:
             if self.gpu_ctx.lib.ik_gpu_save_state(self.gpu_ctx.ctx_ptr) != 0:
                 raise RuntimeError("Inkling-2: the state copy failed")
+            if getattr(self, "ds_gpu", None) is not None:
+                self.gpu_ctx.lib.ik_gpu_ds_state(self.gpu_ctx.ctx_ptr, 1)   # (the draft head's rings too)
             return None, self.pos
         buf = (ctypes.c_uint8 * self._state_sz)()
         self.lib.ik_snapshot(buf)
@@ -494,6 +549,8 @@ class Engine(object):
         if self._is_full_gpu:
             if self.gpu_ctx.lib.ik_gpu_load_state(self.gpu_ctx.ctx_ptr) != 0:
                 raise RuntimeError("Inkling-2: no state copy to restore")
+            if getattr(self, "ds_gpu", None) is not None:
+                self.gpu_ctx.lib.ik_gpu_ds_state(self.gpu_ctx.ctx_ptr, 0)
         else:
             buf = ctypes.create_string_buffer(state, self._state_sz)
             self.lib.ik_restore(buf, ctypes.c_int(pos))
@@ -521,7 +578,7 @@ class Engine(object):
             raise RuntimeError("Inkling-2: the state could not be copied back to the card")
         self.pos = int(pos)
 
-    def prefill(self, ids, pos=None, return_gap=False):
+    def prefill(self, ids, pos=None, return_gap=False, progress=None):
         if pos is not None and pos != self.pos:
             self.pos = int(pos)
         n = len(ids)
@@ -542,6 +599,8 @@ class Engine(object):
                 raise RuntimeError("ik_forward failed (%d)" % rc)
             self.pos += T
             c0 += T
+            if progress is not None:
+                progress(c0)                       # tokens of ids read so far (/health)
         if return_gap:
             return int(out_tok.value), float(out_gap.value)
         return int(out_tok.value)
@@ -634,7 +693,7 @@ class Engine(object):
             out_gap = ctypes.c_float()
             c0 = 0
             while c0 < n:
-                part = ids[c0:c0 + IK_MAXB]
+                part = ids[c0:c0 + self.maxb]
                 T = len(part)
                 p0 = self.pos
                 arr = (ctypes.c_int * T)(*[int(x) for x in part])
@@ -735,12 +794,42 @@ class Engine(object):
         return (out, stats) if return_stats else out
 
     # ---- DSpark drafting on the GPU (k09-inkling): the official draft head next to the model on one card
+    def _tok_embd(self, tok, out):
+        """the embedding of tok as the drafter reads it, into the float buffer out: the target's normed input
+        embedding (default) or, with KINDI_DF2_EMBED=raw, the token_embd row alone"""
+        mode = getattr(self, "_df2_embed", "normed")
+        if mode == "normed":
+            self.lib.ik_get_tok_embd_normed(int(tok), out)
+            return
+        ne, ty, off = self.spec.tmap["token_embd.weight"]
+        nb = IK_D // 32
+        row = np.frombuffer(self._gguf_mm(), dtype=np.uint8, count=nb * 34, offset=self.spec.data_start + off + int(tok) * nb * 34)
+        blk = row.reshape(nb, 34)
+        d = blk[:, :2].copy().view(np.float16).astype(np.float32)
+        q = blk[:, 2:].view(np.int8).astype(np.float32)
+        v = (q * d).reshape(-1).astype(np.float32)
+        if mode == "unit":                       # (measurement: the raw row at unit rms, no norm weight)
+            v = (v / np.sqrt(np.mean(v * v) + 1e-6)).astype(np.float32)
+        elif mode.startswith("x"):               # (measurement: the raw row times a constant, e.g. x48)
+            v = (v * float(mode[1:])).astype(np.float32)
+        ctypes.memmove(ctypes.addressof(out), v.ctypes.data, IK_D * 4)
+
+    def _gguf_mm(self):
+        if getattr(self, "_mm", None) is None:
+            import mmap
+            self._mm_f = open(self.model_path, "rb")
+            self._mm = mmap.mmap(self._mm_f.fileno(), 0, access=mmap.ACCESS_READ)
+        return self._mm
+
     def attach_dspark_gpu(self, gguf_path):
-        """load the DSpark drafter (dflash GGUF) onto the card that runs the whole forward pass. Only mode
-        gpu_full (one card). VRAM: about 0.55 GB of weights plus 2 KB per context position."""
+        """load a drafter onto the card that runs the whole forward pass (mode gpu_full, one card): the DSpark head
+        (dflash GGUF; about 0.55 GB plus 2 KB per context position) or, for a folder with config.json and
+        model.safetensors, the DFlash 2 draft model (about 0.85 GB plus 42 MB of rings)."""
         from .inkling2_dspark import DSparkDrafter
         if self.mode != "gpu_full" or self.gpu_ctx is None:
             raise RuntimeError("the GPU drafter needs mode gpu_full (got %s)" % self.mode)
+        if os.path.isdir(gguf_path):
+            return self._attach_df2(gguf_path)
         dr = DSparkDrafter(gguf_path, max_ctx=self.ctx + 16, cpu=False)
         try:
             g = self.gpu_ctx
@@ -757,6 +846,39 @@ class Engine(object):
         self._ds_drafts = (ctypes.c_int * 8)()
         self.log("DSpark drafter on the GPU (%s, block %d, taps %s)" % (os.path.basename(gguf_path), block, layers))
 
+    def _attach_df2(self, folder):
+        from .inkling2_df2 import DFlash2
+        g = self.gpu_ctx
+        t0 = time.time()
+        dr = DFlash2(folder)
+        try:
+            rc = g.lib.ik_gpu_df2_init(g.ctx_ptr, ctypes.byref(dr.spec), int(self.ctx + 16))
+            layers, block, mask_tok = list(dr.target_layers), int(dr.block), int(dr.mask_token)
+            scm = dr.softcap_mode
+        finally:
+            dr.close()
+        if rc != 0:
+            raise RuntimeError("ik_gpu_df2_init failed (%d)" % rc)
+        # the drafter's input embeddings: the target's normed embeddings (default); raw / unit / x<scale> for
+        # measurement (KINDI_DF2_EMBED)
+        self._df2_embed = os.environ.get("KINDI_DF2_EMBED", "normed").strip().lower()
+        # a tap id L is the input of virtual layer L here (L = 48: the final normed state); KINDI_DF2_TAPS overrides
+        # the drafter's own list (measurement only)
+        env_taps = os.environ.get("KINDI_DF2_TAPS", "").strip()
+        if env_taps:
+            layers = [int(x) for x in env_taps.split(",")]
+        m = (ctypes.c_float * IK_D)()
+        self._tok_embd(mask_tok, m)
+        g.lib.ik_gpu_df2_set_mask(g.ctx_ptr, m)
+        self.ds_gpu = {"path": os.path.abspath(folder), "layers": layers, "block": block, "kind": "dflash2"}
+        self._ds_tids = (ctypes.c_int * 4)(*layers)
+        self._ds_in = (ctypes.c_int * IK_MAXB)()
+        self._ds_out = (ctypes.c_int * IK_MAXB)()
+        self._ds_drafts = (ctypes.c_int * 8)()
+        self.log("DFlash 2 drafter on the GPU (%s, block %d, taps %s, %s embeddings, softcap %s the selector) in %.1f s" % (
+            os.path.basename(folder.rstrip("/")), block, layers, self._df2_embed, scm,
+            time.time() - t0))
+
     def _ds_taps(self, on):
         g = self.gpu_ctx
         if on:
@@ -765,7 +887,7 @@ class Engine(object):
             g.lib.ik_gpu_set_dspark_targets(g.ctx_ptr, 0, None, None)
         g.lib.ik_gpu_ds_tap(g.ctx_ptr, 1 if on else 0)
 
-    def ds_prefill(self, ids, pos=None):
+    def ds_prefill(self, ids, pos=None, progress=None):
         """prefill that also fills the drafter's cache; returns the greedy next token"""
         g = self.gpu_ctx
         if pos is not None:
@@ -790,6 +912,8 @@ class Engine(object):
                     raise RuntimeError("ik_gpu_ds_inject failed")
                 self.pos += T
                 c0 += T
+                if progress is not None:
+                    progress(c0)
         finally:
             self._ds_taps(False)
         return int(out_tok.value)
@@ -804,6 +928,13 @@ class Engine(object):
             st.setdefault(key, 0)
         fed = fed if fed is not None else []
         k = max(1, min(int(k), self.ds_gpu["block"] - 1))
+        # adaptive draft length (DFlash 2): verify the drafts up to the first position whose selector margin is below
+        # KINDI_DF2_ADAPT (default 4; 0 = fixed k), at least KINDI_DF2_KMIN (default 2) of the whole block of 7.
+        # 12-03 3090 (k=3 base): code 137 -> 142, prose 123 -> 128, code8k 107 -> 116 tok/s
+        adapt = float(os.environ.get("KINDI_DF2_ADAPT", "4") or 0) if self.ds_gpu.get("kind") == "dflash2" else 0.0
+        kmin = int(os.environ.get("KINDI_DF2_KMIN", "2") or 0) or k
+        if adapt > 0 and not hasattr(self, "_ds_marg"):
+            self._ds_marg = (ctypes.c_float * 8)()
         n_out = 1
         yield int(anchor)
         self._ds_taps(True)
@@ -815,10 +946,18 @@ class Engine(object):
                 pos0 = self.pos
                 t0 = time.perf_counter()
                 if nd >= 1:
-                    self.lib.ik_get_tok_embd_normed(int(anchor), self._embd_buf)
+                    self._tok_embd(int(anchor), self._embd_buf)
+                    if adapt > 0:                          # (draft the whole block, verify only the confident prefix)
+                        nd = min(self.ds_gpu["block"] - 1, room - 1, remain - 1)
                     nd = g.ik_gpu_ds_draft(c, int(anchor), pos0, nd, ctypes.addressof(self._embd_buf), self._ds_drafts)
                     if nd < 0:
                         raise RuntimeError("ik_gpu_ds_draft failed (%d)" % nd)
+                    if adapt > 0 and nd > 1:
+                        g.ik_gpu_df2_margins(c, ctypes.addressof(self._ds_marg), nd)
+                        n_ok = 0
+                        while n_ok < nd and self._ds_marg[n_ok] >= adapt:
+                            n_ok += 1
+                        nd = max(min(kmin, nd), n_ok)
                 t1 = time.perf_counter()
                 T = 1 + max(nd, 0)
                 self._ds_in[0] = int(anchor)
@@ -895,7 +1034,10 @@ class Engine(object):
     def close(self):
         if getattr(self, "ds_gpu", None) is not None and self.gpu_ctx is not None:
             try:
-                self.gpu_ctx.lib.ik_gpu_ds_free(self.gpu_ctx.ctx_ptr)
+                if self.ds_gpu.get("kind") == "dflash2":
+                    self.gpu_ctx.lib.ik_gpu_df2_free(self.gpu_ctx.ctx_ptr)
+                else:
+                    self.gpu_ctx.lib.ik_gpu_ds_free(self.gpu_ctx.ctx_ptr)
             except Exception:
                 pass
             self.ds_gpu = None

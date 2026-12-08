@@ -31,13 +31,13 @@ in host memory), 27B 7.6 GB on one card or 3.8 GB on each of two, AH-Nanbeige4.3
 
 | family | compute capability | cards measured (memory) | largest model measured | notes |
 |---|---|---|---|---|
-| Kepler | 3.0, 3.5 | Quadro K420 (1 GB, 2 GB), Quadro K6000 (12 GB) | 27B on the K6000; 4B on 2 GB; 2B on 1 GB | the NVIDIA 470 driver |
+| Kepler | 3.0, 3.5, 3.7 | Quadro K420 (1 GB, 2 GB), Quadro K6000 (12 GB), two Tesla K80 GPUs (12 GB each, user report) | 27B on the K6000 and on two K80 GPUs; 4B on 2 GB; 2B on 1 GB | the NVIDIA 470 driver |
 | Maxwell | 5.0, 5.2 | Quadro K1200 (4 GB), Quadro M5000 (8 GB, user report) | 27B on the M5000 (24K to 28K context); 9B on 4 GB; 27B on two K1200 | |
-| Pascal | 6.0, 6.1 | GeForce GTX 1080 (8 GB), GTX 1070 (8 GB, user report), Tesla P100 (16 GB) | 27B on 8 GB; AH-Nanbeige4.3-33B on two P100 | |
+| Pascal | 6.0, 6.1 | GeForce GTX 1080 (8 GB), GTX 1070 (8 GB, user report), Tesla P100 (16 GB), Tesla P40 (24 GB, user report) | 27B on 8 GB; AH-Nanbeige4.3-33B on two P100 | |
 | Volta | 7.0 | Tesla V100 (16 GB and 32 GB), V100S (32 GB, user report) | AH-Nanbeige4.3-33B on one V100 32 GB; 27B on 16 GB at 65,536 context | |
 | Turing | 7.5 | GeForce GTX 1650 SUPER (4 GB, user report), RTX 2060 (12 GB) | Nemotron Lightning 30B on the RTX 2060 12 GB; 9B on 4 GB | |
 | Ampere | 8.0, 8.6 | RTX 3080 (10 GB), RTX 3060 (12 GB), RTX 3090 (24 GB), CMP 170HX (40 GB) | AH-Nanbeige4.3-33B on one CMP 170HX or two RTX 3080; 27B and Lightning 30B on 10 GB | the tensor-core path and speculative decoding start here |
-| Ada, Blackwell | 8.9, 12.0 | RTX 40 and 50 series | supported, `kindi verify` passes | no speed numbers yet |
+| Ada, Blackwell | 8.9, 12.0 | RTX 40 and 50 series; RTX 4060 Ti (16 GB, modified card, user report) | supported, `kindi verify` passes | speeds from one user report |
 | AMD RDNA 3, 3.5 | gfx1103, gfx1152, gfx1151 | Radeon 780M, 840M, 8060S (graphics in the processor, host memory) | 27B on all three | the `kindi-rocm` images ([AMD.md](AMD.md)) |
 | CPU | x86-64 with AVX2 | | 9B | the CPU engine (`KINDI_DEVICE=cpu`) |
 
@@ -224,6 +224,23 @@ bandwidth of 732 GB/s. Photo: GP100 chip of a Tesla P100, by Fritzchens Fritz, W
   41.3 tokens/s at that context; two 9B servers on one card gave 65.8 tokens/s in total (1.64 times one server).
   Report: scuderiapk (GitHub), issue #22.
 
+## Tesla P40, 24 GB (Pascal, sm_61): user report
+
+| item | value |
+|---|---|
+| models | Bonsai 2.5 27B and Bonsai 2 27B (Kindi 0.8.1 container, exact head, `KINDI_TC=1`, K/V q8_0, 65,536-token context) |
+| card and computer | Tesla P40 24 GB (PCIe), driver 580.196.07, Linux x86-64, rootless Podman; another program held about 7.3 GB of the card |
+| generation, `kindi bench`, one slot | 31.9 tokens/s at position 100, 29.9 at 8K, 26.2 at 24K, 19.5 at 65.5K (both models) |
+| generation, `kindi bench`, `KINDI_SLOTS=2` | 31.9 tokens/s at position 100, 29.6 at 8K, 25.5 at 24K, 18.8 at 65.5K |
+| prompt reading, `kindi bench` | 33.1 tokens/s (both models) |
+| agent test, kindi-bench 0.1.1, 65 tasks, think, one seed | Bonsai 2.5 27B 65 of 65; Bonsai 2 27B 63 of 65 |
+
+- `kindi verify` passed on the Bonsai 2.5 pack (4 of 4, token-exact).
+- The two models gave the same speeds within 0.1 tokens/s.
+- With the server running, `kindi bench` stopped with "not enough GPU memory": the bench loads its own engine. Stop
+  the server before you run `kindi bench`.
+- Report: Immac (GitHub), issue #92, December 2, 2026. We did not measure this card ourselves.
+
 ## Tesla V100, 16 GB (Volta, sm_70): user report
 
 | item | value |
@@ -311,6 +328,18 @@ Prompt reading of the 33B (AH-Nanbeige4.3-33B IQ3_XXS), tokens/s:
 - `kindi models` showed the 9B as too large for the card, but it loaded and passed at the smaller context.
 - Report: kidkal (GitHub), pull request #24. We did not measure this card ourselves.
 
+## GeForce RTX 4060 Ti, 16 GB (Ada, sm_89, modified card): user report
+
+| item | value |
+|---|---|
+| card | RTX 4060 Ti 16 GB with a third-party unlock module loaded (a modified card, not a stock one), power cap 140 W, in a virtual machine with 4 CPUs |
+| models | Bonsai 2B, 4B, 9B and 27B (PTQ1_0), Nemotron 3.5 Bolt E4B (Kindi 0.4.0, context 24,576, exact head) |
+| prompt reading, 2,048-token prompt | 2B 2,620.8, 4B 1,031.6, 9B 626.2, 27B 425.0, Nemotron E4B 2,838.7 tokens/s |
+| generation after a 2,048-token prompt (128 tokens) | 2B 176.0, 4B 119.0, 9B 85.3, 27B 34.7, Nemotron E4B 76.6 tokens/s |
+
+- `kindi verify` passed on the 2B, 4B, 9B and 27B with the default settings.
+- Report: PlagaMedicum (GitHub), issue #29. We did not measure this card ourselves.
+
 ## NVIDIA CMP 170HX, 40 GB (GA100, sm_80)
 
 The CMP 170HX is a GA100 mining card. The boards that we measured have 40 GB of HBM2e (device id 0x2082, VBIOS
@@ -332,15 +361,30 @@ link. We did not test the 8 GB board. Check `nvidia-smi` before you buy one. Mea
 - `kindi verify` passes on one and two cards for the 27B and the 33B. On two cards, the 27B ends one prompt at a
   llama.cpp tie (gap 0.0064 nats).
 
-## Cards that nobody has run yet: Tesla K80, Tesla M10, Quadro P400, P106-100, Tesla T4
+## Two Tesla K80 GPUs, 12 GB each (Kepler, sm_37): user report
 
-Users asked about these five cards. We have no measurements and no user report for them, so this section has no
+| item | value |
+|---|---|
+| model | Bonsai 2.5 27B on two GPUs (Kindi 0.8.1 container, exact head, K/V q8_0, 65,536-token context) |
+| card and computer | Tesla K80 GPUs, 12 GB each, driver 470.256.02 (CUDA 11.4), each GPU capped at 100 W; about 14 GB of host RAM free |
+| generation, `kindi bench`, median of three runs | 8.0 tokens/s at position 100, 7.8 at 2K, 6.8 at 24K, 6.0 at 65.5K |
+| prompt reading, `kindi bench`, median of three runs | 9.2 tokens/s |
+
+- `kindi verify` passed (4 of 4, token-exact, 8.3 tokens/s over the run).
+- 6,728 MiB of each GPU stayed free at the 65,536-token context.
+- Kindi 0.7.2 gave the same speeds within the spread between runs.
+- Kindi uses each GPU of a K80 board as one card (`kindi cards` lists both). The K80 needs the NVIDIA 470 driver and,
+  as a passively cooled server card, the airflow of a server chassis.
+- Report: ggeorgovassilis (GitHub), issue #82, December 2, 2026. We did not measure this card ourselves.
+
+## Cards that nobody has run yet: Tesla M10, Quadro P400, P106-100, Tesla T4
+
+Users asked about these four cards. We have no measurements and no user report for them, so this section has no
 speeds. The models in the table are what the installer offers on each card. It decides from the compute capability
 and the memory, with the same rules as for the tested cards of the same family. Nothing here has been run.
 
 | card | chip, compute capability | memory | the installer offers | notes |
 |---|---|---|---|---|
-| Tesla K80 | GK210, sm_37 (Kepler) | 2 GPUs of 12 GB on one board | 27B, Nemotron Lightning 30B, 9B, 4B, 2B on each GPU | Needs the NVIDIA 470 driver. The two GPUs are two cards for Kindi (`kindi cards` lists both). Same class as the tested Quadro K6000 (12 GB). A passively cooled server card: it needs the airflow of a server chassis |
 | Tesla M10 | 4 x GM107, sm_50 (Maxwell) | 4 GPUs of 8 GB on one board | 9B, Nemotron Bolt E4B, 4B, 2B on each GPU | Same class as the tested Quadro K1200 and M5000. The four GPUs are four cards for Kindi. The M10 is a virtual-desktop card with low memory bandwidth per GPU, so expect low write speed |
 | Quadro P400 | GP107, sm_61 (Pascal) | 2 GB | 4B, 2B | Uses the Pascal dp4a paths like the tested GTX 1080. 2 GB is enough for the 4B at a short context only |
 | P106-100 | GP106, sm_61 (Pascal) | 6 GB | 9B, Nemotron Bolt E4B, 4B, 2B | A mining card with no display output. It shows in `nvidia-smi` as `P106-100`. Same chip class as the GTX 1060 |

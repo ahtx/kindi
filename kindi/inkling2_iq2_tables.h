@@ -1,6 +1,6 @@
 #ifndef INKLING2_IQ2_TABLES_H
 #define INKLING2_IQ2_TABLES_H
-#ifndef __CUDACC__
+#if !defined(__CUDACC__) && !defined(__HIPCC_RTC__)   /* the host part (gcc); NVRTC and hipRTC: the device part */
 #include <stdint.h>
 #define IK_IQ2_TBL static const
 #else

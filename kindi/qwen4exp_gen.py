@@ -185,10 +185,15 @@ class Engine(object):
         self.gm = Model(path, devices=devs, cpu_experts=cpus, expert_gb=eg, log=log, lora=lora)
         lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         self.ctx = lmax
+        limit = getattr(self.gm, "ctx_limit", 0)     # the 27B over several cards in 1.0 (qwen35dense)
+        if limit and self.ctx > limit:
+            self.ctx = limit
         # drafting with the MTP head (KINDI_FN_DRAFT=1): the engine's drafted stream (greedy, the same tokens as
         # plain decoding on sm_80+; on sm_50-75 the tokens can differ at near-ties, KINDI_FN_DRAFT=0 for exact output),
         # on one card of sm_50 or later with the mailbox pass and in-process CPU experts (Amir 11-22: on by default there too)
-        sm = torch.cuda.get_device_capability(devs[0] if devs else 0)
+        # (AMD: off until measured; torch's capability there is the gfx number, not an sm)
+        from kindi.qx_gpu import is_hip
+        sm = (0, 0) if is_hip() else torch.cuda.get_device_capability(devs[0] if devs else 0)
         self.can_draft = (bool(self.gm.mtp) and len(devs) == 1 and sm[0] >= 5
                           and os.environ.get("KINDI_QXG_PASS", "0") == "1" and not cpus.startswith("tcp:"))
         # auto (default): drafting whenever it can run (the head loaded, one card, the mailbox pass). B32-B38 (3060,
@@ -409,12 +414,13 @@ class CPUDecode:
         self.history.extend(ids)
         return int(self.row.argmax())
 
-    def start_drafted(self, ids, n, cancel=None, stop=(), sampler=None):
-        """reply of ids with MTP drafts: returns the first token; each step() then gives the next accepted token"""
+    def start_drafted(self, ids, n, cancel=None, stop=(), sampler=None, mark=None):
+        """reply of ids with MTP drafts: returns the first token; each step() then gives the next accepted token.
+        mark: where the prompt's generation header starts (the drafted path's prompt cache keeps the state there)"""
         self.dstats = {}
         self.history.clear()                          # (the drafted reply leaves a state the next request rereads)
         self._gen = self.model.drafted(list(ids), n, k=int(os.environ.get("KINDI_FN_DRAFT_K", "2")), sampler=sampler,
-                                       stop=tuple(stop), cancel=cancel, stats=self.dstats)
+                                       stop=tuple(stop), cancel=cancel, stats=self.dstats, mark=mark)
         first = int(next(self._gen))
         self._dhist = list(ids) + [first]
         return first
@@ -448,6 +454,37 @@ class CPUDecode:
 
     def drafting_now(self):
         return self._gen is not None
+
+    @property
+    def snap_tokens(self):
+        """the tokens of the drafted path's prompt snapshot (for the text match)"""
+        s = getattr(self.model, "psnap", None)
+        return s["tokens"] if s else None
+
+    # ---- saved sessions (kindi/kvsave.py)
+    def state_export(self):
+        """the reusable state: the drafted path's prompt snapshot, else the live sequence (plain decode)"""
+        s = getattr(self.model, "psnap", None)
+        if s is not None:
+            return {"tokens": list(s["tokens"]), "arrays": {"state": s["state"], "pending": s["pending"]},
+                    "meta": {"kind": "fncpu-psnap"}}
+        if not self.history or self.model.pos != len(self.history):
+            return None
+        return {"tokens": list(self.history), "arrays": {"state": self.model.state_save()},
+                "meta": {"kind": "fncpu-live"}}
+
+    def state_import(self, blob):
+        a, kind = blob["arrays"], blob["meta"].get("kind")
+        if kind == "fncpu-psnap":
+            self.model.psnap = {"tokens": list(blob["tokens"]), "state": a["state"], "pending": a["pending"]}
+            self.reset()
+            self.history.clear()
+        elif kind == "fncpu-live":
+            self.model.state_load(a["state"])
+            self.history[:] = list(blob["tokens"])
+            self.row = None
+        else:
+            raise ValueError("not a state of this engine (%s)" % kind)
 
 
 PROTOCOL_TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
@@ -612,14 +649,32 @@ class FlashNextBackend(LightningBackend):
         at its last assistant header; else read from the start"""
         eng = self.eng
         if self.cpu:
+            # the live sequence (prompt + reply) when ids continue it; else the prompt snapshot at the last request's
+            # generation header (1.0 R1: the chat template renders a reply again differently, so the next turn
+            # rarely continues the live sequence; KINDI_FN_CPU_PCACHE=0: off)
+            pc = os.environ.get("KINDI_FN_CPU_PCACHE", "1") != "0"
             start = len(eng.history)
             if eng.pos != start or start >= len(ids) or ids[:start] != eng.history:
-                eng.reset()
-                start = 0
+                snap = getattr(eng.model, "psnap", None) if pc else None
+                n = len(snap["tokens"]) if snap else 0
+                if snap and n < len(ids) and ids[:n] == snap["tokens"]:
+                    eng.reset()
+                    eng.model.state_load(snap["state"])
+                    eng.history.extend(snap["tokens"])
+                    start = n
+                else:
+                    eng.reset()
+                    start = 0
+            reused = start
+            mark = eng.model.snap_point(max((i for i, t in enumerate(ids) if t == self.im_start), default=-1))
+            if pc and mark is not None and start < mark < len(ids):
+                eng.prefill(ids[start:mark])
+                eng.model.psnap = {"tokens": list(ids[:mark]), "state": eng.model.state_save(), "pending": None}
+                start = mark
             greedy = eng.prefill(ids[start:])
             self._prompt = list(ids)
             self.cached = list(ids)
-            return greedy, start
+            return greedy, reused
         prev = getattr(self, "_prompt", [])
         if prev and _lg._lcp(prev, ids) == len(prev) and len(prev) < len(ids) and eng.st is not None \
                 and eng.st["pos"] == len(prev):
@@ -652,7 +707,11 @@ class FlashNextBackend(LightningBackend):
         if d["sampled"]:
             s = self._samp
             sampler = DraftSampler(s["temperature"], s["top_p"], s["top_k"], s["min_p"], s["rp"], s["rlast"], self._rng)
-        greedy = self.eng.start_drafted(ids, d["n"], cancel=d["cancel"], stop=sorted(self.stop_ids), sampler=sampler)
+        kw = {}
+        if self.cpu:
+            kw["mark"] = max((i for i, t in enumerate(ids) if t == self.im_start), default=None)
+        greedy = self.eng.start_drafted(ids, d["n"], cancel=d["cancel"], stop=sorted(self.stop_ids), sampler=sampler,
+                                        **kw)
         self._prompt, self.cached, self.snap = (list(ids) if self.eng.draft_prompt_cache is not None else []), [], []
         return greedy, self.eng.dstats.get("reused", 0)
 

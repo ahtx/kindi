@@ -1025,6 +1025,48 @@ def build(eng, log):
         TMAX, len(s.tc_plans[(1, True)].nodes), time.time() - t0, free // 2 ** 20))
 
 
+TC_GRAPHS = 2 * TMAX + 1                 # the graphs that build() makes on each card: T = 1 .. TMAX with and without
+                                         # the head, and the commit
+
+
+def graph_bytes(eng):
+    """card memory of one instantiated tensor-core decode graph, measured before the context fit (issue #92).
+
+    The driver keeps memory for each instantiated graph, and the amount depends on the driver and the card: about
+    6 MiB per graph on an RTX 3090, about 48 MiB on a GTX 1080 with the 470 driver. The plans are built after the fit,
+    so the fit has to count them (TC_GRAPHS per card, and more for decode slots). The probe builds the T = 1 plan over a
+    256-position cache, measures it and frees it again. 0 when it cannot be measured (the fit then counts nothing)."""
+    if _gpudrv_hip():
+        return 0
+    s = eng.cards[0]
+    pool = cp.get_default_memory_pool()
+    free = lambda: rt_free() + pool.free_bytes()  # noqa: E731
+    try:
+        with cp.cuda.Device(s.card):
+            s.alloc_ctx(256)
+            cp.cuda.Device(s.card).synchronize()
+            f0 = free()
+            g = Graph(build_plan(s, 1, True, 1))
+            n = max(0, f0 - free())
+            d = _gdrv()
+            d.cuGraphExecDestroy(g.ex)
+            d.cuGraphDestroy(g.g)
+            del g
+            for k in ("Kq", "Kd", "Vq", "Vd", "sbuf", "apart", "cos_t", "sin_t"):
+                setattr(s, k, None)
+            pool.free_all_blocks()
+    except Exception as e:  # noqa: BLE001 - the probe is an estimate; the engine works without it
+        eng.log("tensor-core plans: could not measure a graph's memory (%s)" % e)
+        return 0
+    eng.log("tensor-core plans: %d MiB of card memory per graph (counted in the context fit)" % (n // 2 ** 20))
+    return n
+
+
+def _gpudrv_hip():
+    from . import gpudrv
+    return bool(gpudrv.HIP)
+
+
 def rt_free():
     return cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
 
@@ -1799,6 +1841,7 @@ def install(log=print):
         o_reserve(eng)                          # the chunk buffers (chunk.py runs its GEMMs on the tc kernels)
         if getattr(eng.cards[0], "tc_layout", False):
             reserve(eng)
+            eng.graph_bytes = graph_bytes(eng)
 
     def _build(eng):
         o_build(eng)

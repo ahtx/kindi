@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+# Kindi 1.0 runtime image for AMD GPUs, the PyTorch engines only: Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-27B and
+# Inkling 2 Mini. PyTorch 2.9.1+rocm6.4 brings its own HIP runtime, hipRTC and BLAS libraries, so the base is plain
+# Ubuntu (no ROCm install): the host needs only the amdgpu kernel driver and Docker. Kindi compiles its GPU kernels at
+# run time with that hipRTC for the card (RDNA2 gfx103x, RDNA3 gfx110x, RDNA 3.5 gfx115x, RDNA4 gfx120x). The
+# Bonsai / Nemotron CuPy engines stay in docker/Dockerfile.rocm.
+#
+#   docker build -t kindi-rocm-torch:1.0 -f docker/Dockerfile.rocm-torch --build-arg KINDI_VERSION=1.0 .
+#   docker run -d --name kindi --device /dev/kfd --device /dev/dri \
+#       --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
+#       --security-opt seccomp=unconfined -p 127.0.0.1:8093:8093 -v kindi-data:/data kindi-rocm-torch:1.0
+# Radeon 780M (gfx1103): also -e HSA_OVERRIDE_GFX_VERSION=11.0.2 -e HSA_ENABLE_SDMA=0 (see docs/AMD.md).
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# gcc builds the Inkling host library at first start (against the HIP headers that ship with PyTorch's Triton)
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv gcc libc6-dev libnuma1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir "numpy==2.5.4" "fastapi==0.115.6" "uvicorn==0.32.1" "Jinja2==3.1.4" \
+        "MarkupSafe==3.0.2" \
+    && /opt/venv/bin/pip install --no-cache-dir "torch==2.9.1" --index-url https://download.pytorch.org/whl/rocm6.4 \
+    && find /opt/venv -name "__pycache__" -prune -exec rm -rf {} + \
+    && rm -rf /opt/venv/lib/python3.12/site-packages/torch/include /opt/venv/lib/python3.12/site-packages/torch/test \
+        /opt/venv/lib/python3.12/site-packages/torch/share
+ENV PATH=/opt/venv/bin:$PATH
+
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+    && groupadd -g 1000 kindi && useradd -u 1000 -g 1000 -m -d /home/kindi -s /usr/sbin/nologin kindi \
+    && for g in video render; do getent group $g >/dev/null && usermod -aG $g kindi; done; \
+    mkdir -p /data && chown 1000:1000 /data
+
+COPY kindi /opt/kindi/kindi
+WORKDIR /opt/kindi
+ENV KINDI_PACK=/data/pack KINDI_STATE_DIR=/data/state KINDI_HOST=0.0.0.0 HOME=/home/kindi
+# MIOpen's kernel cache (the prompt's GDN conv) on the data volume: compiled once, not in every container's first prompt
+ENV MIOPEN_USER_DB_PATH=/data/state/miopen MIOPEN_CUSTOM_CACHE_DIR=/data/state/miopen
+VOLUME ["/data"]
+EXPOSE 8093
+USER 1000:1000
+
+ARG KINDI_VERSION=dev
+ARG KINDI_REVISION=unknown
+LABEL org.opencontainers.image.title="Kindi (AMD, PyTorch ROCm 6.4 engines)" \
+      org.opencontainers.image.documentation="https://github.com/ahtx/kindi/blob/main/docs/DOCKER.md" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.vendor="Amir Husain" \
+      org.opencontainers.image.version="${KINDI_VERSION}" \
+      org.opencontainers.image.revision="${KINDI_REVISION}" \
+      org.opencontainers.image.base.name="docker.io/library/ubuntu:24.04"
+ENTRYPOINT ["python3", "-m", "kindi.container"]
+CMD ["serve"]

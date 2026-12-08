@@ -29,14 +29,14 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "4fbe140acf55828bf1b58e2a51449f9887aa09e8242c71c607f5b0cc0f0eca43  install.sh" | sha256sum -c -
+echo "eac15111bf573fdfb4a6158c5e5cb473087f9378f70856a4db200705dbea2e1d  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 0.9.6) | `4fbe140acf55828bf1b58e2a51449f9887aa09e8242c71c607f5b0cc0f0eca43` |
+| `install.sh` (Kindi 1.0.0) | `eac15111bf573fdfb4a6158c5e5cb473087f9378f70856a4db200705dbea2e1d` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
 and in the 0.6.0 release.
@@ -48,7 +48,7 @@ and in the 0.6.0 release.
 | 1. Check the machine | Linux x86-64, RAM, free disk, each NVIDIA GPU with its compute capability, and each AMD RDNA2, RDNA3 or RDNA 3.5 GPU. No GPU: the CPU engine. | no |
 | 2. Docker and GPU access | Finds Docker, and the NVIDIA Container Toolkit or the AMD devices `/dev/kfd` and `/dev/dri`. If something is missing, it asks before it installs it (apt). Without the toolkit, it gives the container the NVIDIA devices and the driver libraries directly. | only to install |
 | 3. Select the setup | Shows each setup for this computer, the recommended one first, and asks which one (below). | no |
-| 4. Build the image | Builds `kindi:0.9.6` (CUDA 10.2), `kindi-rocm:0.9.6` (ROCm 6.3, RDNA3) or `kindi-rocm7:0.9.6` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
+| 4. Build the image | Builds `kindi:0.9.0` (CUDA 10.2), `kindi-rocm:0.9.0` (ROCm 6.3, RDNA3) or `kindi-rocm7:0.9.0` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
 | 5. Download the models | Downloads each GGUF from Hugging Face. The sha256 must match the value in the script (table below). | no |
 | 6. Convert and verify | `kindi convert`, then `kindi verify` one time for each model on each kind of card. | no |
 | 7. Start the servers | One Docker container for each server, with `--restart unless-stopped`, on `127.0.0.1`. It waits until each `/health` answers. | no |
@@ -233,7 +233,8 @@ install it.
 
 Bridge runs on the host, not in a container. It needs Python 3.10 or later with `venv`, tmux 3.2 or later, and the
 pi coding agent 1.3.0 (Node.js 22.19 or later). The installer offers to install the missing parts: Python and tmux with
-`apt-get`, and pi with `npm` into `~/.local`. It puts the program in `~/.kindi/bridge`, the command in
+`apt-get`, `dnf`, `pacman` or `zypper`, and pi with `npm` into `~/.local`. On Arch and Manjaro it uses
+`pacman -Syu --needed python tmux`, which also updates the system's packages. It puts the program in `~/.kindi/bridge`, the command in
 `~/.local/bin/kindi-bridge`, and the state in `~/.local/state/kindi-bridge`. Bridge has its own pi folder there, so
 your own pi setup does not change. The installer connects Bridge's agents to the first Kindi server. It can also run
 Bridge's scheduler as a systemd user service. Run the installer again to upgrade Bridge. The manual has a chapter

@@ -230,6 +230,12 @@ def _setup_model_api(L):
     L.fm_ckpt.restype = I
     L.fm_rollback.argtypes = [V, I, I]
     L.fm_rollback.restype = I
+    L.fm_state_bytes.argtypes = [V]
+    L.fm_state_bytes.restype = ctypes.c_long
+    L.fm_state_save.argtypes = [V, V, ctypes.c_long]
+    L.fm_state_save.restype = ctypes.c_long
+    L.fm_state_load.argtypes = [V, V, ctypes.c_long]
+    L.fm_state_load.restype = ctypes.c_long
     L.fm_barrier_bench.argtypes = [I, I]
     L.fm_barrier_bench.restype = ctypes.c_double
     L.fm_barrier_stats.argtypes = [V]
@@ -432,7 +438,7 @@ class Model(object):
         nbytes += sum(T.bytes for T in parts) + draft.bytes
         L.fm_set_mtp(self.m, parts[0].h, parts[1].h, parts[2].h, parts[3].h, draft.h, vec("mtp.norm_emb.weight"),
                      vec("mtp.norm_hid.weight"), vec("mtp.output_hc_norm.weight"), ids.ctypes.data, len(ids))
-        self.has_mtp = True
+        self.has_mtp, self.draft_n = True, len(ids)
         self.H = int(4 * WIDTH[VARIANT])
         log("Flash-Next CPU: MTP head %s, draft vocabulary %d tokens" % (os.path.basename(mtp), len(ids)))
         return nbytes
@@ -444,30 +450,68 @@ class Model(object):
             raise RuntimeError("fncpu: no such stream rows")
         return out
 
-    def mtp(self, hc, ids, pos):
+    def mtp(self, hc, ids, pos, prob=False):
         """the head on the rows hc (main streams at positions pos ..; None: its own last streams, one row) with the
-        tokens ids at p + 1; returns the draft for the last row"""
+        tokens ids at p + 1; returns the draft for the last row (prob: and its probability over the draft vocabulary)"""
         ids = np.ascontiguousarray(np.array(ids, dtype=np.int32))
         ptr = None
         if hc is not None:
             hc = np.ascontiguousarray(hc, np.float32)
             ptr = hc.ctypes.data
-        d = self.L.fm_mtp(self.m, len(ids), ptr, ids.ctypes.data, int(pos), None)
+        lg = np.empty(int(getattr(self, "draft_n", 0)), np.float32) if prob else None
+        d = self.L.fm_mtp(self.m, len(ids), ptr, ids.ctypes.data, int(pos), lg.ctypes.data if prob else None)
         if d < 0:
             raise RuntimeError("fncpu: MTP head call failed")
-        return d
+        if not prob:
+            return d
+        z = lg - lg.max()
+        return d, float(1.0 / np.exp(z).sum())
 
-    def prefill_mtp(self, ids):
-        """read ids from a reset state, writing the head's rows for them as it goes; returns the last logits and
-        the pending head input (the last position's streams)"""
-        self.reset()
+    @staticmethod
+    def snap_point(mark):
+        """where the prompt snapshot goes for a prompt whose generation header starts at mark (None: none).
+        KINDI_FN_CPU_PCACHE=1 (default): the last multiple of the prompt chunk at or before mark, so a read that
+        resumes there splits the prompt into the same chunks as a read from token 0 (the same bits: token-identical
+        replies with the cache on and off); "mark": at mark itself (fewer tokens read again, but other chunks, so a
+        near tie can go the other way); 0: off"""
+        mode = os.environ.get("KINDI_FN_CPU_PCACHE", "1")
+        if mode == "0" or mark is None or mark <= 0:
+            return None
+        if mode == "mark":
+            return mark
+        p = mark - mark % PROMPT_CHUNK
+        return p or None
+
+    def prefill_mtp(self, ids, mark=None):
+        """read ids, writing the head's rows for them as it goes; returns the last logits and the pending head input
+        (the last position's streams). The prompt cache of the drafted path (1.0 R1; KINDI_FN_CPU_PCACHE=0: off): when
+        ids continue the kept snapshot's tokens, the read starts from that snapshot; with mark (the position of the
+        prompt's last <|im_start|>: the next turn's prompt goes on from there) a new snapshot is taken at mark."""
         ids = list(ids)
-        pending, lg = None, None
-        for i in range(0, len(ids), PROMPT_CHUNK):
-            c = ids[i:i + PROMPT_CHUNK]
+        on = os.environ.get("KINDI_FN_CPU_PCACHE", "1") != "0"
+        snap = getattr(self, "psnap", None) if on else None
+        start, pending = 0, None
+        if snap is not None and snap.get("pending") is not None and len(snap["tokens"]) < len(ids) \
+                and ids[:len(snap["tokens"])] == snap["tokens"]:
+            self.state_load(snap["state"])
+            start, pending = len(snap["tokens"]), snap["pending"]
+        else:
+            self.reset()
+        self.reused = start
+        cuts = set([start, len(ids)])
+        cuts.update(range(start - start % PROMPT_CHUNK + PROMPT_CHUNK, len(ids), PROMPT_CHUNK))
+        mark = self.snap_point(mark) if on else None
+        if mark is not None and start < mark < len(ids):
+            cuts.add(mark)
+        cuts = sorted(cuts)
+        lg = None
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            if on and a == mark and pending is not None:
+                self.psnap = {"tokens": ids[:a], "state": self.state_save(), "pending": pending.copy()}
+            c = ids[a:b]
             if pending is not None:
-                self.mtp(pending, [c[0]], i - 1)
-            last = i + len(c) == len(ids)
+                self.mtp(pending, [c[0]], a - 1)
+            last = b == len(ids)
             arr = np.ascontiguousarray(np.array(c, dtype=np.int32))
             lg = np.empty((1, self.V), np.float32) if last else None
             if self.L.fm_forward(self.m, len(c), arr.ctypes.data, 0 if last else -1,
@@ -475,25 +519,33 @@ class Model(object):
                 raise RuntimeError("fncpu: forward failed (context %d full?)" % self.ctx)
             H = self.streams(0, len(c))
             if len(c) > 1:
-                self.mtp(H[:-1], c[1:], i)
+                self.mtp(H[:-1], c[1:], a)
             pending = H[-1:].copy()
         return lg[-1], pending
 
-    def drafted(self, ids, n, k=2, sampler=None, stop=(), cancel=None, stats=None):
+    def drafted(self, ids, n, k=2, sampler=None, stop=(), cancel=None, stats=None, mark=None):
         """the reply of ids with MTP drafts, as a generator of accepted tokens: greedy (each token the main model's
         argmax) or sampled by speculative sampling (sampler: kindi.qwen4exp_gen.DraftSampler)"""
         import torch
         t0 = time.time()
-        lg, Hrows = self.prefill_mtp(ids)
+        lg, Hrows = self.prefill_mtp(ids, mark=mark)
         hist = list(ids)
         first = int(lg.argmax()) if sampler is None else int(sampler.first(torch.from_numpy(lg), hist))
         if stats is not None:
-            stats.update({"passes": 0, "drafted": 0, "accepted": 0, "prompt_s": time.time() - t0})
+            stats.update({"passes": 0, "drafted": 0, "accepted": 0, "prompt_s": time.time() - t0,
+                          "reused": int(getattr(self, "reused", 0))})
         yield first
         out = [first]
         if first in stop or n <= 1:
             return
         self.L.fm_ckpt(self.m, 1)
+        # KINDI_FN_DRAFT_PMIN (1.0 R1): a draft after the first goes into the window only when the head gives it at
+        # least this probability (0: always k drafts, as in 0.9). A shorter window reads fewer experts, so a draft
+        # that is likely to be refused costs more than it gains on the CPU.
+        # Defaults per model (R1 sweep, an x86 test host, 6 prompts, 3 runs): A3B k=2 13.5 -> 13.9 tok/s at 0.5, replies the same;
+        # Flash-Next not measured (0)
+        e = os.environ.get("KINDI_FN_DRAFT_PMIN", "")
+        pmin = float(e) if e else float(getattr(self, "DRAFT_PMIN", 0.0))
         try:
             q0, Hids, t, P = len(ids) - 1, [first], first, len(ids)
             while len(out) < n:
@@ -501,7 +553,14 @@ class Model(object):
                     return
                 drafts = [self.mtp(Hrows, Hids, q0)]
                 for j in range(1, k):
-                    drafts.append(self.mtp(None, [drafts[-1]], P + j - 1))
+                    if pmin > 0:
+                        d, p = self.mtp(None, [drafts[-1]], P + j - 1, prob=True)
+                        if p < pmin:
+                            break
+                        drafts.append(d)
+                    else:
+                        drafts.append(self.mtp(None, [drafts[-1]], P + j - 1))
+                kk = len(drafts)
                 win = np.ascontiguousarray(np.array([t] + drafts, dtype=np.int32))
                 lgw = np.empty((len(win), self.V), np.float32)
                 if self.L.fm_forward(self.m, len(win), win.ctypes.data, 1, lgw.ctypes.data) != 0:
@@ -509,7 +568,7 @@ class Model(object):
                 H = self.streams(0, len(win))
                 if sampler is None:
                     a = 0
-                    while a < k and int(lgw[a].argmax()) == drafts[a]:
+                    while a < kk and int(lgw[a].argmax()) == drafts[a]:
                         a += 1
                     new = drafts[:a] + [int(lgw[a].argmax())]
                 else:
@@ -519,7 +578,7 @@ class Model(object):
                     raise RuntimeError("fncpu: rollback failed")
                 if stats is not None:
                     stats["passes"] += 1
-                    stats["drafted"] += k
+                    stats["drafted"] += kk
                     stats["accepted"] += a
                 for tok in new:
                     out.append(tok)
@@ -532,6 +591,23 @@ class Model(object):
 
     def reset(self):
         self.L.fm_reset(self.m)
+
+    # ---- the sequence state as bytes (saved sessions, the drafted path's prompt cache)
+    def state_save(self):
+        """the state at the current position (caches up to it, recurrent states): a uint8 array"""
+        n = int(self.L.fm_state_bytes(self.m))
+        buf = np.empty(n, np.uint8)
+        if self.L.fm_state_save(self.m, buf.ctypes.data, n) != n:
+            raise RuntimeError("fncpu: state save failed")
+        return buf
+
+    def state_load(self, buf):
+        """back to a state_save() array of this model (and build)"""
+        buf = np.ascontiguousarray(buf, dtype=np.uint8)
+        self.L.fm_reset(self.m)                   # (allocates the caches)
+        r = int(self.L.fm_state_load(self.m, buf.ctypes.data, buf.size))
+        if r != 0:
+            raise ValueError("fncpu: the saved state does not fit this model (%d)" % r)
 
     PHASES = ("mixers", "gdn", "attention", "router+shared", "experts", "embed+head", "ple", "gdn_recur")
 

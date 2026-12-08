@@ -32,22 +32,28 @@ import torch.nn.functional as F
 from kindi import moe
 from kindi import qwen4exp_quant as Q
 from kindi import qwen4exp_ref as R
+from kindi import qx_gpu as _qxg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the prompt's dense GEMMs: tf32 (default; B4 gate 174/174), fp32,
-PGEMM = os.environ.get("KINDI_QXG_PGEMM", "tf32")
+# AMD default fp16 (rocBLAS/hipBLASLt fp16 in, fp32 out; TF32 does not exist there, so tf32 meant plain fp32: R9700
+# 2.7 against 46 TFLOPS)
+PGEMM = os.environ.get("KINDI_QXG_PGEMM") or ("fp16" if _qxg.is_hip() else "tf32")
 # or fp16 (weights and inputs rounded to fp16, fp32 accumulation and output, cuBLAS GemmEx: about 1.5-2x TF32)
 # prompt chunks of at least this many tokens use dequantize + GEMM (KINDI_QXG_GEMM_T; 0 = never); matrices of up to
 # this many values (the output head is bigger and runs on the last row only)
 GEMM_MIN_T = int(os.environ.get("KINDI_QXG_GEMM_T", "32")) or 1 << 30
+# AMD: Q8_0 prompt matrices on the int8 WMMA GEMM (k_q8_wt) instead of a dequantized fp16 copy and a BLAS GEMM; a fast
+# item (another rounding of the prompt's products): on with the fast mode, KINDI_QXG_Q8W=0/1 decides alone
+# the formats the expert kernels decode (qx_gpu.cu codes4 / kq_codes4): Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS,
+# IQ3_S, IQ4_XS (256-value blocks)
+_WT_TYPES = (11, 12, 13, 14, 18, 21, 22, 23)
+_WT_AUX = {}
+Q8W = (os.environ.get("KINDI_QXG_Q8W") or ("0" if os.environ.get("KINDI_FAST", "1") == "0" else "1")) == "1"
 # with every expert on the cards: the decode of a token is one CUDA graph per card for all its layers (and no copy
 # of the picks to the host), as the A3B engine has done since 0.9 (kindi/qwen35moe_gpu.py CARDGRAPH);
 # KINDI_QXG_CARDGRAPH=0: the per-layer graphs. The same kernels in the same order: the same bits.
 CARDGRAPH = os.environ.get("KINDI_QXG_CARDGRAPH", "1") != "0"
-# KINDI_PF_MOE (P4 of the 1.0 engine, q4perf; default on, 0 off): a layer whose experts are all on an sm_80+ card
-# groups its prompt's routed pairs on the card (k_moe_sort) and runs the tiled int8 expert GEMMs over a padded tile
-# list: no host round trip a layer. The same rows as the host-grouped path.
-PF_MOE = os.environ.get("KINDI_PF_MOE", "1") != "0"
 # KINDI_QXG_Q8R (auto, q4perf): the card copies of the dense Q8_0 matrices regrouped (Q8R, type 108: per 8 blocks
 # their 256 int8 values, then their 8 scales; the same 34 bytes a block, the same rows) so the one-token products load
 # them 16 bytes at a time (k_dv8: Qwen4-35B-A3B's Q8_0 rows went at 370-500 GB/s as 34-byte blocks on a 3090). Every
@@ -59,6 +65,8 @@ Q8R = 108
 def _q8r_on(mtp):
     from kindi.qx_gpu import Kernels
     v = os.environ.get("KINDI_QXG_Q8R", "auto")
+    if _qxg.is_hip():
+        return False
     if v != "auto":
         return v == "1"
     return bool(Kernels.dv8_model) and not mtp and Kernels.DV8 != "0"
@@ -73,14 +81,41 @@ def q8r_regroup(raw):
 
 
 GEMM_MAX_VALUES = 64 << 20
+# KINDI_QXG_HGWT (default on AMD WMMA cards; 0 off): the prompt's fp16 dense GEMMs on k_hg_wt instead of hipBLAS (780M,
+# Qwen4-35B-A3B's shapes at T=2048: 74 against 146 ms; the 4-stream mixers' 8,192 x 260 product 2.6 against 18.5 ms)
+HGWT = os.environ.get("KINDI_QXG_HGWT", "1") != "0"
+# KINDI_QXG_HLGEMM (default on AMD WMMA cards; 0 off): the exact path's dense prompt products (PGEMM fp32) on the
+# precise hi + lo WMMA kernels (k_q8h_wt, k_hgx_wt) instead of rocBLAS fp32 (780M: read 110 tok/s with rocBLAS)
+HLGEMM = os.environ.get("KINDI_QXG_HLGEMM", "1") != "0"
+# KINDI_QXG_HXXATT (default on AMD WMMA cards): the exact path's prompt attention products on k_hgxx_wt (precise, at
+# the matrix units' rate; rocBLAS's fp32 batched GEMMs took 2.1 s of a 780M 4K read)
+HXXATT = os.environ.get("KINDI_QXG_HXXATT", "1") != "0"
+# KINDI_QXG_Q8I3=1 (AMD, precise candidate for gfx12): the exact path's Q8_0 products on three int8 levels (k_q8i3_wt4)
+Q8I3 = os.environ.get("KINDI_QXG_Q8I3", "0") == "1"
 # KINDI_QXG_PFUSE=1: the prompt's gated-residual mixers and residual writes on the fused T-row kernels (k_rms_gT,
 # k_silu_s, k_mix_outT, k_writeT: the window's kernels) instead of PyTorch's element-wise ops; changes the prompt's
 # bits (as TF32 does), so the gate decides
+# AMD: off by default too. On the 780M it reads A3B at 4K 215 -> 247 tok/s and passes A3B's gate, but Ornith's gate
+# fails with it (the long row's first token, reference gap 0.96: not a near-tie); open item, KINDI_QXG_PFUSE=1 to try
 PFUSE = os.environ.get("KINDI_QXG_PFUSE", "0") == "1"
-QCHUNK = int(os.environ.get("KINDI_QXG_QCHUNK", "64"))    # queries per attention step of a prompt chunk (B24: 64
+# KINDI_PF_MOE (P4, default on; 0 off): a layer whose experts are all on an sm_80+ card groups its routed pairs on
+# the card (no host round trip; the same rows, bit for bit). A3B on a 24 GB Ampere card: about +16-18% read (12-02)
+PF_MOE = os.environ.get("KINDI_PF_MOE", "1") != "0"
+QCHUNK = int(os.environ.get("KINDI_QXG_QCHUNK") or (256 if _qxg.is_hip() else 64))   # AMD 256 (780M +3%); queries per attention step of a prompt chunk (B24: 64
 # gives 256's bits and speed with a quarter of the scores' memory)
+# KINDI_QXG_QCHUNK_LONG (default 49152): past that many stored positions the prompt's attention steps take half of
+# QCHUNK queries (the scores' blocks grow with the positions; a query's row does not depend on the step size)
+QCHUNK_LONG = int(os.environ.get("KINDI_QXG_QCHUNK_LONG", "49152"))
 
 
+def qchunk_for(npos):
+    """queries per attention step for a cache of npos positions"""
+    return max(1, QCHUNK // 2) if 0 < QCHUNK_LONG < npos and QCHUNK >= 2 else QCHUNK
+
+
+# KINDI_QXG_Q4FA (AMD, default on in the fast mode): Qwen4-35B-A3B's causal prompt attention (every key visible, up to
+# the indexer's 2,048-token budget) on pf_core's tiled WMMA kernel; 0: the PyTorch score blocks
+Q4FA = os.environ.get("KINDI_QXG_Q4FA", "1" if os.environ.get("KINDI_FAST", "1") == "1" else "0") == "1"
 # Limit each prompt attention GEMM to keys visible to its last query. Different GEMM shapes
 # may change rounding. Keep this opt-in until the matched prompt and token checks pass.
 CAUSAL_PREFILL = os.environ.get("KINDI_QXG_CAUSAL_PREFILL", "0") == "1"
@@ -157,7 +192,9 @@ def _fast_config():
     block's QSA selections (+1.5%: the union is nearly every key; a per-query sparse kernel is a 0.8 item)."""
     on = os.environ.get("KINDI_FAST", "1") == "1"
     item = lambda k, d: os.environ.get(k) or (d if on else "0")  # noqa: E731
-    f = {"tail": int(item("KINDI_FAST_TAIL", "7")), "attn": item("KINDI_FAST_ATTN", "tf32")}
+    # AMD: fp16 (TF32 does not exist there: "tf32" is plain fp32; 780M A3B read 4K 195 -> 212 tok/s with fp16)
+    f = {"tail": int(item("KINDI_FAST_TAIL", "7")),
+         "attn": item("KINDI_FAST_ATTN", "fp16" if _qxg.is_hip() else "tf32")}
     f["attn"] = f["attn"] if f["attn"] in ("tf32", "fp16", "qsafa") else ""
     return f
 
@@ -236,14 +273,29 @@ def _xmm(L, d_, st, ty, cols, rows, ab, part, mats_d, pstart_d, ptok_d, pslot_d,
     xt = (tiles on the card, tstart) is given and it takes the matrix, else k_xmm_tc; the same bits either way"""
     if u1 <= u0:
         return
+    if xt is not None and _qxg.wmma(d_):              # AMD: the tiled WMMA GEMM over the same tile list
+        a, b = int(xt[1][u0]), int(xt[1][u1])
+        L.xmm_wt(d_, st, ty, cols, rows, ab, _p(mats_d), part, _p(xt[0]) + 16 * a, b - a, _p(ptok_d), _p(pslot_d), n,
+                 in_pair, xq, xs, out, ldo)
+        return
     if xt is not None:
         a, b = int(xt[1][u0]), int(xt[1][u1])
         if L.xtile_ok(ty, cols, rows, b - a):
             L.xmm_tile(d_, st, ty, cols, rows, ab, _p(mats_d), part, 0, _p(xt[0]) + 16 * a, b - a, _p(ptok_d),
                        _p(pslot_d), n, in_pair, xq, xs, out, ldo)
             return
-    L.xmm_tc(d_, st, ty, cols, rows, ab, u1 - u0, _p(mats_d) + 24 * u0, part, _p(pstart_d) + 4 * u0, _p(ptok_d),
-             _p(pslot_d), n, in_pair, xq, xs, out, ldo)
+    f = L.xmm_wm if _qxg.wmma(d_) else L.xmm_tc
+    f(d_, st, ty, cols, rows, ab, u1 - u0, _p(mats_d) + 24 * u0, part, _p(pstart_d) + 4 * u0, _p(ptok_d),
+      _p(pslot_d), n, in_pair, xq, xs, out, ldo)
+
+
+def _xmmf(L, d_, st, cols, rows, part, mats_d, ptok_d, pslot_d, n, in_pair, bufs, out, ldo, xt, u0, u1):
+    """_xmm on float activations (KINDI_QXG_FACT, Q4_K): the tiled k_xf_q4k over the same tile list"""
+    if u1 <= u0:
+        return
+    a, b = int(xt[1][u0]), int(xt[1][u1])
+    L.ftile(d_, st, cols, rows, _p(mats_d), part, _p(xt[0]) + 16 * a, b - a, _p(ptok_d), _p(pslot_d), n, in_pair,
+            bufs, out, ldo)
 
 
 def _upload(dv, *arrays):
@@ -261,6 +313,164 @@ def _upload(dv, *arrays):
     card = host.to(dv, non_blocking=True)
     tdt = {np.dtype(np.int64): torch.int64, np.dtype(np.int32): torch.int32}
     return [card[o:o + a.nbytes].view(tdt[a.dtype]).view(*a.shape) for a, o in zip(arrays, offs)]
+
+
+
+# KINDI_QXG_GDN_CHUNK=C (> 0): the prompt's gated delta rule in chunks of C tokens as matrix products (the chunked
+# form of the recurrence from the Gated DeltaNet paper: within a chunk the corrections solve a unit lower-triangular
+# system, the outputs and the next state are GEMMs), in place of k_gdn's token-serial scan. The same recurrence, other
+# sums: not the scan's bits (the token gate decides; outputs within 1e-6 relative of the scan). auto: 64 on AMD gfx11
+# (780M, T=2034: scan 361 ms, chunked 37 ms), else the scan (R9700 gfx1201: scan 39 ms, chunked 65 ms); 0 = the scan.
+def gdn_chunk(dev):
+    v = os.environ.get("KINDI_QXG_GDN_CHUNK", "auto")
+    if v != "auto":
+        return int(v)
+    try:
+        return 64 if _qxg.is_hip() and _qxg._gfx(dev).startswith("gfx11") else 0
+    except Exception:
+        return 0
+
+
+# KINDI_QXG_GDN_FUSED=1 (opt-in, AMD): the prompt's gated delta rule on pf_core's k_gdn_chunk (the chunked form in one
+# launch a layer call, fp32) in place of both k_gdn's scan and gdn_chunked's PyTorch steps
+def gdn_fused(dev):
+    if os.environ.get("KINDI_QXG_GDN_FUSED", "0") != "1":
+        return False
+    from kindi import pf_core
+    try:
+        return pf_core.gdn_ok(dev)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def gdn_chunked(q, k, v, g, beta, S, out, C=64):
+    """q, k [T, nk, dk]; v, out [T, nv, dv]; g (log decay), beta [T, nv]; S [nv, dk, dv], updated in place.
+    Per token (k_gdn): S = e^g S; d = beta (v - S^T k); S += k d^T; o = S^T q. V head h reads q/k head h % nk.
+    The heads are laid out [nv, T, d] once per call (not per chunk: the copies were 13% of a 780M prompt read)."""
+    T, nk, dk = q.shape
+    nv, dv = v.shape[1], v.shape[2]
+    dev = q.device
+    hk = torch.arange(nv, device=dev) % nk
+    qa = q.index_select(1, hk).transpose(0, 1).contiguous()     # [nv, T, dk]
+    ka = k.index_select(1, hk).transpose(0, 1).contiguous()
+    va = v.transpose(0, 1)                                     # [nv, T, dv] (a view; bmm takes it strided)
+    ga = g.t().contiguous()                                    # [nv, T]
+    ba = beta.t().contiguous()
+    oa = torch.empty((nv, T, dv), dtype=out.dtype, device=dev)
+    tri = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
+    low = torch.tril(tri, -1)
+    eye = torch.eye(C, device=dev)
+    st = S
+    for t0 in range(0, T, C):
+        n = min(C, T - t0)
+        qc, kc, vc = qa[:, t0:t0 + n], ka[:, t0:t0 + n], va[:, t0:t0 + n]
+        gam = torch.cumsum(ga[:, t0:t0 + n], dim=1)             # [nv, n], gamma_t = sum_{r <= t} g_r
+        bc = ba[:, t0:t0 + n]
+        dec = torch.exp(gam[:, :, None] - gam[:, None, :])     # [nv, n, n], e^(gamma_t - gamma_s)
+        lo, inc = (low, tri) if n == C else (low[:n, :n], tri[:n, :n])
+        kkt = torch.bmm(kc, kc.transpose(1, 2))                 # k_t . k_s
+        A = torch.where(lo, bc[:, :, None] * dec * kkt, 0.0) + (eye if n == C else eye[:n, :n])
+        eg = torch.exp(gam)[:, :, None]                         # [nv, n, 1]
+        rhs = bc[:, :, None] * (vc - eg * torch.bmm(kc, st))    # beta (V - e^gamma K S0)
+        D = torch.linalg.solve_triangular(A, rhs, upper=False, unitriangular=True)   # [nv, n, dv]
+        qk = torch.where(inc, torch.bmm(qc, kc.transpose(1, 2)) * dec, 0.0)
+        oa[:, t0:t0 + n] = eg * torch.bmm(qc, st) + torch.bmm(qk, D)
+        tail = torch.exp(gam[:, -1:, None] - gam[:, :, None])  # e^(gamma_C - gamma_s), [nv, n, 1]
+        st = torch.exp(gam[:, -1])[:, None, None] * st + torch.bmm((kc * tail).transpose(1, 2), D)
+    out.copy_(oa.transpose(0, 1))
+    S.copy_(st)
+
+_HGEMM = {}
+
+
+class _HipBlas(object):
+    """hipblasGemmEx from PyTorch's own libhipblas (the copy the process loaded): fp16 inputs, fp32 output and
+    accumulation, one handle per card, on the current stream"""
+    def __init__(self):
+        import ctypes as C
+        path = None
+        for line in open("/proc/self/maps"):
+            f = line.split()[-1]
+            if os.path.basename(f).startswith("libhipblas.so"):
+                path = f
+                break
+        if path is None:
+            path = os.path.join(os.path.dirname(torch.__file__), "lib", "libhipblas.so")
+        self.lib = C.CDLL(path)
+        self.h = {}
+
+    def gemm(self, x16, w16, y):
+        import ctypes as C
+        d = x16.device.index or 0
+        if d not in self.h:
+            h = C.c_void_p()
+            if self.lib.hipblasCreate(C.byref(h)):
+                raise RuntimeError("hipblasCreate failed")
+            self.h[d] = h
+        h = self.h[d]
+        self.lib.hipblasSetStream(h, C.c_void_p(torch.cuda.current_stream(x16.device).cuda_stream))
+        T, K = x16.shape
+        N = w16.shape[0]
+        one, zero = C.c_float(1.0), C.c_float(0.0)
+        # column-major: y^T [N, T] = w16 [N, K] (stored K-major: op T) x x16^T [K, T]
+        # the enum values of the hipBLAS v2 API (hipDataType, hipblasComputeType_t), else of the older one
+        # (hipblasDatatype_t for both); the first that the library takes is kept
+        r = 1
+        for t16, t32, cmp in ([self.enums] if hasattr(self, "enums") else [(2, 0, 2), (150, 151, 151)]):
+            r = self.lib.hipblasGemmEx(h, 112, 111, N, T, K, C.byref(one), C.c_void_p(w16.data_ptr()), t16, K,
+                                       C.c_void_p(x16.data_ptr()), t16, K, C.byref(zero), C.c_void_p(y.data_ptr()),
+                                       t32, y.stride(0), cmp, 160)
+            if r == 0:
+                self.enums = (t16, t32, cmp)
+                break
+        if r:
+            raise RuntimeError("hipblasGemmEx failed (%d)" % r)
+
+
+def _hgemm(x16, w16):
+    """x16 [T, K] . w16 [N, K]^T in fp32 from fp16 inputs on AMD (fp32 accumulation and output): torch.mm with
+    out_dtype=float32 when it gives the right values on this PyTorch (ROCm 6.4 wheels), else hipblasGemmEx directly
+    (the ROCm 6.3 wheel's out_dtype returns garbage; an fp16 output, even with the input scaled down, failed
+    Ornith's long gate row: precision, not range).
+    Checked once per card on a small product."""
+    d = x16.device.index or 0
+    ok = _HGEMM.get(d)
+    if ok is None and os.environ.get("KINDI_QXG_HGEMM", "blas") == "blas":
+        # default: hipblasGemmEx on every PyTorch (the path the AMD gates passed with; PyTorch 6.4's out_dtype product
+        # rounds differently and tipped Ornith's long gate row). KINDI_QXG_HGEMM=torch: torch.mm(out_dtype=float32)
+        # when it checks out
+        _HGEMM.setdefault("blas", _HipBlas())
+        ok = _HGEMM[d] = False
+    if ok is None:
+        g = torch.Generator(device="cpu").manual_seed(0)
+        a = torch.randn(64, 256, generator=g).half().to(x16.device)
+        b = torch.randn(128, 256, generator=g).half().to(x16.device)
+        ref = a.float() @ b.float().t()
+        try:
+            ok = bool(((torch.mm(a, b.t(), out_dtype=torch.float32) - ref).abs().max() < 1e-2).item())
+        except Exception:
+            ok = False
+        if not ok:
+            hb = _HGEMM.setdefault("blas", _HipBlas())
+            y = torch.empty(64, 128, device=x16.device)
+            hb.gemm(a, b, y)
+            if not bool(((y - ref).abs().max() < 1e-2).item()):
+                raise RuntimeError("no fp16 GEMM with fp32 output on this card (set KINDI_QXG_PGEMM=fp32)")
+        _HGEMM[d] = ok
+    if ok:
+        return torch.mm(x16, w16.t(), out_dtype=torch.float32)
+    y = torch.empty((x16.shape[0], w16.shape[0]), dtype=torch.float32, device=x16.device)
+    _HGEMM["blas"].gemm(x16.contiguous(), w16.contiguous(), y)
+    return y
+
+
+def cuda_sm(dv, major=8):
+    """an NVIDIA card (a CUDA build of PyTorch, not ROCm/HIP) of compute capability major or newer. ROCm builds report
+    their own architecture numbers through get_device_capability (11, 12 on RDNA3/4), which must not select the
+    NVIDIA-only kernels (AMD's WMMA paths test qx_gpu.wmma instead)"""
+    if getattr(torch.version, "hip", None):
+        return False
+    return torch.cuda.get_device_capability(dv)[0] >= major
 
 
 def _st(t):
@@ -379,7 +589,17 @@ class Model(object):
             # chunks, the card cache as large as it fits, and fp32 prompt GEMMs on the exact path
             os.environ.setdefault("KINDI_QX_DN", "256")
             from kindi.qx_gpu import Kernels as _K
-            _K.dv8_model = getattr(m, "n_exp", 0) == 256   # Qwen4-35B-A3B: its Q8_0 decode products on k_dv8
+            _K.dv8_model = not _qxg.is_hip() and getattr(m, "n_exp", 0) == 256   # Qwen4-35B-A3B: its Q8_0 decode products on k_dv8
+            # KINDI_QXG_FACT (default on for Qwen4-35B-A3B, q4perf 1.0): its Q4_K experts on float activations; the
+            # int8 blocks made the decode and prompt paths disagree by 0.4-2.7 logits (tools/qwen4exp_decode_check.py).
+            # NVIDIA: sm_80+ cards only (the prompt's float kernels k_xr_q4k / k_xf_q4k are tensor-core code, and float
+            # decode with an int8 prompt would mix the two forms). AMD (q4-amdpf): RDNA3 / RDNA4 WMMA cards (prompt
+            # k_xf_wt* / k_xr_wt*, decode k_gus4f / k_dns4f); cards without WMMA keep the int8 forms
+            q4 = getattr(m, "n_exp", 0) == 256
+            _K.FACT = (q4 and os.environ.get("KINDI_QXG_FACT", "1") != "0"
+                       and (all(_qxg.wmma(d) for d in devices) if _qxg.is_hip()
+                            else _K.dv8_model and all(_qxg.tensor_cores(d) for d in devices)))
+            os.environ["KINDI_QXG_FACT_CPU"] = "1" if _K.FACT else "0"     # the CPU experts alike (kindi/qx_cpu.c)
             if _K.dv8_model and self._q4_one_card(m, devices) and os.environ.get("KINDI_QXG_Q4CARD", "1") != "0":
                 # Qwen4-35B-A3B with every expert on one card (a 24 GB card; KINDI_QXG_Q4CARD=0: off), q4perf: the
                 # prompt in 2,048-token chunks layer by layer (each layer's matrices dequantized once, its experts
@@ -396,6 +616,43 @@ class Model(object):
                     if "KINDI_FAST_ATTN" not in os.environ:
                         FAST["attn"] = "qsafa"            # the prompt's attention on k_qsa_fa
                     PGEMM = os.environ.get("KINDI_QXG_PGEMM", "fp16")
+                    PFUSE = os.environ.get("KINDI_QXG_PFUSE", "1") == "1"
+                    CAUSAL_PREFILL = os.environ.get("KINDI_QXG_CAUSAL_PREFILL", "1") == "1"
+            elif (q4 and _qxg.is_hip() and _K.FACT and self._q4_one_card(m, devices)
+                  and os.environ.get("KINDI_QXG_Q4CARD", "1") != "0"):
+                # AMD RDNA3 / RDNA4 (q4-amdpf, 1.0): Qwen4-35B-A3B with every expert on one card, the prompt as on
+                # NVIDIA: 2,048-token chunks layer by layer, experts for up to 8,192 tokens in one call (k_xr_wt's
+                # tiles full: 780M T=4096 80 ms a layer); Gated DeltaNet on k_gdn_chunk on gfx11 (one launch a layer
+                # call); in the fast mode the fused prompt kernels and the causal key prefix. 780M read 4K 174 -> 331
+                # tok/s with k_hg_wt. Every variable set in the environment wins.
+                os.environ.setdefault("KINDI_QXG_CHUNK", "2048")
+                os.environ.setdefault("KINDI_QXG_LAYER_MAJOR", "1")
+                os.environ.setdefault("KINDI_QXG_LM_TOK", "8192")
+                # Gated DeltaNet on pf_core (k_gdn_chunk / two-pass k_gdn_wy): the 128-token scan launches took 69% of
+                # an R9700 4K read (2.3 s)
+                os.environ.setdefault("KINDI_QXG_GDN_FUSED", "1")
+                # The precise prompt (default; KINDI_QXG_Q4FAST=1 brings back the lossy fast items): the shipped
+                # default must keep decode and prompt within 1e-4 (tools/qwen4exp_decode_check.py), and every int8 or
+                # fp16 step in the prompt broke that (diffs 1-6). So: dense products on the hi + lo WMMA kernels
+                # (PGEMM fp32 -> k_q8h_wt / k_hgx_wt), experts on hi + lo (k_xf_wt), fp32 attention, no int8 dense
+                # (Q8W) or XR8 experts; the fp32 fused prompt kernels and the causal key prefix stay on (fp32 rounding
+                # only). Every variable set in the environment wins.
+                global Q8W, Q4FA
+                fast = os.environ.get("KINDI_FAST", "1") == "1"
+                if os.environ.get("KINDI_QXG_Q4FAST", "0") != "1":
+                    # 780M decode_check (12-05, no top-token change allowed): XR8 experts and fp16 attention each and
+                    # together keep 9/9; any int8 (Q8W) or fp16 (PGEMM fp16) dense product changes a top token. So
+                    # the default: precise dense, XR8 experts, fp16 causal attention (in the fast mode)
+                    PGEMM = os.environ.get("KINDI_QXG_PGEMM", "fp32")
+                    Q8W = os.environ.get("KINDI_QXG_Q8W", "0") == "1"
+                    Q4FA = os.environ.get("KINDI_QXG_Q4FA", "1" if fast else "0") == "1"
+                    _K.FR8 = os.environ.get("KINDI_QXG_XR8", "1" if fast else "0") == "1"
+                    if "KINDI_FAST_ATTN" not in os.environ:
+                        # past the indexer's 2,048 keys (QSA) the precise k_hgxx_wt products: faster than the PyTorch
+                        # fp16 score blocks (R9700 4K read 1,863 with those against 2,849)
+                        FAST["attn"] = ""
+                    fast = True                           # (the fp32 items below)
+                if fast:
                     PFUSE = os.environ.get("KINDI_QXG_PFUSE", "1") == "1"
                     CAUSAL_PREFILL = os.environ.get("KINDI_QXG_CAUSAL_PREFILL", "1") == "1"
             os.environ.setdefault("KINDI_QXG_CHUNK", "1024")
@@ -742,7 +999,7 @@ class Model(object):
           the experts page-locked (KINDI_QXG_PIN=1: it takes about 50 GB of locked RAM, so the host decides)
         - prompt_chunk: the chunk the callers should feed (4096 with the stream, else 256)
         Any of them set explicitly wins."""
-        sm80 = all(torch.cuda.get_device_capability(d)[0] >= 8 for d in self.devices)
+        sm80 = all(_qxg.tensor_cores(d) for d in self.devices)
         local = not cpu_experts.startswith("tcp:")
         dn = int(os.environ.get("KINDI_QX_DN") or (64 if sm80 and local else 32))
         os.environ["KINDI_QX_DN"] = str(dn)
@@ -754,7 +1011,9 @@ class Model(object):
         except Exception:
             pass
         tcx = os.environ.get("KINDI_QXG_TCX", "auto")
-        self.tcx = sm80 if tcx == "auto" else tcx == "1"
+        # auto: NVIDIA sm_80+ (mma.sync) or AMD RDNA3 (WMMA, k_xmm_wm), on every card
+        self.tcx = (all(_qxg.tensor_cores(d) or _qxg.wmma(d) for d in self.devices) if tcx == "auto"
+                    else tcx == "1")
         stream = os.environ.get("KINDI_QXG_STREAM", "auto")
         self.stream = (sm80 and local and len(self.devices) == 1 and os.environ.get("KINDI_QXG_PIN", "0") == "1")             if stream == "auto" else stream == "1"
         # 1024 with the stream: as fast as 4096 on the 3060 (B3: 131 against 126 tok/s at 4K), and its chunk buffers
@@ -830,6 +1089,12 @@ class Model(object):
         lock = os.environ.get("KINDI_QXG_PLE_LOCK", "auto")
         if lock == "0":
             return
+        if lock == "auto" and _qxg.is_hip():
+            # AMD: registering file-backed pages (hipHostRegister) while kernels run makes the KFD driver evict the
+            # process's queues; on the 780M that preemption failed (MES msg=3) and the GPU reset (f091-amd, 11-29).
+            # The read-ahead above stays; KINDI_QXG_PLE_LOCK=1 forces the lock.
+            self.log("embedding tables: not locked in RAM on AMD (KINDI_QXG_PLE_LOCK=1 forces it)")
+            return
         if lock == "auto":
             # what stays available once the experts are page-locked too (KINDI_QXG_PIN=1: all of them), with the same
             # headroom as the read-ahead: smaller hosts keep the read-ahead only
@@ -899,7 +1164,8 @@ class Model(object):
         m = self.ref
         lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         att = [l for l in layers if (l + 1) % m.interval == 0]
-        per_att = 2 * (2 * lmax * m.nkv * m.hd * 4 + lmax * 128 * 4 * 1.25)
+        kvb = 2 if getattr(self, "kv_dtype", torch.float32) == torch.float16 else 4
+        per_att = (1 if getattr(self, "kv_share", False) else 2) * (2 * lmax * m.nkv * m.hd * kvb + lmax * 128 * 4 * 1.25)
         # one query sub-chunk's scores over the whole context, three times: the scores, the masked copy and the softmax
         # (B5: the 16K prompt ran out of card memory in attn once the stream's reserve shrank)
         scores = 3 * m.nh * min(chunk, QCHUNK) * lmax * 4 if att else 0
@@ -994,26 +1260,113 @@ class Model(object):
         w, ty, rows, cols = self.mat[name]
         x = x.contiguous()
         dv, st = _st(w)
-        if x.shape[0] >= GEMM_MIN_T and rows * cols <= GEMM_MAX_VALUES:
-            # a prompt chunk: the matrix once as fp32 (fp16) into a scratch buffer, then a GEMM. In the layer-major
-            # prompt (_logits_lm) the layer's matrices may stay dequantized for all its chunks (self._dq: the same
-            # values, so the same bits; only the dequantization is not repeated)
-            half = PGEMM == "fp16"
+        if x.shape[0] >= GEMM_MIN_T and PGEMM == "int8" and self._i8_ok(ty, rows, cols, w.device):
+            return self._mv_i8(w, ty, rows, cols, x)
+        if (x.shape[0] >= GEMM_MIN_T and HLGEMM and PGEMM == "fp32" and cols % 32 == 0 and ty == 0 and HXXATT
+                and _qxg.wmma(w.device)):
+            # an F32 matrix (the router) on k_hgxx_wt: both operands as hi + lo
+            T = x.shape[0]
+            y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            lib().hgxx_wt(dv, st, _p(x), cols, _p(w), cols, _p(y), rows, T, rows, cols)
+            return y
+        if (x.shape[0] >= GEMM_MIN_T and HLGEMM and PGEMM == "fp32" and cols % 32 == 0 and ty in (1, 8, 30)
+                and not (ty == 8 and Q8W) and _qxg.wmma(w.device)):
+            # AMD, the exact path's dense products at the matrix units' rate: x as hi + lo fp16 (k_q8h_wt on the Q8_0
+            # codes, one float step per block; k_hgx_wt on the exact fp16 copy of a BF16 / F16 matrix), fp32 rounding
+            # level (decode_check within 1e-4); the F32 router stays on the fp32 GEMM
+            T = x.shape[0]
+            y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            if ty == 8 and Q8I3:
+                # three int8 levels on iu8 WMMA (k_q8i3_wt4), the levels made once per input
+                key = (x.data_ptr(), tuple(x.shape), x._version)
+                memo = getattr(self, "_x24", None)
+                if memo is not None and memo[0] == key:
+                    x3 = memo[1]
+                else:
+                    x3 = lib().xres24(dv, st, _p(x), T, cols)
+                    self._x24 = (key, x3, x)
+                lib().q8i3_wt(dv, st, _p(w), rows, cols, x3, T, _p(y), rows)
+                return y
+            if ty == 8:
+                lib().hgx_wt(dv, st, _p(x), _p(w), _p(y), T, rows, cols, rows, q8=True)
+                return y
             dq = getattr(self, "_dq", None)
             wd = dq.get(name) if dq is not None else None
             if wd is None:
+                wd = torch.empty((rows, cols), dtype=torch.float16, device=w.device)
+                lib().deq16(dv, st, ty, _p(w), rows, cols, Q.nbytes(ty, cols), _p(wd))
                 if dq is not None:
-                    wd = torch.empty((rows, cols), dtype=torch.float16 if half else torch.float32, device=w.device)
                     dq[name] = wd
-                else:
-                    scr = self.__dict__.setdefault("_scratch16" if half else "_scratch", {})
-                    buf = scr.get(w.device)
-                    if buf is None or buf.numel() < rows * cols:
-                        buf = scr[w.device] = torch.empty(max(rows * cols, 1 << 24), device=w.device,
-                                                          dtype=torch.float16 if half else torch.float32)
-                    wd = buf[:rows * cols].view(rows, cols)
-                (lib().deq16 if half else lib().deq)(dv, st, ty, _p(w), rows, cols, Q.nbytes(ty, cols), _p(wd))
-            if half:
+            lib().hgx_wt(dv, st, _p(x), _p(wd), _p(y), T, rows, cols, rows)
+            return y
+        if x.shape[0] >= GEMM_MIN_T and ty == 8 and Q8W and cols % 32 == 0 and _qxg.wmma(w.device):
+            # AMD (KINDI_QXG_Q8W=1, default on WMMA cards): a Q8_0 matrix against the inputs as 8-bit integers per
+            # 32 (k_qx8) on WMMA, no dequantized copy (k_q8_wt)
+            T = x.shape[0]
+            n32 = T * cols // 32
+            # the same input often goes to several Q8_0 matrices in a row (q/k/v, the shared expert's gate and up):
+            # its 8-bit form is made once
+            key = (x.data_ptr(), tuple(x.shape), x._version)
+            memo = getattr(self, "_xqx8", None)
+            if memo is not None and memo[0] == key:
+                buf = memo[1]
+            else:
+                buf = torch.empty(T * cols + 4 * n32, dtype=torch.uint8, device=w.device)
+                lib().launch(dv, st, "k_qx8", ((n32 + 7) // 8,), 256,
+                             [("p", _p(x)), ("i", n32), ("p", _p(buf)), ("p", _p(buf) + T * cols)])
+                self._xqx8 = (key, buf, x)                # x kept alive: its address cannot be reused meanwhile
+            y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            lib().q8_wt(dv, st, _p(w), rows, cols, _p(buf), _p(buf) + T * cols, T, _p(y), rows)
+            return y
+        if x.shape[0] >= GEMM_MIN_T and ty in _WT_TYPES and Q8W and cols % 256 == 0 and _qxg.wmma(w.device):
+            # AMD: a K-quant / IQ matrix as one "expert" on the tiled WMMA expert GEMM (k_xmm_wt) with every token a
+            # pair: the inputs as 8-bit integers per 256 (k_quant256), the rows' integer sums and k_xmm_tc's float
+            # steps (the decode's rounding of these products, not the dequantized GEMM's)
+            T = x.shape[0]
+            L = lib()
+            xq = torch.empty((T, cols), dtype=torch.int8, device=w.device)
+            xd = torch.empty((T, cols // 256), dtype=torch.float32, device=w.device)
+            L.quant256(dv, st, _p(x), T * cols, _p(xq), _p(xd))
+            key = (w.device.index, T)
+            aux = _WT_AUX.get(key)
+            if aux is None:
+                t0 = torch.arange(0, T, 64, dtype=torch.int32)
+                tiles = torch.stack([torch.zeros_like(t0), t0, torch.clamp(t0 + 64, max=T), torch.zeros_like(t0)], 1)
+                aux = _WT_AUX[key] = (tiles.contiguous().to(w.device), torch.arange(T, dtype=torch.int32, device=w.device))
+            tiles, ptok = aux
+            mats = _WT_AUX.get(("m", _p(w)))
+            if mats is None:
+                mats = _WT_AUX[("m", _p(w))] = torch.tensor([_p(w)] * 3, dtype=torch.int64).to(w.device)
+            y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            L.xmm_wt(dv, st, ty, cols, rows, 256, _p(mats), 0, _p(tiles), tiles.shape[0], _p(ptok), _p(ptok), 1, 0,
+                     _p(xq), _p(xd), _p(y), rows)
+            return y
+        if x.shape[0] >= GEMM_MIN_T:
+            # a prompt chunk: the matrix as fp32 (fp16) into a scratch buffer, then a GEMM. A matrix of more than
+            # GEMM_MAX_VALUES values (the 27B's FFN, the head) goes through the scratch buffer in row blocks: the
+            # same products, bounded scratch memory. In the layer-major prompt (_logits_lm) the layer's matrices of
+            # up to GEMM_MAX_VALUES values may stay dequantized for all its chunks (self._dq: the same values, so
+            # the same bits; only the dequantization is not repeated)
+            half = PGEMM == "fp16"
+            dty = torch.float16 if half else torch.float32
+            T = x.shape[0]
+            rb = Q.nbytes(ty, cols)
+            whole = rows * cols <= GEMM_MAX_VALUES
+            # self._dq_any: the layer-major dense prompt (qwen35dense) keeps every matrix of the layer, any size
+            allow = getattr(self, "_dq_allow", None)        # (the layer-major dense prompt: the matrices it keeps)
+            dq = getattr(self, "_dq", None) if ((whole or getattr(self, "_dq_any", False))
+                                                and (allow is None or name in allow)) else None
+            whole = whole or dq is not None
+            blk = rows if whole else max(64, GEMM_MAX_VALUES // cols // 64 * 64)
+            wd = dq.get(name) if dq is not None else None
+            if wd is None and dq is not None:
+                wd = torch.empty((rows, cols), dtype=dty, device=w.device)
+                dq[name] = wd
+                (lib().deq16 if half else lib().deq)(dv, st, ty, _p(w), rows, cols, rb, _p(wd))
+            hgwt = half and HGWT and cols % 32 == 0 and _qxg.wmma(w.device)
+            if hgwt:
+                y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            elif half:
                 # the same input often goes to several matrices in a row (q/k/v, the mixer's down and inject, the
                 # router and the shared expert): its fp16 copy is made once
                 key = (x.data_ptr(), tuple(x.shape), x._version)
@@ -1023,21 +1376,81 @@ class Model(object):
                 else:
                     xh = x.half()
                     self._xh = (key, xh, x)                  # x kept alive: its address cannot be reused meanwhile
-                y = torch.empty((x.shape[0], rows), dtype=torch.float32, device=w.device)
-                lib().gemm16(st, _p(xh), _p(wd), _p(y), x.shape[0], rows, cols)
-                return y
-            if PGEMM == "tf32":
+                y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            elif not whole:
+                y = torch.empty((T, rows), dtype=torch.float32, device=w.device)
+            buf = None
+            for r0 in range(0, rows, blk):
+                n = min(blk, rows - r0)
+                if wd is None or not whole:
+                    if buf is None:
+                        scr = self.__dict__.setdefault("_scratch16" if half else "_scratch", {})
+                        buf = scr.get(w.device)
+                        if buf is None or buf.numel() < blk * cols:
+                            buf = scr[w.device] = torch.empty(max(blk * cols, 1 << 24), device=w.device, dtype=dty)
+                    wb = buf[:n * cols].view(n, cols)
+                    (lib().deq16 if half else lib().deq)(dv, st, ty, _p(w) + r0 * rb, n, cols, rb, _p(wb))
+                else:
+                    wb = wd
+                if hgwt:                    # AMD WMMA: k_hg_wt (fp32 inputs rounded to fp16 as loaded)
+                    lib().hg_wt(dv, st, _p(x), _p(wb), _p(y) + 4 * r0, T, n, cols, rows)
+                    continue
+                if half:
+                    if _qxg.is_hip():       # no cuBLAS: PyTorch's fp16 GEMM (rocBLAS / hipBLASLt), see _hgemm
+                        y[:, r0:r0 + n] = _hgemm(xh, wb)
+                    else:
+                        lib().gemm16(st, _p(xh), _p(wb), _p(y) + 4 * r0, T, n, cols, rows)
+                    continue
                 # KINDI_QXG_PGEMM=tf32 (phase G): the prompt's GEMMs on tensor cores with TF32 inputs (fp32 in and
                 # out, about 2x on Ampere); the prompt's arithmetic changes (decode does not), so the gate decides
                 prev = torch.backends.cuda.matmul.allow_tf32
-                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cuda.matmul.allow_tf32 = PGEMM == "tf32" or prev
                 try:
-                    return x @ wd.T
+                    if whole:
+                        return x @ wb.T
+                    y[:, r0:r0 + n] = x @ wb.T
                 finally:
                     torch.backends.cuda.matmul.allow_tf32 = prev
-            return x @ wd.T
+            return y
         y = torch.empty((x.shape[0], rows), dtype=torch.float32, device=w.device)
         lib().dense(dv, st, ty, _p(w), rows, cols, Q.nbytes(ty, cols), _p(x), x.shape[0], _p(y))
+        return y
+
+    def _i8_ok(self, ty, rows, cols, dv):
+        """KINDI_QXG_PGEMM=int8 (P3, sm_80+): this matrix on the tiled int8 tensor-core GEMM (k_xtile_*)?"""
+        L = lib()
+        return (ty in L.XT_KERNEL_D and cols % 256 == 0 and rows % L.XT_BM_D == 0 and cuda_sm(dv))
+
+    def _mv_i8(self, w, ty, rows, cols, x):
+        """a prompt chunk through a dense matrix without dequantizing it: the inputs quantized to int8 per 256 values
+        (k_quant_w, the experts' quant256), the products on int8 tensor cores (k_xtile_*: the matrix as one expert
+        whose pairs are the chunk's tokens, exact integer sums, one float step per weight block)"""
+        L = lib()
+        T = x.shape[0]
+        dv = w.device
+        d_, st = _st(x)
+        key = (x.data_ptr(), tuple(x.shape), x._version)
+        memo = getattr(self, "_xq8", None)
+        if memo is not None and memo[0] == key:
+            xq, xd = memo[1], memo[2]
+        else:
+            xq = torch.empty((T, cols), dtype=torch.int8, device=dv)
+            xd = torch.empty((T, cols // 256), dtype=torch.float32, device=dv)
+            L.quant256(d_, st, _p(x), T * cols, _p(xq), _p(xd))
+            self._xq8 = (key, xq, xd, x)
+        tc = self.__dict__.setdefault("_i8_tiles", {})
+        tk = (T, dv)
+        if tk not in tc:
+            tl, _ = xtiles(np.array([0, T]), L.XT_BN_D)
+            ptok = np.arange(T, dtype=np.int32)
+            tc[tk] = (_upload(dv, ptok, tl), len(tl))
+        (ptok_d, tl_d), nt = tc[tk]
+        mats = self.__dict__.setdefault("_i8_mats", {})
+        md = mats.get(w.data_ptr())
+        if md is None:
+            md = mats[w.data_ptr()] = _upload(dv, np.array([w.data_ptr()] * 3, np.int64))[0]
+        y = torch.empty((T, rows), dtype=torch.float32, device=dv)
+        L.xmm_tile_d(d_, st, ty, cols, rows, 256, _p(md), 0, _p(tl_d), nt, _p(ptok_d), _p(xq), _p(xd), _p(y), rows)
         return y
 
     def mv_multi(self, names, x):
@@ -1116,6 +1529,18 @@ class Model(object):
         lib().writeT(*_st(hin), _p(hin), _p(y), 0, 0, _p(wr), _p(out), hc, H, T, hc * H, H, hc)
         return out
 
+    def write_moe(self, hin, y, sh, sd, wr):
+        """the MoE residual write: hin + (y + sigmoid(sd) sh) wr, sd the shared expert's gate logit [T]; one fused
+        T-row kernel (k_writeT's y2 / sdot) with KINDI_QXG_PFUSE=1 on AMD (NVIDIA keeps its bits: the PyTorch gate and
+        sum, then the write)"""
+        if not (PFUSE and _qxg.is_hip()):
+            return self.write(hin, y + torch.sigmoid(sd)[:, None] * sh, wr)
+        T, hc = hin.shape[0], self.ref.hc
+        hin, y, sh, sd, wr = hin.contiguous(), y.contiguous(), sh.contiguous(), sd.contiguous(), wr.contiguous()
+        out = torch.empty_like(hin)
+        lib().writeT(*_st(hin), _p(hin), _p(y), _p(sh), _p(sd), _p(wr), _p(out), hc, H, T, hc * H, H, hc)
+        return out
+
     def ple(self, l, h, ids, st):
         m = self.ref
         T = h.shape[0]
@@ -1136,6 +1561,13 @@ class Model(object):
         x = torch.cat([torch.zeros(pad, gvn.shape[1], device=h.device) if prev is None else prev, gvn])
         if st is not None:
             st["ple"][l] = x[-pad:].clone()
+        if PFUSE and _qxg.is_hip():
+            # AMD fast mode: the dilated depthwise convolution as k shifted multiply-adds on the [T, C] rows (the
+            # conv1d output is [C, T]: the transposed add after it took 177 ms of a 780M 4K read)
+            y = x[0:T] * cw[:, 0]
+            for i in range(1, k):
+                y.addcmul_(x[i * dil:i * dil + T], cw[:, i])
+            return gv + F.silu(y)
         y = F.silu(F.conv1d(x.T[None], cw[:, None, :], groups=cw.shape[0], dilation=dil))[0].T
         return gv + y
 
@@ -1157,7 +1589,16 @@ class Model(object):
         qkv = torch.cat([torch.zeros(k - 1, qkv.shape[1], device=x.device) if prev is None else prev, qkv])
         if st is not None:
             st["conv"][l] = qkv[-(k - 1):].clone()
-        qkv = F.silu(F.conv1d(qkv.T[None], cw[:, None, :], groups=cw.shape[0]))[0].T
+        if _qxg.is_hip() and os.environ.get("KINDI_QXG_CONVSHIFT") == "1":
+            # opt-in: the depthwise causal convolution as k shifted multiply-adds (MIOpen's depthwise conv1d is a
+            # naive kernel on AMD, 6% of a 780M prompt read); its rounding tipped Ornith's fast gate (195/206, one
+            # miss at a 0.49 gap), so it is not the default
+            y = qkv[0:T] * cw[:, 0]
+            for i in range(1, k):
+                y = y + qkv[i:i + T] * cw[:, i]
+            qkv = F.silu(y)
+        else:
+            qkv = F.silu(F.conv1d(qkv.T[None], cw[:, None, :], groups=cw.shape[0]))[0].T
         q, kk, v = torch.split(qkv, [nk * dk, nk * dk, nv * dv], dim=-1)
         q = q.reshape(T, nk, dk)
         kk = kk.reshape(T, nk, dk)
@@ -1170,7 +1611,14 @@ class Model(object):
             S = torch.zeros(nv, dk, dv, device=x.device)
         out = torch.empty(T, nv, dv, device=x.device)
         q, kk, v = q.contiguous(), kk.contiguous(), v.contiguous()
-        lib().gdn(*_st(out), T, nk, nv, _p(q), _p(kk), _p(v), _p(g), _p(beta), _p(S), _p(out))
+        gc = gdn_chunk(x.device.index or 0)
+        if T > 1 and dk == 128 and dv == 128 and gdn_fused(x.device.index or 0):
+            from kindi import pf_core
+            pf_core.gdn_chunk(*_st(out), T, nk, nv, q, kk, v, g, beta, S, out)
+        elif gc > 0 and T > 1:
+            gdn_chunked(q, kk, v.view(T, nv, -1), g, beta, S, out, gc)
+        else:
+            lib().gdn(*_st(out), T, nk, nv, _p(q), _p(kk), _p(v), _p(g), _p(beta), _p(S), _p(out))
         if st is not None:
             st["S"][l] = S
         o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + m.eps) * self.vec[p + "ssm_norm.weight"]
@@ -1203,7 +1651,16 @@ class Model(object):
         if S is None:
             S = torch.zeros(nv, 128, 128, device=dvc)
         out = torch.empty(T, nv, 128, device=dvc)
-        L.gdn(d_, s_, T, nk, nv, _p(qk), _p(qk) + T * nk * 128 * 4, _p(v), _p(g), _p(beta), _p(S), _p(out))
+        gc = gdn_chunk(dvc.index or 0)
+        if T > 1 and gdn_fused(dvc.index or 0):
+            from kindi import pf_core
+            pf_core.gdn_chunk(d_, s_, T, nk, nv, _p(qk), _p(qk) + T * nk * 128 * 4, v, g, beta, S, out)
+        elif gc > 0 and T > 1:
+            qf = qk.view(-1)
+            gdn_chunked(qf[:T * nk * 128].view(T, nk, 128), qf[T * nk * 128:].view(T, nk, 128), v.view(T, nv, 128),
+                        g, beta, S, out, gc)
+        else:
+            L.gdn(d_, s_, T, nk, nv, _p(qk), _p(qk) + T * nk * 128 * 4, _p(v), _p(g), _p(beta), _p(S), _p(out))
         if st is not None:
             st["S"][l] = S
         o = torch.empty((T, nv * 128), dtype=torch.float32, device=dvc)
@@ -1235,7 +1692,7 @@ class Model(object):
                 kr = torch.cat([st["ik"][l], kr])
             st["ik"][l] = kr
         if (env("KINDI_QXG_TENSOR_QSA") == "fp16" and kr.shape[0] >= 2 * R.QSA_TOKENS
-                and hd in (128, 256) and nh // nkv <= 16 and torch.cuda.get_device_capability(x.device)[0] >= 8):
+                and hd in (128, 256) and nh // nkv <= 16 and _qxg.tensor_cores(x.device.index)):
             try:
                 from kindi.qx_prefill_qsa import selected_attention
             except ModuleNotFoundError as error:
@@ -1246,6 +1703,21 @@ class Model(object):
                                                    self.vec[p + "indexer.k_norm.weight"], m.eps, self._rope)
                 attended = selected_attention(q, k, v, selected, valid)
                 return self.mv(p + "attn_output.weight", attended.reshape(T, -1) * torch.sigmoid(gate))
+        if (Q4FA and CAUSAL_PREFILL and kr.shape[0] <= R.QSA_TOKENS and T >= 32 and hd in (64, 128, 256)
+                and _qxg.is_hip() and nh % nkv == 0):
+            # AMD (q4-amdpf; fast mode, KINDI_QXG_Q4FA): every visible key is selected, so the attention is causal:
+            # pf_core's tiled prompt attention on WMMA (k_fa_f*: fp32 K/V read as stored, fp16 products, the gate
+            # fused) instead of the PyTorch score blocks (fp16 copies, masks, softmax: about 0.5 s of a 780M 4K read)
+            from kindi import pf_core
+            if pf_core.attn_ok(x.device.index, hd):
+                qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+                o = torch.empty((T, nh, hd), dtype=torch.float32, device=x.device)
+                gc = gate.contiguous()
+                pf_core.attn_prefill(x.device.index, torch.cuda.current_stream(x.device).cuda_stream, qc, kc, vc, o,
+                                     T=T, Hq=nh, Hkv=nkv, D=hd, pos0=kc.shape[0] - T, scale=1.0 / math.sqrt(hd),
+                                     q_strides=(nh * hd, hd), kv_strides=(nkv * hd, hd), o_strides=(nh * hd, hd),
+                                     kv_fp32=kc.dtype == torch.float32, gate=gc, gate_stride_t=nh * hd)
+                return self.mv(p + "attn_output.weight", o.view(T, -1))
         if CAUSAL_PREFILL and kr.shape[0] <= R.QSA_TOKENS:
             # Every visible key fits. Keep the raw index keys above for future chunks.
             mask = torch.arange(kr.shape[0], device=x.device)[None, :] <= pos[:, None]
@@ -1258,6 +1730,9 @@ class Model(object):
         if FAST["attn"]:
             o = self._attn_fast(qg, k, v, mask, hd).reshape(T, -1)
             return self.mv(p + "attn_output.weight", o * torch.sigmoid(gate))
+        if HXXATT and _qxg.wmma(x.device) and hd % 32 == 0:
+            o = self._attn_precise(qg, k, v, mask, hd, p0)
+            return self.mv(p + "attn_output.weight", o * torch.sigmoid(gate))
         outs = []
         for a in range(0, T, QCHUNK):                 # queries in sub-chunks: the scores stay QCHUNK x keys
             end = min(k.shape[0], p0 + a + QCHUNK) if CAUSAL_PREFILL else k.shape[0]
@@ -1267,12 +1742,46 @@ class Model(object):
         o = torch.cat(outs).reshape(T, -1)
         return self.mv(p + "attn_output.weight", o * torch.sigmoid(gate))
 
+    def _attn_precise(self, qg, k, v, mask, hd, p0):
+        """the exact path's attention on AMD WMMA (KINDI_QXG_HXXATT): the same blocks as the PyTorch loop (QCHUNK
+        queries, the causal key prefix), the scores q . k and the values p . v on k_hgxx_wt (fp32 operands as hi + lo
+        fp16, fp32 rounding level) instead of rocBLAS's fp32 batched GEMMs; the softmax and the mask in PyTorch fp32.
+        qg [T, nkv, rep, hd], k / v [S, nkv, hd] fp32; returns [T, nkv * rep * hd]"""
+        T, nkv, rep, _ = qg.shape
+        S = k.shape[0]
+        dv = qg.device
+        L = lib()
+        d_, st = _st(qg)
+        k, v = k.contiguous(), v.contiguous()
+        spad = (S + 31) // 32 * 32
+        vt = torch.zeros((nkv, hd, spad), dtype=torch.float32, device=dv)   # V transposed, zero past the keys
+        vt[:, :, :S] = v.permute(1, 2, 0)
+        o = torch.empty((T, nkv, rep, hd), dtype=torch.float32, device=dv)
+        for a in range(0, T, QCHUNK):
+            qc = min(QCHUNK, T - a)
+            end = min(S, p0 + a + QCHUNK) if CAUSAL_PREFILL else S
+            epad = (end + 31) // 32 * 32
+            mk = mask[a:a + qc, :end] if mask.dim() == 2 else \
+                torch.arange(end, device=dv)[None, :] <= mask[a:a + qc, None]
+            for g in range(nkv):
+                xq = qg[a:a + qc, g].reshape(qc * rep, hd).contiguous()
+                sc = torch.empty((qc * rep, end), dtype=torch.float32, device=dv)
+                L.hgxx_wt(d_, st, _p(xq), hd, _p(k) + 4 * g * hd, nkv * hd, _p(sc), end, qc * rep, end, hd)
+                sc = (sc / math.sqrt(hd)).view(qc, rep, end).masked_fill_(~mk[:, None, :], float("-inf"))
+                pr = torch.zeros((qc * rep, epad), dtype=torch.float32, device=dv)
+                pr[:, :end] = torch.softmax(sc, -1).view(qc * rep, end)
+                og = torch.empty((qc * rep, hd), dtype=torch.float32, device=dv)
+                L.hgxx_wt(d_, st, _p(pr), epad, _p(vt[g]), spad, _p(og), hd, qc * rep, hd, epad)
+                o[a:a + qc, g] = og.view(qc, rep, hd)
+        return o.reshape(T, -1)
+
     def _attn_fast(self, qg, k, v, mask, hd):
         """the prompt's attention in the fast mode (lossy, see _fast_config): KINDI_FAST_ATTN=tf32, the products in
-        TF32; fp16, fp16 inputs with an fp32 softmax"""
+        TF32; fp16, fp16 inputs with an fp32 softmax. mask: [T, positions] bool, or the queries' positions [T] (the
+        mask rows of each query block are made from them: no [T, positions] tensor at long contexts)"""
         fa = FAST["attn"]
         T, nkv, rep, _ = qg.shape
-        if fa == "qsafa" and hd == 256 and rep == 8 and torch.cuda.get_device_capability(qg.device)[0] >= 8:
+        if fa == "qsafa" and hd == 256 and rep == 8 and _qxg.tensor_cores(qg.device):
             S = k.shape[0]
             words = (S + 31) // 32
             dv = qg.device
@@ -1287,7 +1796,7 @@ class Model(object):
             L.qsa_fa(d_, st, _p(q), _p(k16), _p(v16), _p(mb), _p(out), T, S, nkv, words, 1.0 / math.sqrt(hd))
             return out.view(T, nkv, rep, hd)
         if fa == "qsafa":
-            fa = "tf32"
+            fa = "fp16" if _qxg.is_hip() else "tf32"
         prev = torch.backends.cuda.matmul.allow_tf32
         prevh = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         torch.backends.cuda.matmul.allow_tf32 = fa == "tf32" or prev
@@ -1295,15 +1804,17 @@ class Model(object):
         try:
             outs = []
             p0 = k.shape[0] - qg.shape[0]
-            for a in range(0, qg.shape[0], QCHUNK):
-                end = min(k.shape[0], p0 + a + QCHUNK) if CAUSAL_PREFILL else k.shape[0]
-                mk = mask[a:a + QCHUNK, :end]
-                qq = qg[a:a + QCHUNK] / math.sqrt(hd)
+            qc = qchunk_for(k.shape[0])
+            for a in range(0, qg.shape[0], qc):
+                end = min(k.shape[0], p0 + a + qc) if CAUSAL_PREFILL else k.shape[0]
+                mk = (mask[a:a + qc, :end] if mask.dim() == 2 else
+                      torch.arange(end, device=mask.device)[None, :] <= mask[a:a + qc, None])
+                qq = qg[a:a + qc] / math.sqrt(hd)
                 if fa == "fp16":
                     s = torch.einsum("tgrd,sgd->grts", qq.half(), k[:end].half()).float()
                 else:
                     s = torch.einsum("tgrd,sgd->grts", qq, k[:end])
-                pr = torch.softmax(s.masked_fill(~mk[None, None], float("-inf")), -1)
+                pr = torch.softmax(s.masked_fill_(~mk[None, None], float("-inf")), -1)    # (in place: s is new)
                 if fa == "fp16":
                     outs.append(torch.einsum("grts,sgd->tgrd", pr.half(), v[:end].half()).float())
                 else:
@@ -1342,7 +1853,7 @@ class Model(object):
         if not getattr(self, "stream", False) or T < int(os.environ.get("KINDI_QXG_STREAM_MIN", "64")):
             return None
         cc = self.cache_of.get(l)
-        if cc is None or len(self.devices) != 1 or torch.cuda.get_device_capability(self.devices[0])[0] < 8:
+        if cc is None or len(self.devices) != 1 or not _qxg.tensor_cores(self.devices[0]):
             return None
         if not getattr(cc, "pinned", False):
             cc.pinned = cc._pin()
@@ -1515,7 +2026,12 @@ class Model(object):
         hd = torch.empty((npair, Fd // L.DN), dtype=torch.float32, device=dv)
         main = torch.cuda.current_stream(dv)
         d_, st = _st(xc)
-        L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
+        fact = L.FACT and gty == 12 and dty == 12 and xt is not None and getattr(self, "tcx", True)
+        if fact:                                             # float activations: hi / lo / sums of x and of h
+            fx = L.fpack(d_, st, _p(xc), T, K)
+            fh = L.fpack_alloc(d_, npair, Fd)
+        else:
+            L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
 
         def run(u0, u1, down_ready=None):                    # experts u0 .. u1 - 1 (their pairs are contiguous)
             if u1 <= u0:
@@ -1534,6 +2050,16 @@ class Model(object):
                     tiles = (xt[0][first_tile:], xt[1][u0:u1 + 1] - first_tile)
                 lo, hi = 0, u1 - u0
                 gp, vp, hp, hqp, hdp = gg, vv, h, hq, hd
+            if fact:
+                q0 = 0 if compact else p0
+                for part, o in ((0, gg), (1, vv)):
+                    _xmmf(L, d_, st, K, Fd, part, md, tk, sk, n, 0, fx, _p(o), Fd, tiles, lo, hi)
+                L.silu_mul(d_, st, _p(gp), _p(vp), _p(hp), count)
+                L.fpack_into(d_, st, _p(hp), p1 - p0, Fd, fh, q0)
+                if down_ready is not None:
+                    main.wait_event(down_ready)
+                _xmmf(L, d_, st, Fd, K, 2, md, tk, sk, n, 1, fh, _p(parts), K, tiles, lo, hi)
+                return
             if getattr(self, "tcx", True):
                 for part, o in ((0, gg), (1, vv)):
                     _xmm(L, d_, st, gty, K, Fd, 256, part, md, pd, tk, sk, n, 0, _p(xq), _p(xd), _p(o),
@@ -1612,8 +2138,10 @@ class Model(object):
         self.times["stream_experts"] = self.times.get("stream_experts", 0) + len(misses)
         self.times["stream_copies"] = self.times.get("stream_copies", 0) + copy_ops
 
-    def experts(self, l, x, idx, top, idx_h=None):
-        """the routed experts: the card's hot experts here, the others on the CPU, combined in slot order"""
+    def experts(self, l, x, idx, top, idx_h=None, defer=False):
+        """the routed experts: the card's hot experts here, the others on the CPU, combined in slot order.
+        defer: the CPU's part runs in a thread; returns a callable that waits for it and gives (out, parts), so the
+        card can go on with other work meanwhile (KINDI_QXG_LM_OVERLAP). The same rows and combine either way."""
         m = self.ref
         T, n = idx.shape
         cc = self._stream_ok(l, T)
@@ -1627,10 +2155,10 @@ class Model(object):
             return out, parts
         K, Fd = H, m.w.t["blk.%d.ffn_gate_exps.weight" % l][2][1]
         dv = x.device
-        if PF_MOE and idx_h is None and self.hot_count[l] == m.n_exp:
+        if PF_MOE and idx_h is None and self.hot_count.get(l, 0) == m.n_exp:
             r = self._experts_dev(l, x, idx, top, K, Fd)
             if r is not None:
-                return r
+                return (lambda: r) if defer else r
         idx_h = idx.int().cpu().numpy()
         hot = self.slot[l][idx_h] >= 0                         # [T, n]
         parts = torch.empty((T, n, K), dtype=torch.float32, device=dv)
@@ -1657,9 +2185,9 @@ class Model(object):
             for u, e in enumerate(uexp):
                 a = base + int(self.slot[l][e]) * rowb
                 mats[3 * u], mats[3 * u + 1], mats[3 * u + 2] = a, a + gb, a + 2 * gb
-            tcx = getattr(self, "tcx", False) and torch.cuda.get_device_capability(dv)[0] >= 8
+            tcx = getattr(self, "tcx", False) and (_qxg.tensor_cores(dv) or _qxg.wmma(dv))
             xt = None
-            if tcx and L.XTILE:                              # the tiled expert GEMM's tile list
+            if tcx and ((L.XTILE and _qxg.tensor_cores(dv)) or (L.XWT and _qxg.wmma(dv))):   # the tiled GEMM's tiles
                 tl, tstart = xtiles(pstart, L.XT_BN)
                 mats_d, pstart_d, ptok_d, pslot_d, tl_d = _upload(dv, mats, pstart, ptok, pslot, tl)
                 xt = (tl_d, tstart)
@@ -1673,26 +2201,39 @@ class Model(object):
             hq = torch.empty((npair, Fd), dtype=torch.int8, device=dv)
             hd = torch.empty((npair, Fd // L.DN), dtype=torch.float32, device=dv)
             d_, st = _st(xc)
-            L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
-            # KINDI_QXG_TCX=1 (item G, sm_80+): gate/up, and the down on KINDI_QX_DN=64, on int8 tensor cores (the
-            # CPU's bits); otherwise the CUDA-core rows
-            if tcx:
+            fact = L.FACT and gty == 12 and dty == 12 and xt is not None
+            if fact:                                         # float activations (k_xf_q4k)
+                fx = L.fpack(d_, st, _p(xc), T, K)
                 gg = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
                 vv = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
                 for part, o in ((0, gg), (1, vv)):
-                    _xmm(L, d_, st, gty, K, Fd, 256, part, mats_d, pstart_d, ptok_d, pslot_d, n, 0, _p(xq), _p(xd),
-                         _p(o), Fd, xt, 0, len(uexp))
+                    _xmmf(L, d_, st, K, Fd, part, mats_d, ptok_d, pslot_d, n, 0, fx, _p(o), Fd, xt, 0, len(uexp))
                 L.silu_mul(d_, st, _p(gg), _p(vv), _p(h), npair * Fd)
-                del gg, vv
+                del gg, vv, fx
+                fh = L.fpack(d_, st, _p(h), npair, Fd)
+                _xmmf(L, d_, st, Fd, K, 2, mats_d, ptok_d, pslot_d, n, 1, fh, _p(parts), K, xt, 0, len(uexp))
             else:
-                L.gate_up(d_, st, gty, K, Fd, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(xq), _p(xd), _p(h))
-            L.quant_dn(d_, st, _p(h), npair * Fd, _p(hq), _p(hd))
-            if tcx and L.DN in (64, 256):
-                _xmm(L, d_, st, dty, Fd, K, L.DN, 2, mats_d, pstart_d, ptok_d, pslot_d, n, 1, _p(hq), _p(hd), _p(parts),
-                     K, xt, 0, len(uexp))
-            else:
-                L.down(d_, st, dty, K, Fd, n, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(pslot_d), _p(hq),
-                       _p(hd), _p(parts))
+                L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
+                # KINDI_QXG_TCX=1 (item G, sm_80+): gate/up, and the down on KINDI_QX_DN=64, on int8 tensor cores
+                # (the CPU's bits); otherwise the CUDA-core rows
+                if tcx:
+                    gg = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
+                    vv = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
+                    for part, o in ((0, gg), (1, vv)):
+                        _xmm(L, d_, st, gty, K, Fd, 256, part, mats_d, pstart_d, ptok_d, pslot_d, n, 0, _p(xq),
+                             _p(xd), _p(o), Fd, xt, 0, len(uexp))
+                    L.silu_mul(d_, st, _p(gg), _p(vv), _p(h), npair * Fd)
+                    del gg, vv
+                else:
+                    L.gate_up(d_, st, gty, K, Fd, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(xq), _p(xd),
+                              _p(h))
+                L.quant_dn(d_, st, _p(h), npair * Fd, _p(hq), _p(hd))
+                if tcx and L.DN in (64, 256):
+                    _xmm(L, d_, st, dty, Fd, K, L.DN, 2, mats_d, pstart_d, ptok_d, pslot_d, n, 1, _p(hq), _p(hd),
+                         _p(parts), K, xt, 0, len(uexp))
+                else:
+                    L.down(d_, st, dty, K, Fd, n, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(pslot_d),
+                           _p(hq), _p(hd), _p(parts))
         if not hot.all() and os.environ.get("KINDI_QXG_PROMPT_SUM") == "1" and hasattr(self.cpu, "forward_sum"):
             # tracing: the CPU's slots come back summed per token (not the exact slot-order combine)
             out = torch.empty((T, K), dtype=torch.float32, device=dv)
@@ -1702,6 +2243,48 @@ class Model(object):
             cs = self.cpu.forward_sum(l, x.float().cpu().numpy(), idx_h, hot.astype(np.uint8),
                                       top.float().cpu().numpy())
             return out + torch.from_numpy(cs).to(dv), parts
+        if not hot.all() and defer:
+            import threading
+            import time
+            xh = x.float().cpu().numpy()
+            ph = np.zeros((T, n, K), np.float32)
+            t0 = time.time()
+            # P5: a helper card takes the routed experts with the most picks, up to its share of the cold picks; the
+            # CPU skips them (the same rows either way: k_xmm_mxf has the CPU's bits)
+            sides = self._p5_split(l, idx_h, hot) if getattr(self, "p5_devs", None) else []
+            skip = hot.copy()
+            for sd in sides:
+                skip |= sd[1]
+            th = threading.Thread(target=self.cpu.forward_parts, args=(l, xh, idx_h, skip.astype(np.uint8), ph),
+                                  daemon=True)
+            th.start()
+            ress, ths = [], []
+            for sd in sides:
+                ress.append({})
+                ths.append(threading.Thread(target=self._p5_run, args=(l, xh, idx_h, sd, ress[-1]), daemon=True))
+                ths[-1].start()
+
+            def finish():
+                th.join()
+                t_cpu = time.time() - t0
+                for t_ in ths:
+                    t_.join()
+                for r_ in ress:
+                    if "err" in r_:
+                        raise r_["err"]
+                self.times["cpu_experts"] += t_cpu
+                with torch.cuda.device(dv):
+                    cold = torch.from_numpy(~skip).to(dv)
+                    parts[cold] = torch.from_numpy(ph[~skip]).to(dv)
+                    for r_ in ress:
+                        parts.view(T * n, K)[torch.from_numpy(r_["picks"]).to(dv)] = r_["rows"].to(dv)
+                    if sides:
+                        self._p5_tune(int((~skip).sum()), t_cpu, [(sd[0], len(r_["picks"]), r_["t"])
+                                                                   for sd, r_ in zip(sides, ress)])
+                    out = torch.empty((T, K), dtype=torch.float32, device=dv)
+                    L.combine(*_st(out), T, n, K, _p(top.float().contiguous()), _p(parts), _p(out))
+                return out, parts
+            return finish
         if not hot.all():
             import time
             t0 = time.time()
@@ -1713,20 +2296,152 @@ class Model(object):
         out = torch.empty((T, K), dtype=torch.float32, device=dv)
         w = top.float().contiguous()
         L.combine(*_st(out), T, n, K, _p(w), _p(parts), _p(out))
+        if defer:
+            return lambda: (out, parts)
         return out, parts
+
+    # ---------------------------------------------------------------- P5: a helper card's share of the CPU experts
+    # KINDI_QXG_P5=N (card N; qwen35moe sets it for the two-card TP decode): in the deferred (layer-major) read the
+    # card takes the routed experts with the most picks, up to its share of the CPU's picks (the share follows the
+    # measured rates: both sides finish together); their weights go up from the mapped file, the rows come back by
+    # pick, and the combine is the same. k_xmm_mxf has the CPU's bits, so the logits keep theirs.
+    def _p5_split(self, l, idx_h, hot):
+        """-> [(card, mask [T, n] of the picks it takes, its experts in order)]: the experts with the most picks go to
+        the cards in turn, each up to its share of the cold picks (self.p5_share[card], measured rates)"""
+        cold = ~hot
+        if not cold.any():
+            return []
+        shares = self.__dict__.setdefault("p5_share", {d: 0.6 / len(self.p5_devs) for d in self.p5_devs})
+        cnt = np.bincount(idx_h[cold], minlength=self.ref.n_exp)
+        order = np.argsort(-cnt, kind="stable")
+        order = order[cnt[order] > 0]
+        total, out, i = cnt.sum(), [], 0
+        for d in self.p5_devs:
+            want, got, sel = shares[d] * total, 0, []
+            while i < len(order) and got < want:
+                sel.append(order[i])
+                got += cnt[order[i]]
+                i += 1
+            if sel:
+                on = np.zeros(self.ref.n_exp, bool)
+                on[sel] = True
+                out.append((d, on[idx_h] & cold, np.asarray(sel)))
+        return out
+
+    def _p5_tune(self, n_cpu, t_cpu, cards):
+        """the shares for the next call: picks a second of each worker (the CPU and each card), so all finish
+        together"""
+        if not (n_cpu and t_cpu > 0):
+            return
+        rates = {"cpu": n_cpu / t_cpu}
+        for d, n_, t_ in cards:
+            if n_ and t_ > 0:
+                rates[d] = n_ / t_
+        tot = sum(rates.values())
+        for d in self.p5_devs:
+            if d in rates:
+                self.p5_share[d] = min(0.9, max(0.02, 0.5 * self.p5_share[d] + 0.5 * rates[d] / tot))
+
+    def _p5_run(self, l, xh, idx_h, side, res):
+        """on the helper card: upload the experts' weights and the inputs, gate / up, SiLU x up, down; res["rows"]
+        [picks, K] in res["picks"] order (flat t * n + slot), on the host"""
+        import time
+        try:
+            t0 = time.time()
+            m = self.ref
+            dv, mask, sel = side
+            T, n = idx_h.shape
+            K = H
+            p = "blk.%d.ffn_%s_exps.weight"
+            tg, tu, td = (self.cpu.tensors[p % (l, k)] for k in ("gate", "up", "down"))
+            Fd = tg[1][1]
+            gty, dty = tg[2], td[2]
+            gb, db = Q.nbytes(gty, K) * Fd, Q.nbytes(dty, Fd) * K
+            flat = np.flatnonzero(mask.reshape(-1))
+            e_of = idx_h.reshape(-1)[flat]
+            emap = np.full(m.n_exp, -1, np.int64)
+            emap[sel] = np.arange(len(sel))
+            r = emap[e_of]
+            perm = np.argsort(r, kind="stable")
+            picks = flat[perm]                                   # grouped by expert in sel order
+            ptok = (picks // n).astype(np.int32)
+            cnt = np.bincount(r, minlength=len(sel))
+            pstart = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int32)
+            L = lib()
+            with torch.cuda.device(dv):
+                st_ = self.__dict__.setdefault("_p5_streams", {}).get(dv)
+                if st_ is None:
+                    st_ = self._p5_streams[dv] = torch.cuda.Stream(dv)
+                with torch.cuda.stream(st_):
+                    need = len(sel) * (2 * gb + db)
+                    buf = self.__dict__.setdefault("_p5_bufs", {}).get(dv)
+                    if buf is None or buf.numel() < need:
+                        buf = self._p5_bufs[dv] = torch.empty(need, dtype=torch.uint8, device=dv)
+                    L.make_current(dv.index)          # (this thread's driver calls: the card's context)
+                    cu = L.cu
+                    s_ = ctypes.c_void_p(st_.cuda_stream)
+                    mats = np.empty(3 * len(sel), np.int64)
+                    base = buf.data_ptr()
+                    for i, e in enumerate(sel):
+                        e = int(e)
+                        a = base + i * (2 * gb + db)
+                        for j, (src, nb, off) in enumerate(((tg[0], gb, e * gb), (tu[0], gb, e * gb),
+                                                             (td[0], db, e * db))):
+                            dst = a + (0 if j == 0 else gb if j == 1 else 2 * gb)
+                            L._chk(cu.cuMemcpyHtoDAsync_v2(ctypes.c_uint64(dst), ctypes.c_void_p(src + off),
+                                                           ctypes.c_size_t(nb), s_), "P5 expert upload")
+                        mats[3 * i], mats[3 * i + 1], mats[3 * i + 2] = a, a + gb, a + 2 * gb
+                    mats_d, pstart_d, ptok_d = (torch.from_numpy(v).to(dv, non_blocking=False)
+                                                for v in (mats, pstart, ptok))
+                    npair = len(picks)
+                    pid = torch.arange(npair, dtype=torch.int32, device=dv)
+                    zero = torch.zeros(npair, dtype=torch.int32, device=dv)
+                    x = torch.from_numpy(xh).to(dv)
+                    xq = torch.empty((T, K), dtype=torch.int8, device=dv)
+                    xs = torch.empty((T, K // 256), dtype=torch.float32, device=dv)
+                    d_ = dv.index
+                    st = st_.cuda_stream
+                    L.quant256(d_, st, _p(x), T * K, _p(xq), _p(xs))
+                    gg = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
+                    uu = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
+                    L.xmm_mxf(d_, st, gty, K, Fd, 256, len(sel), _p(mats_d), 0, _p(pstart_d), _p(ptok_d), _p(zero), 1,
+                              0, _p(xq), _p(xs), _p(gg), Fd)
+                    L.xmm_mxf(d_, st, gty, K, Fd, 256, len(sel), _p(mats_d), 1, _p(pstart_d), _p(ptok_d), _p(zero), 1,
+                              0, _p(xq), _p(xs), _p(uu), Fd)
+                    h = torch.empty((npair, Fd), dtype=torch.float32, device=dv)
+                    L.silu_mul(d_, st, _p(gg), _p(uu), _p(h), npair * Fd)
+                    del gg, uu
+                    hq = torch.empty((npair, Fd), dtype=torch.int8, device=dv)
+                    hd = torch.empty((npair, Fd // L.DN), dtype=torch.float32, device=dv)
+                    L.quant_dn(d_, st, _p(h), npair * Fd, _p(hq), _p(hd))
+                    rows = torch.empty((npair, K), dtype=torch.float32, device=dv)
+                    # the down rows by pair: ptok = the pair's own number, one slot
+                    L.xmm_mxf(d_, st, dty, Fd, K, L.DN, len(sel), _p(mats_d), 2, _p(pstart_d), _p(pid), _p(zero), 1, 1,
+                              _p(hq), _p(hd), _p(rows), K)
+                    res["rows"] = rows.to("cpu")
+                    st_.synchronize()
+            res["picks"] = picks.astype(np.int64)
+            res["t"] = time.time() - t0
+        except Exception as e:                               # noqa: BLE001 (raised in finish())
+            res["err"] = e
 
     def _experts_dev(self, l, x, idx, top, K, Fd):
         """P4 (KINDI_PF_MOE=1, sm_80+, every expert of the layer on the card): the routed pairs grouped on the card
-        (k_moe_sort), then the tiled int8 expert GEMMs (k_xtile_*) over a tile list padded to its bound, so no host
-        round trip and no host-made descriptors. The same rows as the host-grouped path: each pair's value is made from
-        its own input with the same integer sums and float steps. None when a kernel does not take this layer."""
+        (pf_core.moe_sort), then the tiled int8 expert GEMMs (k_xtile_*) over a tile list padded to its bound, so no
+        host round trip and no host-made descriptors. The same rows as the host-grouped path: each pair's value is
+        made from its own input with the same integer sums and float steps. None when a kernel does not take this
+        layer (the caller falls back)."""
+        from kindi import pf_core
         m, L = self.ref, lib()
         dv = x.device
-        if not getattr(self, "tcx", False) or not L.XTILE or torch.cuda.get_device_capability(dv)[0] < 8:
+        # AMD RDNA3 / RDNA4 (wm): k_xmm_wt (the tiled WMMA expert GEMM) over the device tile list; NVIDIA sm_80+: k_xtile_*. (The
+        # compute capability alone is not the test: ROCm reports the gfx number there, and k_xtile_* are empty on AMD)
+        wm = _qxg.wmma(dv)
+        if not getattr(self, "tcx", False) or not (wm or (_qxg.tensor_cores(dv) and L.XTILE)):
             return None
         gty = m.w.t["blk.%d.ffn_gate_exps.weight" % l][3]
         dty = m.w.t["blk.%d.ffn_down_exps.weight" % l][3]
-        if L.DN not in (64, 256) or not (L.xtile_ok(gty, K, Fd) and L.xtile_ok(dty, Fd, K)):
+        if L.DN not in (64, 256) or not (wm or (L.xtile_ok(gty, K, Fd) and L.xtile_ok(dty, Fd, K))):
             return None
         T, n = idx.shape
         cache = self.__dict__.setdefault("_pf_mats", {})
@@ -1741,7 +2456,21 @@ class Model(object):
                 mats[3 * e], mats[3 * e + 1], mats[3 * e + 2] = a, a + gb, a + 2 * gb
             cache[key] = _upload(dv, mats)[0]
         mats_d = cache[key]
-        bn = L.XT_BN
+        bn = L.XT_BN                                           # 64 pairs a tile (k_xtile_*, k_xmm_wt)
+        T, n = idx.shape
+        fact = L.FACT and gty == 12 and dty == 12 and K % 256 == 0 and Fd % 256 == 0
+        if fact and wm and bn == 64 and "KINDI_QXG_XR_BN" not in os.environ:
+            # AMD float experts: 32-pair tiles, 16 when the experts have few pairs each (512 tokens: 16 an expert on
+            # average). The real routing is uneven, so 64-pair tiles are mostly padding: 780M kernel time at 2K
+            # 1.74 s with 64, 1.45 with 32, 1.52 with 16; at 4K 2.92 / 2.66 / 2.94 s. The same rows, other tiles
+            avg = T * n / float(m.n_exp)
+            bn = 32 if avg >= 20 else 16
+        elif fact and wm:
+            bn = int(os.environ.get("KINDI_QXG_XR_BN", bn))
+        # AMD: the tiled WMMA expert GEMM k_xmm_wt over the device tile list (KINDI_QXG_XWT=0: k_xmm_wm over the
+        # on-card pstart, one block row per expert); the same bits either way
+        wt = wm and L.XWT
+        xmm = L.xmm_wt if wt else L.xmm_wm if wm else L.xmm_tile
         np_ = T * n
         maxt = (np_ + bn - 1) // bn + m.n_exp
         if maxt > 65535:
@@ -1755,15 +2484,40 @@ class Model(object):
         xc = x.contiguous()
         d_, st = _st(xc)
         ix = idx.int().contiguous()
-        L.moe_sort(d_, st, _p(ix), T, n, m.n_exp, bn, maxt, _p(pstart), _p(ptok), _p(pslot), _p(tiles), _p(info))
+        pf_core.moe_sort(d_, st, ix, T, n, m.n_exp, bn, maxt, pstart, ptok, pslot, tiles, info)
+        if fact:
+            # float activations (k_xr_q4k / k_xf_q4k on tensor cores; AMD: k_xr_wt on WMMA)
+            fx = L.fpack(d_, st, _p(xc), T, K)
+            gg = torch.empty((np_, Fd), dtype=torch.float32, device=dv)
+            vv = torch.empty((np_, Fd), dtype=torch.float32, device=dv)
+            for part, out_ in ((0, gg), (1, vv)):
+                L.ftile(d_, st, K, Fd, _p(mats_d), part, _p(tiles), maxt, _p(ptok), _p(pslot), n, 0, fx, _p(out_), Fd,
+                        bn)
+            del fx
+            h = torch.empty((np_, Fd), dtype=torch.float32, device=dv)
+            L.silu_mul(d_, st, _p(gg), _p(vv), _p(h), np_ * Fd)
+            del gg, vv
+            fh = L.fpack(d_, st, _p(h), np_, Fd)
+            parts = torch.empty((T, n, K), dtype=torch.float32, device=dv)
+            L.ftile(d_, st, Fd, K, _p(mats_d), 2, _p(tiles), maxt, _p(ptok), _p(pslot), n, 1, fh, _p(parts), K, bn)
+            out = torch.empty((T, K), dtype=torch.float32, device=dv)
+            L.combine(d_, st, T, n, K, _p(top.float().contiguous()), _p(parts), _p(out))
+            return out, parts
         xq = torch.empty((T, K), dtype=torch.int8, device=dv)
         xd = torch.empty((T, K // 256), dtype=torch.float32, device=dv)
         L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
         gg = torch.empty((np_, Fd), dtype=torch.float32, device=dv)
         vv = torch.empty((np_, Fd), dtype=torch.float32, device=dv)
         for part, out_ in ((0, gg), (1, vv)):
-            L.xmm_tile(d_, st, gty, K, Fd, 256, _p(mats_d), part, 0, _p(tiles), maxt, _p(ptok), _p(pslot), n, 0,
-                       _p(xq), _p(xd), _p(out_), Fd)
+            if wt:
+                xmm(d_, st, gty, K, Fd, 256, _p(mats_d), part, _p(tiles), maxt, _p(ptok), _p(pslot), n, 0, _p(xq),
+                    _p(xd), _p(out_), Fd)
+            elif wm:
+                xmm(d_, st, gty, K, Fd, 256, m.n_exp, _p(mats_d), part, _p(pstart), _p(ptok), _p(pslot), n, 0,
+                    _p(xq), _p(xd), _p(out_), Fd)
+            else:
+                xmm(d_, st, gty, K, Fd, 256, _p(mats_d), part, 0, _p(tiles), maxt, _p(ptok), _p(pslot), n, 0,
+                    _p(xq), _p(xd), _p(out_), Fd)
         h = torch.empty((np_, Fd), dtype=torch.float32, device=dv)
         L.silu_mul(d_, st, _p(gg), _p(vv), _p(h), np_ * Fd)
         del gg, vv
@@ -1771,11 +2525,19 @@ class Model(object):
         hd = torch.empty((np_, Fd // L.DN), dtype=torch.float32, device=dv)
         L.quant_dn(d_, st, _p(h), np_ * Fd, _p(hq), _p(hd))
         parts = torch.empty((T, n, K), dtype=torch.float32, device=dv)
-        L.xmm_tile(d_, st, dty, Fd, K, L.DN, _p(mats_d), 2, 0, _p(tiles), maxt, _p(ptok), _p(pslot), n, 1, _p(hq),
-                   _p(hd), _p(parts), K)
+        if wt:
+            xmm(d_, st, dty, Fd, K, L.DN, _p(mats_d), 2, _p(tiles), maxt, _p(ptok), _p(pslot), n, 1, _p(hq), _p(hd),
+                _p(parts), K)
+        elif wm:
+            xmm(d_, st, dty, Fd, K, L.DN, m.n_exp, _p(mats_d), 2, _p(pstart), _p(ptok), _p(pslot), n, 1, _p(hq),
+                _p(hd), _p(parts), K)
+        else:
+            xmm(d_, st, dty, Fd, K, L.DN, _p(mats_d), 2, 0, _p(tiles), maxt, _p(ptok), _p(pslot), n, 1, _p(hq),
+                _p(hd), _p(parts), K)
         out = torch.empty((T, K), dtype=torch.float32, device=dv)
         L.combine(d_, st, T, n, K, _p(top.float().contiguous()), _p(parts), _p(out))
         return out, parts
+
 
     def moe(self, l, x):
         m = self.ref
@@ -1859,7 +2621,7 @@ class Model(object):
         st = state
         pc = getattr(self, "prompt_chunk", 0)
         if st is not None and pc and len(ids) > pc and last_n and last_n <= pc and getattr(self, "layer_major", False) \
-                and len(self.devices) == 1:
+                and len(self.devices) == 1 and len(ids) <= getattr(self, "lm_cap", 1 << 30):
             if getattr(self, "profile", False):
                 _PROFILE.update((PROFILE_DRAFT if tap is not None else PROFILE_PLAIN)[
                     int(st["pos"] + len(ids) > PROFILE_LONG)])
@@ -1953,6 +2715,22 @@ class Model(object):
                         if tokens >= min_stage:
                             self._prefetch_expert_prefix(l, tokens, prefetch)
                     part = []
+                    # KINDI_QXG_LM_OVERLAP=G (G chunks a CPU call; 0 off): while the CPU runs the routed experts of
+                    # the last G chunks, the card does the next chunks' mixers, attention / GDN, router and shared
+                    # expert. A pick's row does not depend on its batch and each chunk's write is the same, so the
+                    # logits keep their bits. 1.0 K1 (Ornith on a K1200, 6 cores): the read alternated card and CPU.
+                    ov = int(env("KINDI_QXG_LM_OVERLAP", "0") or 0) if tap is None and self._stream_ok(l, pc) is None \
+                        else 0
+                    pend = None
+
+                    def _drain(pnd):
+                        fin, work = pnd
+                        out, _ = fin()
+                        a = 0
+                        for ci_, x_, idx_, top_, sh_, sg_, hin_, wr_ in work:
+                            T_ = x_.shape[0]
+                            hs[ci_] = self.write_moe(hin_, out[a:a + T_], sh_, sg_, wr_)
+                            a += T_
                     for ci in range(b0, min(b0 + per, len(chunks))):
                         c, p0, ctx_ids = chunks[ci]
                         st["pos"], st["ids"] = p0, ctx_ids
@@ -1970,8 +2748,19 @@ class Model(object):
                         top = top / top.sum(-1, keepdim=True)
                         sh = self.mv(p + "ffn_down_shexp.weight", F.silu(self.mv(p + "ffn_gate_shexp.weight", x)) *
                                      self.mv(p + "ffn_up_shexp.weight", x))
-                        sg = torch.sigmoid(x @ self.vec[p + "ffn_gate_inp_shexp.weight"])
+                        sg = x @ self.vec[p + "ffn_gate_inp_shexp.weight"]        # (the logit: write_moe)
                         part.append((ci, x, idx, top, sh, sg, hin, wr))
+                        if ov and (len(part) == ov or ci == min(b0 + per, len(chunks)) - 1):
+                            work = part
+                            part = []
+                            if pend is not None:         # one CPU call at a time: the last one ends first
+                                _drain(pend)
+                            fin = self.experts(l, torch.cat([q[1] for q in work]), torch.cat([q[2] for q in work]),
+                                               torch.cat([q[3] for q in work]), defer=True)
+                            pend = (fin, work)
+                    if pend is not None:
+                        _drain(pend)
+                        pend = None
                     if b0 + per >= len(chunks):
                         self._dq = None
                     step = slice_chunks if getattr(self, "_prefetched", None) is not None else per
@@ -1986,7 +2775,7 @@ class Model(object):
                         a = 0
                         for ci, x, idx, top, sh, sg, hin, wr in work:
                             T = x.shape[0]
-                            hs[ci] = self.write(hin, out[a:a + T] + sg[:, None] * sh, wr)
+                            hs[ci] = self.write_moe(hin, out[a:a + T], sh, sg, wr)
                             a += T
                         del out, _, work
                     del part
@@ -2155,7 +2944,12 @@ class GraphDecoder(object):
             z = lambda *s, dt=torch.float32: torch.zeros(s, dtype=dt, device=dv)   # noqa: E731
             self.hin[l] = z(1, m.hc * H) if l == 0 or gm.dev_of[l] != gm.dev_of[l - 1] else None
             if (l + 1) % m.interval == 0:
-                self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd), z(lmax, m.nkv, m.hd)
+                kvd = getattr(gm, "kv_dtype", torch.float32)        # (qwen35moe: fp16 with KINDI_QXG_KV16)
+                if getattr(gm, "kv_share", False):                  # (qwen35moe: the prompt's caches too)
+                    kb, vb = gm.kv_buffers(l, lmax)
+                    self.kc[l], self.vc[l] = kb[:lmax], vb[:lmax]
+                else:
+                    self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd, dt=kvd), z(lmax, m.nkv, m.hd, dt=kvd)
                 if "blk.%d.indexer.k_proj.weight" % l in gm.mat:      # QSA (qwen4exp); qwen35moe has none
                     di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
                     self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
@@ -2182,7 +2976,8 @@ class GraphDecoder(object):
             l = m.L
             dv = gm.devices[-1]
             z = lambda *s, dt=torch.float32: torch.zeros(s, dtype=dt, device=dv)   # noqa: E731
-            self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd), z(lmax, m.nkv, m.hd)
+            kvd = getattr(gm, "kv_dtype", torch.float32)
+            self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd, dt=kvd), z(lmax, m.nkv, m.hd, dt=kvd)
             if "blk.%d.indexer.k_proj.weight" % l in gm.mat:
                 di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
                 self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
@@ -2637,13 +3432,23 @@ class GraphDecoder(object):
             hd = torch.empty((self.nsel, Fd // L.DN), dtype=torch.float32, device=x.device)
             d_, st = _st(xc)
             buf = g.hot[l]
-            L.quant256(d_, st, _p(xc), K, _p(xq), _p(xd))
-            L.gate_up_slots(d_, st, gty, K, Fd, self.nsel, _p(self.idx[l]), _p(self.slotmap[l]), _p(buf),
-                            buf.shape[1], _p(xq), _p(xd), _p(hh))
-            L.quant_dn(d_, st, _p(hh), self.nsel * Fd, _p(hq), _p(hd))
-            self._xb[l] = (xq, xd, hh, hq, hd, self.idx[l], self.hotp[l], self.nsel, self.nsel)
-            L.down_slots(d_, st, gty, dty, K, Fd, self.nsel, _p(self.idx[l]), _p(self.slotmap[l]), _p(buf),
-                         buf.shape[1], _p(hq), _p(hd), _p(self.hotp[l]))
+            if L.FACT and gty == 12 and dty == 12:
+                # float activations: the inputs' sub-block sums (k_xsplit), the rows on k_gus4f / k_dns4f
+                _xh, _xl, xs = L.xsplit(d_, st, _p(xc), 1, K)
+                L.gate_up_slots_f(d_, st, K, Fd, self.nsel, _p(self.idx[l]), _p(self.slotmap[l]), _p(buf),
+                                  buf.shape[1], _p(xc), _p(xs), _p(hh))
+                _hh, _hl, hs = L.xsplit(d_, st, _p(hh), self.nsel, Fd)
+                self._xb[l] = ("fact", xc, xs, hh, hs, self.idx[l], self.hotp[l], self.nsel, self.nsel)
+                L.down_slots_f(d_, st, K, Fd, self.nsel, _p(self.idx[l]), _p(self.slotmap[l]), _p(buf),
+                               buf.shape[1], _p(hh), _p(hs), _p(self.hotp[l]))
+            else:
+                L.quant256(d_, st, _p(xc), K, _p(xq), _p(xd))
+                L.gate_up_slots(d_, st, gty, K, Fd, self.nsel, _p(self.idx[l]), _p(self.slotmap[l]), _p(buf),
+                                buf.shape[1], _p(xq), _p(xd), _p(hh))
+                L.quant_dn(d_, st, _p(hh), self.nsel * Fd, _p(hq), _p(hd))
+                self._xb[l] = (xq, xd, hh, hq, hd, self.idx[l], self.hotp[l], self.nsel, self.nsel)
+                L.down_slots(d_, st, gty, dty, K, Fd, self.nsel, _p(self.idx[l]), _p(self.slotmap[l]), _p(buf),
+                             buf.shape[1], _p(hq), _p(hd), _p(self.hotp[l]))
         if not self.fused:
             gs, us = g.mv(p + "ffn_gate_shexp.weight", x), g.mv(p + "ffn_up_shexp.weight", x)
         if self.fused:
@@ -2670,7 +3475,7 @@ class GraphDecoder(object):
     # ------------------------------------------------------------ capture and run
     def _cardgraph_on(self):
         g = self.g
-        return (CARDGRAPH and getattr(g, "all_on_cards", False) and not self.passmode and not self.coldsum
+        return (CARDGRAPH and not _qxg.is_hip() and getattr(g, "all_on_cards", False) and not self.passmode and not self.coldsum
                 and getattr(self.m, "arch", "qwen4exp") == "qwen4exp")
 
     def _capture_cards(self):
@@ -2819,6 +3624,7 @@ class GraphDecoder(object):
             C.qx_ma_ctx_set_note(self.ma_ctx, caches[0].note_table(m.L))
             self.ma_noted = True
         self._fetch_setup(dv)
+        self._head2_setup()
         self._in_pass = True
         try:
             with torch.cuda.device(dv):
@@ -2842,10 +3648,65 @@ class GraphDecoder(object):
                         h = self._post(l)
                         self._fetch_reset(l, d_, st)
                     x = self._mixer(h, "output_hc", inject=False)
-                    self.logits_pass = g.mv("output.weight", x)
+                    if self.head2 is None:
+                        self.logits_pass = g.mv("output.weight", x)
+                    else:
+                        self.head_x = x
                 self.gpass = gpass
+            if self.head2 is not None:
+                self._capture_head2(dv, cap)
         finally:
             self._in_pass = False
+
+    # KINDI_QXG_HEAD2=N (card N, not one of the model's; the mailbox pass only): the output head's rows split over
+    # the model's card and card N, the two halves at once after the pass (1.0 K1: Ornith-1.5's 248,320-row Q6_K head
+    # is about 13.5 of the 72 ms a token of a Quadro K1200's own work). The first half is a view of the model's matrix
+    # (the prompt path keeps the whole head on its card); card N holds a copy of the second half. The same products
+    # per row as the one-card head (each row is one k_dense8T2 row), so the same logits.
+    def _head2_setup(self):
+        h2 = os.environ.get("KINDI_QXG_HEAD2", "")
+        self.head2 = None
+        if not (self.passmode and h2):
+            return
+        g = self.g
+        d1 = torch.device("cuda", int(h2))
+        if d1 in g.devices:
+            raise ValueError("KINDI_QXG_HEAD2: card %d already holds the model" % d1.index)
+        w, ty, rows, cols = g.mat["output.weight"]
+        rb = Q.nbytes(ty, cols)
+        r0 = (rows // 2 + 63) // 64 * 64
+        g.mat["output.weight#0"] = (w[:r0 * rb], ty, r0, cols)
+        g.mat["output.weight#1"] = (w[r0 * rb:].to(d1), ty, rows - r0, cols)
+        self.head2 = (d1, r0, rows)
+        self.logits_pass = torch.empty((1, rows), dtype=torch.float32, device=w.device)
+        self.head_x1 = torch.zeros((1, cols), dtype=torch.float32, device=d1)
+
+    def _capture_head2(self, dv, cap):
+        g = self.g
+        d1, r0, rows = self.head2
+        with torch.cuda.device(dv):
+            gh0 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gh0, pool=torch.cuda.graph_pool_handle(), stream=cap[dv]):
+                self.logits_pass[:, :r0].copy_(g.mv("output.weight#0", self.head_x))
+        with torch.cuda.device(d1):
+            s1 = torch.cuda.Stream(d1)
+            with torch.cuda.stream(s1):                  # warm-up outside the graph
+                g.mv("output.weight#1", self.head_x1)
+            torch.cuda.current_stream(d1).wait_stream(s1)
+            gh1 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gh1, pool=torch.cuda.graph_pool_handle(), stream=torch.cuda.Stream(d1)):
+                self.head_l1 = g.mv("output.weight#1", self.head_x1)
+        self.ghead2 = (gh0, gh1)
+
+    def _head2_run(self):
+        """after the pass: the two halves at once, the second half's logits into the model card's row"""
+        d1, r0, rows = self.head2
+        gh0, gh1 = self.ghead2
+        with torch.cuda.device(d1):
+            self.head_x1.copy_(self.head_x)              # (ordered after the pass by the copy's stream sync)
+            gh1.replay()
+        gh0.replay()
+        self.logits_pass[:, r0:].copy_(self.head_l1)
 
     # ------------------------------------------------------------ the PCIe share of the misses (item 7)
     # KINDI_QXG_FETCH = S > 0: in the mailbox pass and the windows, right after a layer's picks are posted, the card
@@ -2987,11 +3848,20 @@ class GraphDecoder(object):
         sp0 = cc.spare0[ci]
         torch.cuda.current_stream(self.g.devices[0]).wait_event(f["landed"])
         L.fetch_apply(d_, st, _p(f["lst"]), f["S"], _p(self.slotmap[l]), sp0)
-        xq, xd, hh, hq, hd, idx, hotp, n, tok_nsel = self._xb[l]
+        xb = self._xb[l]
         p = "blk.%d." % l
         K, Fd = H, m.w.t[p + "ffn_gate_exps.weight"][2][1]
         gty, dty = m.w.t[p + "ffn_gate_exps.weight"][3], m.w.t[p + "ffn_down_exps.weight"][3]
         buf = self.g.hot[l]
+        if xb[0] == "fact":                                # float activations (k_gus4f / k_dns4f)
+            _, xc, xs, hh, _hs, idx, hotp, n, tok_nsel = xb
+            L.gate_up_slots_f(d_, st, K, Fd, n, _p(idx), _p(self.slotmap[l]), _p(buf), buf.shape[1], _p(xc), _p(xs),
+                              _p(hh), tok_nsel=tok_nsel, min_slot=sp0)
+            _h1, _h2, hs = L.xsplit(d_, st, _p(hh), n, Fd)
+            L.down_slots_f(d_, st, K, Fd, n, _p(idx), _p(self.slotmap[l]), _p(buf), buf.shape[1], _p(hh), _p(hs),
+                           _p(hotp), min_slot=sp0)
+            return
+        xq, xd, hh, hq, hd, idx, hotp, n, tok_nsel = xb
         L.gate_up_slots(d_, st, gty, K, Fd, n, _p(idx), _p(self.slotmap[l]), _p(buf), buf.shape[1], _p(xq), _p(xd),
                         _p(hh), tok_nsel=tok_nsel, min_slot=sp0)
         L.quant_dn(d_, st, _p(hh), n * Fd, _p(hq), _p(hd))          # the same rows again, and the fetched ones
@@ -3393,6 +4263,8 @@ class GraphDecoder(object):
             raise ValueError("the decode caches hold %d positions (KINDI_QXG_LMAX)" % self.lmax)
         for l in range(m.L):
             if l in self.kc:
+                if T and st["k"][l].data_ptr() == self.kc[l].data_ptr():
+                    continue                         # the state's K/V are views of these caches (qwen35moe kv_share)
                 self.kc[l].zero_()
                 self.vc[l].zero_()
                 self.kc[l][:T].copy_(st["k"][l])
@@ -3541,6 +4413,8 @@ class GraphDecoder(object):
             self._cache_step(picks_of)
             self.T += 1
             self.ctx = (self.ctx + [tok])[-(m.ple_n - 1):]
+            if self.head2 is not None:
+                self._head2_run()
             return self.logits_pass[0]
         for l, (dv, gp, gb, gq) in enumerate(self.graphs):
             with torch.cuda.device(dv):

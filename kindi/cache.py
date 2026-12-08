@@ -365,6 +365,8 @@ class Openings(object):
         for i in range(len(eng.Kc)):
             eng.Kc[i][:p] = z["K%d" % i]
             eng.Vc[i][:p] = z["V%d" % i]
+        if hasattr(eng, "kv_changed"):
+            eng.kv_changed()
         self.entries[key]["used"] = time.time()
         try:
             meta = load_json(os.path.join(d, "meta.json"))

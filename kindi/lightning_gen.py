@@ -281,6 +281,10 @@ class LightningBackend(object):
             raise OverflowError("the prompt has %d tokens; context is %d" % (len(ids), self.eng.ctx))
         if req.get("_kindi_check"):
             return
+        from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)
+        ids = _text_match(self, ids, [self.cached, self.snap, getattr(self, "_prompt", None),
+                                      getattr(self.eng, "history", None), getattr(self.eng, "snap_tokens", None)],
+                            self.tok, log=self.log)
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
         from .config import DEFAULTS
         dflt = lambda k: cfg[k] if str(cfg.get(k)) != DEFAULTS.get(k) else MODEL_SAMPLING[k]  # noqa: E731

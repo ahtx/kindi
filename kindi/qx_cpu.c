@@ -65,7 +65,12 @@ void xs_release(int l, int n, const int* ids);
 
 enum { QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23, QX_Q2_0 = 42 };
 /* K-quant experts (qwen35moe files): only on the 256-value activation blocks (gate/up, and the down with qx_dn 256) */
-enum { QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14 };
+enum { QX_Q3_K = 11, QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14 };
+/* Q3_K (110 bytes: hmask [32], qs [64], 12 bytes of 6-bit scales, d): 6-bit scale s (0 .. 15), the low 4 bits in
+   byte s % 8 (s >= 8: its high nibble), the high 2 bits in byte 8 + s % 4 at bit 2 * (s / 4) */
+static inline int qx_q3k_scale(const uint8_t* sc, int s) {
+    return ((sc[s & 7] >> (4 * (s >> 3))) & 15) | (((sc[8 + (s & 3)] >> (2 * (s >> 2))) & 3) << 4);
+}
 static inline int qx_kq(int ty) { return ty == QX_Q4_K || ty == QX_Q5_K; }
 /* "nibble" forms of the i-quants for the CPU (qx_transcode): the same integer values, 4-bit codes into a 16-entry
    table per format, so a sub-block decodes with one table shuffle instead of 8 grid lookups. Type = 100 + the
@@ -110,6 +115,7 @@ static inline __attribute__((always_inline)) int qx_block(int ty, int* bytes) {
     case QX_IQ4_XS: *bytes = 136; return 256;
     case QX_IQ4_NL: *bytes = 18; return 32;
     case QX_Q2_0: *bytes = 18; return 64;
+    case QX_Q3_K: *bytes = 110; return 256;
     case QX_Q4_K: *bytes = 144; return 256;
     case QX_Q5_K: *bytes = 176; return 256;
     case QX_Q6_K: *bytes = 210; return 256;
@@ -221,6 +227,16 @@ static inline __attribute__((always_inline)) __m256i qx_codes(int ty, const uint
         v = _mm256_and_si256(_mm256_blend_epi32(v, _mm256_srli_epi16(v, 4), 0xF0), _mm256_set1_epi8(15));
         m[0] = b[2 + 2 * j]; m[1] = b[3 + 2 * j]; *dw = qx_f16(b) * qx_ndw[t];
         return _mm256_shuffle_epi8(tbl, v);
+    }
+    case QX_Q3_K: {                     /* codes (q | h << 2) - 4: q 2 bits of qs, h bit j of hmask; scale - 32 per 16 */
+        __m256i q = _mm256_loadu_si256((const __m256i*)(b + 32 + 32 * (j >> 2)));
+        q = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * (j & 3))), _mm256_set1_epi8(3));
+        __m256i h = _mm256_loadu_si256((const __m256i*)b);
+        h = _mm256_and_si256(_mm256_srl_epi16(h, _mm_cvtsi32_si128(j)), _mm256_set1_epi8(1));
+        q = _mm256_or_si256(q, _mm256_slli_epi16(h, 2));
+        m[0] = qx_q3k_scale(b + 96, 2 * j) - 32; m[1] = qx_q3k_scale(b + 96, 2 * j + 1) - 32;
+        *dw = qx_f16(b + 108);
+        return _mm256_sub_epi8(q, _mm256_set1_epi8(4));
     }
     case QX_Q6_K: {                                       /* (q - 32) codes, an int8 scale per 16 values, d */
         const int n = j >> 2, p = j & 3;
@@ -497,7 +513,7 @@ static inline __attribute__((always_inline)) void qx_r256_k(const int ty, const 
     }
     for (int i = 0; i < np; i++) out[i] = A[i];
 }
-#define QX_TYPES(F) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_Q2_0) F(QX_Q6_K) \
+#define QX_TYPES(F) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_Q2_0) F(QX_Q6_K) F(QX_Q3_K) \
                     F(QX_N_IQ3_XXS) F(QX_N_IQ3_S) F(QX_N_IQ2_S)
 /* nr rows (rb bytes apart) with np <= QX_NPMAX vectors: out[r * os + i]; returns 0 if the type or np has no copy
    here (the caller then takes the general kernels) */
@@ -567,6 +583,11 @@ static void qx_codes_ref(int ty, const uint8_t* b, int j, int8_t c[32], int* m, 
         m[0] = m[1] = (((b[4 + j / 2] >> (4 * (j & 1))) & 15) | (((sh >> (2 * j)) & 3) << 4)) - 32; *dw = qx_f16(b);
         return;
     }
+    case QX_Q3_K:
+        for (int k = 0; k < 32; k++)
+            c[k] = (int8_t)((((b[32 + 32 * (j >> 2) + k] >> (2 * (j & 3))) & 3) | (((b[k] >> j) & 1) << 2)) - 4);
+        m[0] = qx_q3k_scale(b + 96, 2 * j) - 32; m[1] = qx_q3k_scale(b + 96, 2 * j + 1) - 32; *dw = qx_f16(b + 108);
+        return;
     case QX_IQ4_NL:
         for (int k = 0; k < 16; k++) { c[k] = qx_lv4[b[2 + k] & 15]; c[k + 16] = qx_lv4[b[2 + k] >> 4]; }
         m[0] = m[1] = 1; *dw = qx_f16(b);
@@ -711,6 +732,7 @@ int qx_dequant(int ty, const uint8_t* src, long n, float* out) {
                 case QX_IQ3_S: v = d * (float)m[0] * a * sg; break;
                 case QX_IQ4_XS: v = d * (float)m[0] * (float)c[k]; break;
                 case QX_IQ4_NL: v = d * (float)c[k]; break;
+                case QX_Q3_K: v = dw * (float)m[h] * (float)c[k]; break;
                 default: v = d * (float)c[k]; break;   /* Q2_0: d * (code - 1) */
                 }
                 o[32 * j + k] = v;
@@ -727,6 +749,52 @@ static inline float qx_fp16_round(float x) { return _cvtsh_ss(_cvtss_sh(x, 0)); 
    IQ4_NL: 32) and one float step per block with the 64-value activation scale, as gate/up on 256; the card's
    KINDI_QX_DN must match (qx_gpu.cu k_down / k_down_slots) */
 int qx_dn = 32;
+/* qx_fact = 1 (KINDI_QXG_FACT, Qwen4-35B-A3B; q4perf 1.0): Q4_K / Q5_K experts on float activations, as the card's
+   k_gus4f / k_dns4f / k_xf_q4k: per 32-value sub-block c = sum q x, then A = A + c * (d sc) and A = A - (dmin mn) *
+   xs, with xs the sub-block's sum of x */
+int qx_fact = 0;
+static inline int qx_fact_on(int ty) { return qx_fact && qx_kq(ty); }
+/* sub-block sums of float rows (n values a row, n % 32 == 0) */
+static void qx_sums32(const float* x, int n, float* xs) {
+    for (int b = 0; b < n / 32; b++) {
+        float a = 0.f;
+        for (int k = 0; k < 32; k++) a += x[32 * b + k];
+        xs[b] = a;
+    }
+}
+/* a K-quant row against np float vectors (x[i]: ncols values, xs[i]: their sub-block sums) */
+static void qx_row_dotf_kq(int ty, const uint8_t* row, int ncols, int np, const float* const* x,
+                           const float* const* xs, float* acc) {
+    int bytes; qx_block(ty, &bytes);
+    float A[QX_PB];
+    for (int i = 0; i < np; i++) A[i] = 0.f;
+    for (int bk = 0; bk < ncols / 256; bk++) {
+        const uint8_t* b = row + (size_t)bk * bytes;
+        const float d = qx_f16(b), dm = qx_f16(b + 2);
+        for (int j = 0; j < 8; j++) {
+            int sc, mn;
+            const __m256i q = qx_kq_codes(ty, b, j, &sc, &mn);
+            const __m128i ql = _mm256_castsi256_si128(q), qh = _mm256_extracti128_si256(q, 1);
+            const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(ql));
+            const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(ql, 8)));
+            const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qh));
+            const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(qh, 8)));
+            const float rs = d * (float)sc, rm = dm * (float)mn;
+            const int off = 32 * (bk * 8 + j);
+            for (int i = 0; i < np; i++) {
+                const float* xv = x[i] + off;
+                __m256 a = _mm256_mul_ps(w0, _mm256_loadu_ps(xv));
+                a = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xv + 8), a);
+                a = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xv + 16), a);
+                a = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xv + 24), a);
+                const float c = qx_hsum(a);
+                A[i] = A[i] + c * rs;
+                A[i] = A[i] - rm * xs[i][bk * 8 + j];
+            }
+        }
+    }
+    for (int i = 0; i < np; i++) acc[i] = A[i];
+}
 void qx_quant_ab(const float* x, int n, int8_t* q, float* d, int ab) {
     for (int b = 0; b < n / ab; b++) {
         const float* xb = x + ab * b;
@@ -939,6 +1007,8 @@ static struct {
     const qx_layer* L;
     int T, nsel, nu;
     const int8_t* xq; const float* xd;    /* [T][K] */
+    const float* xf; float* xsum;         /* qx_fact: the float input [T][K] and its sub-block sums [T][K / 32] */
+    float* hsum;                          /* qx_fact: the down input's sub-block sums [pairs][F / 32] */
     const uint8_t* mg[1024]; const uint8_t* mu_[1024]; const uint8_t* md[1024];   /* per union expert */
     int* pstart; int* ptok;               /* pairs of union expert u: [pstart[u], pstart[u + 1]) */
     float* h; int8_t* hq; float* hd;      /* [pairs][F] */
@@ -955,7 +1025,7 @@ static struct {
     _Atomic long next1[2], next3[2];
     long items1[2], items3[2];
 } C;
-static struct { int8_t* xq; float* xd; int* tpair; int* pstart; int* ptok; int* cnt; int* umap; int* uexp;
+static struct { float* xsum; float* hsum; int8_t* xq; float* xd; int* tpair; int* pstart; int* ptok; int* cnt; int* umap; int* uexp;
                 float *h, *hd, *val; int8_t* hq; size_t tcap, pcap, ecap; } B;
 static struct { long long calls, experts, pairs, bytes; double sec; } QST;
 /* the last call's phases per layer handle (KINDI_QXG_TIMELINE; CLOCK_MONOTONIC ns, thread 0's view): enter, pool
@@ -1018,7 +1088,7 @@ static void qx_job(int t, int nact, void* arg) {
             }
             continue;
         }
-        if (qx_one && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {   /* few pairs: the constant-np kernels */
+        if (qx_one && !qx_fact_on(L->tgu) && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {   /* few pairs: the constant-np kernels */
             const int p0 = C.pstart[u], np = C.pstart[u + 1] - p0;
             const int8_t* q[QX_NPMAX]; const float* d[QX_NPMAX];
             for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
@@ -1037,6 +1107,17 @@ static void qx_job(int t, int nact, void* arg) {
             const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
             const int8_t* q[QX_PB]; const float* d[QX_PB];
             for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
+            if (qx_fact_on(L->tgu)) {
+                const float* xf[QX_PB]; const float* xs[QX_PB];
+                for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; xf[i] = C.xf + (size_t)tk * L->K; xs[i] = C.xsum + (size_t)tk * (L->K / 32); }
+                for (int r = r0; r < r1; r++) {
+                    float g[QX_PB], v[QX_PB];
+                    qx_row_dotf_kq(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, xf, xs, g);
+                    qx_row_dotf_kq(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, xf, xs, v);
+                    for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
+                }
+                continue;
+            }
             for (int r = r0; r < r1; r++) {
                 float g[QX_PB], v[QX_PB];
                 qx_row_dot256_n(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, q, d, g, 256);
@@ -1050,7 +1131,8 @@ static void qx_job(int t, int nact, void* arg) {
     QX_PH(2);
     /* step 2: quantize h */
     while ((a = atomic_fetch_add_explicit(&C.next[1], 1, memory_order_relaxed)) < C.items[1])
-        if (qx_dn == 256) qx_quant256(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32));
+        if (qx_fact_on(L->tdn)) qx_sums32(C.h + (size_t)a * L->F, L->F, C.hsum + (size_t)a * (L->F / 32));
+        else if (qx_dn == 256) qx_quant256(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32));
         else if (qx_dn == 64) qx_quant_ab(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32), 64);
         else qx_quant(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32));
     moe_pool_barrier();
@@ -1092,7 +1174,7 @@ static void qx_job(int t, int nact, void* arg) {
             }
             continue;
         }
-        if (qx_one && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {
+        if (qx_one && !qx_fact_on(L->tdn) && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {
             const int p0 = C.pstart[u], np = C.pstart[u + 1] - p0;
             const int8_t* q[QX_NPMAX]; const float* d[QX_NPMAX];
             for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
@@ -1111,6 +1193,16 @@ static void qx_job(int t, int nact, void* arg) {
             const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
             const int8_t* q[QX_PB]; const float* d[QX_PB];
             for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
+            if (qx_fact_on(L->tdn)) {
+                const float* hf[QX_PB]; const float* hs[QX_PB];
+                for (int i = 0; i < np; i++) { hf[i] = C.h + (size_t)(p0 + i) * L->F; hs[i] = C.hsum + (size_t)(p0 + i) * (L->F / 32); }
+                for (int r = r0; r < r1; r++) {
+                    float v[QX_PB];
+                    qx_row_dotf_kq(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, hf, hs, v);
+                    for (int i = 0; i < np; i++) C.val[(size_t)(p0 + i) * L->K + r] = v[i];
+                }
+                continue;
+            }
             for (int r = r0; r < r1; r++) {
                 float v[QX_PB];
                 if (qx_dn >= 64) qx_row_dot256_n(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, q, d, v, qx_dn);
@@ -1166,10 +1258,11 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
     if (qx_ph_l >= 0) { memset(qx_ph[l], 0, sizeof qx_ph[l]); qx_ph[l][0] = ts0.tv_sec * 1000000000LL + ts0.tv_nsec; }
     const qx_layer* L = &QL[l];
     const size_t np = (size_t)T * nsel;
-    if ((size_t)T > B.tcap) { QX_GROW(B.xq, (size_t)T * L->K, int8_t); QX_GROW(B.xd, (size_t)T * L->K / 32, float); QX_GROW(B.tpair, np, int); B.tcap = T; }
+    if ((size_t)T > B.tcap) { QX_GROW(B.xq, (size_t)T * L->K, int8_t); QX_GROW(B.xd, (size_t)T * L->K / 32, float); QX_GROW(B.xsum, (size_t)T * L->K / 32, float); QX_GROW(B.tpair, np, int); B.tcap = T; }
     if (np > B.pcap) {
         QX_GROW(B.ptok, np, int); QX_GROW(B.h, np * 4096, float); QX_GROW(B.hq, np * 4096, int8_t);
-        QX_GROW(B.hd, np * 4096 / 32, float); QX_GROW(B.val, np * L->K, float); B.pcap = np;
+        QX_GROW(B.hd, np * 4096 / 32, float); QX_GROW(B.val, np * L->K, float); QX_GROW(B.hsum, np * 4096 / 32, float);
+        B.pcap = np;
         if ((size_t)T > B.tcap) B.tcap = T;
         free(B.tpair); B.tpair = malloc(sizeof(int) * np);
     }
@@ -1180,7 +1273,10 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
     }
     if (L->F > 4096 || L->E > 1024) return -3;
     if (L->K % 256) return -4;
-    for (int t = 0; t < T; t++) qx_quant256(x + (size_t)t * L->K, L->K, B.xq + (size_t)t * L->K, B.xd + (size_t)t * (L->K / 256));
+    if (qx_fact_on(L->tgu))                    /* float activations: the input as given, its sub-block sums */
+        for (int t = 0; t < T; t++) qx_sums32(x + (size_t)t * L->K, L->K, B.xsum + (size_t)t * (L->K / 32));
+    else
+        for (int t = 0; t < T; t++) qx_quant256(x + (size_t)t * L->K, L->K, B.xq + (size_t)t * L->K, B.xd + (size_t)t * (L->K / 256));
     int nu = 0;
     for (size_t i = 0; i < np; i++) if (ids[i] < 0 || ids[i] >= L->E) return -2;
     for (int e = 0; e < L->E; e++) B.umap[e] = -1;
@@ -1212,6 +1308,7 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
         }
     const int nthr = moe_pool_threads();
     C.L = L; C.T = T; C.nsel = nsel; C.nu = nu; C.xq = B.xq; C.xd = B.xd;
+    C.xf = x; C.xsum = B.xsum; C.hsum = B.hsum;
     C.pstart = B.pstart; C.ptok = B.ptok; C.h = B.h; C.hq = B.hq; C.hd = B.hd; C.val = B.val;
     C.tpair = B.tpair; C.w = w; C.out = out; C.parts = parts;
     /* work items: enough to keep every thread busy, small enough to balance (rows of 640-wide gate/up, 2560 down) */

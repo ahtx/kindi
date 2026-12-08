@@ -1,0 +1,53 @@
+{
+ "reference": "reference-ornith-1.5-35b-a3b.jsonl",
+ "rule": "third witness (lead, 2026-12-03): a gate position where the exact fp32 reference's top-2 margin is under the near-tie limit is scored as a near-tie, whichever of the two tokens Kindi picks",
+ "source": "kindi/qwen35moe_ref.py (fp32, dequantized weights, fp32 activations; last change c76a642), file Ornith-1.5-35B-Q4_K_M.gguf sha256 42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f, teacher-forced on the reference row's ids + generated tokens",
+ "run": "2026-12-03, 396 s, the fp32 reference run of kindi/qwen35moe_ref.py on an x86 host",
+ "rows": [
+  {
+   "prompt": 8,
+   "pos": 0,
+   "top2": [
+    [
+     248069,
+     -1.720519055638924
+    ],
+    [
+     248046,
+     -2.601202000890389
+    ]
+   ],
+   "margin": 0.8807
+  },
+  {
+   "prompt": 8,
+   "pos": 1,
+   "top2": [
+    [
+     198,
+     -0.6499822854519781
+    ],
+    [
+     271,
+     -0.9276569604397711
+    ]
+   ],
+   "margin": 0.2777
+  },
+  {
+   "prompt": 8,
+   "pos": 2,
+   "top2": [
+    [
+     1919,
+     -1.9079922908430724
+    ],
+    [
+     2,
+     -2.0832194560652404
+    ]
+   ],
+   "margin": 0.1752
+  }
+ ]
+}

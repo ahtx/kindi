@@ -214,6 +214,15 @@ def _site_cell(sites):
     return first if len(sites) == 1 else "%s (+%d more)" % (first, len(sites) - 1)
 
 
+# Switches that exist in the code but are deliberately left out of the published reference: parked, unsafe work that
+# a user must not turn on. Each needs a reason here.
+HIDDEN = {
+    # NPU/CPU overlap for prompt reading (kindi/kcpu.c, parked for 1.1): hard-reset an Orange Pi 5 twice under full
+    # CPU + NPU load; off unless set to 1 (lead, 2026-12-03: dormant in 1.0, not documented)
+    "KINDI_PF_PIPE",
+}
+
+
 def render(env_paths=None):
     keys = config_keys()
     envs = env_vars(env_paths)
@@ -226,7 +235,7 @@ def render(env_paths=None):
         default = "`%s`" % _cell(k["default"]) if k["default"] else "(empty)"
         lines.append("| `%s` | %s | %s | %s |" % (k["key"], k["type"], default, _cell(k["description"])))
     lines += [""] + ENV_HEADER.splitlines() + ["", "| variable | default | read in |", "|---|---|---|"]
-    skip = {"KINDI_" + k["key"].upper() for k in keys}
+    skip = {"KINDI_" + k["key"].upper() for k in keys} | HIDDEN
     for name in sorted(set(envs) - skip):
         lines.append("| `%s` | %s | %s |" % (name, _default_cell(envs[name]["defaults"]),
                                              _site_cell(envs[name]["sites"])))

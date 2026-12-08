@@ -43,7 +43,9 @@ def gpu_lib(cache):
     """dsv41_gpu.cu built with nvcc (KINDI_NVCC, default /usr/local/cuda/bin/nvcc) for the card's architecture
     (KINDI_CUDA_ARCH, default sm_86); dsv41_cpu.c loads it with dlopen"""
     src = open(os.path.join(HERE, "dsv41_gpu.cu"), encoding="utf-8").read()
-    hdr = open(os.path.join(HERE, "dsv41_gpu_fwd.cuh"), encoding="utf-8").read()
+    # its includes are part of the cache key (a change in any of them rebuilds the library)
+    hdr = "".join(open(os.path.join(HERE, h), encoding="utf-8").read()
+                  for h in ("dsv41_gpu_fwd.cuh", "dsv41_mx_mma.cuh"))
     arch = os.environ.get("KINDI_CUDA_ARCH", "sm_86")
     tag = hashlib.sha1((arch + src + hdr).encode()).hexdigest()[:12]
     so = os.path.join(cache, "dsv41_gpu_%s.so" % tag)
@@ -91,17 +93,19 @@ def gpu2_libs(cache):
     if want:
         devs = [d for d in cuda_devices() if str(d[0]) in want.split(",")]
     src = open(os.path.join(HERE, "dsv41_gpu2.cu"), encoding="utf-8").read()
+    # (its include, dsv41_mxb.cuh, is part of the cache key: a change rebuilds the library)
+    src_key = src + open(os.path.join(HERE, "dsv41_mxb.cuh"), encoding="utf-8").read()
     nvcc = os.environ.get("KINDI_NVCC2", "/usr/local/cuda-12.4/bin/nvcc")
     libs = []
     for dev, name, cc, mem in devs:
         arch = "sm_%d" % cc
-        tag = hashlib.sha1((arch + src).encode()).hexdigest()[:12]
+        tag = hashlib.sha1((arch + src_key).encode()).hexdigest()[:12]
         so = os.path.join(cache, "dsv41_gpu2_%s.so" % tag)
         if not os.path.exists(so):
             cu = os.path.join(cache, "dsv41_gpu2_%s.cu" % tag)
             open(cu, "w", encoding="utf-8").write(src)
             subprocess.check_call([nvcc, "-O3", "-arch=" + arch, "-shared", "-Xcompiler", "-fPIC", "-fmad=false",
-                                   "-Wno-deprecated-gpu-targets", "-o", so + ".tmp", cu, "-lcuda"])
+                                   "-Wno-deprecated-gpu-targets", "-I", HERE, "-o", so + ".tmp", cu, "-lcuda"])
             os.replace(so + ".tmp", so)
         own = os.path.join(cache, "dsv41_gpu2_%s_dev%d.so" % (tag, dev))   # one file per card: its own runtime state
         if not os.path.exists(own):
@@ -185,6 +189,10 @@ def lib():
         L.dsv_forward.restype = I
         L.dsv_forward2.argtypes = [V, I, V]
         L.dsv_forward2.restype = I
+        L.dsv_forwardK.argtypes = [V, I, I, V]
+        L.dsv_forwardK.restype = I
+        L.dsv_lm_default.argtypes = []
+        L.dsv_lm_default.restype = I
         L.dsv_set_flags.argtypes = [I]
         L.dsv_get_flags.restype = I
         L.dsv_pos.restype = I
@@ -507,13 +515,16 @@ class Model(object):
 
     def reset(self):
         lib().dsv_reset()
+        self._aligned_upto = 0
         self.hist = []
         self.rings.clear()
         self.ring_step = self.ring_every
 
     def _ring_init(self):
         self.ring_bytes = int(lib().dsv_ring_size())
-        ev, t2 = int(os.environ.get("KINDI_DSV_RING_EVERY", "1024")), 2 * self.tmax
+        # (with KINDI_DSV_LM = K >= 4: a multiple of K tmax, the layer-major forward's span)
+        lm = self.lm_chunks()
+        ev, t2 = int(os.environ.get("KINDI_DSV_RING_EVERY", "1024")), max(2, lm if lm >= 4 else 2) * self.tmax
         self.ring_every = -(-ev // t2) * t2 if ev > 0 and self.ring_bytes > 0 else 0
         self.ring_max = max(2, int(os.environ.get("KINDI_DSV_RING_MAX", "256")))
         self.rings = {}                                  # position -> (sha1 of hist[:position], host copy)
@@ -524,6 +535,17 @@ class Model(object):
         """the tokens from pos on change: checkpoints past pos no longer match the caches on the card"""
         for q in [q for q in self.rings if q > pos]:
             del self.rings[q]
+
+    def lm_chunks(self):
+        """KINDI_DSV_LM: prompt chunks per layer-major forward (default: 4 on an sm_80+ card holding whole layers, else
+        2, the pairs path)"""
+        v = os.environ.get("KINDI_DSV_LM")
+        if v:
+            return int(v)
+        try:
+            return int(lib().dsv_lm_default())
+        except AttributeError:
+            return 2
 
     def _ring_save(self):
         """a ring checkpoint at the current position when it is a multiple of ring_every"""
@@ -566,6 +588,7 @@ class Model(object):
             raise RuntimeError("dsv41: ring checkpoint restore failed")
         del self.hist[q:]
         self._ring_drop_after(q)
+        self._aligned_upto = q                            # (ring checkpoints sit at ends of full-read chunk spans)
         self.ring_stats["restored"] += 1
 
     def rewind(self, pos):
@@ -575,6 +598,7 @@ class Model(object):
         if not 0 <= pos <= self.pos:
             raise ValueError("dsv41: rewind to %d, position is %d" % (pos, self.pos))
         lib().dsv_set_pos(pos)
+        self._aligned_upto = min(getattr(self, "_aligned_upto", 0), pos)
         del self.hist[pos:]
         self._ring_drop_after(pos)
 
@@ -626,6 +650,55 @@ class Model(object):
         pair_chunk = plain_chunk
         if adaptive and len(ids) >= 8192:
             pair_chunk = 1024
+        # P5 lever 1 (KINDI_DSV_LM = K, even, 4 .. 8): K full chunks at a time, layer-major in two groups (the host's
+        # routed experts of K / 2 chunks per layer at once); the rest goes through the pairs below
+        lm = self.lm_chunks()
+        while (lm >= 4 and not all_logits and os.environ.get("KINDI_PIPE", "1") != "0" and len(ids) - a0 >= lm * pair_chunk
+               and pair_chunk > 8):
+            last = len(ids) - a0 == lm * pair_chunk
+            self._check_cancel()
+            p0 = self.pos
+            r = lib().dsv_forwardK(ids[a0:].ctypes.data, pair_chunk, lm, out.ctypes.data if last else None)
+            if r == 1:
+                break
+            if r:
+                raise RuntimeError("dsv41: forwardK failed")
+            self.hist.extend(int(x) for x in ids[a0:a0 + lm * pair_chunk])
+            if push and getattr(self, "dspark", False):
+                n = min(pair_chunk, 128)
+                lib().dsv_dspark_push(pair_chunk - n, n, p0 + lm * pair_chunk - n)
+            a0 += lm * pair_chunk
+            if push:
+                self._ring_save()
+        # the tail (P5, KINDI_DSV_TAIL, default 1): the rest after the full K-chunk forwards goes through one more
+        # K-chunk (or pair) forward of equal shorter chunks instead of a pair and single chunks of the full size (an 8K
+        # prompt read its last 1,876 tokens at 175 tok/s against 275 for the rest). The split depends on the prompt's
+        # length only, and a resume from a ring copy (at a multiple of K tmax) splits the same tail.
+        rem = len(ids) - a0
+        if (not all_logits and os.environ.get("KINDI_DSV_TAIL", "1") != "0" and os.environ.get("KINDI_PIPE", "1") != "0"
+                and pair_chunk > 8):
+            for k in ((lm, 2) if lm >= 4 else (2,)):
+                t = rem // k
+                if t < 64 or t > pair_chunk:
+                    continue
+                self._check_cancel()
+                p0 = self.pos
+                last = k * t == rem
+                fn = (lambda: lib().dsv_forwardK(ids[a0:].ctypes.data, t, k, out.ctypes.data if last else None)) if k > 2 \
+                    else (lambda: lib().dsv_forward2(ids[a0:].ctypes.data, t, out.ctypes.data if last else None))
+                r = fn()
+                if r == 1:
+                    continue
+                if r:
+                    raise RuntimeError("dsv41: tail forward failed")
+                self.hist.extend(int(x) for x in ids[a0:a0 + k * t])
+                if push and getattr(self, "dspark", False):
+                    n = min(t, 128)
+                    lib().dsv_dspark_push(t - n, n, p0 + k * t - n)
+                a0 += k * t
+                if push:
+                    self._ring_save()
+                break
         # prompt chunks: two full chunks at a time through the pipelined path (KINDI_PIPE=0: off)
         while (not all_logits and os.environ.get("KINDI_PIPE", "1") != "0" and len(ids) - a0 >= 2 * pair_chunk
                and pair_chunk > 8):
@@ -699,6 +772,13 @@ class Model(object):
                     best = (e["n"], p)
         return best
 
+    @property
+    def chunk_unit(self):
+        """the span of forward()'s full prompt steps from position 0: K tmax (layer-major, KINDI_DSV_LM = K >= 4), else
+        a pair of chunks. A read that starts at a multiple of it splits the rest exactly as a read from 0 does."""
+        lm = self.lm_chunks()
+        return (lm if lm >= 4 else 2) * self.tmax
+
     def prefill_cached(self, ids, cache_dir=None):
         """Prompt cache for agent turns: the tokens already in the caches are kept. The common prefix of ids and the
         current context is not computed again; the position is rewound to the end of that prefix (rounded down to an
@@ -711,6 +791,8 @@ class Model(object):
         while c < n and ids[c] == self.hist[c]:
             c += 1
         c -= c % 2
+        if os.environ.get("KINDI_DSV_RESUME_ALIGN", "0") == "1":   # opt-in (each resume re-reads up to K tmax)
+            return self._prefill_aligned(ids, c, cache_dir)
         ring = 0
         if c < self.pos - self.tmax:
             # beyond the window ring: the nearest ring checkpoint at or before c, else compute from the start
@@ -732,6 +814,46 @@ class Model(object):
         elif c < self.pos:
             self.rewind(c)
         return self.forward(ids[c:]), len(ids) - c
+
+    def _prefill_aligned(self, ids, c, cache_dir):
+        """prefill_cached with the same bits as a full read (KINDI_DSV_RESUME_ALIGN=1, opt-in): the read restarts at a
+        multiple of chunk_unit at or before the common prefix c, so the tokens after it go through the same chunks
+        (the same prompt-chunk arithmetic and card share) as in a read from position 0. Without it, a resume
+        recomputed the last few tokens through the small-batch path, whose sums are the CPU's, while a full read had
+        them in a prompt chunk (the card's): a near-tie could give another greedy text for the same prompt. The start is
+        the latest of: the current state rewound (within the window ring's reach), a ring checkpoint, a saved state on
+        disk, each at a multiple of chunk_unit; else position 0."""
+        u = self.chunk_unit
+        want = c - c % u
+        start, how = 0, None
+        # the state on the card holds full-read chunks only up to _aligned_upto (past it: a tail, single chunks, decoded
+        # tokens), so a rewind may not go beyond that
+        if want and want <= min(self.pos, getattr(self, "_aligned_upto", 0)) and want >= self.pos - self.tmax and \
+                self.hist[:want] == ids[:want]:
+            start, how = want, "rewind"
+        if start < want:
+            q = self.ring_lookup(want)
+            if q > start and q % u == 0:
+                start, how = q, "ring"
+        if cache_dir and start < want:
+            n, path = self.checkpoint_lookup(ids[:want + 1], cache_dir)
+            if n > start and n % u == 0:
+                p = lib().dsv_state_load(path.encode())
+                if p == n:
+                    self.hist = list(ids[:n])
+                    self._ring_drop_after(n)
+                    self._aligned_upto = n
+                    start, how = n, "disk"
+        if how == "ring":
+            self.ring_restore(start)
+            self.ring_stats["tokens_saved"] += start
+        if start == 0:
+            self.reset()
+        elif start < self.pos:
+            self.rewind(start)
+        lg = self.forward(ids[start:])
+        self._aligned_upto = start + (len(ids) - start) // u * u
+        return lg, len(ids) - start
 
     def dspark_load(self, d):
         """the DSpark drafter converted by kindi.dsv41_dspark (d/kindi-dspark.bin + .json); needs KINDI_DSV_GPU=2"""

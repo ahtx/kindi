@@ -899,17 +899,40 @@ class TPEngine(object):
         _chunk.reserve(self)                       # the chunked prompt path's buffers, before the context fit
         reserve = int(os.environ.get("KINDI_MEM_RESERVE_MB", "32")) * 2 ** 20
         ns = _slots.wanted() if self.W == 1 else 1
-        if ns > 1:
+        # the tensor-core plans are CUDA graphs built after the fit; the driver's memory for them is measured (spec.py)
+        gb = int(getattr(self, "graph_bytes", 0) or 0)
+        if gb:
+            from .spec import TC_GRAPHS
+            reserve += TC_GRAPHS * gb
+        tcl = getattr(self.cards[0], "tc_layout", False)   # slots need the tensor-core plans (the engine says so below)
+
+        def fit_for(n):
+            if n == 1 or not tcl:
+                return min((s.free_bytes() - reserve) // s.per_pos_bytes() for s in self.cards) // 256 * 256
             # decode slots: N K/V caches and N - 1 more GDN states, each slot's plans and the batched plans (slots.py)
-            extra = (ns - 1) * (_slots.state_bytes(self.cards[0]) + _slots.PLAN_MB * 2 ** 20) + ns * _slots.PLAN_MB * 2 ** 20
-            fit = (self.cards[0].free_bytes() - reserve - extra) // (ns * self.cards[0].per_pos_bytes()) // 256 * 256
-        else:
-            fit = min((s.free_bytes() - reserve) // s.per_pos_bytes() for s in self.cards) // 256 * 256
+            plan = max(_slots.PLAN_MB * 2 ** 20, _slots.SLOT_GRAPHS * gb)
+            extra = (n - 1) * (_slots.state_bytes(self.cards[0]) + plan) + n * max(_slots.PLAN_MB * 2 ** 20, gb)
+            return (self.cards[0].free_bytes() - reserve - extra) // (n * self.cards[0].per_pos_bytes()) // 256 * 256
+        fit = fit_for(ns)
+        asked = ns
+        while ns > 1 and tcl and fit < min(int(ctx), _slots.MIN_CTX):
+            ns -= 1                                  # fewer slots rather than a start that runs out of memory
+            fit = fit_for(ns)
+        if ns < asked:
+            os.environ["KINDI_SLOTS"] = str(ns)      # (the other readers of KINDI_SLOTS: slots.wanted)
+            log("decode slots: %d slots do not fit with %d tokens of context each in this card's memory; using %d "
+                "(KINDI_SLOTS and KINDI_CTX set the trade)" % (asked, min(int(ctx), _slots.MIN_CTX), ns))
         self.ctx = int(min(int(ctx), fit))
         if self.ctx < 1024:
-            raise SystemExit("kindi: not enough GPU memory for a 1024-token context")
+            with cp.cuda.Device(self.cards[0].card):
+                free, total = cp.cuda.runtime.memGetInfo()
+            raise SystemExit("kindi: not enough GPU memory for a 1024-token context (%d MiB free of %d after the weights). "
+                             "Another program holds this card's memory: a running Kindi server does (kindi bench and "
+                             "kindi verify load their own engine). Stop the server, run the command, then start the "
+                             "server again." % (free // 2 ** 20, total // 2 ** 20))
         if self.ctx < int(ctx):
-            log("context reduced from %d to %d tokens to fit the GPU memory" % (int(ctx), self.ctx))
+            log("context reduced from %d to %d tokens to fit the GPU memory%s" % (
+                int(ctx), self.ctx, " (each of the %d decode slots has its own)" % ns if ns > 1 else ""))
         for s in self.cards:
             s.alloc_ctx(self.ctx)
         for s in self.cards:
@@ -929,7 +952,13 @@ class TPEngine(object):
             if not getattr(self, "tc", False):
                 log("decode slots: need the tensor-core plans (KINDI_TC=1 on one card); one slot")
             else:
-                self.slots = _slots.SlotSet(self, ns, log)
+                try:
+                    self.slots = _slots.SlotSet(self, ns, log)
+                except (cp.cuda.memory.OutOfMemoryError, RuntimeError) as e:
+                    if not isinstance(e, cp.cuda.memory.OutOfMemoryError) and "cuGraphInstantiate" not in str(e):
+                        raise
+                    raise SystemExit("kindi: %d decode slots with %d tokens of context each do not fit in this card's "
+                                     "memory (%s). Lower KINDI_SLOTS or KINDI_CTX." % (ns, self.ctx, e))
         log("plan engine ready: %d card%s, ctx %d, K/V q8_0, weights %s (%.1fs)" % (self.W, "s" if self.W > 1 else "", self.ctx, ("5-trit lane" if self.cards[0].g5l else "5-trit") if self.cards[0].g5 else "2-bit", time.time() - t0))
 
     def _auto_split(self, ctx, log):

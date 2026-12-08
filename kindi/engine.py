@@ -88,10 +88,45 @@ def _upload(a):
 
 
 class Kernels(object):
-    def __init__(self):
-        mod = cp.RawModule(code=open(CU, encoding="utf-8").read())
-        for k in KERNELS:
-            setattr(self, k, mod.get_function(k))
+    def __init__(self, log=print):
+        src = open(CU, encoding="utf-8").read()
+        # the decode GEMV without a per-launch table build (1.0 R1, g4v.cu): sm_80 and later, KINDI_G4V=0: k_g4
+        major = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["major"]
+        g4v = major >= 8 and not cp.cuda.runtime.is_hip and os.environ.get("KINDI_G4V", "1") != "0"
+        if g4v:
+            src += "\n" + open(os.path.join(os.path.dirname(CU), "g4v.cu"), encoding="utf-8").read()
+        # KINDI_G4Q (auto, 1, 2, 0): the decode GEMV on int8 dot products (g4q.cu, k_g4q: a table lookup per packed
+        # byte and one dp4a per four weights; the input quantized to int8 per 32 columns), sm_61+. auto: the Bonsai
+        # 4B and 9B (widths 2560 and 4096: Engine.gemv), where the gates passed; 1: every model; 2: k_g4t (k_g4v's
+        # arithmetic with a digit table: the same bits, measured no faster); 0: off
+        minor = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["minor"]
+        g4mode = os.environ.get("KINDI_G4Q", "auto")
+        g4q = major * 10 + minor >= 61 and not cp.cuda.runtime.is_hip and g4mode in ("auto", "1", "2")
+        base = src
+        if g4q:
+            src += "\n#define G4Q_AB %d\n" % int(os.environ.get("KINDI_G4Q_AB", "32"))
+            src += open(os.path.join(os.path.dirname(CU), "g4q.cu"), encoding="utf-8").read()
+        try:
+            mod = cp.RawModule(code=src)
+            fns = {k: mod.get_function(k) for k in KERNELS}
+            if g4q:
+                mod.get_function("k_g4q" if g4mode in ("auto", "1") else "k_g4t")
+        except Exception as e:  # noqa: BLE001
+            # k_g4q's PTX does not load everywhere (GTX 1080, driver 470, NVRTC 10.2: CUDA_ERROR_INVALID_PTX at module
+            # load): then the module without g4q.cu, the decode GEMV of 0.9
+            if not g4q:
+                raise
+            log("KINDI_G4Q: the int8 decode kernels do not load on this card and driver (%s: %s); using the previous "
+                "decode kernels" % (type(e).__name__, str(e).splitlines()[0][:120] if str(e) else ""))
+            g4q, src = False, base
+            mod = cp.RawModule(code=src)
+            fns = {k: mod.get_function(k) for k in KERNELS}
+        for k, f in fns.items():
+            setattr(self, k, f)
+        self.k_g4v = mod.get_function("k_g4v") if g4v else None
+        self.g4mode = g4mode
+        self.k_g4q = mod.get_function("k_g4q") if g4q and g4mode in ("auto", "1") else None
+        self.k_g4t = mod.get_function("k_g4t") if g4q and g4mode == "2" else None
 
 
 
@@ -141,7 +176,7 @@ class Engine(object):
         if self.NV % self.NK or self.NH != self.NHKV * 4:
             raise SystemExit("kindi: unsupported grouped head dimensions")
         self.inv_freq = np.float64(self.dims["rope_base"]) ** (-2.0 * np.arange(self.dims["rope_dim"] // 2) / self.dims["rope_dim"])
-        self.k = Kernels()
+        self.k = Kernels(log=log)
         self._f32 = {}
         self.split_groups = int(os.environ.get("KINDI_SPLIT_GROUPS", "128"))   # column-split a single GEMV below this many 16-row groups per SM
         # one GEMV block per multiprocessor (K420: 1 SMX, K1200: 4 SMMs); a 16-row group stays in one warp, so the
@@ -367,6 +402,33 @@ class Engine(object):
             else:
                 args += [a[0][0], a[0][1], outs[0], np.int32(0)]
         R0, C = int(a[0][2]), int(a[0][3])
+        if self.k.k_g4t is not None and C % 512 == 0 and all(int(t[2]) % 4 == 0 and int(t[2]) <= 65536 for t in a):
+            rmax = max(int(t[2]) for t in a)
+            self.k.k_g4t(((rmax // 4 + 7) // 8, len(a)), (256,), tuple(args) + (x, a[0][3]))
+            if lo is not None:
+                self.lora_add(lo, x, outs)
+            return 1
+        if self.k.k_g4q is not None and (self.k.g4mode == "1" or self.D in (2560, 4096)) and C % 512 == 0 and all(int(t[2]) % 4 == 0 and int(t[2]) <= 65536 for t in a):
+            rmax = max(int(t[2]) for t in a)
+            # warps per row quad: the fewest that give every SM at least 4 blocks (small matrices), at most one per
+            # 512-column phase (KINDI_G4Q_NS fixes it)
+            ns = int(os.environ.get("KINDI_G4Q_NS", "1"))    # (0: the auto split; it measured no faster on a 3080)
+            if not ns:
+                ns, quads = 1, rmax // 4
+                while ns < 8 and ns * 2 <= C // 512 and (quads * ns + 7) // 8 * len(a) < 4 * self.nsm:
+                    ns *= 2
+            per = 8 // ns
+            self.k.k_g4q(((rmax // 4 + per - 1) // per, len(a)), (256,), tuple(args) + (x, a[0][3], np.int32(ns)))
+            if lo is not None:
+                self.lora_add(lo, x, outs)
+            return 1
+        if self.k.k_g4v is not None and C % 512 == 0 and all(int(t[2]) % 4 == 0 and int(t[2]) <= 65536 for t in a):
+            # (not the output head: there k_g4's persistent blocks read at 611 GB/s on a 3080, k_g4v at 270)
+            rmax = max(int(t[2]) for t in a)
+            self.k.k_g4v(((rmax // 4 + 7) // 8, len(a)), (256,), tuple(args) + (x, a[0][3]))
+            if lo is not None:
+                self.lora_add(lo, x, outs)
+            return 1
         if len(a) == 1 and self.nsm > 1 and (R0 >> 4) < self.split_groups * self.nsm and (C >> 9) >= self.nsm:
             # few row groups for many columns (the 4B's 2560-row outputs): each block takes 1/nsm of the columns of
             # every row, so a phase has 4x the work for the same table build and barriers; then add the parts
@@ -565,10 +627,10 @@ class Engine(object):
         return int(self.hs_tokc[int(self.aout[0])])
 
     def generate(self, ids, n):
-        """Greedy: the n tokens after the prompt ids (fresh state)."""
+        """Greedy: the n tokens after the prompt ids (fresh state). The prompt goes through feed_batch (the chunk path
+        for long prompts, as the server reads it), so kindi verify's long row tests that path."""
         self.reset()
-        for i, t in enumerate(ids[:-1]):
-            self.feed(t, i)
+        self.feed_batch(list(ids[:-1]), 0)
         pos = len(ids)
         out = [self.step(ids[-1], pos - 1)]
         while len(out) < n:

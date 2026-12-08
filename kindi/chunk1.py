@@ -18,12 +18,42 @@ OWN1 = ("k_mm_g4", "k_mm_g4s", "k_mm_g4k", "k_gdn_conv_T", "k_gdn_delta_T", "k_a
 
 
 class Chunk1Kernels(object):
-    def __init__(self):
+    def __init__(self, mma_default="1", q32_default="0"):
         base = open(os.path.join(_c.HERE, "kindi.cu"), encoding="utf-8").read()
         wr, self.nptr = _c._wrappers(base, WRAP1)
         own = open(os.path.join(_c.HERE, "chunk.cu"), encoding="utf-8").read()
         own1 = open(os.path.join(_c.HERE, "chunk1.cu"), encoding="utf-8").read()
-        mod = cp.RawModule(code=base + "\n" + wr + "\n" + own + "\n" + own1)
+        major = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["major"]
+        # int8 tensor cores for the prompt GEMM (1.0 R1, chunk1mma.cu): sm_80 and later; KINDI_CHUNK_MMA=0: fp32,
+        # =1: on; unset: mma_default (see reserve)
+        self.mma = (major >= 8 and not cp.cuda.runtime.is_hip
+                    and os.environ.get("KINDI_CHUNK_MMA", mma_default) not in ("0", ""))
+        mma = open(os.path.join(_c.HERE, "chunk1mma.cu"), encoding="utf-8").read() if self.mma else ""
+        if self.mma and os.environ.get("KINDI_CHUNK_ATTN_MMA", "1") != "0":
+            mma += "\n" + open(os.path.join(_c.HERE, "chunk1att.cu"), encoding="utf-8").read()
+        # the embedding rows of T tokens in one launch (1.0 R1): k_deq_emb3's text with the row from rows[blockIdx.y]
+        # and the output row blockIdx.y (the same arithmetic; the per-token launches cost ~45 us a token from Python)
+        prm, body = _c._kernel_text(base, "k_deq_emb3")
+        emb = ""
+        if "int row, int C, int HB" in prm:
+            emb = ('extern "C" __global__ void k_deq_emb3_T(' + prm.replace("int row,", "const int* __restrict__ rows, int ldh,") +
+                   "){\n  const int row = rows[blockIdx.y]; h += (long long)blockIdx.y * ldh;\n" + body[1:])
+        mma = mma + "\n" + emb
+        mod = cp.RawModule(code=base + "\n" + wr + "\n" + own + "\n" + own1 + "\n" + mma)
+        self.k_deq_emb3_T = mod.get_function("k_deq_emb3_T") if "k_deq_emb3_T(" in emb else None
+        if self.mma:
+            self.k_mm_g4_mma = mod.get_function("k_mm_g4_mma")
+            self.k_q8x_T2 = mod.get_function("k_q8x_T2")
+            # 32-column activation scales (less rounding error), opt-in until gated
+            self.q32 = os.environ.get("KINDI_CHUNK_Q32", q32_default) == "1"
+            if self.q32:
+                self.k_q8x_T2 = mod.get_function("k_q8x32_T2")
+                self.k_mm_g4_mma = mod.get_function("k_mm_g4_mma32")
+            self.k_att_mma_T = mod.get_function("k_att_mma_T") if "k_att_mma_T" in mma else None
+            self.k_gdn_delta4_T = mod.get_function("k_gdn_delta4_T") if os.environ.get("KINDI_CHUNK_GDN4", "0") == "1" else None
+            self.k_gdn_deltap_T = mod.get_function("k_gdn_deltap_T") if os.environ.get("KINDI_CHUNK_GDNP", "1") != "0" else None
+            self.k_gdn_delta4w_T = (mod.get_function("k_gdn_delta4w_T")
+                                    if os.environ.get("KINDI_CHUNK_GDN4W", "0") == "1" else None)   # opt-in: gated 12-03 (verify + long refs pass) but 1-2% slower than deltap on a 3080
         for k in WRAP1:
             setattr(self, k + "_T", mod.get_function(k + "_T"))
         for k in OWN1:
@@ -55,7 +85,14 @@ def reserve(eng):
     prop = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
     tv = os.environ.get("KINDI_CHUNK_TILE", "")
     c["small"] = tv == "64" or (tv != "128" and prop["major"] < 5)
-    eng.ck = Chunk1Kernels()
+    # The Bonsai 2B (D 2048) reads with 32-column activation scales by default (1.0 R1, 12-03): with 128-column
+    # scales its int8 prompt path missed the 3,014-token verify row on an RTX 3090 (token 10: llama.cpp gap 0.026,
+    # Kindi 0.0224) and passed on a 3080, where only the SM count (the GEMM split order) differs. KINDI_CHUNK_Q32=0:
+    # 128-column scales; KINDI_CHUNK_MMA=0: the fp32 chunk GEMM. The 4B and 9B keep 128-column scales.
+    eng.ck = Chunk1Kernels(q32_default="1" if D <= 2048 else "0")
+    if eng.ck.mma:                            # int8 activations of one GEMM input: 4 int8 a word, a scale a group
+        c["XQ"] = cp.zeros(T * work // 4, dtype=cp.uint32)
+        c["XS"] = z(T * work // 32)                    # per 32 columns with Q32 (the 2B's default), else per 128
     if not cp.cuda.runtime.is_hip:
         # 8-byte shared memory banks (Kepler; the float4 tile loads) and the larger shared memory split (CUDA only;
         # on ROCm the bank layout is fixed)
@@ -69,10 +106,21 @@ def reserve(eng):
     eng.batch_max = T
 
 
-def _gemm(eng, name, X, ldx, Y, ldy, T):
+def _gemm(eng, name, X, ldx, Y, ldy, T, same_x=False):
+    """same_x: X is unchanged since the previous _gemm call (KINDI_CHUNK_XQ_REUSE=1, opt-in until gated: the int8
+    quantization of X is reused when the previous GEMM made it)"""
+    with _Part("gemm"):
+        _gemm1(eng, name, X, ldx, Y, ldy, T, same_x)
+
+
+def _gemm1(eng, name, X, ldx, Y, ldy, T, same_x=False):
     c, CK = eng.chunk, eng.ck
     W, S, R, C = eng.w[name]
     R, C = int(R), int(C)
+    if CK.mma and R % 128 == 0 and C % 512 == 0 and not eng.lora_by_name:
+        _gemm_mma(eng, W, S, R, C, X, ldx, Y, ldy, T, same_x)
+        return
+    eng.chunk["xq_of"] = None
     # 128 rows x 64 tokens, 16-column steps (13 KB: several blocks per SM): K420 106 vs 57 GFLOPS, K1200 620 vs 465;
     # KINDI_CHUNK_TILE=128: the 128 x 128 tile
     kt = os.environ.get("KINDI_CHUNK_TILE", "") != "128"
@@ -94,6 +142,27 @@ def _gemm(eng, name, X, ldx, Y, ldy, T):
             Yv += (Xv @ ab[0].T) @ ab[1].T
 
 
+def _gemm_mma(eng, W, S, R, C, X, ldx, Y, ldy, T, same_x=False):
+    """the int8 tensor-core GEMM (chunk1mma.cu): X quantized per (token, 128 columns), then one mma tile GEMM.
+    same_x: the caller has not written X since the previous GEMM; when that GEMM quantized the same X (pointer,
+    stride, columns, tokens), XQ / XS still hold it and the quantization is skipped (same bits)."""
+    c, CK = eng.chunk, eng.ck
+    ldt = T
+    key = (int(X.data.ptr), ldx, C, T)
+    if not (same_x and c.get("xq_of") == key and os.environ.get("KINDI_CHUNK_XQ_REUSE", "0") == "1"):
+        CK.k_q8x_T2((C // 128, (T + 63) // 64), (256,), (X, i32(ldx), c["XQ"], c["XS"], i32(ldt), i32(T)))
+    c["xq_of"] = key
+    gx, gy, nb = R // 128, (T + 63) // 64, C // 128
+    slots = 2 * eng.nsm
+    sp = 1 if gx * gy >= slots else max(1, min(8, nb, -(-2 * slots // (gx * gy)), c["SPL"].size // (T * R)))
+    if sp == 1:
+        CK.k_mm_g4_mma((gx, gy, 1), (256,), (W, S, i32(R), i32(C), c["XQ"], c["XS"], i32(ldt), Y, i32(ldy), i32(T)))
+    else:
+        CK.k_mm_g4_mma((gx, gy, sp), (256,), (W, S, i32(R), i32(C), c["XQ"], c["XS"], i32(ldt), c["SPL"], i32(R),
+                                              i32(T)))
+        CK.k_sumsplits(((T * R + 255) // 256,), (256,), (c["SPL"], Y, i32(ldy), i32(R), i32(T), i32(sp)))
+
+
 def _T(kern, grid, block, args, strides, T):
     g = tuple(grid) if isinstance(grid, tuple) else (grid,)
     kern((g[0], T), block, tuple(args) + (i32(T),) + tuple(i32(x) for x in strides))
@@ -109,6 +178,26 @@ def _fold(eng, kern, width, args, strides, xo, T):
            (xo, i32(eng.HB), i32(width)), (w,), T)
 
 
+PROF = {}                                     # KINDI_CHUNK_PROF=1: seconds per part (synchronized; for measurements)
+
+
+class _Part(object):
+    def __init__(self, name):
+        self.name, self.on = name, os.environ.get("KINDI_CHUNK_PROF") == "1"
+
+    def __enter__(self):
+        if self.on:
+            cp.cuda.Device().synchronize()
+            import time
+            self.t0 = time.time()
+
+    def __exit__(self, *a):
+        if self.on:
+            import time
+            cp.cuda.Device().synchronize()
+            PROF[self.name] = PROF.get(self.name, 0.0) + time.time() - self.t0
+
+
 def feed_chunk(eng, toks, pos):
     c, CK = eng.chunk, eng.ck
     T = len(toks)
@@ -118,11 +207,22 @@ def feed_chunk(eng, toks, pos):
     XP, XN, Y, U1, U2, OUT = c["XP"], c["XN"], c["Y"], c["U1"], c["U2"], c["OUT"]
     st = {"h": c["HA"], "h2": c["HB"], "pending": 0}
     a = eng.w["token_embd.weight"]
-    for k, tok in enumerate(toks):
+    _pe = _Part("embed"); _pe.__enter__()
+    if CK.k_deq_emb3_T is not None and eng.HB <= 512 and D <= 6144:
+        rows = [int(eng.hs_permpos[tok]) if eng.hsl is not None and eng.head_name == "token_embd.weight" else int(tok)
+                for tok in toks]
+        CK.k_deq_emb3_T((1, T), (1024,), (a[0], a[1], eng.sD, st["h"], cp.asarray(rows, dtype=cp.int32), i32(D),
+                                          i32(D), i32(HB)))
+        toks_left = []
+    else:
+        toks_left = toks
+    for k, tok in enumerate(toks_left):
         row = int(eng.hs_permpos[tok]) if eng.hsl is not None and eng.head_name == "token_embd.weight" else int(tok)
         eng.k.k_deq_emb3((1,), (1024,), (a[0], a[1], eng.sD, st["h"][k * D:(k + 1) * D], i32(row), i32(D), i32(HB)))
+    _pe.__exit__()
 
     def mixin(wname):
+      with _Part("mixin"):
         (gx,), hb = eng.fold_args(D)
         _T(CK.k_rmsfold_T, gx, (512,), (st["h"], Y, st["h2"], eng.f32(wname), eng.sD, XN, XP, i32(D),
                                         i32(1 if st["pending"] else 0), hb), (D, D, D, 0, 0, D, work), T)
@@ -141,8 +241,8 @@ def feed_chunk(eng, toks, pos):
             QN, KRO, VB, KN, FO, QR = U1, U2, U2[T * L:], U2[2 * T * L:], U2[3 * T * L:], U2[3 * T * L + T * QL:]
             if not last:
                 _gemm(eng, p + "attn_q.weight", XP, work, QN, 2 * QL, T)
-            _gemm(eng, p + "attn_k.weight", XP, work, KRO, L, T)
-            _gemm(eng, p + "attn_v.weight", XP, work, VB, L, T)
+            _gemm(eng, p + "attn_k.weight", XP, work, KRO, L, T, same_x=not last)
+            _gemm(eng, p + "attn_v.weight", XP, work, VB, L, T, same_x=True)
             _T(CK.k_rmsw_T, (NHKV + 7) // 8, (256,), (KRO, eng.f32(p + "attn_k_norm.weight"), KN, i32(HD), i32(NHKV)),
                (L, 0, L), T)
             rd = eng.cos_t.shape[1]
@@ -157,7 +257,10 @@ def feed_chunk(eng, toks, pos):
                 Z = max(1, min(int(os.environ.get("KINDI_CHUNK_SPLIT", "4")), (pos + T) // 1024,
                                XP.size // (NHKV * T * G * 260)))
                 fl, rows = (CK.k_att_flash16k_T, 32) if c["small"] else (CK.k_att_flash16_T, 64)
-                fl(((T * G + rows - 1) // rows, NHKV, Z), (256,), (eng.Kc[kvi], eng.Vc[kvi], QR, i32(QL), QN,
+                if getattr(CK, "k_att_mma_T", None) is not None and HD == 256:
+                    fl, rows = CK.k_att_mma_T, 64
+                with _Part("attn"):
+                  fl(((T * G + rows - 1) // rows, NHKV, Z), (256,), (eng.Kc[kvi], eng.Vc[kvi], QR, i32(QL), QN,
                                                                             i32(2 * QL), OUT, i32(QL), i32(pos), i32(T),
                                                                             i32(NHKV), i32(G), i32(NH), XP))
                 if Z > 1:
@@ -171,16 +274,25 @@ def feed_chunk(eng, toks, pos):
             mixin(p + "attn_norm.weight")
             QKV, QK, ZV, CS = U1, U1[T * CC:], U2, U2[T * NV * HK:]
             _gemm(eng, p + "attn_qkv.weight", XP, work, QKV, CC, T)
-            _gemm(eng, p + "attn_gate.weight", XP, work, ZV, NV * HK, T)
+            _gemm(eng, p + "attn_gate.weight", XP, work, ZV, NV * HK, T, same_x=True)
             _T(CK.k_gdn_gates_T, NV, (256,), (XN, eng.f32(p + "ssm_beta.weight"), eng.f32(p + "ssm_alpha.weight"),
                                               eng.f32(p + "ssm_dt.bias"), eng.f32(p + "ssm_a"), c["GB"], c["GG"], i32(D)),
                (D, 0, 0, 0, 0, NV, NV), T)
             CK.k_gdn_conv_T(((CC + 255) // 256,), (256,), (QKV, i32(CC), eng.conv[il], eng.f32(p + "ssm_conv1d.weight"),
                                                            CS, i32(CC), i32(CC), i32(T)))
             _T(CK.k_l2w_T, (2 * NK + 7) // 8, (256,), (CS, QK, i32(HK), i32(2 * NK)), (CC, 2 * NK * HK), T)
-            CK.k_gdn_delta_T((NV,), (HK,), (eng.M[il], QK, QK[NK * HK:], i32(2 * NK * HK), CS[2 * NK * HK:], i32(CC),
-                                            c["GG"], c["GB"], i32(NV), c["GOUT"], i32(NV * HK),
-                                            np.float32(1.0 / np.sqrt(HK)), i32(NK), i32(T)))
+            with _Part("gdn_delta"):
+                if getattr(CK, "k_gdn_delta4w_T", None) is not None and HK == 128:
+                    dk, db, dg = CK.k_gdn_delta4w_T, 128, (NV, 4)
+                elif getattr(CK, "k_gdn_delta4_T", None) is not None and HK == 128:
+                    dk, db, dg = CK.k_gdn_delta4_T, 4 * HK, (NV,)
+                elif getattr(CK, "k_gdn_deltap_T", None) is not None and HK == 128:
+                    dk, db, dg = CK.k_gdn_deltap_T, HK, (NV,)
+                else:
+                    dk, db, dg = CK.k_gdn_delta_T, HK, (NV,)
+                dk(dg, (db,), (eng.M[il], QK, QK[NK * HK:], i32(2 * NK * HK), CS[2 * NK * HK:], i32(CC),
+                                                c["GG"], c["GB"], i32(NV), c["GOUT"], i32(NV * HK),
+                                                np.float32(1.0 / np.sqrt(HK)), i32(NK), i32(T)))
             if last:
                 continue
             _T(CK.k_rmsw_T, (NV + 7) // 8, (256,), (c["GOUT"], eng.f32(p + "ssm_norm.weight"), OUT, i32(HK), i32(NV)),
@@ -193,7 +305,7 @@ def feed_chunk(eng, toks, pos):
             continue
         mixin(p + "post_attention_norm.weight")
         _gemm(eng, p + "ffn_gate.weight", XP, work, U1, NFF, T)
-        _gemm(eng, p + "ffn_up.weight", XP, work, U2, NFF, T)
+        _gemm(eng, p + "ffn_up.weight", XP, work, U2, NFF, T, same_x=True)
         _fold(eng, CK.k_smfold_T, NFF, (U1, U2, eng.sF, XP, i32(0), i32(0), i32(0)), (NFF, NFF, 0, work), XP, T)
         _gemm(eng, p + "ffn_down.weight", XP, work, Y, D, T)
         st["pending"] = 1

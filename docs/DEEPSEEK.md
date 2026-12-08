@@ -166,6 +166,46 @@ follows the position of the edit: here the edit was early, so 3,072 tokens were 
 would read only the tokens after the copy at 19,456. (An earlier 11-15 run crashed in the first copy; the copy's size did not
 count the drafter's rings. `tools/dsv41_ring_test.cu` checks the fix on any card.)
 
+## Prompt reading on sm_80+ cards (1.0)
+
+On a main card of compute capability 8.0 or newer that holds whole layers (`KINDI_DSV_GPU=2`), with the GPU/CPU
+expert split (`KINDI_SPLIT=1`), these defaults apply. An explicitly set variable wins.
+
+| Variable | Default (sm_80+) | Before | What it does |
+|---|---|---|---|
+| `KINDI_DSV_ATT_TC` | 1 | 0 | A prompt token's sparse attention in one tensor-core kernel |
+| `KINDI_DSV_LM` | 4 | 2 | Prompt chunks per layer-major forward, in two groups; the host computes each group's routed experts in one call |
+| `KINDI_SPLIT_COPIERS` | 2 | 1 | Threads that stage the streamed experts for the card (1 to 3) |
+| `KINDI_SPLIT_PMAX` | 0.85 | 2/3 | The most of a chunk's expert pairs that the card computes |
+| `KINDI_SPLIT_CARD` | 24 | 12 | The most experts streamed to the card per layer chunk |
+
+`KINDI_DSV_LM` larger than 2 needs VRAM for the extra chunk contexts and the group buffers. When the card does not
+have it, the engine says so once and reads in pairs of chunks. `KINDI_DSV_LM=6` (opt-in) reads three chunks per
+group; with it the `KINDI_SPLIT_PMAX` default is 0.75, which keeps the card's pair buffers near their size at 4.
+The attention score scratch is allocated only when a path needs it (`verify`'s reference numerics,
+`KINDI_DSV_ATT_TC=0` or `KINDI_DSV_ATT_SKIPSC=0`). `KINDI_DSV_MX2=0` returns to the older card expert
+kernel; both give the same values.
+
+On the test host (RTX 3060 + Quadro M4000, two Xeon E5-2673 v4), the lead's read benchmark on 12-02 measured
+143.7 tokens/s before and 208.5 tokens/s with these settings at 8,023 tokens (187-191 vs 131-134 at 2,824). `verify`
+passed 1,266 of 1,280. The greedy decode comparison with `KINDI_DSV_ATT_TC` off and on gave 7 identical prompts
+and 13 splits at near-ties (largest 0.343).
+
+### The prompt's tail, and resumed reads
+
+After the full K-chunk forwards, the rest of a prompt goes through one more forward of equal shorter chunks
+(`KINDI_DSV_TAIL`, default 1): an 8,023-token prompt read at 264.5 tokens/s instead of 239.2, a 2,824-token one at
+252.1 instead of 217.0 (12-02, same host). The split depends on the prompt's length only.
+
+A resumed read (the prompt cache: the next turn of a conversation, or the same prompt sent again) recomputes only the
+tokens after the reused prefix, and the last few of them go through the small-batch path, which sums the experts as
+the CPU does. In a full read the same tokens were part of a prompt chunk, where the main card computes most expert
+pairs with one integer sum per block. The values differ in the last bits, so at a near-tie a resumed read can give
+another greedy text than a full read of the same prompt. Both are correct readings of the prompt; this is the same
+kind of difference as between a prompt read and token-by-token decoding. `KINDI_DSV_RESUME_ALIGN=1` makes a resumed
+read restart at a multiple of the full read's chunk span (K x tmax), so it gives the full read's bits, at the cost
+of reading up to that many tokens again on every turn.
+
 ## Measured speeds
 
 The test host: one GeForce RTX 3060 12 GB (PCIe 3.0 x16), a Quadro M4000 8 GB as the expert card, and two Xeon
