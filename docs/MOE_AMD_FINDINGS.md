@@ -2706,3 +2706,41 @@ exact (95.5% coverage) and matches the exact argmax here, so it remains the fast
 Decode is unchanged: exact 122B decode is still the streaming token engine. An 8-token exact run after the
 same 5-token prompt measures 2.28, 2.49, 2.37, 2.02, 1.66, 1.34, 1.14, 1.25 s/token (mean 1.82 s/token,
 0.55 tok/s) and reproduces `11751, 13, 198, 760, 6511, ...` - the same chain as the exact prefill.
+
+
+### Fast 122B decode: direct ReadFile + pinned buffers in ensure()/upload_slot
+
+The token decoder now stages each routed expert with the same machinery as the exact prefill: `FastRead` in
+`hip_moe/test_ornith122.py` keeps four pinned buffers, reads the gate/up/down regions directly from the GGUF with
+Win32 `ReadFile` (optionally `FILE_FLAG_NO_BUFFERING`), and enqueues async H2D into the expert slot on its own
+stream. The shared-expert kernels are launched first so the GPU works while the CPU stages the routed experts;
+`FAST.sync()` gates the routed kernels. A per-token event stops the next token's uploads from overwriting slots
+before the previous token's kernels finish.
+
+Measured exact decode (`MODE=stream`, plan 12/layer + 8 scratch, every pick computed, 5-token prompt,
+`11751, 13, 198, 760, 6511, 314, 9338, 369`):
+
+| run | per token |
+|---|---|
+| old pageable `cp.asarray` uploads | 1.82 s/token (0.55 tok/s) |
+| direct ReadFile + pinned double-buffer | **0.86-1.04 s/token (mean 0.97, 1.9x)** |
+
+The 122B reads 8 experts/layer x 48 layers = **2.26 GB of expert bytes per token**; at the measured 2.4 GB/s
+NVMe rate the floor is **0.94 s/token**, so the decoder is at 97% of the I/O floor. The staging is no longer the
+problem. `KINDI_FAST_OLD=1` reproduces the old synchronous path, `KINDI_DIRECT_IO=0` uses buffered reads.
+
+Ring mode takes a different greedy branch after two tokens (`11751, 13, 3437, ...`), but the old synchronous
+upload path gives the same branch, so it is the ring's pair-summation order, not the new staging. Stream mode is
+the exact-chain path.
+
+Related work checked (and what applies here):
+
+- HF blog "180B Parameters, 32GB of RAM" (Nov 2026): slot pool + per-layer id->slot table, 8 I/O threads, bounded
+  LRU, next-layer router prefetch, 3-bit experts. Our engine already has the slot pool and direct per-expert reads;
+  the remaining levers are fewer bytes and a bigger hit rate, not more staging.
+- `Mevinu/willow-v2`: 16 KiB-aligned one-read expert packs, fused gate+up, usage table/hot-set preload, and a
+  next-layer router guess for early reads. The one-read pack would save ~3% here (we are bandwidth-bound, not
+  IOPS-bound); the usage plan is already the hot-set preload.
+- Edge0 (pre-router trained to predict the next token's experts) and the 122B-on-16GB-Mac article (3-bit experts,
+  54 GB): predictive prefetch cannot beat a saturated SSD, and the real byte reduction is requantizing the experts
+  (Q4_K_M 72.8 GB -> ~50 GB at 3-bit). That is the next large decode lever, together with MTP.

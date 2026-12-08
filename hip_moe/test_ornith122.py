@@ -7,6 +7,7 @@ before its MoE - every pick is computed, so the output is exact, not the plan's 
 
 Run: python hip_moe/test_ornith122.py
 """
+import ctypes
 import os
 import sys
 import time
@@ -25,6 +26,7 @@ import cupy as cp
 from hip_moe.moe import Kernels
 from kindi.qwen35moe_ref import Model
 from kindi import qwen4exp_quant as Q
+from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf")
 PROMPT = [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")]
@@ -38,6 +40,7 @@ n_exp, nused, kw, eps = m.n_exp, m.n_used, 4, m.eps
 fd = int(W.t["blk.0.ffn_gate_exps.weight"][2][1])
 SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
 SCRATCH = int(os.environ.get("KINDI_SCRATCH", "0"))
+OLD_UPLOAD = int(os.environ.get("KINDI_FAST_OLD", "0"))
 MODE = os.environ.get("KINDI_MODE", "ring")          # ring | calib | plan
 USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "ornith122-experts.json"))
 BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "6.0")) * 1e9)
@@ -106,6 +109,87 @@ out_norm = vec("output_norm.weight")
 cp.cuda.runtime.deviceSynchronize()
 print("dense resident in %.1f s, free %.1f GB" % (time.perf_counter() - t0, torch.cuda.mem_get_info()[0] / 1e9), flush=True)
 
+
+class FastRead(object):
+    """Direct ReadFile -> one of four pinned buffers -> async H2D into the expert slot."""
+
+    def __init__(self):
+        self.rt = get_runtime()
+        self.hip = self.rt.hip
+        self.direct = int(os.environ.get("KINDI_DIRECT_IO", "1"))
+        self.paths = {id(mm): fh.name for fh, mm in W.files}
+        self.handles = {}
+        self.k32 = None
+        if os.name == "nt":
+            import ctypes.wintypes  # noqa: F401
+            self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self.k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                              ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+            self.k32.CreateFileW.restype = ctypes.c_void_p
+            self.k32.SetFilePointerEx.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.c_void_p, ctypes.c_uint32]
+            self.k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+                                          ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        size = max(max(d["ebg"] for d in layers), max(d["ebd"] for d in layers)) + 8192
+        self.pin = [cp.cuda.alloc_pinned_memory(size) for _ in range(4)]
+        self.ev = [cp.cuda.Event() for _ in range(4)]
+        self.st = cp.cuda.Stream()
+        self.token_done = cp.cuda.Event()
+        self.sync_each = int(os.environ.get("KINDI_FAST_SYNC", "0"))
+        self.n = 0
+        self.bytes = 0
+
+    def _read(self, ptr, mm, off, k):
+        if self.k32 is not None:
+            path = self.paths[id(mm)]
+            h = self.handles.get(path)
+            if h is None:
+                flags = 0x08000000 | (0x20000000 if self.direct else 0)
+                h = self.k32.CreateFileW(path, 0x80000000, 1, None, 3, flags, None)
+                if not h:
+                    raise OSError("CreateFileW(%s) failed %d" % (path, ctypes.get_last_error()))
+                self.handles[path] = h
+            delta = 0
+            if self.direct:
+                aoff = off & ~4095
+                delta = off - aoff
+                k = ((k + delta + 4095) // 4096) * 4096
+                off = aoff
+            self.k32.SetFilePointerEx(ctypes.c_void_p(h), off, None, 0)
+            got = ctypes.c_uint32(0)
+            if not self.k32.ReadFile(ctypes.c_void_p(h), ctypes.c_void_p(ptr), k,
+                                     ctypes.byref(got), None) or got.value != k:
+                raise OSError("ReadFile(%s, %d) failed %d/%d err %d" % (
+                    path, off, got.value, k, ctypes.get_last_error()))
+            return delta
+        src = np.frombuffer(mm, np.uint8, k, off)
+        ctypes.memmove(ptr, src.ctypes.data, k)
+        return 0
+
+    def enqueue(self, l, e, s):
+        d = layers[l]
+        for mmk, key, eb in (("gg", "wg", d["ebg"]), ("ggu", "wu", d["ebg"]), ("ggd", "wd", d["ebd"])):
+            mm, base = d[mmk]
+            j = self.n & 3
+            if self.n >= 4:
+                self.ev[j].synchronize()
+            delta = self._read(self.pin[j].ptr, mm, base + e * eb, eb)
+            dst = int(d[key].data.ptr) + s * eb
+            rc = self.hip.hipMemcpyAsync(ctypes.c_void_p(dst), ctypes.c_void_p(self.pin[j].ptr + delta),
+                                         ctypes.c_size_t(eb), HIP_MEMCPY_HOST_TO_DEVICE,
+                                         ctypes.c_void_p(self.st.ptr))
+            self.rt.check(rc, "hipMemcpyAsync")
+            self.ev[j].record(self.st)
+            self.n += 1
+            self.bytes += eb
+        if self.sync_each:
+            self.st.synchronize()
+
+    def sync(self):
+        self.st.synchronize()
+
+
+FAST = FastRead()
+
 xq = cp.zeros(C, cp.int8); xs = cp.zeros(C // 32, cp.float32); xa = cp.zeros(C // 32, cp.int32)
 hq8 = cp.zeros(H, cp.int8); hs8 = cp.zeros(H // 32, cp.float32); ha8 = cp.zeros(H // 32, cp.int32)
 oq = cp.zeros(nv * dv, cp.int8); os_ = cp.zeros(nv * dv // 32, cp.float32); oa = cp.zeros(nv * dv // 32, cp.int32)
@@ -171,24 +255,24 @@ def ensure(l, e, pinned):
     old = d["slot_of"].get(s)
     if old is not None:
         del d["map"][old]
-    mm, base = d["gg"]; d["wg"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
-        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
-    mm, base = d["ggu"]; d["wu"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
-        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
-    mm, base = d["ggd"]; d["wd"][s * d["ebd"]:(s + 1) * d["ebd"]] = cp.asarray(
-        np.frombuffer(mm, np.uint8, d["ebd"], base + e * d["ebd"]))
+    if OLD_UPLOAD:
+        for mmk, key, eb in (("gg", "wg", d["ebg"]), ("ggu", "wu", d["ebg"]), ("ggd", "wd", d["ebd"])):
+            mm, base = d[mmk]
+            d[key][s * eb:(s + 1) * eb] = cp.asarray(np.frombuffer(mm, np.uint8, eb, base + e * eb))
+    else:
+        FAST.enqueue(l, e, s)
     d["slot_of"][s] = e; d["map"][e] = s; pinned.add(s); uploads[0] += 1
     return s
 
 
 def upload_slot(l, e, s):
-    d = layers[l]
-    mm, base = d["gg"]; d["wg"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
-        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
-    mm, base = d["ggu"]; d["wu"][s * d["ebg"]:(s + 1) * d["ebg"]] = cp.asarray(
-        np.frombuffer(mm, np.uint8, d["ebg"], base + e * d["ebg"]))
-    mm, base = d["ggd"]; d["wd"][s * d["ebd"]:(s + 1) * d["ebd"]] = cp.asarray(
-        np.frombuffer(mm, np.uint8, d["ebd"], base + e * d["ebd"]))
+    if OLD_UPLOAD:
+        d = layers[l]
+        for mmk, key, eb in (("gg", "wg", d["ebg"]), ("ggu", "wu", d["ebg"]), ("ggd", "wd", d["ebd"])):
+            mm, base = d[mmk]
+            d[key][s * eb:(s + 1) * eb] = cp.asarray(np.frombuffer(mm, np.uint8, eb, base + e * eb))
+    else:
+        FAST.enqueue(l, e, s)
     uploads[0] += 1
 
 
@@ -202,6 +286,7 @@ def gmv(w, ty, rows, cols, xq_, xs_, xa_, xf, out, ldy):
 
 
 def step(tok, pos):
+    FAST.token_done.synchronize()   # the previous token's kernels must be done with its slots
     h[...] = cp.asarray(W.rows("token_embd.weight", [tok]).float().numpy()[0])
     posd[...] = pos
     NL = int(os.environ.get("KINDI_ONLY_L", "0")) or L
@@ -238,6 +323,13 @@ def step(tok, pos):
         K.q8_into(h, H, hq8, hs8, ha8)
         gmv(d["router"][0], d["router"][1], n_exp, H, hq8, hs8, ha8, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
+        # shared expert first: the GPU works on it while the CPU stages the routed experts
+        gmv(d["shg"][0], d["shg"][1], fd, H, hq8, hs8, ha8, h, shg, fd)
+        gmv(d["shu"][0], d["shu"][1], fd, H, hq8, hs8, ha8, h, shu, fd)
+        K.silu_mul(shg, shu, shh, fd)
+        K.q8_into(shh, fd, shq, shs, sha)
+        gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
+        gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, h, sg, 1)
         if MODE == "plan":
             K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
         elif MODE == "stream":
@@ -268,6 +360,8 @@ def step(tok, pos):
         if DEBUG and l == 0:
             torch.cuda.synchronize()
             print("      L0 picks %s slots %s |h| %.4f" % (ids, slots, float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
+        if MODE != "plan":
+            FAST.sync()
         K.gate_upT(d["ty_g"], d["wg"], d["wu"], fd, H, hq8, hs8, ha8, pslot, ptok, nused, he)
         K.q8_into(he, nused * fd, hq, hs, ha)
         K.downT(d["ty_d"], d["wd"], H, fd, hq, hs, ha, pslot, nused, parts)
@@ -275,12 +369,6 @@ def step(tok, pos):
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
             print("  MoE: |yexp|=%.5f" % float(np.linalg.norm(cp.asnumpy(yexp))), flush=True)
-        gmv(d["shg"][0], d["shg"][1], fd, H, hq8, hs8, ha8, h, shg, fd)
-        gmv(d["shu"][0], d["shu"][1], fd, H, hq8, hs8, ha8, h, shu, fd)
-        K.silu_mul(shg, shu, shh, fd)
-        K.q8_into(shh, fd, shq, shs, sha)
-        gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
-        gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, h, sg, 1)
         K.addgatedT(yexp, ysh, sg, y, H, 1)
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
@@ -296,6 +384,7 @@ def step(tok, pos):
     K.rms(h, out_norm, x, H, eps)
     K.q8_into(x, H, hq8, hs8, ha8)
     K.mv4k(out_ty, out_w, out_rows, H, hq8, hs8, ha8, logits)
+    FAST.token_done.record()
     return cp.asnumpy(logits)
 
 
