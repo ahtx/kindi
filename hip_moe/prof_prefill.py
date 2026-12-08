@@ -71,14 +71,17 @@ pwt = cp.asarray(np.full(npair, 1.0 / nu, np.float32))
 he = cp.zeros(npair * fd, cp.float32); hq = cp.zeros(npair * fd, cp.int8)
 hs = cp.zeros(npair * fd // 32, cp.float32); ha = cp.zeros(npair * fd // 32, cp.int32)
 parts = cp.zeros(npair * H, cp.float32); yexp = cp.zeros((T, H), cp.float32)
-def stage_experts():
+he_q = K.q8(cp.zeros(npair * fd, cp.float32), npair * fd)
+def timed(fn):
+    torch.cuda.synchronize(); t0 = time.perf_counter()
     for _ in range(L):
-        K.gate_upT(tyg2, wg, wu, fd, H, xq, xs, xa, pslot, ptok, npair, he)
-        q2 = K.q8(he, npair * fd)
-        K.downT(tyd2, wd, H, fd, q2[0], q2[1], q2[2], pslot, npair, parts)
-        K.combineT(parts, pwt, ptok, npair, H, T, yexp)
-torch.cuda.synchronize(); t0 = time.perf_counter(); stage_experts(); torch.cuda.synchronize()
-exp_ms = 1000 * (time.perf_counter() - t0)
+        fn()
+    torch.cuda.synchronize(); return 1000 * (time.perf_counter() - t0)
+gu = timed(lambda: K.gate_upT(tyg2, wg, wu, fd, H, xq, xs, xa, pslot, ptok, npair, he))
+q8 = timed(lambda: K.q8(he, npair * fd))
+dn = timed(lambda: K.downT(tyd2, wd, H, fd, he_q[0], he_q[1], he_q[2], pslot, npair, parts))
+cb = timed(lambda: K.combineT(parts, pwt, ptok, npair, H, T, yexp))
+exp_ms = gu + q8 + dn + cb
 
 # --- 3. routing: 32 topk + one D2H + the host pair grouping, x40
 r = cp.asarray(rng.randn(T, 256).astype(np.float32))
@@ -107,7 +110,7 @@ head_ms = 1000 * (time.perf_counter() - t0)
 
 tot = dense_ms + exp_ms + route_ms + head_ms
 print("dense    %8.1f ms" % dense_ms)
-print("experts  %8.1f ms" % exp_ms)
+print("experts  %8.1f ms  (gate_up %.1f  q8 %.1f  down %.1f  combine %.1f)" % (exp_ms, gu, q8, dn, cb))
 print("routing  %8.1f ms" % route_ms)
 print("head     %8.1f ms" % head_ms)
 print("sum      %8.1f ms  (measured chunk: 421 ms)" % tot)

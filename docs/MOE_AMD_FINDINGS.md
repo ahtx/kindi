@@ -1128,3 +1128,15 @@ Next by the same profile: **experts, 147 ms**. `gate_upT`/`downT` use one warp p
 slot's weight row is re-read once per pair (up to 32x). Rewriting them as one warp per (slot, row) that
 loops the slot's contiguous pair range cuts that traffic and the warp count ~8x; expected ~147 -> ~25 ms,
 i.e. ~200 tok/s. Then dense (15.6) and head (5.9) are the floor.
+## Expert split, and one rejected change
+
+```
+experts 142.5 ms  (gate_up 46.0  q8 2.0  down 70.9  combine 23.5)
+```
+
+`downT` is the biggest: 524k single-warp blocks of 524k (np*K) each doing 128 sdot4 - block-scheduling
+bound, not arithmetic. Tried 8 warps per block (same per-warp code, 8x fewer blocks): **slower**
+(prefill 110.0 -> 103.2 tok/s), so it was reverted. The next form is slot-major: one warp per
+(slot, row) looping the slot's contiguous pair range, and `combineT` widened from 8 blocks to T*K/256
+(it currently runs 8 blocks for the whole GPU - 23.5 ms).
+Current best prefill stays 110.0 tok/s (290.82 ms/chunk), verified at 11751.
