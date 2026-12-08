@@ -1,0 +1,243 @@
+{
+  "pack": "bonsai25-27b-5trit",
+  "source_sha256": "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe",
+  "context": 2048,
+  "device": "Intel Arc A770 16 GB, driver 32.0.101.9175",
+  "host": "i7-8086K, 32 GiB RAM, Windows 11",
+  "request_8": {
+    "prompt": "List the integers from 1 to 200 separated by commas.",
+    "temperature": 0,
+    "max_tokens": 8
+  },
+  "request_64": {
+    "prompt": "List the integers from 1 to 200 separated by commas.",
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "seed": 1,
+    "max_tokens": 64
+  },
+  "eight_token": {
+    "runs": 6,
+    "decode_tok_s": [
+      20.39,
+      20.19,
+      20.34,
+      20.37,
+      20.33,
+      20.31
+    ],
+    "median_decode_tok_s": 20.34,
+    "prompt_s": [
+      2.18,
+      0.93,
+      0.94,
+      0.95,
+      0.94,
+      0.95
+    ],
+    "min_decode_tok_s": 20.19,
+    "max_decode_tok_s": 20.39
+  },
+  "sustained_64": {
+    "runs": 4,
+    "decode_tok_s": [
+      16.79,
+      17.03,
+      16.97,
+      16.93
+    ],
+    "median_decode_tok_s": 16.95,
+    "prompt_s": [
+      1.03,
+      0.97,
+      1.01,
+      1.2
+    ],
+    "min_decode_tok_s": 16.79,
+    "max_decode_tok_s": 17.03
+  },
+  "eight_token_runs": [
+    {
+      "file": "run-list8-0.json",
+      "timing": {
+        "prompt_s": 2.18,
+        "prompt_new_tokens": 27,
+        "gen_s": 0.39,
+        "gen_tok_s": 20.39
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 8,
+        "total_tokens": 35,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "content": "1, 2, 3,"
+    },
+    {
+      "file": "run-list8-1.json",
+      "timing": {
+        "prompt_s": 0.93,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.4,
+        "gen_tok_s": 20.19
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 8,
+        "total_tokens": 35,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3,"
+    },
+    {
+      "file": "run-list8-2.json",
+      "timing": {
+        "prompt_s": 0.94,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.39,
+        "gen_tok_s": 20.34
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 8,
+        "total_tokens": 35,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3,"
+    },
+    {
+      "file": "run-list8-3.json",
+      "timing": {
+        "prompt_s": 0.95,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.39,
+        "gen_tok_s": 20.37
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 8,
+        "total_tokens": 35,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3,"
+    },
+    {
+      "file": "run-list8-4.json",
+      "timing": {
+        "prompt_s": 0.94,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.39,
+        "gen_tok_s": 20.33
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 8,
+        "total_tokens": 35,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3,"
+    },
+    {
+      "file": "run-list8-5.json",
+      "timing": {
+        "prompt_s": 0.95,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.39,
+        "gen_tok_s": 20.31
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 8,
+        "total_tokens": 35,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3,"
+    }
+  ],
+  "sustained_64_runs": [
+    {
+      "file": "list1.json",
+      "timing": {
+        "prompt_s": 1.03,
+        "prompt_new_tokens": 7,
+        "gen_s": 3.81,
+        "gen_tok_s": 16.79
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 64,
+        "total_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1"
+    },
+    {
+      "file": "list2.json",
+      "timing": {
+        "prompt_s": 0.97,
+        "prompt_new_tokens": 7,
+        "gen_s": 3.76,
+        "gen_tok_s": 17.03
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 64,
+        "total_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1"
+    },
+    {
+      "file": "list3.json",
+      "timing": {
+        "prompt_s": 1.01,
+        "prompt_new_tokens": 7,
+        "gen_s": 3.77,
+        "gen_tok_s": 16.97
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 64,
+        "total_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1"
+    },
+    {
+      "file": "list4.json",
+      "timing": {
+        "prompt_s": 1.2,
+        "prompt_new_tokens": 7,
+        "gen_s": 3.78,
+        "gen_tok_s": 16.93
+      },
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 64,
+        "total_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 20
+        }
+      },
+      "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 1"
+    }
+  ]
+}

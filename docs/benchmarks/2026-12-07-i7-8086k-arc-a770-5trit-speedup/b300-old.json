@@ -1,0 +1,2669 @@
+{
+  "attn_half8": true,
+  "chat": false,
+  "device": {
+    "compute_units": 512,
+    "device_version": "OpenCL 3.0 NEO ",
+    "driver_version": "32.0.101.9175",
+    "extensions": "cl_khr_byte_addressable_store cl_khr_device_uuid cl_khr_fp16 cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics cl_khr_icd cl_khr_icd_unloadable cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_intel_command_queue_families cl_intel_subgroups cl_intel_required_subgroup_size cl_intel_subgroups_short cl_intel_accelerator cl_intel_driver_diagnostics cl_khr_priority_hints cl_khr_throttle_hints cl_khr_create_command_queue cl_intel_subgroups_char cl_intel_subgroups_long cl_khr_il_program cl_intel_mem_force_host_memory cl_khr_subgroup_extended_types cl_khr_subgroup_non_uniform_vote cl_khr_subgroup_ballot cl_khr_subgroup_non_uniform_arithmetic cl_khr_subgroup_shuffle cl_khr_subgroup_shuffle_relative cl_khr_subgroup_clustered_reduce cl_khr_subgroup_rotate cl_intel_device_attribute_query cl_khr_expect_assume cl_khr_extended_bit_ops cl_khr_suggested_local_work_size cl_intel_split_work_group_barrier cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_khr_integer_dot_product cl_intel_spirv_subgroups cl_khr_spirv_linkonce_odr cl_khr_spirv_no_integer_wrap_decoration cl_khr_spirv_queries cl_intel_unified_shared_memory cl_ext_float_atomics cl_intel_kernel_allocations_info cl_intel_spirv_media_block_io cl_khr_mipmap_image cl_khr_mipmap_image_writes cl_khr_external_memory cl_intel_planar_yuv cl_intel_packed_yuv cl_khr_image2d_from_buffer cl_khr_depth_images cl_khr_3d_image_writes cl_intel_media_block_io cl_intel_bfloat16_conversions cl_intel_create_buffer_with_properties cl_intel_subgroup_local_block_io cl_intel_subgroup_matrix_multiply_accumulate cl_intel_subgroup_split_matrix_multiply_accumulate cl_khr_gl_sharing cl_khr_gl_depth_images cl_khr_gl_event cl_khr_gl_msaa_sharing cl_intel_dx9_media_sharing cl_khr_dx9_media_sharing cl_khr_d3d10_sharing cl_khr_d3d11_sharing cl_intel_d3d11_nv12_media_sharing cl_intel_sharing_format_query cl_khr_pci_bus_info cl_intel_simultaneous_sharing ",
+    "global_mem_mib": 15932,
+    "max_clock_mhz": 2400,
+    "max_mem_alloc_mib": 4095,
+    "max_work_group_size": 1024,
+    "name": "Intel(R) Arc(TM) A770 Graphics",
+    "opencl_c_version": "OpenCL C 1.2 ",
+    "vendor": "Intel(R) Corporation"
+  },
+  "enqueues_per_step": 245.0,
+  "fp16": true,
+  "fp64": false,
+  "fused": true,
+  "kv": {
+    "bytes": 25165824,
+    "cells": 6291456,
+    "device_bytes": 25165824,
+    "mode": "f16"
+  },
+  "loader": {
+    "available": true
+  },
+  "ms_per_step": 24.052,
+  "ntokens": 300,
+  "ok": true,
+  "pack": {
+    "dir": "bonsai-2b-trit5",
+    "trit_pack": 5
+  },
+  "platform": "Intel(R) OpenCL Graphics (discrete)",
+  "platforms": [
+    {
+      "gpu_devices": 1,
+      "index": 0,
+      "name": "Intel(R) OpenCL Graphics (discrete)",
+      "vendor": "Intel(R) Corporation",
+      "version": "OpenCL 3.0 "
+    },
+    {
+      "gpu_devices": 1,
+      "index": 1,
+      "name": "Intel(R) OpenCL HD Graphics",
+      "vendor": "Intel(R) Corporation",
+      "version": "OpenCL 3.0 "
+    },
+    {
+      "gpu_devices": 0,
+      "index": 2,
+      "name": "Intel(R) OpenCL",
+      "vendor": "Intel(R) Corporation",
+      "version": "OpenCL 3.1 WINDOWS"
+    }
+  ],
+  "prefix": [
+    12162,
+    5028,
+    264,
+    854,
+    303,
+    264,
+    2526,
+    13721,
+    539,
+    279,
+    9117
+  ],
+  "prompt": "Once upon a time in a small village by the sea",
+  "resident": true,
+  "returncodes": {
+    "clBuildProgram": "0x00000000",
+    "clCreateBufferCodes0": "0x00000000",
+    "clCreateBufferConvState": "0x00000000",
+    "clCreateBufferConvW0": "0x00000000",
+    "clCreateBufferConvW1": "0x00000000",
+    "clCreateBufferConvW10": "0x00000000",
+    "clCreateBufferConvW12": "0x00000000",
+    "clCreateBufferConvW13": "0x00000000",
+    "clCreateBufferConvW14": "0x00000000",
+    "clCreateBufferConvW16": "0x00000000",
+    "clCreateBufferConvW17": "0x00000000",
+    "clCreateBufferConvW18": "0x00000000",
+    "clCreateBufferConvW2": "0x00000000",
+    "clCreateBufferConvW20": "0x00000000",
+    "clCreateBufferConvW21": "0x00000000",
+    "clCreateBufferConvW22": "0x00000000",
+    "clCreateBufferConvW4": "0x00000000",
+    "clCreateBufferConvW5": "0x00000000",
+    "clCreateBufferConvW6": "0x00000000",
+    "clCreateBufferConvW8": "0x00000000",
+    "clCreateBufferConvW9": "0x00000000",
+    "clCreateBufferCosAll": "0x00000000",
+    "clCreateBufferCs": "0x00000000",
+    "clCreateBufferDeltaNw0": "0x00000000",
+    "clCreateBufferDeltaNw1": "0x00000000",
+    "clCreateBufferDeltaNw10": "0x00000000",
+    "clCreateBufferDeltaNw12": "0x00000000",
+    "clCreateBufferDeltaNw13": "0x00000000",
+    "clCreateBufferDeltaNw14": "0x00000000",
+    "clCreateBufferDeltaNw16": "0x00000000",
+    "clCreateBufferDeltaNw17": "0x00000000",
+    "clCreateBufferDeltaNw18": "0x00000000",
+    "clCreateBufferDeltaNw2": "0x00000000",
+    "clCreateBufferDeltaNw20": "0x00000000",
+    "clCreateBufferDeltaNw21": "0x00000000",
+    "clCreateBufferDeltaNw22": "0x00000000",
+    "clCreateBufferDeltaNw4": "0x00000000",
+    "clCreateBufferDeltaNw5": "0x00000000",
+    "clCreateBufferDeltaNw6": "0x00000000",
+    "clCreateBufferDeltaNw8": "0x00000000",
+    "clCreateBufferDeltaNw9": "0x00000000",
+    "clCreateBufferGGroup": "0x00000000",
+    "clCreateBufferGateA0": "0x00000000",
+    "clCreateBufferGateA1": "0x00000000",
+    "clCreateBufferGateA10": "0x00000000",
+    "clCreateBufferGateA12": "0x00000000",
+    "clCreateBufferGateA13": "0x00000000",
+    "clCreateBufferGateA14": "0x00000000",
+    "clCreateBufferGateA16": "0x00000000",
+    "clCreateBufferGateA17": "0x00000000",
+    "clCreateBufferGateA18": "0x00000000",
+    "clCreateBufferGateA2": "0x00000000",
+    "clCreateBufferGateA20": "0x00000000",
+    "clCreateBufferGateA21": "0x00000000",
+    "clCreateBufferGateA22": "0x00000000",
+    "clCreateBufferGateA4": "0x00000000",
+    "clCreateBufferGateA5": "0x00000000",
+    "clCreateBufferGateA6": "0x00000000",
+    "clCreateBufferGateA8": "0x00000000",
+    "clCreateBufferGateA9": "0x00000000",
+    "clCreateBufferGateDt0": "0x00000000",
+    "clCreateBufferGateDt1": "0x00000000",
+    "clCreateBufferGateDt10": "0x00000000",
+    "clCreateBufferGateDt12": "0x00000000",
+    "clCreateBufferGateDt13": "0x00000000",
+    "clCreateBufferGateDt14": "0x00000000",
+    "clCreateBufferGateDt16": "0x00000000",
+    "clCreateBufferGateDt17": "0x00000000",
+    "clCreateBufferGateDt18": "0x00000000",
+    "clCreateBufferGateDt2": "0x00000000",
+    "clCreateBufferGateDt20": "0x00000000",
+    "clCreateBufferGateDt21": "0x00000000",
+    "clCreateBufferGateDt22": "0x00000000",
+    "clCreateBufferGateDt4": "0x00000000",
+    "clCreateBufferGateDt5": "0x00000000",
+    "clCreateBufferGateDt6": "0x00000000",
+    "clCreateBufferGateDt8": "0x00000000",
+    "clCreateBufferGateDt9": "0x00000000",
+    "clCreateBufferGateW0": "0x00000000",
+    "clCreateBufferGateW1": "0x00000000",
+    "clCreateBufferGateW10": "0x00000000",
+    "clCreateBufferGateW12": "0x00000000",
+    "clCreateBufferGateW13": "0x00000000",
+    "clCreateBufferGateW14": "0x00000000",
+    "clCreateBufferGateW16": "0x00000000",
+    "clCreateBufferGateW17": "0x00000000",
+    "clCreateBufferGateW18": "0x00000000",
+    "clCreateBufferGateW2": "0x00000000",
+    "clCreateBufferGateW20": "0x00000000",
+    "clCreateBufferGateW21": "0x00000000",
+    "clCreateBufferGateW22": "0x00000000",
+    "clCreateBufferGateW4": "0x00000000",
+    "clCreateBufferGateW5": "0x00000000",
+    "clCreateBufferGateW6": "0x00000000",
+    "clCreateBufferGateW8": "0x00000000",
+    "clCreateBufferGateW9": "0x00000000",
+    "clCreateBufferGb": "0x00000000",
+    "clCreateBufferGg": "0x00000000",
+    "clCreateBufferH": "0x00000000",
+    "clCreateBufferKAttn": "0x00000000",
+    "clCreateBufferKnw11": "0x00000000",
+    "clCreateBufferKnw15": "0x00000000",
+    "clCreateBufferKnw19": "0x00000000",
+    "clCreateBufferKnw23": "0x00000000",
+    "clCreateBufferKnw3": "0x00000000",
+    "clCreateBufferKnw7": "0x00000000",
+    "clCreateBufferKro": "0x00000000",
+    "clCreateBufferMState": "0x00000000",
+    "clCreateBufferNorm": "0x00000000",
+    "clCreateBufferOnes": "0x00000000",
+    "clCreateBufferOutn": "0x00000000",
+    "clCreateBufferQnw11": "0x00000000",
+    "clCreateBufferQnw15": "0x00000000",
+    "clCreateBufferQnw19": "0x00000000",
+    "clCreateBufferQnw23": "0x00000000",
+    "clCreateBufferQnw3": "0x00000000",
+    "clCreateBufferQnw7": "0x00000000",
+    "clCreateBufferQr": "0x00000000",
+    "clCreateBufferRes": "0x00000000",
+    "clCreateBufferScales": "0x00000000",
+    "clCreateBufferSig": "0x00000000",
+    "clCreateBufferSign2048": "0x00000000",
+    "clCreateBufferSign6144": "0x00000000",
+    "clCreateBufferSinAll": "0x00000000",
+    "clCreateBufferTok": "0x00000000",
+    "clCreateBufferVAttn": "0x00000000",
+    "clCreateBufferXn": "0x00000000",
+    "clCreateBufferXp": "0x00000000",
+    "clCreateBufferY": "0x00000000",
+    "clCreateBufferY2": "0x00000000",
+    "clCreateBufferY3": "0x00000000",
+    "clCreateBufferYGroup": "0x00000000",
+    "clCreateCommandQueue": "0x00000000",
+    "clCreateContext": "0x00000000",
+    "clCreateKernel/argmax_row": "0x00000000",
+    "clCreateKernel/attn_decode": "0x00000000",
+    "clCreateKernel/attn_decode_wg": "0x00000000",
+    "clCreateKernel/attn_fused": "0x00000000",
+    "clCreateKernel/concat3": "0x00000000",
+    "clCreateKernel/concat4": "0x00000000",
+    "clCreateKernel/conv1d_silu": "0x00000000",
+    "clCreateKernel/fold_sign": "0x00000000",
+    "clCreateKernel/gdn_delta": "0x00000000",
+    "clCreateKernel/gdn_delta_l2": "0x00000000",
+    "clCreateKernel/gdn_mix": "0x00000000",
+    "clCreateKernel/gdn_mix_fold": "0x00000000",
+    "clCreateKernel/l2norm_heads": "0x00000000",
+    "clCreateKernel/norm_fold": "0x00000000",
+    "clCreateKernel/pack_gemv4": "0x00000000",
+    "clCreateKernel/pack_gemv4_group": "0x00000000",
+    "clCreateKernel/pack_gemv4_wg": "0x00000000",
+    "clCreateKernel/pack_gemv5": "0x00000000",
+    "clCreateKernel/pack_gemv5_group": "0x00000000",
+    "clCreateKernel/pack_gemv5_wg": "0x00000000",
+    "clCreateKernel/pack_gemv_reduce": "0x00000000",
+    "clCreateKernel/pack_gemv_reduce4": "0x00000000",
+    "clCreateKernel/qk_norm_rope": "0x00000000",
+    "clCreateKernel/qk_norm_rope_wg": "0x00000000",
+    "clCreateKernel/residual_add": "0x00000000",
+    "clCreateKernel/rms_sum": "0x00000000",
+    "clCreateKernel/silu_fold": "0x00000000",
+    "clCreateKernel/silu_mul": "0x00000000",
+    "clCreateKernel/ssm_gates": "0x00000000",
+    "clCreateKernel/ssm_gates_conv": "0x00000000",
+    "clCreateProgramWithSource": "0x00000000",
+    "clEnqueueArgmax": "0x00000000",
+    "clEnqueueAttnDecode": "0x00000000",
+    "clEnqueueFoldResident": "0x00000000",
+    "clEnqueueGdnDelta": "0x00000000",
+    "clEnqueueGdnMixFold": "0x00000000",
+    "clEnqueueGemv": "0x00000000",
+    "clEnqueueNormFold": "0x00000000",
+    "clEnqueueQkNormRope": "0x00000000",
+    "clEnqueueReadH": "0x00000000",
+    "clEnqueueReadTok": "0x00000000",
+    "clEnqueueResidualAdd": "0x00000000",
+    "clEnqueueSiluFold": "0x00000000",
+    "clEnqueueSsmGatesConv": "0x00000000",
+    "clEnqueueWriteConvState": "0x00000000",
+    "clEnqueueWriteH": "0x00000000",
+    "clEnqueueWriteMState": "0x00000000",
+    "clFinish": "0x00000000",
+    "clFinishRelease": "0x00000000",
+    "clGetPlatformIDs": "0x00000000",
+    "clGetPlatformIDsHandles": "0x00000000"
+  },
+  "steps": [
+    {
+      "enqueues": 245,
+      "got_tok": 11,
+      "ms": 12.51,
+      "pos": 10,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1017,
+      "ms": 12.253,
+      "pos": 11,
+      "tok": 11
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 11815,
+      "ms": 12.316,
+      "pos": 12,
+      "tok": 1017
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.36,
+      "pos": 13,
+      "tok": 11815
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 855,
+      "ms": 12.408,
+      "pos": 14,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6725,
+      "ms": 12.178,
+      "pos": 15,
+      "tok": 855
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 12.975,
+      "pos": 16,
+      "tok": 6725
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.239,
+      "pos": 17,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 12.389,
+      "pos": 18,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 12.192,
+      "pos": 19,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.192,
+      "pos": 20,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 12.206,
+      "pos": 21,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 12.205,
+      "pos": 22,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.215,
+      "pos": 23,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 12.267,
+      "pos": 24,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 12.204,
+      "pos": 25,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 855,
+      "ms": 12.481,
+      "pos": 26,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.406,
+      "pos": 27,
+      "tok": 855
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 12.305,
+      "pos": 28,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9939,
+      "ms": 12.352,
+      "pos": 29,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 12.32,
+      "pos": 30,
+      "tok": 9939
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1301,
+      "ms": 12.271,
+      "pos": 31,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6265,
+      "ms": 12.268,
+      "pos": 32,
+      "tok": 1301
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.234,
+      "pos": 33,
+      "tok": 6265
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 12.286,
+      "pos": 34,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7112,
+      "ms": 12.367,
+      "pos": 35,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.357,
+      "pos": 36,
+      "tok": 7112
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3648,
+      "ms": 12.325,
+      "pos": 37,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1834,
+      "ms": 12.396,
+      "pos": 38,
+      "tok": 3648
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 11,
+      "ms": 12.298,
+      "pos": 39,
+      "tok": 1834
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 551,
+      "ms": 12.634,
+      "pos": 40,
+      "tok": 11
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 12.401,
+      "pos": 41,
+      "tok": 551
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 12.321,
+      "pos": 42,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 12.337,
+      "pos": 43,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.384,
+      "pos": 44,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 12.338,
+      "pos": 45,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.397,
+      "pos": 46,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.514,
+      "pos": 47,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 12.283,
+      "pos": 48,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.381,
+      "pos": 49,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 12.334,
+      "pos": 50,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3833,
+      "ms": 12.593,
+      "pos": 51,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1834,
+      "ms": 12.456,
+      "pos": 52,
+      "tok": 3833
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 11,
+      "ms": 12.518,
+      "pos": 53,
+      "tok": 1834
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 12.588,
+      "pos": 54,
+      "tok": 11
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3804,
+      "ms": 12.546,
+      "pos": 55,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 12.409,
+      "pos": 56,
+      "tok": 3804
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.484,
+      "pos": 57,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 10994,
+      "ms": 12.431,
+      "pos": 58,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.373,
+      "pos": 59,
+      "tok": 10994
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5312,
+      "ms": 12.505,
+      "pos": 60,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.435,
+      "pos": 61,
+      "tok": 5312
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6037,
+      "ms": 12.523,
+      "pos": 62,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 12.379,
+      "pos": 63,
+      "tok": 6037
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.441,
+      "pos": 64,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 12.436,
+      "pos": 65,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5312,
+      "ms": 13.626,
+      "pos": 66,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.562,
+      "pos": 67,
+      "tok": 5312
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2526,
+      "ms": 12.535,
+      "pos": 68,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 14882,
+      "ms": 12.46,
+      "pos": 69,
+      "tok": 2526
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 440,
+      "ms": 12.429,
+      "pos": 70,
+      "tok": 14882
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.486,
+      "pos": 71,
+      "tok": 440
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 855,
+      "ms": 12.453,
+      "pos": 72,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 303,
+      "ms": 12.481,
+      "pos": 73,
+      "tok": 855
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 424,
+      "ms": 15.65,
+      "pos": 74,
+      "tok": 303
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 15.608,
+      "pos": 75,
+      "tok": 424
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 561,
+      "ms": 13.232,
+      "pos": 76,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 855,
+      "ms": 13.167,
+      "pos": 77,
+      "tok": 561
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 13.271,
+      "pos": 78,
+      "tok": 855
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 13.298,
+      "pos": 79,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 15.603,
+      "pos": 80,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 15.49,
+      "pos": 81,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 561,
+      "ms": 15.511,
+      "pos": 82,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.487,
+      "pos": 83,
+      "tok": 561
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 12.46,
+      "pos": 84,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 12.509,
+      "pos": 85,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 12.699,
+      "pos": 86,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.537,
+      "pos": 87,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 12.522,
+      "pos": 88,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 12.47,
+      "pos": 89,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 12.706,
+      "pos": 90,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 12.547,
+      "pos": 91,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.484,
+      "pos": 92,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 12.546,
+      "pos": 93,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 12.406,
+      "pos": 94,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 12.45,
+      "pos": 95,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 12.437,
+      "pos": 96,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 12.563,
+      "pos": 97,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.63,
+      "pos": 98,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 12.492,
+      "pos": 99,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.452,
+      "pos": 100,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.521,
+      "pos": 101,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 12.477,
+      "pos": 102,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.485,
+      "pos": 103,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 12.5,
+      "pos": 104,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 12.627,
+      "pos": 105,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.594,
+      "pos": 106,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 12.553,
+      "pos": 107,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.508,
+      "pos": 108,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.5,
+      "pos": 109,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.483,
+      "pos": 110,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.518,
+      "pos": 111,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 12.566,
+      "pos": 112,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 12.586,
+      "pos": 113,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.623,
+      "pos": 114,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 12.824,
+      "pos": 115,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 12.583,
+      "pos": 116,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 12.64,
+      "pos": 117,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.577,
+      "pos": 118,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 12.82,
+      "pos": 119,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 12.7,
+      "pos": 120,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 12.684,
+      "pos": 121,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 12.681,
+      "pos": 122,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.713,
+      "pos": 123,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 12.67,
+      "pos": 124,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 12.793,
+      "pos": 125,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 12.681,
+      "pos": 126,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 12.777,
+      "pos": 127,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 12.724,
+      "pos": 128,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.786,
+      "pos": 129,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 12.773,
+      "pos": 130,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.765,
+      "pos": 131,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.664,
+      "pos": 132,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 12.779,
+      "pos": 133,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.742,
+      "pos": 134,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 12.808,
+      "pos": 135,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 12.739,
+      "pos": 136,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.733,
+      "pos": 137,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 12.662,
+      "pos": 138,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.758,
+      "pos": 139,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.667,
+      "pos": 140,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.675,
+      "pos": 141,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.677,
+      "pos": 142,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 12.993,
+      "pos": 143,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 12.659,
+      "pos": 144,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.797,
+      "pos": 145,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 12.703,
+      "pos": 146,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 12.879,
+      "pos": 147,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 12.754,
+      "pos": 148,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.738,
+      "pos": 149,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 12.91,
+      "pos": 150,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 12.779,
+      "pos": 151,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 18.779,
+      "pos": 152,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 18.713,
+      "pos": 153,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 18.851,
+      "pos": 154,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 18.759,
+      "pos": 155,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 18.748,
+      "pos": 156,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 18.824,
+      "pos": 157,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 18.768,
+      "pos": 158,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 18.839,
+      "pos": 159,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 18.798,
+      "pos": 160,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 14.292,
+      "pos": 161,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.849,
+      "pos": 162,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.892,
+      "pos": 163,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 12.78,
+      "pos": 164,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.801,
+      "pos": 165,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 12.913,
+      "pos": 166,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 12.741,
+      "pos": 167,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.772,
+      "pos": 168,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 12.727,
+      "pos": 169,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 12.82,
+      "pos": 170,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 12.942,
+      "pos": 171,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.835,
+      "pos": 172,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.843,
+      "pos": 173,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 13.002,
+      "pos": 174,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 12.812,
+      "pos": 175,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 12.808,
+      "pos": 176,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 12.824,
+      "pos": 177,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 12.807,
+      "pos": 178,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 12.854,
+      "pos": 179,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 12.972,
+      "pos": 180,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 12.912,
+      "pos": 181,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 12.871,
+      "pos": 182,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 12.88,
+      "pos": 183,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 12.847,
+      "pos": 184,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 12.838,
+      "pos": 185,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 12.954,
+      "pos": 186,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 12.898,
+      "pos": 187,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 13.173,
+      "pos": 188,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 12.844,
+      "pos": 189,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 12.897,
+      "pos": 190,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 12.927,
+      "pos": 191,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 13.003,
+      "pos": 192,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 13.007,
+      "pos": 193,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 13.15,
+      "pos": 194,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 13.152,
+      "pos": 195,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 13.068,
+      "pos": 196,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 12.895,
+      "pos": 197,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 12.908,
+      "pos": 198,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 13.165,
+      "pos": 199,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 13.84,
+      "pos": 200,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 15.59,
+      "pos": 201,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 13.006,
+      "pos": 202,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 13.066,
+      "pos": 203,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 13.105,
+      "pos": 204,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 13.244,
+      "pos": 205,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 13.012,
+      "pos": 206,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 13.004,
+      "pos": 207,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 13.05,
+      "pos": 208,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 13.264,
+      "pos": 209,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 13.274,
+      "pos": 210,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 13.045,
+      "pos": 211,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 13.014,
+      "pos": 212,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 13.068,
+      "pos": 213,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 13.11,
+      "pos": 214,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 13.063,
+      "pos": 215,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 13.03,
+      "pos": 216,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 13.082,
+      "pos": 217,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 13.028,
+      "pos": 218,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 13.093,
+      "pos": 219,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 13.112,
+      "pos": 220,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 13.073,
+      "pos": 221,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 13.043,
+      "pos": 222,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 13.069,
+      "pos": 223,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 13.109,
+      "pos": 224,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 13.138,
+      "pos": 225,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 13.376,
+      "pos": 226,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 13.344,
+      "pos": 227,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 13.111,
+      "pos": 228,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 13.114,
+      "pos": 229,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 13.113,
+      "pos": 230,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 13.096,
+      "pos": 231,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 13.281,
+      "pos": 232,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 13.112,
+      "pos": 233,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 13.145,
+      "pos": 234,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 13.119,
+      "pos": 235,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 13.33,
+      "pos": 236,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 13.153,
+      "pos": 237,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 13.228,
+      "pos": 238,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 13.192,
+      "pos": 239,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 13.252,
+      "pos": 240,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 13.286,
+      "pos": 241,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 13.879,
+      "pos": 242,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 13.313,
+      "pos": 243,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 13.183,
+      "pos": 244,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 13.273,
+      "pos": 245,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 13.203,
+      "pos": 246,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 13.198,
+      "pos": 247,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 13.176,
+      "pos": 248,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 13.192,
+      "pos": 249,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 13.183,
+      "pos": 250,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 13.179,
+      "pos": 251,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 13.236,
+      "pos": 252,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 13.254,
+      "pos": 253,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 13.232,
+      "pos": 254,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 13.523,
+      "pos": 255,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 78.172,
+      "pos": 256,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 68.323,
+      "pos": 257,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 68.347,
+      "pos": 258,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 68.691,
+      "pos": 259,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 68.648,
+      "pos": 260,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 69.136,
+      "pos": 261,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 69.385,
+      "pos": 262,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 69.31,
+      "pos": 263,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 69.813,
+      "pos": 264,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 70.064,
+      "pos": 265,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 70.278,
+      "pos": 266,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 70.346,
+      "pos": 267,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 70.699,
+      "pos": 268,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 70.916,
+      "pos": 269,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 71.156,
+      "pos": 270,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 71.234,
+      "pos": 271,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 71.584,
+      "pos": 272,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 71.682,
+      "pos": 273,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 72.018,
+      "pos": 274,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 72.25,
+      "pos": 275,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 72.469,
+      "pos": 276,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 72.736,
+      "pos": 277,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 72.974,
+      "pos": 278,
+      "tok": 26691
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 73.195,
+      "pos": 279,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 57646,
+      "ms": 73.351,
+      "pos": 280,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 6426,
+      "ms": 73.785,
+      "pos": 281,
+      "tok": 57646
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 310,
+      "ms": 73.677,
+      "pos": 282,
+      "tok": 6426
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3165,
+      "ms": 74.329,
+      "pos": 283,
+      "tok": 310
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 74.493,
+      "pos": 284,
+      "tok": 3165
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2236,
+      "ms": 74.482,
+      "pos": 285,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 74.714,
+      "pos": 286,
+      "tok": 2236
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 74.897,
+      "pos": 287,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 9117,
+      "ms": 75.34,
+      "pos": 288,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 75.359,
+      "pos": 289,
+      "tok": 9117
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1216,
+      "ms": 76.114,
+      "pos": 290,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 5947,
+      "ms": 75.883,
+      "pos": 291,
+      "tok": 1216
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 264,
+      "ms": 76.05,
+      "pos": 292,
+      "tok": 5947
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 3255,
+      "ms": 76.354,
+      "pos": 293,
+      "tok": 264
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 883,
+      "ms": 76.551,
+      "pos": 294,
+      "tok": 3255
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 279,
+      "ms": 76.702,
+      "pos": 295,
+      "tok": 883
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 76.907,
+      "pos": 296,
+      "tok": 279
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 77.121,
+      "pos": 297,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 271,
+      "ms": 77.512,
+      "pos": 298,
+      "tok": 13
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 760,
+      "ms": 77.772,
+      "pos": 299,
+      "tok": 271
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 89343,
+      "ms": 78.039,
+      "pos": 300,
+      "tok": 760
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 557,
+      "ms": 78.03,
+      "pos": 301,
+      "tok": 89343
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1546,
+      "ms": 78.312,
+      "pos": 302,
+      "tok": 557
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 7539,
+      "ms": 78.698,
+      "pos": 303,
+      "tok": 1546
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 321,
+      "ms": 78.706,
+      "pos": 304,
+      "tok": 7539
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 2993,
+      "ms": 78.955,
+      "pos": 305,
+      "tok": 321
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 66949,
+      "ms": 79.135,
+      "pos": 306,
+      "tok": 2993
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 1040,
+      "ms": 79.358,
+      "pos": 307,
+      "tok": 66949
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 26691,
+      "ms": 79.729,
+      "pos": 308,
+      "tok": 1040
+    },
+    {
+      "enqueues": 245,
+      "got_tok": 13,
+      "ms": 79.891,
+      "pos": 309,
+      "tok": 26691
+    }
+  ],
+  "text": ", there lived a man named Arthur. Arthur was a very smart and kind-hearted man. He loved to read books and write stories. One day, he decided to write a book about the sea.\n\nOne day, Arthur went to the beach and saw a beautiful sea. He saw a small boat with a man in it. The man was a sailor. The sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.\n\nArthur decided to write a book about the sea. He wrote a story about the sailor.\n\nThe sailor was very smart and kind-hearted like Arthur.",
+  "tokens": [
+    11,
+    1017,
+    11815,
+    264,
+    855,
+    6725,
+    26691,
+    13,
+    26691,
+    557,
+    264,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    855,
+    13,
+    1216,
+    9939,
+    310,
+    1301,
+    6265,
+    321,
+    3165,
+    7112,
+    13,
+    3648,
+    1834,
+    11,
+    551,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    271,
+    3833,
+    1834,
+    11,
+    26691,
+    3804,
+    310,
+    279,
+    10994,
+    321,
+    5312,
+    264,
+    6037,
+    9117,
+    13,
+    1216,
+    5312,
+    264,
+    2526,
+    14882,
+    440,
+    264,
+    855,
+    303,
+    424,
+    13,
+    561,
+    855,
+    557,
+    264,
+    89343,
+    13,
+    561,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13,
+    271,
+    57646,
+    6426,
+    310,
+    3165,
+    264,
+    2236,
+    883,
+    279,
+    9117,
+    13,
+    1216,
+    5947,
+    264,
+    3255,
+    883,
+    279,
+    89343,
+    13,
+    271,
+    760,
+    89343,
+    557,
+    1546,
+    7539,
+    321,
+    2993,
+    66949,
+    1040,
+    26691,
+    13
+  ],
+  "warnings": []
+}

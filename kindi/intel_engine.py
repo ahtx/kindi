@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The Arc decode engine behind the server and prompt cache.
+
+``ArcStep`` is the measured OpenCL decode step (``kindi intel-step``): its GDN/conv
+state and, under ``KINDI_INTEL_ATTN=1``, its K/V cache live on the device, its
+state dicts are keyed by layer, and its default K11 path returns only a token.
+``kindi.server`` and ``kindi.cache`` expect the CPU engine's contract instead:
+ordered ``M``/``conv``/``Kc``/``Vc`` sequences, ``feed``/``step``/``reset``, and a
+NumPy logits row for sampling and grammars.  This adapter is that boundary.
+
+Two deliberate limits keep the cache honest:
+
+* **Full logits.**  The server samples, applies penalties and compiles grammars,
+  so K11 stays off here even when ``KINDI_INTEL_ARGMAX=1``.  The cost is the
+  993 KiB logits read at the 27B vocabulary; it is what makes the path a server
+  rather than a greedy probe.
+* **f16 K/V with a host mirror.**  Saved openings and turns store ``Kc``/``Vc``
+  only.  The q8_0/k8v4 caches keep separate scale arrays that those files do not
+  carry, so the server refuses those instead of resuming from a state it cannot
+  reproduce.  Device attention keeps the f16 cache on the card and fills the
+  host mirror lazily at checkpoints/saves; a restore uploads it again.
+
+The default 27B path keeps ``M`` and the conv state on the device
+(``KINDI_INTEL_GATES=1``/``DELTA=1``).  ``kindi.cache`` checkpoints host arrays,
+so this adapter reads the device state back when the cache asks for it and
+uploads the host state after a restore, through the optional
+``state_restored`` hook in ``kindi.cache``.
+"""
+import hashlib
+import os
+from typing import Any
+
+import numpy as np
+
+from .intel_gate import pack_identity
+from .jsonio import load_json
+
+
+def _device_index():
+    """``KINDI_INTEL_DEVICES``: the one card this server path uses."""
+    raw = os.environ.get("KINDI_INTEL_DEVICES", "").strip()
+    if not raw:
+        return 0
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 1:
+        raise SystemExit("kindi: the Arc server path uses one device; KINDI_INTEL_DEVICES=%r names %d. "
+                         "Multiple Arc cards are not supported yet; leave it unset or set one index."
+                         % (raw, len(parts)))
+    try:
+        return int(parts[0])
+    except ValueError:
+        raise SystemExit("kindi: KINDI_INTEL_DEVICES must be a device index, not %r" % raw) from None
+
+
+def _server_modes():
+    """Refuse the Arc K/V modes saved openings/turns cannot represent."""
+    kv = os.environ.get("KINDI_KV", "").strip().lower()
+    if kv not in ("", "f16", "fp16"):
+        raise SystemExit(
+            "kindi: the Arc server path keeps f16 K/V; saved openings and turns do not store "
+            "the q8_0/k8v4 scale rows (KINDI_KV=%r). Unset KINDI_KV or set it to f16. "
+            "`kindi intel-step` still runs the quantized caches." % kv)
+
+
+def _server_resident():
+    """The server defaults to the resident layer loop now that it keeps a host mirror."""
+    raw = os.environ.get("KINDI_INTEL_SERVER_RESIDENT", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+class ArcEngine(object):
+    """``ArcStep`` presented with the CPU engine's server/cache contract."""
+
+    def __init__(self, pack, ctx=4096, log=print, step=None, device=None, device_name=None,
+                 resident=None):
+        self.pack = pack
+        self.log = log or (lambda *a: None)
+        self._closed = False
+        self._restore_error = None
+        self.step_impl: Any = None
+        if step is None:
+            _server_modes()
+            # The server/cache path is wired and measured for the 2.5 27B and
+            # Bonsai 2 2B; the other packs remain `intel-step` probes until a
+            # server run exists.  A same-shaped Bonsai 2 27B, or a 2B pack from
+            # a different source quantization, is refused too: geometry alone is
+            # not the artifact that was run (kindi.intel_gate owns this decision).
+            from .intel_gate import server_refusal, server_supported
+
+            man = load_json(os.path.join(pack, "kindi_pack.json"))
+            if not server_supported(man):
+                raise SystemExit(server_refusal(man))
+            dev = _device_index() if device is None else int(device)
+            name = device_name
+            if name is None:
+                name = os.environ.get("KINDI_INTEL_DEVICE_NAME") or None
+            from .intel_step import ArcStep
+
+            use_resident = _server_resident() if resident is None else bool(resident)
+            step = ArcStep(pack, ctx=ctx, device=dev, device_name=name, resident=use_resident)
+        # The engine owns the step once passed (close() already closes it), including
+        # the test seam. Refuse a resident/device-attention step through that one rule.
+        self.step_impl = step
+        self._resident = bool(getattr(step, "use_resident", False))
+        self._device_attn = bool(getattr(step, "use_attn", False))
+        self._has_kv_mirror = (hasattr(step, "read_kv_mirror")
+                               and hasattr(step, "write_kv_mirror"))
+        if (self._resident or self._device_attn) and not self._has_kv_mirror:
+            self.close()
+            raise SystemExit(
+                "kindi: the Arc server path needs a resident/device-attention step that can "
+                "write the host K/V mirror; use a default ArcStep or `kindi intel-run --resident`.")
+        if self._device_attn and not self._resident:
+            self.close()
+            raise SystemExit(
+                "kindi: the Arc server cannot combine KINDI_INTEL_ATTN=1 with "
+                "KINDI_INTEL_SERVER_RESIDENT=0; the resident loop is what keeps the host K/V "
+                "mirror in step. Unset KINDI_INTEL_ATTN for the host-attention fallback, or "
+                "unset KINDI_INTEL_SERVER_RESIDENT for the resident server path.")
+        self._mirror = self._has_kv_mirror and (self._resident or self._device_attn)
+        # Sampling, penalties and grammars need the row; K11's saved read is not
+        # compatible with the server contract.
+        step.use_argmax = False
+        self.ctx = int(step.ctx)
+        self.kv = str(step.kv)
+        if self.kv != "f16":
+            self.close()
+            raise SystemExit("kindi: the Arc server path supports f16 K/V only (got %r); "
+                             "use `kindi intel-step` for the quantized cache modes" % self.kv)
+        self.man = step.manifest
+        self.g5 = bool(str((self.man or {}).get("trit_pack")) == "5")
+
+        try:
+            self.vocab = load_json(os.path.join(pack, "vocab.json"))
+        except BaseException:
+            # ArcStep owns OpenCL buffers; a bad/missing vocabulary must not leak it.
+            self.close()
+            raise
+        if len(self.vocab) != int(step.vocab):
+            self.close()
+            raise SystemExit("kindi: %s/vocab.json has %d entries, the pack's head has %d"
+                             % (pack, len(self.vocab), int(step.vocab)))
+        self.report = getattr(step, "report", {})
+        dev_report = self.report.get("device") if isinstance(self.report, dict) else None
+        self.device_name = dev_report.get("name") if isinstance(dev_report, dict) else None
+        # The cache wants only the layers that own each state, in model order, as
+        # the CPU engine presents them (not ArcStep's all-layer dicts).
+        self._attn = list(step.attn_layers)
+        self._attn_set = set(self._attn)
+        self._gdn = [il for il in range(step.NL) if il not in self._attn_set]
+        self.D, self.NL, self.W = int(step.D), int(step.NL), int(step.W)
+        # Attributes the server and diagnostics read on every engine.
+        self.hsl = None
+        self.shortlist = 0
+        self.threads = None
+        self.tc = False
+        self.chunk = None
+        self.cards = None
+        self.gpu = False
+        self.ylog = np.zeros(int(step.vocab), dtype=np.float32)
+        self.ylog_n = int(step.vocab)
+        self.ylog_map = None
+        self.logits = self.ylog
+        self._host_dirty = False
+        self._restoring = False
+        self._kv_dirty = False
+        self._kv_high = 0
+        self.log("kindi-arc ready: %s, ctx %d, f16 K/V, %s attention, full logits for sampling"
+                 % (self.device_name or "Arc", self.ctx,
+                    "device" if self._device_attn else "host"))
+
+    def _check_usable(self):
+        if self._restore_error is not None:
+            raise RuntimeError(
+                "kindi: the Arc engine did not complete a cache restore; reset it before decoding again"
+            ) from self._restore_error
+
+    # -- state views -----------------------------------------------------
+    def _sync_recurrent(self):
+        self._check_usable()
+        """Bring the host ``M``/conv arrays up to date after device-path tokens.
+
+        With KINDI_INTEL_GATES=1 the conv state lives in ``conv_state`` and, with
+        DELTA=1, ``M`` lives in ``Mdev``; the host dicts are only the fallback for
+        the host-gates path.  A checkpoint or a saved opening reads the same
+        arrays as the CPU engine, so read the device state once per dirty span.
+        """
+        if not self._host_dirty:
+            return
+        step = self.step_impl
+        if getattr(step, "use_gates", False):
+            conv = step.dev.read(step.conv_state, step.NL * 3 * step.CC,
+                                 "clEnqueueReadConvState")
+            conv = np.asarray(conv, dtype=np.float32).reshape(step.NL, 3 * step.CC)
+            for il in range(step.NL):
+                np.copyto(step.conv[il], conv[il])
+            if getattr(step, "use_delta", False):
+                flat = step.dev.read(step.Mdev, step.NL * step.NV * step.HK * step.HK,
+                                     "clEnqueueReadMState")
+                m = np.asarray(flat, dtype=np.float32).reshape(step.NL, step.NV, step.HK, step.HK)
+                for il in range(step.NL):
+                    np.copyto(step.M[il], m[il])
+        self._host_dirty = False
+
+    def _sync_kv(self):
+        """Bring the host K/V mirror up to date before a checkpoint/save.
+
+        The resident path writes K/V only on the device.  Reading it per token
+        would add a drain per layer; cache users ask for ``Kc``/``Vc`` only at
+        checkpoints and saved openings, so the mirror is filled lazily there.
+        """
+        if not self._kv_dirty or not self._mirror:
+            return
+        step = self.step_impl
+        step.read_kv_mirror(min(self._kv_high, self.ctx))
+        self._kv_dirty = False
+
+    @property
+    def M(self):
+        if not self._restoring:
+            self._sync_recurrent()
+        return [self.step_impl.M[il] for il in self._gdn]
+
+    @property
+    def conv(self):
+        if not self._restoring:
+            self._sync_recurrent()
+        return [self.step_impl.conv[il] for il in self._gdn]
+
+    @property
+    def Kc(self):
+        if not self._restoring:
+            self._sync_kv()
+        return [self.step_impl.Kc[il] for il in self._attn]
+
+    @property
+    def Vc(self):
+        if not self._restoring:
+            self._sync_kv()
+        return [self.step_impl.Vc[il] for il in self._attn]
+
+    # -- the CPU engine contract ----------------------------------------
+    def feed(self, tok, pos):
+        self._check_usable()
+        self.step_impl.step(int(tok), int(pos), head=False)
+        self._host_dirty = bool(getattr(self.step_impl, "use_gates", False))
+        if self._mirror:
+            self._kv_dirty = True
+            self._kv_high = max(self._kv_high, int(pos) + 1)
+
+    def step(self, tok, pos):
+        self._check_usable()
+        got, logits = self.step_impl.step(int(tok), int(pos), head=True)
+        if logits is None:
+            raise RuntimeError("kindi: the Arc step returned no logits; the server needs the full row "
+                               "(KINDI_INTEL_ARGMAX is forced off by ArcEngine)")
+        self.ylog = np.asarray(logits, dtype=np.float32)
+        self.ylog_n = int(self.ylog.size)
+        self.logits = self.ylog
+        self._host_dirty = bool(getattr(self.step_impl, "use_gates", False))
+        if self._mirror:
+            self._kv_dirty = True
+            self._kv_high = max(self._kv_high, int(pos) + 1)
+        return int(got)
+
+    def generate(self, ids, n):
+        """Greedy continuation, the CPU/verify engine contract.
+
+        The server drives ``feed``/``step`` itself; ``kindi verify`` and
+        ``verify.gap_after`` call this method, which the Arc adapter did not
+        expose before the 2B exactness gate.
+        """
+        ids = [int(t) for t in ids]
+        n = int(n)
+        if n <= 0:
+            return []
+        self.reset()
+        for pos, tok in enumerate(ids[:-1]):
+            self.feed(tok, pos)
+        pos = len(ids) - 1
+        out = [self.step(ids[-1], pos)]
+        while len(out) < n:
+            pos += 1
+            out.append(self.step(out[-1], pos))
+        return out
+
+    def reset(self):
+        self.step_impl.reset()
+        self.ylog.fill(0)
+        self._host_dirty = False
+        self._kv_dirty = False
+        self._kv_high = 0
+        self._restoring = False
+        self._restore_error = None
+
+    def begin_restore(self):
+        """The cache is about to replace the host arrays; skip the device readback."""
+        # Capture the device K/V before a branch/parked restore replaces the host
+        # state; otherwise state_restored would upload stale (often zero) rows.
+        if not self._restoring:
+            self._sync_kv()
+        self._restoring = True
+        self._kv_dirty = False
+
+    def restore_failed(self):
+        """The cache could not finish its copy; refuse decode until the engine is reset."""
+        self._restoring = False
+        self._host_dirty = True
+        self._restore_error = RuntimeError("the Arc host-state copy was interrupted")
+
+    def state_restored(self):
+        """Upload a restored host state (called by ``kindi.cache``)."""
+        step = self.step_impl
+        wrote = False
+        try:
+            if getattr(step, "use_gates", False):
+                conv = np.concatenate([np.asarray(step.conv[il], dtype=np.float32).reshape(-1)
+                                       for il in range(step.NL)])
+                step.dev.write(step.conv_state, conv, "clEnqueueWriteConvState")
+                wrote = True
+                if getattr(step, "use_delta", False):
+                    m = np.concatenate([np.asarray(step.M[il], dtype=np.float32).reshape(-1)
+                                        for il in range(step.NL)])
+                    step.dev.write(step.Mdev, m, "clEnqueueWriteMState")
+                    wrote = True
+            if self._mirror:
+                step.write_kv_mirror()
+                wrote = True
+            if wrote:
+                # dev.write is non-blocking and borrows the host arrays; drain before
+                # they go out of scope.
+                step.finish()
+        except BaseException as exc:
+            # A partial upload would leave feed/step advancing the old device state
+            # while M/conv expose the new host state. Refuse both until reset.
+            self._restore_error = exc
+            self._restoring = False
+            raise
+        self._restore_error = None
+        self._host_dirty = False
+        self._kv_dirty = False
+        self._restoring = False
+
+    def cache_fingerprint(self):
+        """The Arc arithmetic and pack identity a saved opening depends on.
+
+        ``cache.engine_fingerprint`` hashes this description, so a saved state is
+        reused only by the same kernels, modes and pack layout/source.
+        """
+        here = os.path.dirname(os.path.abspath(__file__))
+        h = hashlib.sha256()
+        for name in ("intel_engine.py", "intel_step.py", "intel_layer.py", "intel_pack.py", "intel_ternary.py",
+                     "intel_cl.py"):
+            path = os.path.join(here, name)
+            try:
+                with open(path, "rb") as f:
+                    h.update(f.read())
+            except OSError:
+                h.update(name.encode())
+        step = self.step_impl
+        return "arc-%s gates=%d delta=%d attn=%d resident=%d kv=%s pack[%s]" % (
+            h.hexdigest()[:12], int(getattr(step, "use_gates", False)),
+            int(getattr(step, "use_delta", False)), int(getattr(step, "use_attn", False)),
+            int(self._mirror), self.kv, pack_identity(self.man))
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        step, self.step_impl = self.step_impl, None
+        if step is not None:
+            try:
+                step.close()
+            except Exception:  # noqa: BLE001 - close is best-effort, as on the CPU engine
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

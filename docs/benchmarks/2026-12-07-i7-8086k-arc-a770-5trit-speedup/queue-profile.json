@@ -1,0 +1,47 @@
+{
+ "wall_ms": 58.770499999809545,
+ "gpu_ms": 41.637972000000026,
+ "gap_ms": 17.13252799980952,
+ "profile": {
+  "clEnqueueNormFold": {
+   "ms": 7.748487999999999,
+   "calls": 129
+  },
+  "clEnqueueGemv": {
+   "ms": 25.49375000000003,
+   "calls": 257
+  },
+  "clEnqueueSsmGatesConv": {
+   "ms": 0.5233109999999997,
+   "calls": 48
+  },
+  "clEnqueueGdnDelta": {
+   "ms": 5.192894999999998,
+   "calls": 48
+  },
+  "clEnqueueGdnMixFold": {
+   "ms": 0.6098799999999998,
+   "calls": 48
+  },
+  "clEnqueueSiluFold": {
+   "ms": 0.7962260000000001,
+   "calls": 64
+  },
+  "clEnqueueQkNormRope": {
+   "ms": 0.43624499999999994,
+   "calls": 16
+  },
+  "clEnqueueAttnDecode": {
+   "ms": 0.24718199999999996,
+   "calls": 16
+  },
+  "clEnqueueFoldResident": {
+   "ms": 0.19020399999999998,
+   "calls": 16
+  },
+  "clEnqueueArgmax": {
+   "ms": 0.399791,
+   "calls": 1
+  }
+ }
+}

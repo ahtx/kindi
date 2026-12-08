@@ -184,8 +184,12 @@ def _setup_gpu_env(cfg):
 def cmd_convert(cfg, a):
     if not a.gguf:
         raise SystemExit("kindi convert: give the model GGUF")
-    from .convert import convert
+    from .convert import convert, file_refusal
     out = a.out or cfg["pack"]
+    if os.path.isfile(a.gguf):
+        reason = file_refusal(a.gguf)      # the file type decides, not the destination
+        if reason:
+            raise SystemExit("kindi convert: " + reason)
     if os.path.exists(os.path.join(out, "kindi_pack.json")) and not a.force:
         raise SystemExit("kindi: %s already holds a pack (use --force to rebuild)" % out)
     manifest = convert(a.gguf, out, log=log)
@@ -404,18 +408,206 @@ def _malloc_tuning():
         pass                                               # not glibc: nothing to tune
 
 
-def main(argv=None):
-    args = sys.argv[1:] if argv is None else list(argv)
-    if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
-        if args[0] == "plan":
-            if len(args) > 1 and not args[1].startswith("-"):     # kindi plan FILE: the model-family fingerprint
-                from . import fingerprint
-                return fingerprint.main(args[1:])
-            from . import place
-            return place.main(args[1:])
-        from . import route
-        return route.main(args[1:])
-    _malloc_tuning()
+def cmd_intel_info(cfg, a):
+    """Read-only Intel M1 probe; it never loads a backend or enters an engine path."""
+    from . import intel
+    report = intel.probe()
+    if getattr(a, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    print(intel.render(report))
+    return 0
+
+
+def cmd_intel_smoke(cfg, a):
+    """Level Zero device-memory round trip on an Intel GPU; no kernel or model."""
+    from . import intel_l0
+
+    report = intel_l0.run_smoke(a.mib, loader=a.loader, device=a.device)
+    if a.json:
+        print(intel_l0.dumps(report))
+    else:
+        for line in intel_l0.render(report):
+            print(line)
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_cl(cfg, a):
+    """Runtime-compiled OpenCL vector-add and GEMM on an Intel GPU; no model."""
+    from . import intel_cl
+
+    report = intel_cl.run_smoke(a.n, dim=a.dim, repeats=a.repeats, loader=a.loader,
+                                device=a.device, device_name=a.device_name)
+    if a.json:
+        print(intel_cl.dumps(report))
+    else:
+        for line in intel_cl.render(report):
+            print(line)
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_support(cfg, a):
+    """Model metadata -> the Arc path, resident bytes and context fit."""
+    from . import intel_support
+
+    reports = []
+    ctx = getattr(a, "ctx", None)
+    ctx = int(ctx) if ctx is not None else int(cfg.get("ctx") or 4096)
+    for path in a.paths:
+        try:
+            reports.append(intel_support.inspect_path(
+                path, ctx=ctx, loops=a.loops, device_name=a.device_name))
+        except (OSError, ValueError) as exc:
+            raise SystemExit("kindi: %s" % exc)
+    if a.json:
+        print(intel_support.dumps(reports[0] if len(reports) == 1 else reports))
+    else:
+        print("\n\n".join(intel_support.render(report) for report in reports))
+    return 0
+
+
+def cmd_intel_ternary(cfg, a):
+    """Packed ternary GEMV probe on an Intel GPU; no backend, model or support claim."""
+    from . import intel_ternary
+
+    report = intel_ternary.run_probe(a.rows, cols=a.cols, repeats=a.repeats, loader=a.loader,
+                                     device=a.device, parts=a.parts, device_name=a.device_name,
+                                     kernel=a.kernel)
+    if a.json:
+        print(intel_ternary.dumps(report))
+    else:
+        for line in intel_ternary.render(report):
+            print(line)
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_step(cfg, a):
+    """cmd_kindi `intel-step`: one full decode step of the pack on an Intel GPU, tested against the CPU engine."""
+    from . import intel_step
+
+    report = intel_step.run_step(a.pack, None, a.steps, loader=a.loader, device=a.device,
+                                 device_name=a.device_name)
+    if a.json:
+        print(intel_step.dumps(report))
+    else:
+        print(intel_step.render(report))
+    return 0 if report.get("ok") else 1
+
+
+def cmd_intel_run(cfg, a):
+    """cmd_kindi `intel-run`: greedy decode of a prompt on an Intel GPU (no CPU engine)."""
+    from . import intel_step
+
+    tok = intel_step.load_tokenizer(a.pack)
+    text = a.prompt
+    if a.chat:
+        from . import chat
+        with open(os.path.join(a.pack, "kindi_pack.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        variant = chat.template_variant(manifest)
+        body, generation = chat.render([{"role": "user", "content": a.prompt}], variant=variant,
+                                       enable_thinking=False)
+        text = body + generation
+    ids = tok.encode(text)
+    if not ids:
+        raise SystemExit("intel-run: the prompt encodes to no tokens")
+    report = intel_step.run_generate(a.pack, ids, a.tokens, loader=a.loader, device=a.device,
+                                     device_name=a.device_name, ctx=a.ctx, tok=tok)
+    report["prompt"] = a.prompt
+    report["chat"] = bool(a.chat)
+    if a.json:
+        print(intel_step.dumps(report))
+    else:
+        print(intel_step.render_generate(report))
+    return 0 if report.get("ok") else 1
+
+
+def cmd_intel_pack(cfg, a):
+    """Time a converted pack's ternary shapes on an Intel GPU; no model run or support claim."""
+    from . import intel_pack
+
+    report = intel_pack.run_pack(a.pack, repeats=a.repeats, loader=a.loader, device=a.device,
+                                 device_name=a.device_name, parts=a.parts, persist=not a.no_persist)
+    if a.json:
+        print(intel_pack.dumps(report))
+    else:
+        for line in intel_pack.render(report):
+            print(line)
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_norm(cfg, a):
+    """Time the decode step's norm+fold and the embedding row on an Intel GPU; no model run."""
+    from . import intel_layer
+
+    report = intel_layer.run_norm(a.pack, repeats=a.repeats, loader=a.loader, device=a.device,
+                                  device_name=a.device_name, trials=a.trials)
+    if a.json:
+        print(intel_layer.dumps(report))
+    else:
+        for line in intel_layer.render(report):
+            print(line)
+    return 0 if not report["errors"] else 1
+
+
+def cmd_intel_sycl(cfg, a):
+    """SYCL vector-add smoke on an Intel GPU; no backend or support claim."""
+    from . import intel_sycl
+
+    report = intel_sycl.smoke(root=a.oneapi_root, compiler=a.compiler, vcvars=a.vcvars,
+                              selector=a.selector, device_name=a.device_name)
+    if a.json:
+        print(intel_sycl.dumps(report))
+    else:
+        for line in intel_sycl.render(report):
+            print(line)
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_caps(cfg, a):
+    """Device-capability probe for the Arc decode hypotheses; no kernel or model."""
+    from . import intel_caps
+
+    report = intel_caps.run_probe(loader=a.loader, device=a.device,
+                                  device_name=a.device_name)
+    if a.json:
+        print(intel_caps.dumps(report))
+    else:
+        print(intel_caps.render(report))
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_tier(cfg, a):
+    """Cold-tier gate probe: device-to-host copy rate vs a disk baseline."""
+    from . import intel_tier
+
+    report = intel_tier.run_probe(a.mib, repeats=a.repeats, loader=a.loader,
+                                  device=a.device, device_name=a.device_name,
+                                  disk_dir=a.disk_dir)
+    if a.json:
+        print(intel_tier.dumps(report))
+    else:
+        print(intel_tier.render(report))
+    return 0 if report["result"] == "pass" else 1
+
+
+def cmd_intel_gemm(cfg, a):
+    """Ternary GEMM in the engine's q8 shape on an Intel GPU; no backend or support claim."""
+    from . import intel_gemm
+
+    report = intel_gemm.run_probe(rows=a.rows, tokens=a.tokens, cols=a.cols, repeats=a.repeats,
+                                  loader=a.loader, device=a.device, staging=a.staging,
+                                  device_name=a.device_name)
+    if a.json:
+        print(intel_gemm.dumps(report))
+    else:
+        for line in intel_gemm.render(report):
+            print(line)
+    return 0 if report["result"] == "pass" else 1
+
+
+def _build_parser():
+    """The complete command-line grammar: global options plus every subcommand."""
     p = argparse.ArgumentParser(prog="kindi", description="Kindi %s - native CUDA inference for ternary models and Gemma 4" % __version__)
     p.add_argument("--config")
     p.add_argument("--pack")
@@ -496,9 +688,156 @@ def main(argv=None):
     s.add_argument("rest", nargs=argparse.REMAINDER)
     s = sub.add_parser("route", help="one OpenAI endpoint in front of the plan's servers (kindi route --help)", add_help=False)
     s.add_argument("rest", nargs=argparse.REMAINDER)
+    s = sub.add_parser("intel-norm", help="time the norm+fold and the embedding row of a decode "
+                         "step on an Intel GPU (no model run or support claim)")
+    s.add_argument("--pack", required=True, help="a pack directory written by kindi convert")
+    s.add_argument("--repeats", type=int, default=9, help="timed calls per width (default 9, max 20)")
+    s.add_argument("--trials", type=int, default=12,
+                   help="random vectors for the sigma comparison (default 12, max 64)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-info", help="read-only Intel M1 probe: CPU, display, NPU, Level Zero and OpenVINO (a probe: no backend)")
+    s.add_argument("--json", action="store_true", help="print the whole probe as JSON")
+    s = sub.add_parser("intel-smoke", help="Level Zero device-memory round trip on an Intel GPU (no kernel, no backend)")
+    s.add_argument("--mib", type=int, default=1, help="device USM allocation in MiB (default 1, max 256)")
+    s.add_argument("--device", type=int, default=0, help="Level Zero device index (default 0)")
+    s.add_argument("--loader", default=None, help="Level Zero loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-sycl", help="SYCL vector-add smoke on an Intel GPU (no backend)")
+    s.add_argument("--compiler", default=None, help="oneAPI DPC++ compiler (default: discovered)")
+    s.add_argument("--oneapi-root", default=None,
+                   help="oneAPI install root (default: KINDI_ONEAPI_ROOT, then ONEAPI_ROOT, then the "
+                        "standard install location)")
+    s.add_argument("--vcvars", default=None, help="vcvars64.bat (default: found with vswhere)")
+    s.add_argument("--selector", default="level_zero:gpu",
+                   help="ONEAPI_DEVICE_SELECTOR for the child (default level_zero:gpu)")
+    s.add_argument("--device-name", default="A770",
+                   help="the device name the child must report (default A770)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-caps", help="device caps behind the Arc decode hypotheses (no kernel, model or backend)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device; "
+                        "the driver's device order is not stable")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-support", help="what a Bonsai pack, Dory GGUF or Inkling GGUF can do on one Arc (metadata only)")
+    s.add_argument("paths", nargs="+", metavar="MODEL",
+                   help="a Kindi pack directory or a Dory/Inkling GGUF")
+    s.add_argument("--ctx", type=int, default=argparse.SUPPRESS,
+                   help="context tokens for the K/V estimate (default: the configured --ctx)")
+    s.add_argument("--loops", type=int, default=2,
+                   help="Dory recurrent loops for the K/V envelope (default 2)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the Intel GPU whose name contains SUBSTR (e.g. Arc)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-tier", help="cold-tier gate: device-to-host copy rate vs a disk baseline (no model or backend)")
+    s.add_argument("--mib", type=int, default=64, help="copy chunk in MiB (default 64, 1-1024)")
+    s.add_argument("--repeats", type=int, default=5, help="timed copies per side (default 5, max 20)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device; "
+                        "the driver's device order is not stable")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--disk-dir", default=None, help="where to write the disk-baseline temp file "
+                   "(default: the system temp dir; the path is never recorded)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-gemm", help="ternary GEMM in the engine's q8 shape on an Intel GPU (no backend)")
+    s.add_argument("--rows", type=int, default=128, help="matrix rows, a multiple of 128 (default 128)")
+    s.add_argument("--tokens", type=int, default=128,
+                   help="prompt tokens in the tile, a multiple of 128 (default 128)")
+    s.add_argument("--cols", type=int, default=512, help="matrix columns, a multiple of 128 (default 512)")
+    s.add_argument("--staging", choices=("local", "global"), default="local",
+                   help="stage each group's tiles in local memory (default) or read them "
+                        "from global memory at every use (the first measured shape)")
+    s.add_argument("--repeats", type=int, default=5, help="timed GEMM launches (default 5, max 50)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device; "
+                        "the driver's device order is not stable")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-ternary", help="packed ternary GEMV probe on an Intel GPU (no backend)")
+    s.add_argument("--rows", type=int, default=64, help="matrix rows (default 64, 1-4096)")
+    s.add_argument("--cols", type=int, default=1024, help="matrix columns, a multiple of 128 (default 1024)")
+    s.add_argument("--parts", type=int, default=None,
+                   help="phase groups run in parallel, one work-item per (row, part) "
+                        "(default: one per 128-weight phase, capped at 64)")
+    s.add_argument("--repeats", type=int, default=5, help="timed launches (default 5, max 50)")
+    s.add_argument("--kernel", default="auto", choices=["auto", "scalar", "rows4"],
+                   help="GEMV kernel: one work-item per row (scalar), one per four rows with "
+                        "4-byte vector loads (rows4), or auto (rows4 when four rows fit)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device; "
+                        "the driver's device order is not stable")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+
+    s = sub.add_parser("intel-pack", help="time a converted pack's ternary shapes on an Intel GPU "
+                         "(no model run, engine or support claim)")
+    s.add_argument("--pack", required=True, help="a pack directory written by kindi convert")
+    s.add_argument("--repeats", type=int, default=5, help="timed launches per shape (default 5, max 20)")
+    s.add_argument("--parts", type=int, default=None,
+                   help="phase groups run in parallel (default: one per 128-weight phase, capped at 64)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--no-persist", action="store_true",
+                   help="skip the persistent eight-row kernel (one launch per chunk over every tensor)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-step", help="one full decode step on an Intel GPU (norm/fold + pack GEMV on the device, host math for the rest); compared against the CPU engine")
+    s.add_argument("--pack", required=True, help="a pack directory written by kindi convert")
+    s.add_argument("--steps", type=int, default=4, help="decode steps per prompt (default 4)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-run", help="greedy-decode a prompt on an Intel GPU: the Arc step in a loop, no CPU engine, so packs larger than RAM can run")
+    s.add_argument("--pack", required=True, help="a pack directory written by kindi convert")
+    s.add_argument("--prompt", required=True, help="prompt text (with --chat it is wrapped in the pack's chat template)")
+    s.add_argument("--tokens", type=int, default=16, help="tokens to generate (default 16)")
+    s.add_argument("--chat", action="store_true", help="render the prompt as a user message with the pack's chat template")
+    s.add_argument("--ctx", type=int, default=2048, help="context length (default 2048; the pack's KV cost grows with it)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
+    s = sub.add_parser("intel-cl", help="compile and run OpenCL vector-add/GEMM on an Intel GPU (no model, no backend)")
+    s.add_argument("--n", type=int, default=1048576, help="vector-add elements (default 1048576, max 16777216)")
+    s.add_argument("--dim", type=int, default=128, help="square GEMM dimension (default 128, 8-512)")
+    s.add_argument("--repeats", type=int, default=5, help="timed GEMM launches (default 5, max 50)")
+    s.add_argument("--device", type=int, default=0, help="Intel OpenCL GPU index (default 0)")
+    s.add_argument("--device-name", default=None, metavar="SUBSTR",
+                   help="pick the GPU whose name contains SUBSTR (e.g. Arc) instead of --device; "
+                        "the driver's device order is not stable")
+    s.add_argument("--loader", default=None, help="OpenCL loader name/path (default: the host loader)")
+    s.add_argument("--json", action="store_true", help="print the whole report as JSON")
     s = sub.add_parser("use", help="download a model, build its pack and select it")
     s.add_argument("model")
     s.add_argument("--gguf", help="use this GGUF file instead of downloading it")
+    return p
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
+        if args[0] == "plan":
+            if len(args) > 1 and not args[1].startswith("-"):     # kindi plan FILE: the model-family fingerprint
+                from . import fingerprint
+                return fingerprint.main(args[1:])
+            from . import place
+            return place.main(args[1:])
+        from . import route
+        return route.main(args[1:])
+    _malloc_tuning()
+    p = _build_parser()
     a, extra = p.parse_known_args(argv)
     if extra:
         # `kindi sessions export --out DIR ID`: an optional-before-positional order that argparse leaves over
@@ -526,7 +865,12 @@ def main(argv=None):
     return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
             "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
             "models": cmd_models, "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
-            "turbo": cmd_turbo}[a.cmd](cfg, a)
+            "turbo": cmd_turbo, "intel-info": cmd_intel_info, "intel-smoke": cmd_intel_smoke,
+            "intel-sycl": cmd_intel_sycl, "intel-cl": cmd_intel_cl, "intel-caps": cmd_intel_caps,
+            "intel-support": cmd_intel_support, "intel-tier": cmd_intel_tier,
+            "intel-gemm": cmd_intel_gemm, "intel-ternary": cmd_intel_ternary,
+            "intel-pack": cmd_intel_pack, "intel-step": cmd_intel_step,
+            "intel-run": cmd_intel_run}[a.cmd](cfg, a)
 
 
 if __name__ == "__main__":

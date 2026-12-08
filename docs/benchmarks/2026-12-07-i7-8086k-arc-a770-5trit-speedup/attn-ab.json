@@ -1,0 +1,9 @@
+{
+  "pack": "bonsai-2.5-27b-trit5",
+  "prompt_ids": [128, 2562, 2027, 31823],
+  "position": 3,
+  "tokens": [9624, 9624],
+  "max_abs_diff": 0.0,
+  "bit_equal": true,
+  "command": "ArcStep(resident); run prefix on attn_decode_wg, reset, set dev.attndec_wg=None, run the same prefix on attn_decode, compare the full logits rows"
+}

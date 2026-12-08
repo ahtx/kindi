@@ -1,0 +1,5 @@
+blas: 6 thread(s)
+kquant device: Intel(R) Arc(TM) A770 Graphics, 270 Q5_K/Q6_K tensors, 2176.5 MiB, upload 7.4 s (Q6 V host)
+goldens: docs/benchmarks/dory-d0/goldens/goldens.json, k=1, 1 prompt(s), Emulation(q8k=True, bf16_head=True, f16_kv=True, flash=True), tokenizer gpt2, model loaded in 13.8 s
+  k1-p3 'def fibonacci(n):': MATCH 32/32 tokens in 124.6 s
+summary: 1/1 prompts matched all reference tokens at k=1
