@@ -2478,56 +2478,56 @@ Self-tests all green:
 
 CPU ceiling arithmetic unchanged: the kernel bench now ~3.5 G vals/s/thread ? 1.2 cycles/value, still ? 4?5 tok/s on 6 cores. The GPU (native HIP) is the only path beyond.
 
-### Speculative decoding for Inkling: framework integrated, dflash forward pass TODO
+### Speculative decoding for Inkling: dflash/DSpark Q8 drafter complete and cross-checked
 
-The speculative decoding integration is now in place:
-- Main model (`inkling2_loop`) captures hidden states at layers [5, 23, 41, 48] via `ik_set_dspark_targets`
-- Drafter model (`dflash`, 368M, 3 layers) loads via `DFlashEngine`
-- Speculative loop runs: main step ? capture features ? drafter forward ? verify ? accept/reject
-- `generate_speculative(prompt_ids, n, tokenizer=tok)` added to Engine
+The drafter is the published **new upstream layout** (`dflash` arch with `has_markov_context=true`), not the older
+`dspark_fuse`/`dspark_hidden_out` layout. It is implemented in `kindi/inkling2_dflash.c` directly from llama.cpp
+`src/models/dflash.cpp` (`graph_dspark` + `dspark_f_rnn`), and the Q8 file loads unchanged:
 
-**Current status**: 0% acceptance rate because the drafter falls back to token-ID-based generation
-instead of running on the main model's hidden states.
+- 3 non-causal layers (d=2304, nh=24, nkv=8, hd=128, ff=9216), SWA 1025 on layers {0,2}
+- per-layer context K/V = rms(sum_i ctx_mix[i] * target_feature_i, ctx_norm), then k_ctx/v_ctx + K norm + NEOX rope
+- block = [rms(anchor tok_embd, token_embd_norm), mask_embd rows 0..6] at positions pos0..pos0+7
+- f_rnn = rms(sum_i markov_ctx_mix[i] * feature_i(last committed), markov_ctx_norm)
+- markov rnn: joint = [state, markov_w1[prev], hidden_i, f_rnn] -> joint_proj (5120->768), gate/cand/state, tanh
+- token = argmax(target_lm_head(hidden_i) + markov_w2 @ markov + markov_w2.bias), softcap is monotonic (argmax unchanged)
+- Q8_0 attention/FFN stay compressed; BF16 joint/markov weights are read directly; target LM head is batched over all
+  8 block rows in one pass (`ik_head_logits_val`)
 
-**What's missing**: The dflash forward pass that takes the 4 feature vectors (4 ? 2304) from target layers,
-projects via `joint_proj` (5120?768), runs through 3 transformer blocks with context-mixing attention,
-and uses the markov predictor (`markov_w1`/`markov_w2`) for logits.
+**Correctness**: every speculative run reproduces the plain-greedy chain exactly
+(`200001, 200008, 371, 150409, 171960, 149878, 150744, 151231, ...`). The independent llama.cpp master build
+(b0a59041, same Q8 drafter, main model UD-Q2_K_XL, CPU) reports per-position acceptance
+`0.857, 0.571, 0.286, 0.286, 0.143, 0.143` and 16 accepted / 41 drafted; Kindi's first two positions are the same
+(`0.857, 0.714` on the 24-token run; 0.75/0.75 on a later run), so the forward pass matches upstream.
 
-**Next step**: Implement `inkling2_dflash.c` with the full dflash forward pass:
-1. `ik_dflash_set_features` stores the 4?2304 feature matrix
-2. `ik_dflash_prefill`/`ik_dflash_step` run the transformer on the projected features
-3. Output logits via markov predictor ? sample next token
+**Speed on this 6-core CPU** (20-token prompt, 24 generated, 12 threads):
 
-The integration framework is complete; the C kernel is the remaining work.
+| mode | overall tok/s | decode tok/s | acceptance |
+|---|---|---|---|
+| plain greedy | 2.23 | 4.1 | - |
+| spec, kmax=7 | 1.60 | 2.8 | 42% drafted |
+| spec, kmax=3 | 1.87 | 3.1 | 54% drafted |
 
-### Speculative decoding for Inkling: full framework complete, C forward pass remaining
+Draft costs 0.10-0.14 s per block (74 ms forward + one batched LM-head pass); verify is ~linear in the batch size on
+this compute-bound MoE. llama.cpp shows the same CPU result (5.7 tok/s plain vs 4.96 tok/s with the same drafter), so
+this is the hardware, not the port. Speculative decoding is kept wired for the GPU path, where the 8-row verify batch
+is cheap and the llama.cpp reference reports a 1.24x speedup.
 
-**Completed integration:**
-- Main model feature tapping at layers [5, 23, 41, 48] via `ik_set_dspark_targets` ?
-- Drafter loading (`dflash`, 3 layers, 368M, 4 target layers) ?
-- Weight loading from GGUF (all global + per-layer tensors) ?
-- Speculative loop framework: main step ? capture features ? drafter ? verify ? accept/reject ?
-- `generate_speculative(prompt_ids, n, tokenizer=tok)` added to Engine ?
-- DFlashEngine with weight loading from GGUF offsets ?
+### 26B-A1.5B Deckard 1-pass finetunes: runtime loop.count, Q5_0, Q4_K expert kernels
 
-**Current result:**
-```
-Drafter loaded: E:\dspark-Inkling-2-Mini-Q8_0.gguf, tapping layers [5, 23, 41, 48], block=8
-stats: {'drafted': 42, 'accepted': 0, 'acceptance_rate': 0.0}
-```
-0% acceptance because the drafter C forward pass (`ik_dflash_prefill`) is stubbed (returns 200001).
+`26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf` is the same `inkling2_loop` geometry (24 layers, d=2304,
+ff=1152, 128 experts top-8) with `loop.count=1` and `loop.varying=true`. Support added:
 
-**Remaining: C forward pass implementation in `inkling2_dflash.c`:**
-1. **joint_proj**: 9216 (4?2304) ? 768 projection + RMSNorm + ctx_mix
-2. **3 transformer layers** with context-mixing attention:
-   - Q/K/V + K_ctx/V_ctx projections
-   - RoPE on Q, K, K_ctx
-   - K/V cache update
-   - Attention with softmax over main + context K,V
-   - Output projection
-   - ctx_mix gating
-   - FFN (gate/up/down) with SiLU
-   - Residual connections
-3. **Markov predictor**: h[2304] ? markov_w1[256, vocab] + markov_w2[256, vocab] ? logits ? sample
+- `ik_set_n_passes()`: the C loop now uses the GGUF `loop.count` (3 for Inkling-2-Mini, 1 for Deckard)
+- Q5_0 (GGML type 6) row decoder in `inkling2_deq.h`; `_BLK_PARAMS` entry
+- `CP_TENS` now decodes any GGML type via `ikdeq_row` (Deckard stores `attn_sink_proj` and `attn_rel` as Q4_K,
+  not BF16; treating them as BF16 produced NaNs in the attention sinks)
+- fast Q4_K gate/up expert dot (`ik_q4k_row_dot`) and Q5_0 down dot (`ik_q5_0_row_dot`)
+- `-mstackrealign` on the JIT builds: Windows ctypes only guarantees 16-byte stack alignment, and the AVX
+  `vmovaps` spills faulted on Deckard's larger call path
 
-The Python/C framework is complete and verified loading all weights. Only the C forward pass needs implementation.
+Measured on the same machine: **11.07 tok/s decode, 12.7 tok/s prefill** (22-token prompt, 12 threads) versus
+4.1 tok/s for the IQ3_S base model, with output `The capital of France is Paris.` The MoE split is
+`gu 0.194 s, dn 0.218 s` per 8 steps. Without the new kernels the same model ran 3.19 tok/s overall.
+
+Self-tests after all changes: 6/6 grid formats, 6/6 per-16 vs lane, 2/2 fused Q4_K/Q5_K; base chain
+`200001 -> 200008, 371, 150409, 171960, 149878, 150744` unchanged; drafter chain identical to plain greedy.

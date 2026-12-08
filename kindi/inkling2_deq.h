@@ -29,6 +29,7 @@ static int ikdeq_block(int ty, int* per) {
         case 0:  *per = 1;   return 4;      /* F32 */
         case 1:  *per = 1;   return 2;      /* F16 */
         case 2:  *per = 32;  return 18;     /* Q4_0 */
+        case 6:  *per = 32;  return 22;     /* Q5_0 */
         case 8:  *per = 32;  return 34;     /* Q8_0 */
         case 12: *per = 256; return 144;    /* Q4_K */
         case 13: *per = 256; return 176;    /* Q5_K */
@@ -110,6 +111,16 @@ static void ikdeq_row(int ty, const uint8_t* src, float* y, int cols) {
             for (int j = 0; j < 32; j++) {
                 const int v = (j < 16) ? (q[j] & 0x0F) : (q[j - 16] >> 4);
                 o[j] = d * (float)(v - 8);
+            }
+        } else if (ty == 6) {                           /* Q5_0 */
+            const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
+            uint32_t qh; memcpy(&qh, blk + 2, 4);
+            const uint8_t* q = blk + 6;
+            for (int j = 0; j < 16; j++) {
+                const int xh0 = ((qh >> j) << 4) & 0x10;
+                const int xh1 = (qh >> (j + 12)) & 0x10;
+                o[j] = d * (float)(((q[j] & 0x0F) | xh0) - 16);
+                o[j + 16] = d * (float)(((q[j] >> 4) | xh1) - 16);
             }
         } else if (ty == 8) {                           /* Q8_0 */
             const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));

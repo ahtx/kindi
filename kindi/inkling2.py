@@ -53,6 +53,7 @@ _BLK_PARAMS = {
     TY_IQ2XS_128: (38, 128),
     # the shipped files' own formats (decoded by kindi/inkling2_deq.h, verified against gguf.quants)
     1: (2, 1),        # F16
+    6: (22, 32),      # Q5_0
     12: (144, 256),   # Q4_K
     14: (210, 256),   # Q6_K
     16: (66, 256),    # IQ2_XXS
@@ -181,7 +182,7 @@ def _compile_cpu():
     so_path = os.path.join(cache_dir, "inkling2_cpu_%s%s" % (h, ".dll" if win else ".so"))
     if not os.path.exists(so_path):
         tmp = so_path + ".tmp.%d" % os.getpid()
-        cmd = [cc, "-O3", "-std=gnu11", arch] + extra + ["-Wall", "-Wextra", "-I" + HERE, "-shared"]
+        cmd = [cc, "-O3", "-std=gnu11", "-fopenmp", "-mstackrealign", arch] + extra + ["-Wall", "-Wextra", "-I" + HERE, "-shared"]
         if not win:                      # MinGW links a DLL directly; -fPIC/-pthread/-ldl are Unix-only
             cmd += ["-fPIC"]
         cmd += [src_path, "-o", tmp, "-lm"]
@@ -233,6 +234,8 @@ def _compile_cpu():
     lib.ik_get_dense_split.restype = None
     lib.ik_max_batch.argtypes = []
     lib.ik_max_batch.restype = ctypes.c_int
+    lib.ik_set_n_passes.argtypes = [ctypes.c_int]
+    lib.ik_set_n_passes.restype = None
     lib.ik_n_threads.argtypes = []
     lib.ik_n_threads.restype = ctypes.c_int
     lib.ik_conv_hist_ptr.argtypes = []
@@ -252,10 +255,16 @@ def _compile_cpu():
     lib.ik_rollback_conv.restype = None
     lib.ik_get_tok_embd_normed.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
     lib.ik_get_tok_embd_normed.restype = None
+    lib.ik_get_tok_embd_raw.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+    lib.ik_get_tok_embd_raw.restype = None
     lib.ik_head_argmax.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int)]
     lib.ik_head_argmax.restype = ctypes.c_int
     lib.ik_head_argmax_val.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
     lib.ik_head_argmax_val.restype = ctypes.c_int
+    lib.ik_head_bias_argmax_val.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float)]
+    lib.ik_head_bias_argmax_val.restype = ctypes.c_int
+    lib.ik_head_logits_val.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+    lib.ik_head_logits_val.restype = ctypes.c_int
     lib.ik_set_dspark_targets.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     lib.ik_set_dspark_targets.restype = None
     lib.ik_get_dspark_features.argtypes = []
@@ -293,14 +302,18 @@ class Spec(object):
         self.core_start = int(kv[a + ".loop.start"])
         self.core_end = int(kv[a + ".loop.end"])
         self.n_passes = int(kv[a + ".loop.count"])
+        self.varying = bool(kv.get(a + ".loop.varying", False))
+        self.n_slots = self.n_layer + (self.n_passes - 1) * (self.core_end - self.core_start)
         self.swa = int(kv[a + ".attention.sliding_window"])
         self.swa_pattern = [bool(x) for x in kv[a + ".attention.sliding_window_pattern"]]
         shape = (self.n_layer, self.n_embd, self.ff, self.n_exp, self.n_used, self.vocab,
-                 self.core_start, self.core_end, self.n_passes, self.swa)
+                 self.core_start, self.core_end, self.swa)
         expected = (IK_NL_PHYS, IK_D, IK_FF, IK_NE, IK_NU, IK_V_UNPAD,
-                    IK_CORE_START, IK_CORE_END, IK_N_PASS, 1024)
+                    IK_CORE_START, IK_CORE_END, 1024)
         if shape != expected:
             raise ValueError("Inkling 2 Mini native kernels require dimensions %r, got %r" % (expected, shape))
+        if not (1 <= self.n_passes <= IK_N_PASS):
+            raise ValueError("loop.count must be 1..%d, got %d" % (IK_N_PASS, self.n_passes))
         self.data_start = int(g.data_start)
 
         tmap = {nm: (ne, int(ty), int(off)) for nm, ne, ty, off in g.tensors}
@@ -353,7 +366,7 @@ class Spec(object):
 
 
 class DFlashSpec(object):
-    """dflash drafter dimensions parsed from GGUF."""
+    """dflash drafter (DSpark f_rnn layout) dimensions and tensor table."""
 
     def __init__(self, g):
         kv = g.kv
@@ -366,9 +379,6 @@ class DFlashSpec(object):
         self.n_head = int(kv[a + ".attention.head_count"])
         self.n_kv = int(kv[a + ".attention.head_count_kv"])
         self.head_dim = int(kv[a + ".attention.key_length"])
-        # vocab_size not in dflash.*; infer from markov_w2 weight shape
-        self.vocab = 200058
-        self.vocab_unpadded = 200058
         self.ctx_len = int(kv[a + ".context_length"])
         self.rope_dim = int(kv[a + ".rope.dimension_count"])
         self.rope_base = float(kv[a + ".rope.freq_base"])
@@ -381,98 +391,75 @@ class DFlashSpec(object):
         self.has_markov = bool(kv[a + ".has_markov_context"])
         self.sample_from_anchor = bool(kv[a + ".sample_from_anchor"])
         self.data_start = int(g.data_start)
-        self.tmap = {nm: (ne, int(ty), int(off)) for nm, ne, ty, off in g.tensors}
+        self.tmap = {nm: (tuple(int(x) for x in ne), int(ty), int(off)) for nm, ne, ty, off in g.tensors}
+        # markov_w2.weight is [rank, vocab] (ne[0] contiguous), so the vocabulary is ne[1]
+        self.vocab = int(self.tmap["markov_w2.weight"][0][1])
+        self.vocab_unpadded = self.vocab
 
 
-class DFlashEngine(object):
-    """dflash drafter engine for speculative decoding."""
+DFLASH_GLOBAL_ORDER = (
+    "token_embd_norm.weight", "output_norm.weight",
+    "joint_proj.weight", "joint_proj.bias",
+    "markov_ctx_mix.weight", "markov_ctx_norm.weight",
+    "markov_w1.weight", "markov_w2.weight", "markov_w2.bias",
+    "mask_embd.weight",
+)
 
-    def __init__(self, path, ctx=1024, log=None):
-        self.path = path
-        self.model_path = path
-        self.ctx = ctx
-        self.log = log or (lambda m: None)
-        self.gguf = GGUF(path)
-        self.spec = DFlashSpec(self.gguf)
-        self.lib = _compile_dflash()
-        self.lib.ik_dflash_init.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int, ctypes.c_int,
-        ]
-        self.lib.ik_dflash_init.restype = ctypes.c_int
-        self.lib.ik_dflash_free.argtypes = []
-        self.lib.ik_dflash_free.restype = None
-        self.lib.ik_dflash_prefill.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-        self.lib.ik_dflash_prefill.restype = ctypes.c_int
-        self.lib.ik_dflash_step.argtypes = [ctypes.c_int]
-        self.lib.ik_dflash_step.restype = ctypes.c_int
-        self.lib.ik_dflash_set_features.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.c_int]
-        self.lib.ik_dflash_set_features.restype = None
-        g_offs = (ctypes.c_uint64 * len(_DFLASH_GLOBAL_NAMES))()
-        g_tys = (ctypes.c_int * len(_DFLASH_GLOBAL_NAMES))()
-        for i, nm in enumerate(_DFLASH_GLOBAL_NAMES):
-            if nm in self.spec.tmap:
-                g_offs[i] = self.spec.tmap[nm][2]
-                g_tys[i] = self.spec.tmap[nm][1]
-            else:
-                g_offs[i] = 0
-                g_tys[i] = -1
-        l_offs = (ctypes.c_uint64 * (self.spec.n_layer * _DFLASH_LT_COUNT))()
-        l_tys = (ctypes.c_int * (self.spec.n_layer * _DFLASH_LT_COUNT))()
-        for ip in range(self.spec.n_layer):
-            for j, suf in enumerate(_DFLASH_LAYER_SUFFIXES):
-                nm = "blk.%d.%s" % (ip, suf)
-                idx = ip * _DFLASH_LT_COUNT + j
-                if nm in self.spec.tmap:
-                    l_offs[idx] = self.spec.tmap[nm][2]
-                    l_tys[idx] = self.spec.tmap[nm][1]
-                else:
-                    l_offs[idx] = 0
-                    l_tys[idx] = -1
-        r = self.lib.ik_dflash_init(
-            path.encode(), os.path.getsize(path),
-            g_offs, g_tys, l_offs, l_tys,
-            ctx, None, 0, 0
-        )
-        if r == 0:
-            # Pass the actual file bytes, not just the path
-            with open(path, "rb") as f:
-                file_data = f.read()
-            file_data_buf = ctypes.create_string_buffer(file_data)
-            r = self.lib.ik_dflash_load_weights(
-                file_data_buf, len(file_data),
-                g_offs, g_tys, l_offs, l_tys
-            )
-        if r != 0:
-            raise RuntimeError("dflash init failed: %d" % r)
-        self.log("dflash drafter loaded: %d layers, %d vocab" % (self.spec.n_layer, self.spec.vocab))
+DFLASH_LAYER_ORDER = (
+    "attn_norm.weight",
+    "attn_q.weight", "attn_q_norm.weight",
+    "attn_k.weight", "attn_k_norm.weight",
+    "attn_k_ctx.weight", "attn_k_ctx_norm.weight",
+    "attn_v.weight", "attn_v_ctx.weight",
+    "attn_output.weight",
+    "ctx_mix.weight", "ctx_norm.weight",
+    "ffn_norm.weight",
+    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+)
 
-    def prefill(self, ids):
-        arr = (ctypes.c_int * len(ids))(*ids)
-        return self.lib.ik_dflash_prefill(arr, len(ids))
+# expected GGUF ne (ne[0] = contiguous columns), and GGML type (0 F32, 8 Q8_0, 30 BF16)
+DFLASH_GLOBAL_SHAPES = {
+    "token_embd_norm.weight": ((2304,), 0),
+    "output_norm.weight": ((2304,), 0),
+    "joint_proj.weight": ((5120, 768), 30),
+    "joint_proj.bias": ((768,), 0),
+    "markov_ctx_mix.weight": ((4,), 0),
+    "markov_ctx_norm.weight": ((2304,), 0),
+    "markov_w1.weight": ((256, 200058), 30),
+    "markov_w2.weight": ((256, 200058), 30),
+    "markov_w2.bias": ((200058,), 0),
+    "mask_embd.weight": ((2304, 7), 0),
+}
 
-    def step(self, tok):
-        return self.lib.ik_dflash_step(tok)
+DFLASH_LAYER_SHAPES = {
+    "attn_norm.weight": ((2304,), 0),
+    "attn_q.weight": ((2304, 3072), 8),
+    "attn_q_norm.weight": ((128,), 0),
+    "attn_k.weight": ((2304, 1024), 8),
+    "attn_k_norm.weight": ((128,), 0),
+    "attn_k_ctx.weight": ((2304, 1024), 8),
+    "attn_k_ctx_norm.weight": ((128,), 0),
+    "attn_v.weight": ((2304, 1024), 8),
+    "attn_v_ctx.weight": ((2304, 1024), 8),
+    "attn_output.weight": ((3072, 2304), 8),
+    "ctx_mix.weight": ((4,), 0),
+    "ctx_norm.weight": ((2304,), 0),
+    "ffn_norm.weight": ((2304,), 0),
+    "ffn_gate.weight": ((2304, 9216), 8),
+    "ffn_up.weight": ((2304, 9216), 8),
+    "ffn_down.weight": ((9216, 2304), 8),
+}
 
-    def set_features(self, features, n_layers, n_embd):
-        """Set the main model hidden states at target layers.
-        features: flat array [n_layers * n_embd] float32
-        """
-        arr = (ctypes.c_float * len(features))(*features)
-        self.lib.ik_dflash_set_features(arr, n_layers, n_embd)
-
-    def close(self):
-        if self.lib is not None:
-            self.lib.ik_dflash_free()
-            self.lib = None
+DF_HEAD_BIAS_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
+                                   ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float))
+DF_HEAD_BATCH_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
+                                    ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.POINTER(ctypes.c_float))
 
 
 def _compile_dflash():
     src_path = os.path.join(HERE, "inkling2_dflash.c")
-    hdrs = ("inkling2_deq.h", "inkling2_grids.h", "windows_port.h")
-    src = open(src_path, "rb").read() if os.path.exists(src_path) else b""
+    hdrs = ("windows_port.h",)
+    src = open(src_path, "rb").read()
     tbl = b"".join(open(os.path.join(HERE, h), "rb").read() for h in hdrs if os.path.exists(os.path.join(HERE, h)))
     cc, arch = _cc(), _arch_flag()
     extra = _extra_flags(cc, arch)
@@ -483,7 +470,7 @@ def _compile_dflash():
     so_path = os.path.join(cache_dir, "inkling2_dflash_%s%s" % (h, ".dll" if win else ".so"))
     if not os.path.exists(so_path):
         tmp = so_path + ".tmp.%d" % os.getpid()
-        cmd = [cc, "-O3", "-std=gnu11", arch] + extra + ["-Wall", "-Wextra", "-I" + HERE, "-shared"]
+        cmd = [cc, "-O3", "-std=gnu11", "-fopenmp", "-mstackrealign", arch] + extra + ["-Wall", "-Wextra", "-I" + HERE, "-shared"]
         if not win:
             cmd += ["-fPIC"]
         cmd += [src_path, "-o", tmp, "-lm"]
@@ -499,38 +486,125 @@ def _compile_dflash():
                 _dll_dirs.append(bin_dir)
             except (AttributeError, OSError):
                 pass
-    lib = ctypes.CDLL(so_path)
-    # weight loading signature
-    lib.ik_dflash_load_weights.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
-    ]
-    lib.ik_dflash_load_weights.restype = ctypes.c_int
-    return lib
+    return ctypes.CDLL(so_path)
 
 
-_DFLASH_GLOBAL_NAMES = (
-    "token_embd.weight", "token_embd_norm.weight", "output_norm.weight",
-    "joint_proj.weight", "joint_proj.bias",
-    "markov_ctx_mix.weight", "markov_ctx_norm.weight",
-    "markov_w1.weight", "markov_w2.weight", "markov_w2.bias",
-    "mask_embd.weight",
-)
+class DFlashEngine(object):
+    """dflash/DSpark drafter (new upstream f_rnn layout, Q8_0 attention/FFN) for speculative decoding."""
 
-_DFLASH_LAYER_SUFFIXES = (
-    "attn_norm.weight",
-    "attn_q.weight", "attn_q_norm.weight",
-    "attn_k.weight", "attn_k_norm.weight",
-    "attn_k_ctx.weight", "attn_k_ctx_norm.weight",
-    "attn_v.weight", "attn_v_ctx.weight", "attn_v_ctx_norm.weight",
-    "attn_output.weight",
-    "ctx_mix.weight", "ctx_norm.weight",
-    "ffn_norm.weight",
-    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
-)
+    def __init__(self, path, ctx=1024, threads=None, log=None):
+        import mmap
+        self.path = path
+        self.model_path = path
+        self.log = log or (lambda m: None)
+        self.gguf = GGUF(path)
+        self.spec = DFlashSpec(self.gguf)
+        self.ctx = int(ctx)
+        self.target_layers = list(self.spec.target_layers)
+        self.block_size = int(self.spec.block_size)
+        self.raw_anchor = True     # the drafter applies its own token_embd_norm
+        self.bias_head = True      # head callback gets the markov W2 bias
+        self._fh = open(path, "rb")
+        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        self._buf = np.frombuffer(self._mm, dtype=np.uint8)
+        self._base = int(self._buf.ctypes.data) + self.spec.data_start
 
-_DFLASH_LT_COUNT = len(_DFLASH_LAYER_SUFFIXES)
+        tm = self.spec.tmap
+        for nm, (shape, ty) in DFLASH_GLOBAL_SHAPES.items():
+            self._need(nm, shape, ty)
+        for l in range(self.spec.n_layer):
+            for suf, (shape, ty) in DFLASH_LAYER_SHAPES.items():
+                self._need("blk.%d.%s" % (l, suf), shape, ty)
+
+        self.lib = _compile_dflash()
+        self.lib.ik_dflash_init.argtypes = [ctypes.c_int, ctypes.c_int]
+        self.lib.ik_dflash_init.restype = ctypes.c_int
+        self.lib.ik_dflash_bind_global.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        self.lib.ik_dflash_bind_global.restype = ctypes.c_int
+        self.lib.ik_dflash_bind_layer.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        self.lib.ik_dflash_bind_layer.restype = ctypes.c_int
+        self.lib.ik_dflash_inject.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+        self.lib.ik_dflash_inject.restype = ctypes.c_int
+        self.lib.ik_dflash_draft.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
+                                             ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        self.lib.ik_dflash_draft.restype = ctypes.c_int
+        self.lib.ik_dflash_reset.argtypes = []
+        self.lib.ik_dflash_reset.restype = None
+        self.lib.ik_dflash_free.argtypes = []
+        self.lib.ik_dflash_free.restype = None
+
+        n_thr = int(threads or 1)
+        rc = self.lib.ik_dflash_init(self.ctx, n_thr)
+        if rc != 0:
+            raise RuntimeError("ik_dflash_init failed (%d)" % rc)
+        line = self._addr_ty(DFLASH_GLOBAL_ORDER)
+        rc = self.lib.ik_dflash_bind_global(line[0], line[1], len(DFLASH_GLOBAL_ORDER))
+        if rc != 0:
+            raise RuntimeError("ik_dflash_bind_global failed (%d)" % rc)
+        for l in range(self.spec.n_layer):
+            names = ["blk.%d.%s" % (l, suf) for suf in DFLASH_LAYER_ORDER]
+            line = self._addr_ty(names)
+            rc = self.lib.ik_dflash_bind_layer(l, line[0], line[1], len(names))
+            if rc != 0:
+                raise RuntimeError("ik_dflash_bind_layer(%d) failed (%d)" % (l, rc))
+        self._out = (ctypes.c_int * 8)()
+        self.log("dflash drafter loaded: %d layers, vocab %d, block %d, taps %s" % (
+            self.spec.n_layer, self.spec.vocab, self.spec.block_size, self.spec.target_layers))
+
+    def _need(self, name, shape, ty):
+        if name not in self.spec.tmap:
+            raise RuntimeError("dflash drafter missing tensor %s" % name)
+        ne, t, _ = self.spec.tmap[name]
+        if ne != shape or t != ty:
+            raise RuntimeError("dflash tensor %s: expected %s type %d, got %s type %d" % (name, shape, ty, ne, t))
+
+    def _addr_ty(self, names):
+        addr = (ctypes.c_uint64 * len(names))()
+        tys = (ctypes.c_int * len(names))()
+        for i, nm in enumerate(names):
+            ne, ty, off = self.spec.tmap[nm]
+            addr[i] = self._base + off
+            tys[i] = ty
+        return addr, tys
+
+    def inject(self, pos0, T, feats_ptr):
+        if T <= 0:
+            return
+        rc = self.lib.ik_dflash_inject(int(pos0), int(T), ctypes.cast(feats_ptr, ctypes.POINTER(ctypes.c_float)))
+        if rc != 0:
+            raise RuntimeError("dflash inject failed rc=%d (pos0=%d T=%d)" % (rc, pos0, T))
+
+    def draft(self, anchor_tok, pos0, n_draft, anchor_embd_ptr, head_cb, head_user=0):
+        rc = self.lib.ik_dflash_draft(
+            int(anchor_tok), int(pos0), int(n_draft),
+            ctypes.cast(anchor_embd_ptr, ctypes.POINTER(ctypes.c_float)),
+            ctypes.cast(head_cb, ctypes.c_void_p), ctypes.c_void_p(int(head_user or 0)), self._out)
+        if rc < 0:
+            raise RuntimeError("dflash draft failed rc=%d" % rc)
+        return [int(self._out[i]) for i in range(rc)]
+
+    def reset(self):
+        self.lib.ik_dflash_reset()
+
+    def close(self):
+        if getattr(self, "lib", None) is not None:
+            self.lib.ik_dflash_free()
+            self.lib = None
+        if getattr(self, "_mm", None) is not None:
+            self._buf = None
+            try:
+                self._mm.close()
+                self._fh.close()
+            except Exception:
+                pass
+            self._mm = None
+            self._fh = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _probe_gpus():
@@ -662,6 +736,7 @@ class Engine(object):
         )
         if rc != 0:
             raise RuntimeError("ik_init failed (%d)" % rc)
+        self.lib.ik_set_n_passes(int(self.spec.n_passes))
 
         if gpu_mod is not None:
             usage = _load_usage(self.spec)
@@ -822,6 +897,8 @@ class Engine(object):
         if self.dspark is None:
             out = self.generate(ids, max_new, stop=stop)
             return (out, empty_stats) if return_stats else out
+        if self._is_full_gpu and getattr(self.dspark, "bias_head", False):
+            raise RuntimeError("the dflash Q8 drafter is wired for the CPU main engine only")
         if max_new <= 0:
             return ([], empty_stats) if return_stats else []
 
@@ -845,7 +922,10 @@ class Engine(object):
         else:
             self.lib.ik_set_dspark_targets(4, tids)
             feat_ptr = int(self.lib.ik_get_dspark_features())
-            head_cb = ctypes.cast(self.lib.ik_head_argmax_val, DS_HEAD_ARGMAX_CB)
+            if getattr(self.dspark, "bias_head", False):
+                head_cb = ctypes.cast(self.lib.ik_head_logits_val, DF_HEAD_BATCH_CB)
+            else:
+                head_cb = ctypes.cast(self.lib.ik_head_argmax_val, DS_HEAD_ARGMAX_CB)
             head_user = 0
 
         out = []
@@ -853,6 +933,10 @@ class Engine(object):
         drafted_tot = 0
         accepted_tot = 0
         emitted_tot = 0
+        t_pref0 = time.time()
+        prefill_s = 0.0
+        pos_d = [0] * 7
+        pos_a = [0] * 7
 
         try:
             out_tok = ctypes.c_int()
@@ -873,6 +957,7 @@ class Engine(object):
                 self.pos += T
                 c0 += T
 
+            prefill_s = time.time() - t_pref0
             anchor = int(out_tok.value)
             out.append(anchor)
             if anchor not in stop_set and len(out) < max_new and self.pos < self.ctx:
@@ -884,6 +969,9 @@ class Engine(object):
                 bsz = int(self.dspark.block_size)
                 in_arr = (ctypes.c_int * bsz)()
                 out_arr = (ctypes.c_int * bsz)()
+                kmax = max(1, min(int(getattr(self, "_ds_kmax", 7)), bsz - 1))
+                t_draft = 0.0
+                t_verify = 0.0
 
                 while len(out) < max_new and self.pos < self.ctx:
                     remain = max_new - len(out)
@@ -893,11 +981,16 @@ class Engine(object):
                         out.append(nxt)
                         break
 
-                    n_draft = min(bsz - 1, ctx_room - 1, remain - 1)
-                    self.lib.ik_get_tok_embd_normed(int(anchor), self._embd_buf)
+                    n_draft = min(kmax, ctx_room - 1, remain - 1)
+                    if getattr(self.dspark, "raw_anchor", False):
+                        self.lib.ik_get_tok_embd_raw(int(anchor), self._embd_buf)
+                    else:
+                        self.lib.ik_get_tok_embd_normed(int(anchor), self._embd_buf)
+                    _t0 = time.time()
                     drafts = self.dspark.draft(
                         anchor, self.pos, n_draft, ctypes.addressof(self._embd_buf), head_cb, head_user,
                     )
+                    t_draft += time.time() - _t0
 
                     T = 1 + n_draft
                     in_arr[0] = int(anchor)
@@ -905,10 +998,12 @@ class Engine(object):
                         in_arr[i + 1] = int(drafts[i])
 
                     pos0 = self.pos
+                    _t0 = time.time()
                     if self._is_full_gpu:
                         rc = g_lib.ik_gpu_forward_greedy_batch(g_ctx, T, pos0, in_arr, out_arr)
                     else:
                         rc = self.lib.ik_forward_greedy_batch(in_arr, T, pos0, out_arr)
+                    t_verify += time.time() - _t0
                     if rc != 0:
                         raise RuntimeError("dspark verify forward failed (%d)" % rc)
 
@@ -932,6 +1027,10 @@ class Engine(object):
                     drafted_tot += n_draft
                     accepted_tot += m
                     emitted_tot += k_acc
+                    for j in range(n_draft):
+                        pos_d[j] += 1
+                        if j < m:
+                            pos_a[j] += 1
 
                     hit_stop = False
                     for i in range(k_acc):
@@ -956,6 +1055,10 @@ class Engine(object):
             "accepted": accepted_tot,
             "mean_step": (emitted_tot / float(passes)) if passes else 0.0,
             "accept_rate": (accepted_tot / float(drafted_tot)) if drafted_tot else 0.0,
+            "draft_s": t_draft if passes else 0.0,
+            "verify_s": t_verify if passes else 0.0,
+            "prefill_s": prefill_s,
+            "pos_rate": [(pos_a[j] / float(pos_d[j])) if pos_d[j] else 0.0 for j in range(7)],
         }
         return (out, stats) if return_stats else out
 
@@ -1136,6 +1239,7 @@ class Engine(object):
             except Exception:
                 pass
             self.dspark = None
+            self.drafter = None
         if self.gpu_ctx is not None:
             try:
                 self.gpu_ctx.close()
@@ -1146,93 +1250,32 @@ class Engine(object):
             self.lib.ik_free()
             self.lib = None
 
-    # ==================== Speculative decoding (Inkling + dflash drafter) ====================
-    def load_drafter(self, drafter_path, target_layers=None, block_size=8):
-        """Load a dflash drafter model for speculative decoding."""
-        if target_layers is None:
-            target_layers = [5, 23, 41, 48]
-        self.drafter = DFlashEngine(drafter_path, ctx=self.ctx, log=lambda m: None)
-        self.drafter_layers = target_layers
-        self.drafter_block = block_size
-        self.lib.ik_set_dspark_targets(len(target_layers), (ctypes.c_int * len(target_layers))(*target_layers))
-        print("Drafter loaded: %s, tapping layers %s, block=%d" % (drafter_path, target_layers, block_size))
+    # ==================== Speculative decoding (Inkling + dflash/DSpark drafter) ====================
+    def load_drafter(self, drafter_path, target_layers=None, block_size=8, threads=None):
+        """Load the Q8_0 dflash/DSpark drafter and attach it for greedy speculative decoding."""
+        if self.dspark is not None:
+            try:
+                self.dspark.close()
+            except Exception:
+                pass
+            self.dspark = None
+        dr = DFlashEngine(drafter_path, ctx=max(self.ctx + 16, 1024),
+                          threads=threads or self.n_threads, log=self.log)
+        self.drafter = dr
+        self.dspark = dr
+        self.dspark_path = os.path.abspath(drafter_path)
+        self.drafter_layers = list(dr.target_layers if target_layers is None else target_layers)
+        self.drafter_block = int(block_size or dr.block_size)
+        self._dspark_feat_buf = np.empty((IK_MAXB, 4, IK_D), dtype=np.float32)
+        self.log("attached dflash drafter %s (taps %s, block %d)" % (
+            os.path.basename(self.dspark_path), self.drafter_layers, self.drafter_block))
+        return dr
 
-    def generate_speculative(self, prompt_ids, n, conf_min=0.0, kmax=7, temperature=0.0, top_p=1.0, top_k=0, stop_eos=True, tokenizer=None):
-        """Speculative generation with dflash drafter.
-        
-        Args:
-            prompt_ids: list of token IDs for the prompt
-            n: number of tokens to generate
-            conf_min: minimum confidence for accepting drafts (0 = greedy)
-            kmax: max draft tokens per step (default 7, block_size-1)
-            temperature: sampling temperature (0 = greedy)
-            top_p: nucleus sampling
-            top_k: top-k sampling
-            stop_eos: stop on EOS token
-            tokenizer: Inkling2Tokenizer instance (required)
-        Returns:
-            (new_ids, stats_dict) where stats_dict has 'drafted', 'accepted', 'acceptance_rate'
-        """
-        import numpy as np
-        import ctypes
-        if not hasattr(self, "drafter"):
-            raise RuntimeError("Call load_drafter() first")
-        if tokenizer is None:
-            raise RuntimeError("tokenizer argument required")
-        
-        # Prefill main model
-        tok = self.prefill(prompt_ids)
-        out = [tok]
-        drafted = 0
-        accepted = 0
-        
-        # Drafter tokenizer (same vocab as main)
-        from kindi.inkling2_tokenizer import Inkling2Tokenizer
-        from kindi.inkling2_chat import render
-        drafter_tok = Inkling2Tokenizer(self.drafter.gguf.kv)
-        
-        for step in range(n):
-            # 1. Run main model for 1 token, capturing hidden states at drafter layers
-            tok = self.step(tok)
-            out.append(tok)
-            
-            # 2. Get tapped features for the last token: [n_layers, 2304]
-            feat_ptr = self.lib.ik_get_dspark_features()
-            feat = np.ctypeslib.as_array(ctypes.cast(feat_ptr, ctypes.POINTER(ctypes.c_float)), 
-                                         shape=(self.drafter_block, len(self.drafter_layers), 2304))
-            last_feat = feat[0]  # [n_layers, 2304]
-            
-            # 3. Run drafter to get draft tokens (fallback: drafter on token IDs)
-            drafter_ids = drafter_tok.encode(render(self.drafter.model_path, 
-                            [{"role": "user", "content": ""}, {"role": "assistant", "content": tokenizer.decode(out)}], 
-                            enable_thinking=False), special=True)
-            d_tok = self.drafter.prefill(drafter_ids)
-            draft_tokens = [d_tok]
-            for _ in range(kmax - 1):
-                d_tok = self.drafter.step(d_tok)
-                draft_tokens.append(d_tok)
-                if stop_eos and d_tok in (200006, 200007):
-                    break
-            
-            drafted += len(draft_tokens)
-            
-            # 4. Verify draft tokens with main model in parallel
-            verify_ids = out + draft_tokens
-            v_tok = self.prefill(verify_ids)
-            accepted_this = 0
-            for i, dt in enumerate(draft_tokens):
-                if v_tok == dt:
-                    accepted_this += 1
-                    out.append(dt)
-                    v_tok = self.step(v_tok)
-                else:
-                    out.append(v_tok)
-                    break
-            accepted += accepted_this
-            
-            if stop_eos and tok in (200006, 200007):
-                break
-        
-        stats = {"drafted": drafted, "accepted": accepted, 
-                 "acceptance_rate": accepted / max(drafted, 1)}
-        return out, stats
+    def generate_speculative(self, prompt_ids, n, conf_min=0.0, kmax=7, temperature=0.0,
+                             top_p=1.0, top_k=0, stop_eos=True, tokenizer=None):
+        """Greedy speculative generation: the drafter proposes, the main model verifies every token."""
+        if self.dspark is None:
+            raise RuntimeError("call load_drafter() first")
+        self._ds_kmax = max(1, min(int(kmax), int(self.dspark.block_size) - 1))
+        stop = (200006, 200007) if stop_eos else ()
+        return self.generate_dspark(prompt_ids, n, stop=stop, return_stats=True)

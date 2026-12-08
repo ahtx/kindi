@@ -95,6 +95,11 @@
 #endif
 #define IK_LOGB       128    /* rows of the greedy/batch logits buffer (ik_forward_greedy needs one) */
 
+/* loop.count from the GGUF: 3 for Inkling-2-Mini, 1 for the Deckard 1-pass finetunes. */
+static int g_n_pass = IK_N_PASS;
+
+void ik_set_n_passes(int n) { g_n_pass = (n >= 1 && n <= IK_N_PASS) ? n : IK_N_PASS; }
+
 #define IK_RMS_EPS    1e-6f
 #define IK_EXP_SCALE  8.0f
 #define IK_SITU_BETA  4.0f
@@ -109,6 +114,8 @@
 #define TY_Q4_0        2
 #define TY_Q8          8
 #define TY_Q5K         13
+#define TY_Q4K         12
+#define TY_Q5_0        6
 #define TY_BF16        30
 #define TY_NVFP4       40
 #define TY_IQ2XXS_128  116
@@ -1196,6 +1203,27 @@ static float ik_q4k_row_dot(const uint8_t* row, int cols, const int8_t* xq, cons
 }
 
 /* Q6_K (210 B) row dot: fused fields-to-dot disabled (qh bit-extraction bug in the vector path) */
+
+/* Q5_0 (22 B per 32 values: fp16 d, 4 high-bit bytes, 16 nibble bytes) against a q8 activation row. */
+static float ik_q5_0_row_dot(const uint8_t* row, int cols, const int8_t* xq, const float* xd) {
+    const int nb = cols / 32;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t* blk = row + (size_t)b * 22;
+        const float d = ikdeq_h2f((uint16_t)(blk[0] | (blk[1] << 8)));
+        uint32_t qh; memcpy(&qh, blk + 2, 4);
+        const uint8_t* qs = blk + 6;
+        const int8_t* xb = xq + b * 32;
+        int isum = 0;
+        for (int j = 0; j < 16; j++) {
+            const int x0 = (int)((qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10)) - 16;
+            const int x1 = (int)((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16;
+            isum += x0 * (int)xb[j] + x1 * (int)xb[j + 16];
+        }
+        sum += d * xd[b] * (float)isum;
+    }
+    return sum;
+}
 
 static inline float x_dot16(__m128i q, const int8_t* x, int sx) {
     __m128i p = _mm_maddubs_epi16(q, _mm_loadu_si128((const __m128i*)x));
@@ -3185,6 +3213,21 @@ static void moe_gu_job(int tid, void* arg) {
                         ho[r] = situ_act(gf, uf);
                     }
                 }
+            } else if (pl->exp_gu_type == TY_Q4K) {
+                const size_t rbq4 = (size_t)(IK_D / QK_K) * 144;
+                for (int ti = 0; ti < nt; ti++) {
+                    int tk = MO.tok_idx[base_p + ti];
+                    const int8_t* xt = MO.xq + (size_t)tk * IK_D;
+                    const float* dt = MO.xd + (size_t)tk * (IK_D / QK_Q8);
+                    int sx[IK_D / 16];
+                    ik_sx16(xt, IK_D, sx);
+                    float* ho = MO.dyn_h + (size_t)(base_p + ti) * IK_FF + r0;
+                    for (int r = 0; r < MOE_GU_ROWS; r++) {
+                        float gf = ik_q4k_row_dot(w + (size_t)(r0 + r) * rbq4, IK_D, xt, dt, sx, 0);
+                        float uf = ik_q4k_row_dot(w + (size_t)(IK_FF + r0 + r) * rbq4, IK_D, xt, dt, sx, 0);
+                        ho[r] = situ_act(gf, uf);
+                    }
+                }
             } else {
                 /* the file's own expert format (IQ2_XXS/IQ3_XXS/IQ3_S/IQ1_S/...): decode each row once,
                    then dot it with every token that picked the expert */
@@ -3289,6 +3332,16 @@ static void moe_dn_job(int tid, void* arg) {
                         for (int r = 0; r < MOE_DN_ROWS; r += 4)
                             k_nvfp4_x4(w + (size_t)(r0 + r) * rb_nv, rb_nv, IK_FF / QK_NV, 1, hnv, hd, IK_FF, ws, dst + r, 4);
                     }
+                }
+            } else if (pl->exp_dn_type == TY_Q5_0) {
+                const size_t rb50 = (size_t)(IK_FF / 32) * 22;
+                for (int ti = 0; ti < nt; ti++) {
+                    int tk = MO.tok_idx[base_p + ti], sl = MO.tok_slot[base_p + ti];
+                    float* dst = MO.out + ((size_t)tk * IK_NU + sl) * IK_D + r0;
+                    const int8_t* hq = MO.hq + (size_t)(base_p + ti) * IK_FF;
+                    const float* hd = MO.hd + (size_t)(base_p + ti) * (IK_FF / QK_Q8);
+                    for (int r = 0; r < MOE_DN_ROWS; r++)
+                        dst[r] = ik_q5_0_row_dot(w + (size_t)(r0 + r) * rb50, IK_FF, hq, hd);
                 }
             } else if (pl->exp_dn_type == TY_Q4_0) {
                 const size_t rb4 = (size_t)(IK_FF / QK_Q4) * BQ4;
@@ -3776,6 +3829,7 @@ static struct {
     int T, r_end, tk;
     int best_tok[IK_KMAXT];
     float m1[IK_KMAXT], m2[IK_KMAXT];
+    const float* bias;
 } HARG;
 
 static void head_softcap_job(int tid, void* arg) {
@@ -3795,9 +3849,10 @@ static void head_greedy_job(int tid, void* arg) {
     int lo = (int)(((long)IK_V_UNPAD * t) / n);
     int hi = (int)(((long)IK_V_UNPAD * (t + 1)) / n);
     const float* lg = HARG.logits + (size_t)HARG.tk * IK_V_UNPAD;
+    const float* bias = HARG.bias;
     int bt = lo; float m1 = -1e30f, m2 = -1e30f;
     for (int v = lo; v < hi; v++) {
-        float x = lg[v];
+        float x = lg[v] + (bias ? bias[v] : 0.0f);
         if (x > m1) { m2 = m1; m1 = x; bt = v; }
         else if (x > m2) { m2 = x; }
     }
@@ -3852,32 +3907,40 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
             pl->wrel  = wrap_mat_baked(TPTR(lo[LT_ATTN_REL]),  lt[LT_ATTN_REL],  IK_RDIM,   IK_D);
         }
 
-        #define CP_TENS(FIELD, IDX, NELEM) do { \
+        #define CP_TENS(FIELD, IDX, NELEM, COLS) do { \
             if (lt[IDX] >= 0) { \
                 FIELD = (float*)huge_alloc((size_t)(NELEM) * 4); \
-                if (lt[IDX] == TY_F32) memcpy(FIELD, TPTR(lo[IDX]), (size_t)(NELEM) * 4); \
-                else { const uint16_t* s_ = (const uint16_t*)TPTR(lo[IDX]); for (size_t i_ = 0; i_ < (size_t)(NELEM); i_++) FIELD[i_] = bf16_to_f32(s_[i_]); } \
+                const int ty_ = lt[IDX]; \
+                if (ty_ == TY_F32) memcpy(FIELD, TPTR(lo[IDX]), (size_t)(NELEM) * 4); \
+                else { \
+                    const size_t rb_ = ikdeq_row_bytes(ty_, COLS); \
+                    if (rb_ && (NELEM) % (COLS) == 0) { \
+                        const uint8_t* src_ = TPTR(lo[IDX]); \
+                        for (size_t r_ = 0; r_ < (size_t)((NELEM) / (COLS)); r_++) \
+                            ikdeq_row(ty_, src_ + r_ * rb_, FIELD + r_ * (COLS), COLS); \
+                    } else { memset(FIELD, 0, (size_t)(NELEM) * 4); } \
+                } \
             } \
         } while (0)
 
-        CP_TENS(pl->sink_proj, LT_ATTN_SINK_PROJ, IK_D * IK_NH);
-        CP_TENS(pl->q_clip, LT_ATTN_Q_CLIP, IK_HD * IK_NH);
-        CP_TENS(pl->rel_bias, LT_ATTN_REL_BIAS, IK_NREL * IK_RELEXT);
-        CP_TENS(pl->rel_clip, LT_ATTN_REL_CLIP, IK_NREL * IK_NH);
-        CP_TENS(pl->k_conv, LT_ATTN_K_CONV, 4 * IK_GQADIM);
-        CP_TENS(pl->v_conv, LT_ATTN_V_CONV, 4 * IK_GQADIM);
-        CP_TENS(pl->attn_post_conv, LT_ATTN_POST_CONV, 4 * IK_D);
-        CP_TENS(pl->ffn_post_conv, LT_FFN_POST_CONV, 4 * IK_D);
-        CP_TENS(pl->attn_norm, LT_ATTN_NORM, IK_D);
-        CP_TENS(pl->q_inp_norm, LT_ATTN_Q_INP_NORM, IK_D);
-        CP_TENS(pl->k_inp_norm, LT_ATTN_K_INP_NORM, IK_D);
-        CP_TENS(pl->v_inp_norm, LT_ATTN_V_INP_NORM, IK_D);
-        CP_TENS(pl->k_conv_proj, LT_ATTN_K_CONV_PROJ, IK_D * 4 * IK_NKV);
-        CP_TENS(pl->v_conv_proj, LT_ATTN_V_CONV_PROJ, IK_D * 4 * IK_NKV);
-        CP_TENS(pl->attn_res_q, LT_ATTN_RES_Q, pl->is_swa ? IK_D : 3 * IK_D);
-        CP_TENS(pl->ffn_res_q, LT_FFN_RES_Q, IK_D);
-        CP_TENS(pl->ffn_norm, LT_FFN_NORM, IK_D);
-        CP_TENS(pl->exp_bias, LT_EXP_BIAS, IK_NE);
+        CP_TENS(pl->sink_proj, LT_ATTN_SINK_PROJ, IK_D * IK_NH, IK_D);
+        CP_TENS(pl->q_clip, LT_ATTN_Q_CLIP, IK_HD * IK_NH, IK_HD);
+        CP_TENS(pl->rel_bias, LT_ATTN_REL_BIAS, IK_NREL * IK_RELEXT, IK_NREL);
+        CP_TENS(pl->rel_clip, LT_ATTN_REL_CLIP, IK_NREL * IK_NH, IK_NREL);
+        CP_TENS(pl->k_conv, LT_ATTN_K_CONV, 4 * IK_GQADIM, IK_GQADIM);
+        CP_TENS(pl->v_conv, LT_ATTN_V_CONV, 4 * IK_GQADIM, IK_GQADIM);
+        CP_TENS(pl->attn_post_conv, LT_ATTN_POST_CONV, 4 * IK_D, IK_D);
+        CP_TENS(pl->ffn_post_conv, LT_FFN_POST_CONV, 4 * IK_D, IK_D);
+        CP_TENS(pl->attn_norm, LT_ATTN_NORM, IK_D, IK_D);
+        CP_TENS(pl->q_inp_norm, LT_ATTN_Q_INP_NORM, IK_D, IK_D);
+        CP_TENS(pl->k_inp_norm, LT_ATTN_K_INP_NORM, IK_D, IK_D);
+        CP_TENS(pl->v_inp_norm, LT_ATTN_V_INP_NORM, IK_D, IK_D);
+        CP_TENS(pl->k_conv_proj, LT_ATTN_K_CONV_PROJ, IK_D * 4 * IK_NKV, IK_D);
+        CP_TENS(pl->v_conv_proj, LT_ATTN_V_CONV_PROJ, IK_D * 4 * IK_NKV, IK_D);
+        CP_TENS(pl->attn_res_q, LT_ATTN_RES_Q, pl->is_swa ? IK_D : 3 * IK_D, IK_D);
+        CP_TENS(pl->ffn_res_q, LT_FFN_RES_Q, IK_D, IK_D);
+        CP_TENS(pl->ffn_norm, LT_FFN_NORM, IK_D, IK_D);
+        CP_TENS(pl->exp_bias, LT_EXP_BIAS, IK_NE, IK_NE);
 
         if (lt[LT_FFN_GATE_INP] >= 0) {
             pl->ffn_gate_inp = (Mat){IK_NE, IK_D, TY_F32, (uint8_t*)TPTR(lo[LT_FFN_GATE_INP]), (size_t)IK_NE * IK_D * 4};
@@ -3924,7 +3987,7 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
 
         pl->has_loop = (ip >= IK_CORE_START && ip < IK_CORE_END);
         if (pl->has_loop) {
-            CP_TENS(pl->loop_msg_q, LT_LOOP_MSG_Q, 4 * IK_D);
+            CP_TENS(pl->loop_msg_q, LT_LOOP_MSG_Q, 4 * IK_D, IK_D);
             int d_idx[4] = {LT_LOOP_Q_D, LT_LOOP_K_D, LT_LOOP_V_D, LT_LOOP_FFN_D};
             int g_idx[4] = {LT_LOOP_Q_G, LT_LOOP_K_G, LT_LOOP_V_G, LT_LOOP_FFN_G};
             int f_idx[4] = {LT_LOOP_Q_F, LT_LOOP_K_F, LT_LOOP_V_F, LT_LOOP_FFN_F};
@@ -4043,6 +4106,11 @@ void ik_get_tok_embd_normed(int tok, float* out_2304) {   /* geometry follows M.
     rmsnorm_f32(out_2304, out_2304, M.tok_norm, IK_D);
 }
 
+void ik_get_tok_embd_raw(int tok, float* out_2304) {
+    const uint8_t* er = M.tok_embd + (size_t)tok * M.emb_rb;
+    ikdeq_row(M.emb_ty, er, out_2304, IK_D);
+}
+
 /* The state that the positions alone do not give back: the short-conv history and, when the host holds the KV, the
    sliding-window rings (a reply longer than IK_MAXB tokens overwrites ring slots that the prompt's last 1,024
    positions still need). A snapshot at the end of a prompt lets a later request continue from there. */
@@ -4137,7 +4205,7 @@ static int run_forward_internal(const int* toks, int T, int pos0, float* logits_
     for (int b = 0; b < nblk_pre; b++)
         memcpy(M.buf_blk_pre + (size_t)b * T * IK_D, blks[b], (size_t)T * IK_D * 4);
 
-    for (int pass = 0; pass < IK_N_PASS; pass++) {
+    for (int pass = 0; pass < g_n_pass; pass++) {
         const float* bank_ptrs[4];
         int nbank = 0;
         if (pass > 0) {
@@ -4278,7 +4346,7 @@ int ik_head_argmax(const float* x_2304, int* out_tok) {
     IkOp h_op[1] = {{&M.output_head, r_head, NULL, M.buf_xq, M.buf_xd, IK_D, g_logits_buf, IK_V_UNPAD}};
     run_ops(h_op, 1, 1);
     if (use_h_head) M.gpu.head_wait(M.gpu.ctx, 1, g_logits_buf);
-    HARG.logits = g_logits_buf; HARG.T = 1;
+    HARG.logits = g_logits_buf; HARG.T = 1; HARG.bias = NULL;
     merge_greedy_tk(0, out_tok, NULL);
     return 0;
 }
@@ -4288,6 +4356,42 @@ int ik_head_argmax_val(void* user, const float* x_2304) {
     int tok = -1;
     if (ik_head_argmax(x_2304, &tok) != 0) return -1;
     return tok;
+}
+
+/* Greedy token of output_head @ x + bias (the dflash markov head). Softcap is monotonic, so it cannot change the
+   argmax and is skipped; the drafter only needs the token. */
+int ik_head_bias_argmax_val(void* user, const float* x_2304, const float* bias_vocab) {
+    (void)user;
+    if (!x_2304 || !bias_vocab || !M.output_head.data) return -1;
+    if (!g_logits_buf) g_logits_buf = (float*)huge_alloc((size_t)IK_LOGB * IK_V_UNPAD * 4);
+    q8_quantize(x_2304, IK_D, M.buf_xq, M.buf_xd);
+    int use_h_head = (M.gpu.head_start != NULL);
+    if (use_h_head) M.gpu.head_start(M.gpu.ctx, 1, x_2304, M.buf_xq, M.buf_xd);
+    int r_head = use_h_head ? M.gpu.split_head : IK_V_UNPAD;
+    IkOp h_op[1] = {{&M.output_head, r_head, NULL, M.buf_xq, M.buf_xd, IK_D, g_logits_buf, IK_V_UNPAD}};
+    run_ops(h_op, 1, 1);
+    if (use_h_head) M.gpu.head_wait(M.gpu.ctx, 1, g_logits_buf);
+    HARG.logits = g_logits_buf; HARG.T = 1; HARG.bias = bias_vocab;
+    int tok = -1;
+    merge_greedy_tk(0, &tok, NULL);
+    HARG.bias = NULL;
+    return tok;
+}
+
+/* Batched lm_head for the drafter: logits[t] = output_head @ x[t] (T rows, one pass over the weights). */
+int ik_head_logits_val(void* user, const float* x_2304, int T, float* logits) {
+    (void)user;
+    if (!x_2304 || !logits || T <= 0 || T > IK_LOGB || !M.output_head.data) return -1;
+    for (int t = 0; t < T; t++)
+        q8_quantize(x_2304 + (size_t)t * IK_D, IK_D,
+                    M.buf_xq + (size_t)t * IK_D, M.buf_xd + (size_t)t * (IK_D / QK_Q8));
+    int use_h_head = (M.gpu.head_start != NULL);
+    if (use_h_head) M.gpu.head_start(M.gpu.ctx, T, x_2304, M.buf_xq, M.buf_xd);
+    int r_head = use_h_head ? M.gpu.split_head : IK_V_UNPAD;
+    IkOp h_op[1] = {{&M.output_head, r_head, NULL, M.buf_xq, M.buf_xd, IK_D, logits, IK_V_UNPAD}};
+    run_ops(h_op, 1, T);
+    if (use_h_head) M.gpu.head_wait(M.gpu.ctx, T, logits);
+    return 0;
 }
 
 void ik_imatrix_start(void) {
