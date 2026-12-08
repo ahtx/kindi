@@ -132,12 +132,15 @@ launch) replaced the per-key block reduction: 99.3 -> 36.6 ms per 10 layers at p
 `k_moe_attn` had `sc[512]` and `k_moe_attnT` `sc[1024]`, so decode past position 512 and prefill past
 1024 were writing past the score array. 4K read: 153.4 -> 166.6 tok/s.
 
-### Current 4K chunk budget (Ornith, T=128, 768 ms for 128 tokens)
+### Current 4K chunk budget (Ornith, T=32, 180 ms for 32 tokens)
 
-experts ~94 ms, attention ~37, dense 15, gdn 14, norms 6, head 4.4, routing 2.5 per 32-token share, plus
-~25 ms per chunk of Python/launch overhead (the driver issues ~15 kernels per layer from Python).
+experts 74.8 ms (gate_up 37.1, down 35.4), attention 36.6, dense 14.8, gdn 14.0, norms 6.2, head 4.4,
+routing 2.5, and ~27 ms per chunk of Python/launch overhead (the driver issues ~15 kernels per layer from
+Python).
 
-Next in cost order: (1) the expert quantised block decode (2.3 ms/layer, issue-bound - the dense GEMM
-form reaches 1.34 TMAC/s because its blocks are Q8_0 uint4, while Q4_K/Q5_K need ~40 byte loads per
-block); (2) the per-chunk launch/Python overhead (a CUDA-graph capture of the layer loop would remove
-most of it); (3) then the remaining open items (MTP, f16mv, 122B, qwen4exp, Inkling, DSV4, K2).
+Verified: prefill 4K 182.5 tok/s (T=128), 256 tokens 194.4 tok/s, decode 60.20 / 73.83 / 59.89 tok/s
+(Ornith / Qwen3.5 / Tiel), all at tokens 11751 -> 13.
+
+Next in cost order: (1) the per-chunk launch/Python overhead - a CUDA-graph capture of the layer loop
+would remove most of the ~27 ms; (2) the expert kernels' block scheduling (still ~6x above their
+instruction floor); (3) then the remaining open items (MTP, f16mv, 122B, qwen4exp, Inkling, DSV4, K2).
