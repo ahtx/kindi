@@ -11,7 +11,6 @@ import ctypes
 import os
 import sys
 import time
-from collections import OrderedDict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -28,6 +27,7 @@ from hip_moe.moe import Kernels
 from kindi.qwen35moe_ref import Model
 from kindi import qwen4exp_quant as Q
 from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE
+from kindi_hip.cupy_shim import get_elapsed_time
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf")
 PROMPT = [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")]
@@ -40,7 +40,7 @@ C = 2 * nk * dk + nv * dv
 n_exp, nused, kw, eps = m.n_exp, m.n_used, 4, m.eps
 fd = int(W.t["blk.0.ffn_gate_exps.weight"][2][1])
 SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
-SCRATCH = int(os.environ.get("KINDI_SCRATCH", "0"))
+SCRATCH = int(os.environ.get("KINDI_SCRATCH", "4"))
 OLD_UPLOAD = int(os.environ.get("KINDI_FAST_OLD", "0"))
 MODE = os.environ.get("KINDI_MODE", "ring")          # ring | calib | plan
 USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "ornith122-experts.json"))
@@ -50,6 +50,8 @@ DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 HOST_GB = float(os.environ.get("KINDI_HOST_CACHE_GB", "0"))
+EXPERT_GB = float(os.environ.get("KINDI_EXPERT_GB", "7.4"))
+PROF = int(os.environ.get("KINDI_PROF", "0"))
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
@@ -144,7 +146,6 @@ class FastRead(object):
         self.host = None
         self.host_nslots = 0
         self.host_map = [dict() for _ in range(L)]
-        self.host_lru = [OrderedDict() for _ in range(L)]
         self.host_free = [0] * L
         self.host_layer_off = [0] * L
         self.host_slot_bytes = [0] * L
@@ -153,23 +154,19 @@ class FastRead(object):
         self.n_ssd = 0
         self.t_ssd = self.t_h2d = 0.0
 
-    def setup_host(self, budget_bytes):
-        if budget_bytes <= 0:
-            return 0
-        per_slot = sum(2 * d["ebg"] + d["ebd"] + 4 * 4096 for d in layers)
-        n = int(budget_bytes // per_slot)
-        n = max(nused, min(n_exp, n))
-        if n < nused:
+    def setup_host(self, nsl):
+        if not nsl or sum(nsl) == 0:
             return 0
         off = 0
         for l, d in enumerate(layers):
             self.host_layer_off[l] = off
             self.host_slot_bytes[l] = 2 * d["ebg"] + d["ebd"] + 4 * 4096
-            off += n * self.host_slot_bytes[l]
+            off += nsl[l] * self.host_slot_bytes[l]
         self.host = cp.cuda.alloc_pinned_memory(off)
-        self.host_nslots = n
-        print("host cache: %d slots/layer, %.2f GB pinned" % (n, off / 1e9), flush=True)
-        return n
+        self.host_nslots = list(nsl)
+        self.host_free = [0] * L
+        print("host tier: %d experts, %.2f GB pinned" % (sum(nsl), off / 1e9), flush=True)
+        return sum(nsl)
 
     def _read_to(self, dst, mm, off, k):
         delta = (off & 4095) if self.direct else 0
@@ -180,36 +177,33 @@ class FastRead(object):
     def preload(self, l, experts):
         if self.host is None:
             return
-        t0 = time.perf_counter()
-        for e in experts:
-            self._host_get(l, int(e))
-        self.host_preload_s += time.perf_counter() - t0
-
-    def _host_get(self, l, e):
         d = layers[l]
         m = self.host_map[l]
-        slot = m.get(e)
-        if slot is not None:
-            self.host_hits += 1
-            self.host_lru[l].move_to_end(e)
-            return slot
-        self.host_misses += 1
-        if self.host_free[l] >= self.host_nslots:
-            return -1                      # cold: stream through scratch, never evict the hot set
-        slot = self.host_free[l]
-        self.host_free[l] += 1
-        base = self.host.ptr + self.host_layer_off[l] + slot * self.host_slot_bytes[l]
         ebg, ebd = d["ebg"], d["ebd"]
-        regions = (("gg", base + 4096, ebg), ("ggu", base + 4096 + ebg + 4096, ebg),
-                   ("ggd", base + 4096 + 2 * ebg + 2 * 4096, ebd))
+        slot = self.host_free[l]
         t0 = time.perf_counter()
-        for mmk, dst, eb in regions:
-            mm, tbase = d[mmk]
-            self._read_to(dst, mm, tbase + e * eb, eb)
+        for e in experts:
+            e = int(e)
+            if e in m:
+                continue
+            if slot >= self.host_nslots[l]:
+                raise RuntimeError("host tier overflow at layer %d" % l)
+            base = self.host.ptr + self.host_layer_off[l] + slot * self.host_slot_bytes[l]
+            for mmk, dst, eb in (("gg", base + 4096, ebg), ("ggu", base + 4096 + ebg + 4096, ebg),
+                                 ("ggd", base + 4096 + 2 * ebg + 2 * 4096, ebd)):
+                mm, tbase = d[mmk]
+                self._read_to(dst, mm, tbase + e * eb, eb)
+            m[e] = slot
+            slot += 1
+        self.host_free[l] = slot
         self.t_ssd += time.perf_counter() - t0
-        self.n_ssd += 1
-        m[e] = slot
-        self.host_lru[l][e] = slot
+
+    def _host_get(self, l, e):
+        slot = self.host_map[l].get(int(e))
+        if slot is None:
+            self.host_misses += 1
+            return -1
+        self.host_hits += 1
         return slot
 
     def _read(self, ptr, mm, off, k):
@@ -292,6 +286,7 @@ aq = cp.zeros(nh * hd, cp.int8); as_ = cp.zeros(nh * hd // 32, cp.float32); aa =
 h = cp.zeros(H, cp.float32); x = cp.zeros(H, cp.float32); y = cp.zeros(H, cp.float32)
 r = cp.zeros(n_exp, cp.float32); idx = cp.zeros(nused, cp.int32); wt = cp.zeros(nused, cp.float32)
 pslot = cp.zeros(nused, cp.int32); ptok = cp.zeros(nused, cp.int32); pwt = cp.zeros(nused, cp.float32)
+pslot_np = np.zeros(nused, np.int32); pwt_np = np.zeros(nused, np.float32)
 he = cp.zeros(nused * fd, cp.float32); hq = cp.zeros(nused * fd, cp.int8)
 hs = cp.zeros(nused * fd // 32, cp.float32); ha = cp.zeros(nused * fd // 32, cp.int32)
 parts = cp.zeros(nused * H, cp.float32); yexp = cp.zeros(H, cp.float32)
@@ -301,51 +296,73 @@ ysh = cp.zeros(H, cp.float32); sg = cp.zeros(1, cp.float32)
 logits = cp.zeros(out_rows, cp.float32)
 uploads = [0]
 ss = cp.zeros(n_exp + 1, cp.int32); sl = cp.zeros(n_exp, cp.int32)
+pev = [[cp.cuda.Event() for _ in range(7)] for _ in range(L)] if PROF else None
+prof = [0.0] * 7
 
 
 def setup_plan():
-    """usage-plan resident set: contiguous slots per layer, device slot map, one upload of the set"""
+    """static placement: card = hottest picks/byte, host = residual active union + margin, disk = rest"""
     from kindi.moe import MoESpec, Usage, plan
     eb = {l: 2 * layers[l]["ebg"] + layers[l]["ebd"] for l in range(L)}
     spec = MoESpec(range(L), n_exp, nused, eb)
     use = Usage.load(spec, USAGE)
-    pl = plan(spec, use, BUDGET, min_card=nused)
-    print("plan: %s" % pl.describe(), flush=True)
-    t0 = time.perf_counter(); total = 0
+    free = torch.cuda.mem_get_info()[0]
+    vram = int(min(EXPERT_GB * 1e9, max(0.0, free - 0.6e9)))
+    pl0 = plan(spec, use, vram, min_card=nused)
+    need_host = 0.0
+    if use.has_counts():
+        for l in range(L):
+            c = use.counts[l]
+            for e in pl0.on(l, "host"):
+                if c[e] > 0:
+                    need_host += eb[l]
+    if HOST_GB > 0:
+        host_bytes = int(HOST_GB * 1e9)
+    else:
+        host_bytes = int(min(24e9, need_host + 2e9)) if need_host else None
+    pl = plan(spec, use, vram, host_bytes=host_bytes, min_card=nused)
+    hb = sum(eb[l] * pl.count(l, "host") for l in range(L))
+    print("plan: %s | host %d experts %.2f GB | disk %d" % (
+        pl.describe(), sum(pl.count(l, "host") for l in range(L)), hb / 1e9,
+        sum(pl.count(l, "disk") for l in range(L))), flush=True)
+    print("  served: card %.1f%% host %.1f%%" % (
+        100 * (pl.served("card") or 0.0), 100 * (pl.served("host") or 0.0)), flush=True)
+    t0 = time.perf_counter(); total = 0; host_nsl = []
     for l in range(L):
         d = layers[l]
-        sets = [int(e) for e in pl.on(l, "card")]
-        nsl = len(sets); d["nplan"] = nsl; d["nscratch"] = SCRATCH
+        card = [int(e) for e in pl.on(l, "card")]
+        hostl = [int(e) for e in pl.on(l, "host")]
+        nsl = len(card); d["nplan"] = nsl; d["nscratch"] = SCRATCH
         d["nsl"] = nsl + SCRATCH; total += nsl
-        d["wg"] = cp.zeros(d["ebg"] * (nsl + SCRATCH), np.uint8)
-        d["wu"] = cp.zeros(d["ebg"] * (nsl + SCRATCH), np.uint8)
-        d["wd"] = cp.zeros(d["ebd"] * (nsl + SCRATCH), np.uint8)
+        d["wg"] = cp.zeros(d["ebg"] * d["nsl"], np.uint8)
+        d["wu"] = cp.zeros(d["ebg"] * d["nsl"], np.uint8)
+        d["wd"] = cp.zeros(d["ebd"] * d["nsl"], np.uint8)
         d["smap"] = {}; d["sold"] = {}; d["snext"] = 0
         sm = np.full(n_exp, -1, np.int32)
-        for i, e in enumerate(sets):
+        for i, e in enumerate(card):
             sm[e] = i
-            for key, mmk, ebk in (("wg", "gg", d["ebg"]), ("wu", "ggu", d["ebg"]), ("wd", "ggd", d["ebd"])):
-                mm, base = d[mmk]
-                d[key][i * ebk:(i + 1) * ebk] = cp.asarray(np.frombuffer(mm, np.uint8, ebk, base + e * ebk))
-        d["sm"][...] = cp.asarray(sm)
         d["smh"] = sm
+        d["_host_list"] = hostl
+        host_nsl.append(len(hostl))
+        for key, mmk, ebk in (("wg", "gg", d["ebg"]), ("wu", "ggu", d["ebg"]), ("wd", "ggd", d["ebd"])):
+            mm, base = d[mmk]
+            buf = np.empty(nsl * ebk, np.uint8)
+            for i, e in enumerate(card):
+                buf[i * ebk:(i + 1) * ebk] = np.frombuffer(mm, np.uint8, ebk, base + e * ebk)
+            d[key][:nsl * ebk] = cp.asarray(buf)
+        d["sm"][...] = cp.asarray(sm)
     cp.cuda.runtime.deviceSynchronize()
+    used = sum((2 * layers[l]["ebg"] + layers[l]["ebd"]) * layers[l]["nplan"] for l in range(L))
     print("resident: %d experts, %.2f GB, uploaded in %.1f s, free %.1f GB" % (
-        total, total * (2 * layers[0]["ebg"] + layers[0]["ebd"]) / 1e9, time.perf_counter() - t0,
+        total, used / 1e9, time.perf_counter() - t0,
         torch.cuda.mem_get_info()[0] / 1e9), flush=True)
-    nhost = FAST.setup_host(int(HOST_GB * 1e9))
+    nhost = FAST.setup_host(host_nsl)
     if nhost:
         t0 = time.perf_counter()
         for l in range(L):
-            counts = use.counts.get(l)
-            if counts is None or len(counts) != n_exp:
-                top = np.arange(min(nhost, n_exp))
-            else:
-                top = np.argsort(-np.asarray(counts, np.float64))[:nhost]
-            FAST.preload(l, top)
-        print("host preload: %d experts/layer, %.2f s, hits %d misses %d" % (
-            nhost, time.perf_counter() - t0, FAST.host_hits, FAST.host_misses), flush=True)
-        FAST.host_hits = FAST.host_misses = 0
+            FAST.preload(l, layers[l]["_host_list"])
+        print("host preload: %d experts, %.2f s" % (nhost, time.perf_counter() - t0), flush=True)
+    FAST.host_hits = FAST.host_misses = 0
 
 
 def ensure(l, e, pinned):
@@ -396,6 +413,7 @@ def step(tok, pos):
     NL = int(os.environ.get("KINDI_ONLY_L", "0")) or L
     for l in range(NL):
         d = layers[l]
+        if PROF: pev[l][0].record()
         K.rms(h, d["an"], x, H, eps)
         K.q8_into(x, H, hq8, hs8, ha8)
         if l in attn_layers:
@@ -425,8 +443,10 @@ def step(tok, pos):
         K.addscale(h, y, x, H, 1.0)
         K.rms(x, d["pn"], h, H, eps)
         K.q8_into(h, H, hq8, hs8, ha8)
+        if PROF: pev[l][1].record()
         gmv(d["router"][0], d["router"][1], n_exp, H, hq8, hs8, ha8, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
+        if PROF: pev[l][2].record()
         # shared expert first: the GPU works on it while the CPU stages the routed experts
         gmv(d["shg"][0], d["shg"][1], fd, H, hq8, hs8, ha8, h, shg, fd)
         gmv(d["shu"][0], d["shu"][1], fd, H, hq8, hs8, ha8, h, shu, fd)
@@ -434,6 +454,7 @@ def step(tok, pos):
         K.q8_into(shh, fd, shq, shs, sha)
         gmv(d["shd"][0], d["shd"][1], H, fd, shq, shs, sha, shh, ysh, H)
         gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, h, sg, 1)
+        if PROF: pev[l][3].record()
         if MODE == "plan":
             K.route(idx, d["sm"], wt, nused, 1, pslot, ptok, pwt, d["nsl"], ss, sl)
         elif MODE == "stream":
@@ -450,8 +471,8 @@ def step(tok, pos):
                         upload_slot(l, e, s); d["smap"][e] = s; d["sold"][s] = e
                 if s < 0: s = 0
                 slots.append(s)
-            for i in range(nused):
-                pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
+            pslot_np[:] = slots; pwt_np[:] = ws
+            pslot[...] = pslot_np; pwt[...] = pwt_np
         else:
             ids = cp.asnumpy(idx).tolist(); ws = cp.asnumpy(wt)
             if TRACE is not None:
@@ -459,13 +480,14 @@ def step(tok, pos):
                     TRACE[l][e] += 1.0
             pinned = set()
             slots = [ensure(l, e, pinned) for e in ids]
-            for i in range(nused):
-                pslot[i] = slots[i]; ptok[i] = 0; pwt[i] = ws[i]
+            pslot_np[:] = slots; pwt_np[:] = ws
+            pslot[...] = pslot_np; pwt[...] = pwt_np
         if DEBUG and l == 0:
             torch.cuda.synchronize()
             print("      L0 picks %s slots %s |h| %.4f" % (ids, slots, float(np.linalg.norm(cp.asnumpy(h)))), flush=True)
         if MODE != "plan":
             FAST.sync()
+        if PROF: pev[l][4].record()
         if NOEXP:
             yexp[...] = 0
         else:
@@ -476,7 +498,9 @@ def step(tok, pos):
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
             print("  MoE: |yexp|=%.5f" % float(np.linalg.norm(cp.asnumpy(yexp))), flush=True)
+        if PROF: pev[l][5].record()
         K.addgatedT(yexp, ysh, sg, y, H, 1)
+        if PROF: pev[l][6].record()
         if DEBUG and l == 0 and pos == len(PROMPT) - 1:
             torch.cuda.synchronize()
             print("  MoE: |ysh|=%.5f |sg|=%.5f |y|=%.5f" % (
@@ -492,6 +516,13 @@ def step(tok, pos):
     K.q8_into(x, H, hq8, hs8, ha8)
     K.mv4k(out_ty, out_w, out_rows, H, hq8, hs8, ha8, logits)
     FAST.token_done.record()
+    if PROF:
+        FAST.token_done.synchronize()
+        pairs = ((0, 1, "mix"), (1, 2, "route"), (2, 3, "shared"), (3, 4, "stage+h2d"),
+                 (4, 5, "expert"), (5, 6, "add"))
+        for a_, b_, nm in pairs:
+            prof[["mix", "route", "shared", "stage+h2d", "expert", "add", "tail"].index(nm)] += sum(
+                get_elapsed_time(pev[l][a_], pev[l][b_]) for l in range(NL))
     return cp.asnumpy(logits)
 
 
@@ -508,6 +539,9 @@ if __name__ == "__main__":
         print("pos %d tok %d -> argmax %d  %.2f s/token, %d uploads" % (
             pos, tk, int(np.argmax(lg)), dt, uploads[0]), flush=True)
     print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
+    if PROF:
+        print("PROF ms/token: " + " ".join("%s=%.1f" % (nm, v) for nm, v in zip(
+            ("mix", "route", "shared", "stage+h2d", "expert", "add", "tail"), prof)), flush=True)
     print("host hits %d misses %d ssd %d (%.1f s) h2d-enqueue %.2f s" % (
         FAST.host_hits, FAST.host_misses, FAST.n_ssd, FAST.t_ssd, FAST.t_h2d), flush=True)
     toks = []

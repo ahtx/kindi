@@ -101,20 +101,32 @@ static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
     return (long long)(cols >> 8) * ((ty == 12) ? 144 : (ty == 13) ? 176 : 210);
 }
 
-/* IQ/Q3 expert blocks: decode one 32-value group and dot it with the q8 activation. The grid tables are
-   device globals from moe_iq_grids.h (prepended by hip_moe/moe.py). This is the correctness-first path:
-   a scalar decode per block; the expert arithmetic is <1 ms/token, the link is the bottleneck. */
+/* IQ/Q3 expert blocks: every format's value is scale * small_int with the small_int in int8, so a
+   32-value group is eight sdot4 lanes plus the sign fold and one float multiply per sub-block. The
+   grid tables are device globals from moe_iq_grids.h (prepended by hip_moe/moe.py). */
 static __device__ __forceinline__ int moe_iq_bytes(int ty) {
     return ty == 11 ? 110 : ty == 16 ? 66 : ty == 17 ? 74 : ty == 18 ? 98 :
            ty == 19 ? 50 : ty == 21 ? 110 : ty == 22 ? 82 : ty == 23 ? 136 : 0;
 }
 
-static __device__ __forceinline__ float moe_iq_dot32(int ty, const u8* r, int b, const signed char* xq) {
+/* four sign-magnitude grid bytes -> four two's-complement int8 in one word (grid >= 1) */
+static __device__ __forceinline__ int iq_sign4(unsigned g4, unsigned m4) {
+    const unsigned b = (m4 & 1u) | ((m4 & 2u) << 7) | ((m4 & 4u) << 14) | ((m4 & 8u) << 21);
+    return (int)((g4 ^ (b * 255u)) + b);
+}
+
+/* four table bytes as an int, sign preserved */
+static __device__ __forceinline__ int iq_w4(const signed char* t) {
+    return ((int)(unsigned char)t[0]) | ((int)(unsigned char)t[1] << 8) |
+           ((int)(unsigned char)t[2] << 16) | ((int)(unsigned char)t[3] << 24);
+}
+
+/* sum(scale * wint * xq) over the 32 values of group b, without the activation scale xs[b] */
+static __device__ __forceinline__ float moe_iq_dot32(int ty, const u8* r, int b, const int* xw) {
     const int s = b & 7, sb = b >> 3;
     const u8* blk = r + (long long)sb * moe_iq_bytes(ty);
-    float w[32];
-    const signed char* x = xq + ((long long)b << 5);
-    if (ty == 11) {                                   /* Q3_K */
+    int S = 0, S0 = 0, S1 = 0;
+    if (ty == 11) {                                   /* Q3_K: 2-bit field + hmask plane, two scales per 32 */
         const float d = h2f_bits((unsigned short)(blk[108] | (blk[109] << 8)));
         uint32_t aux[4];
         memcpy(aux, blk + 96, 12);
@@ -127,112 +139,142 @@ static __device__ __forceinline__ float moe_iq_dot32(int ty, const u8* r, int b,
         const int8_t* sc = (const int8_t*)aux;
         const int half = s >> 2, sh = 2 * (s & 3), m = 1 << s;
         const u8* q = blk + 32 + 32 * half;
-        const float dl0 = d * (float)(sc[2 * s] - 32);
-        const float dl1 = d * (float)(sc[2 * s + 1] - 32);
-        for (int j = 0; j < 32; j++) {
-            const int qv = (q[j] >> sh) & 3;
-            const int hb = blk[j] & m;
-            w[j] = (j < 16 ? dl0 : dl1) * (float)(qv - (hb ? 0 : 4));
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int c4 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int j = 4 * i + k;
+                const int qv = (q[j] >> sh) & 3;
+                const int hb = blk[j] & m;
+                c4 |= ((qv - (hb ? 0 : 4)) & 0xFF) << (8 * k);
+            }
+            if (i < 4) S0 = sdot4(c4, xw[i], S0); else S1 = sdot4(c4, xw[i], S1);
         }
-    } else if (ty == 16) {                            /* IQ2_XXS */
+        return d * ((float)(sc[2 * s] - 32) * (float)S0 + (float)(sc[2 * s + 1] - 32) * (float)S1);
+    }
+    if (ty == 16) {                                   /* IQ2_XXS: one scale per 32, 4 grids x 8 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8))) * 0.25f;
         const u8* q = blk + 2 + 8 * s;
         const uint32_t lo = (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
         const uint32_t hi = (uint32_t)q[4] | ((uint32_t)q[5] << 8) | ((uint32_t)q[6] << 16) | ((uint32_t)q[7] << 24);
-        const float db = d * (0.5f + (float)(hi >> 28));
+        #pragma unroll
         for (int g = 0; g < 4; g++) {
             const int gi = (lo >> (8 * g)) & 255, si = (hi >> (7 * g)) & 127;
-            const u8 sg = ikdeq_ksigns[si];
-            for (int j = 0; j < 8; j++)
-                w[8 * g + j] = db * (float)ik_grid_iq2xxs[gi * 8 + j] * (((sg >> j) & 1) ? -1.f : 1.f);
+            const signed char* gt = ik_grid_iq2xxs + gi * 8;
+            const unsigned m = ikdeq_ksigns[si];
+            S = sdot4(iq_sign4((unsigned)iq_w4(gt), m & 15), xw[2 * g], S);
+            S = sdot4(iq_sign4((unsigned)iq_w4(gt + 4), m >> 4), xw[2 * g + 1], S);
         }
-    } else if (ty == 17) {                            /* IQ2_XS */
+        return d * (0.5f + (float)(hi >> 28)) * (float)S;
+    }
+    if (ty == 17) {                                   /* IQ2_XS: two scales per 32 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8))) * 0.25f;
         const u8* q = blk + 2;
         const u8* sc = blk + 66;
+        const int sn0 = sc[s] & 15, sn1 = sc[s] >> 4;
+        #pragma unroll
         for (int g = 0; g < 4; g++) {
             const int k = 4 * s + g;
             const int qq = q[2 * k] | (q[2 * k + 1] << 8);
-            const int sn = ((k >> 1) & 1) ? (sc[k >> 2] >> 4) : (sc[k >> 2] & 15);
-            const float db = d * (0.5f + (float)sn);
-            const u8 sg = ikdeq_ksigns[qq >> 9];
-            for (int j = 0; j < 8; j++)
-                w[8 * g + j] = db * (float)ik_grid_iq2xs[(qq & 511) * 8 + j] * (((sg >> j) & 1) ? -1.f : 1.f);
+            const signed char* gt = ik_grid_iq2xs + (qq & 511) * 8;
+            const unsigned m = ikdeq_ksigns[qq >> 9];
+            int t = sdot4(iq_sign4((unsigned)iq_w4(gt), m & 15), xw[2 * g], 0);
+            t = sdot4(iq_sign4((unsigned)iq_w4(gt + 4), m >> 4), xw[2 * g + 1], t);
+            if (g < 2) S0 += t; else S1 += t;
         }
-    } else if (ty == 18) {                            /* IQ3_XXS */
+        return d * ((0.5f + (float)sn0) * (float)S0 + (0.5f + (float)sn1) * (float)S1);
+    }
+    if (ty == 18) {                                   /* IQ3_XXS: one scale per 32, 8 grids x 4 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
         const u8* q = blk + 2;
         const u8* sc = blk + 66 + 4 * s;
         const uint32_t word = (uint32_t)sc[0] | ((uint32_t)sc[1] << 8) | ((uint32_t)sc[2] << 16) | ((uint32_t)sc[3] << 24);
-        const float db = d * (0.5f + (float)(word >> 28)) * 0.5f;
+        #pragma unroll
         for (int g = 0; g < 8; g++) {
-            const u8 sg = ikdeq_ksigns[(word >> (7 * (g >> 1))) & 127];
+            const unsigned sg = ikdeq_ksigns[(word >> (7 * (g >> 1))) & 127];
             const int gi = q[8 * s + g];
-            for (int j = 0; j < 4; j++) {
-                const int vj = 4 * g + j;
-                w[vj] = db * (float)ik_grid_iq3xxs[gi * 4 + j] * (((sg >> (vj & 7)) & 1) ? -1.f : 1.f);
-            }
+            const unsigned m = (g & 1) ? (sg >> 4) : (sg & 15);
+            S = sdot4(iq_sign4((unsigned)iq_w4(ik_grid_iq3xxs + gi * 4), m), xw[g], S);
         }
-    } else if (ty == 19) {                            /* IQ1_S */
+        return d * (0.5f + (float)(word >> 28)) * 0.5f * (float)S;
+    }
+    if (ty == 19) {                                   /* IQ1_S: value = dl * (grid +- 1/8), scale 8 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
         const u8* qs = blk + 2;
         const u8* qh = blk + 34;
         const int h = qh[2 * s] | (qh[2 * s + 1] << 8);
-        const float dl = d * (float)(2 * ((h >> 12) & 7) + 1);
-        const float delta = (h & 0x8000) ? -0.125f : 0.125f;
+        const int dlt = (h & 0x8000) ? -1 : 1;
+        #pragma unroll
         for (int g = 0; g < 4; g++) {
             const int gi = qs[4 * s + g] | (((h >> (3 * g)) & 7) << 8);
-            for (int j = 0; j < 8; j++) w[8 * g + j] = dl * ((float)ik_grid_iq1s[gi * 8 + j] + delta);
+            const signed char* gt = ik_grid_iq1s + gi * 8;
+            int c4 = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) c4 |= ((8 * (int)gt[j] + dlt) & 0xFF) << (8 * j);
+            S = sdot4(c4, xw[2 * g], S);
+            c4 = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) c4 |= ((8 * (int)gt[4 + j] + dlt) & 0xFF) << (8 * j);
+            S = sdot4(c4, xw[2 * g + 1], S);
         }
-    } else if (ty == 21) {                            /* IQ3_S */
+        return d * (float)(2 * ((h >> 12) & 7) + 1) * 0.125f * (float)S;
+    }
+    if (ty == 21) {                                   /* IQ3_S: one scale per 32, 8 grids x 4 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
         const u8* qs = blk + 2;
         const u8* qh = blk + 66;
         const u8* sg = blk + 74;
         const u8* sc = blk + 106;
         const int sn = (s & 1) ? (sc[s >> 1] >> 4) : (sc[s >> 1] & 15);
-        const float db = d * (float)(1 + 2 * sn);
+        #pragma unroll
         for (int g = 0; g < 8; g++) {
             const int k = 8 * s + g;
             const int gi = qs[k] | (((qh[k >> 3] >> (k & 7)) & 1) << 8);
-            const u8 sgb = sg[s * 4 + (g >> 1)];
-            for (int j = 0; j < 4; j++) {
-                const int vj = 4 * g + j;
-                w[vj] = db * (float)ik_grid_iq3s[gi * 4 + j] * (((sgb >> (vj & 7)) & 1) ? -1.f : 1.f);
-            }
+            const unsigned sgb = sg[s * 4 + (g >> 1)];
+            const unsigned m = (g & 1) ? (sgb >> 4) : (sgb & 15);
+            S = sdot4(iq_sign4((unsigned)iq_w4(ik_grid_iq3s + gi * 4), m), xw[g], S);
         }
-    } else if (ty == 22) {                            /* IQ2_S */
+        return d * (float)(1 + 2 * sn) * (float)S;
+    }
+    if (ty == 22) {                                   /* IQ2_S: two scales per 32 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
         const u8* qs = blk + 2;
         const u8* sg = blk + 34;
         const u8* qh = blk + 66;
         const u8* sc = blk + 74;
+        const int sn0 = sc[s] & 15, sn1 = sc[s] >> 4;
+        #pragma unroll
         for (int g = 0; g < 4; g++) {
             const int k = 4 * s + g;
-            const int sn = ((k >> 1) & 1) ? (sc[k >> 2] >> 4) : (sc[k >> 2] & 15);
-            const float db = d * (0.5f + (float)sn) * 0.25f;
             const int gi = qs[k] | (((qh[s] >> (2 * g)) & 3) << 8);
-            const u8 sgb = sg[k];
-            for (int j = 0; j < 8; j++)
-                w[8 * g + j] = db * (float)ik_grid_iq2s[gi * 8 + j] * (((sgb >> j) & 1) ? -1.f : 1.f);
+            const unsigned sgb = sg[k];
+            int t = sdot4(iq_sign4((unsigned)iq_w4(ik_grid_iq2s + gi * 8), sgb & 15), xw[2 * g], 0);
+            t = sdot4(iq_sign4((unsigned)iq_w4(ik_grid_iq2s + gi * 8 + 4), sgb >> 4), xw[2 * g + 1], t);
+            if (g < 2) S0 += t; else S1 += t;
         }
-    } else if (ty == 23) {                            /* IQ4_XS */
+        return d * 0.25f * ((0.5f + (float)sn0) * (float)S0 + (0.5f + (float)sn1) * (float)S1);
+    }
+    if (ty == 23) {                                   /* IQ4_XS: signed 16-entry table per 32 */
         const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
         const int h = blk[2] | (blk[3] << 8);
         const u8* sl = blk + 4;
         const u8* q = blk + 8 + 16 * s;
         const int ls = (((sl[s >> 1] >> (4 * (s & 1))) & 15) | (((h >> (2 * s)) & 3) << 4));
-        const float dl = d * (float)((int8_t)(ls - 32));
-        for (int j = 0; j < 32; j++) {
-            const int v = j < 16 ? (q[j] & 15) : ((q[j - 16] >> 4) & 15);
-            w[j] = dl * (float)ik_kv_iq4nl[v];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int c4 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int j = 4 * i + k;
+                const int code = (j < 16) ? (q[j] & 15) : (q[j - 16] >> 4);
+                c4 |= ((int)ik_kv_iq4nl[code] & 0xFF) << (8 * k);
+            }
+            S = sdot4(c4, xw[i], S);
         }
-    } else {
-        for (int j = 0; j < 32; j++) w[j] = 0.f;
+        return d * (float)((int8_t)(ls - 32)) * (float)S;
     }
-    float acc = 0.f;
-    for (int j = 0; j < 32; j++) acc = __fmaf_rn(w[j], (float)x[j], acc);
-    return acc;
+    return 0.f;
 }
 
 /* MXFP4 (type 39): 2 x the E2M1 code is an integer 0..12, exact in int8 for sdot4. */
@@ -313,7 +355,7 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
     if (ty == 11 || (ty >= 16 && ty <= 23)) {          /* Q3_K / IQ2 / IQ1 / IQ3 / IQ4_XS, inline decode */
         const int ib = moe_iq_bytes(ty);
         if ((long long)(b >> 3) * ib + ib > wlim) return acc;
-        return __fmaf_rn(xs[b], moe_iq_dot32(ty, r, b, xq), acc);
+        return __fmaf_rn(xs[b], moe_iq_dot32(ty, r, b, xw), acc);
     }
     if ((long long)(b >> 3) * bb + bb > wlim) return acc;
     const u8* sb = r + (long long)(b >> 3) * bb;
