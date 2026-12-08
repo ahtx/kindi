@@ -1123,6 +1123,17 @@ static inline void ik_iq2xs16(uint16_t q0, uint16_t q1, uint8_t* out) {
     ik_store16(out, q, sg);
 }
 
+/* IQ2_S: two 8-value groups (qs byte + two high bits, sign byte) */
+static inline void ik_iq2s16(int qs0, int hi0, uint8_t sg0, int qs1, int hi1, uint8_t sg1, uint8_t* out) {
+    uint64_t g0, g1;
+    memcpy(&g0, ik_grid_iq2s + (size_t)(qs0 | (hi0 << 8)) * 8, 8);
+    memcpy(&g1, ik_grid_iq2s + (size_t)(qs1 | (hi1 << 8)) * 8, 8);
+    const __m128i q = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
+    const __m128i sg = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)&ik_sign8[sg0 & 0x7F]),
+                                           _mm_loadl_epi64((const __m128i*)&ik_sign8[sg1 & 0x7F]));
+    ik_store16(out, q, sg);
+}
+
 /* IQ1_S: two grid rows of 8 from the 2048-entry ternary grid (no signs; a +-1/8 delta follows) */
 static inline void ik_iq1s16(const uint8_t* qs, uint16_t h, uint8_t* out) {
     uint64_t g0, g1;
@@ -2753,7 +2764,7 @@ static void moe_gu_job(int tid, void* arg) {
             } else if (pl->exp_gu_type == 16 || pl->exp_gu_type == 19) {
                 /* IQ2_XXS / IQ2_XS / IQ1_S: 16 values per SIMD half, signs folded into int8 */
                 const int ty_ = pl->exp_gu_type;
-                const int rb_ = (ty_ == 16) ? 66 : 50;
+                const int rb_ = (ty_ == 16) ? 66 : (ty_ == 17) ? 74 : (ty_ == 22) ? 82 : 50;
                 const size_t rbi = (size_t)(IK_D / QK_K) * rb_;
 #if IK_AVX2
                 ik_sign8_init();
@@ -2791,6 +2802,39 @@ static void moe_gu_job(int tid, void* arg) {
                                     const float wsc = dg * (0.5f + (float)((wg >> 28) & 0xF)) * 0.25f;
                                     const float usc = du * (0.5f + (float)((wu >> 28) & 0xF)) * 0.25f;
                                     sl *= wsc; su *= usc;
+                                } else if (ty_ == 17) {
+                                    for (int half = 0; half < 2; half++) {
+                                        const int k0 = 4 * s2 + 2 * half;
+                                        uint16_t q0, q1, r0, r1;
+                                        memcpy(&q0, bg + 2 + 2 * k0, 2); memcpy(&q1, bg + 4 + 2 * k0, 2);
+                                        memcpy(&r0, bu + 2 + 2 * k0, 2); memcpy(&r1, bu + 4 + 2 * k0, 2);
+                                        const int sn_ = ((k0 >> 1) & 1) ? (bg[66 + (k0 >> 2)] >> 4) : (bg[66 + (k0 >> 2)] & 0x0F);
+                                        const int snu = ((k0 >> 1) & 1) ? (bu[66 + (k0 >> 2)] >> 4) : (bu[66 + (k0 >> 2)] & 0x0F);
+                                        const int8_t* xs = xt + xb + 16 * half;
+                                        ik_iq2xs16(q0, q1, qb);
+                                        sl += dg * (0.5f + (float)sn_) * 0.25f *
+                                              (float)(ik_dot16(qb, xs, sx[sb + 2 * half]) + ik_dot16(qb + 16, xs + 16, sx[sb + 2 * half + 1]));
+                                        ik_iq2xs16(r0, r1, qb);
+                                        su += du * (0.5f + (float)snu) * 0.25f *
+                                              (float)(ik_dot16(qb, xs, sx[sb + 2 * half]) + ik_dot16(qb + 16, xs + 16, sx[sb + 2 * half + 1]));
+                                    }
+                                } else if (ty_ == 22) {
+                                    for (int half = 0; half < 2; half++) {
+                                        const int k0 = 4 * s2 + 2 * half;
+                                        const int h0 = (bg[66 + (k0 >> 2)] >> (2 * (k0 & 3))) & 3;
+                                        const int h1 = (bg[66 + ((k0 + 1) >> 2)] >> (2 * ((k0 + 1) & 3))) & 3;
+                                        const int u0 = (bu[66 + (k0 >> 2)] >> (2 * (k0 & 3))) & 3;
+                                        const int u1 = (bu[66 + ((k0 + 1) >> 2)] >> (2 * ((k0 + 1) & 3))) & 3;
+                                        const int sn_ = ((k0 >> 1) & 1) ? (bg[74 + (k0 >> 2)] >> 4) : (bg[74 + (k0 >> 2)] & 0x0F);
+                                        const int snu = ((k0 >> 1) & 1) ? (bu[74 + (k0 >> 2)] >> 4) : (bu[74 + (k0 >> 2)] & 0x0F);
+                                        const int8_t* xs = xt + xb + 16 * half;
+                                        ik_iq2s16(bg[2 + k0], h0, bg[34 + k0], bg[3 + k0], h1, bg[35 + k0], qb);
+                                        sl += dg * (0.5f + (float)sn_) * 0.25f *
+                                              (float)(ik_dot16(qb, xs, sx[sb + 2 * half]) + ik_dot16(qb + 16, xs + 16, sx[sb + 2 * half + 1]));
+                                        ik_iq2s16(bu[2 + k0], u0, bu[34 + k0], bu[3 + k0], u1, bu[35 + k0], qb);
+                                        su += du * (0.5f + (float)snu) * 0.25f *
+                                              (float)(ik_dot16(qb, xs, sx[sb + 2 * half]) + ik_dot16(qb + 16, xs + 16, sx[sb + 2 * half + 1]));
+                                    }
                                 } else {
                                     const uint16_t hg = (uint16_t)(bg[34 + 2 * s2] | (bg[35 + 2 * s2] << 8));
                                     const uint16_t hu = (uint16_t)(bu[34 + 2 * s2] | (bu[35 + 2 * s2] << 8));
