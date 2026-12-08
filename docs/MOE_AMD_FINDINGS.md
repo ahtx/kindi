@@ -2075,3 +2075,50 @@ prompt exactly but generation may miss - the misses are zero-weighted, which is 
 diverges from time to time), and then it is a matter of budget: 16-89 experts/layer is 100% of these picks
 but only ~8% of the 12,544 experts, so a deeper trace and a 6.5 GB set would lift the hit rate for long
 generation.
+## Qwen4-35B-A3B (qwen4exp, the Flash-Next preview) runs on the card: 0.06 s/token, exact vs its reference
+
+A new architecture family, not a qwen35moe variant: `hc = 4` residual streams of H, gated
+"hyper-connection" mixers, Gated DeltaNet with a `sigmoid(z)` output gate on three of four layers,
+full gated attention (q and its gate interleaved per head) every fourth, one PLE n-gram layer, and
+256 experts x top-8 + a gated shared expert with 512-wide experts. `kindi/qwen4exp_gpu.py` is the
+original engine and it is NVRTC/PTX only, so this is a fresh native-HIP driver, `hip_moe/test_qwen4.py`.
+
+```
+H=2048 L=40 hc=4 | nh=16 nkv=2 hd=256 rdim=64 | nk=16 dk=128 nv=32 dv=128 C=8192 | 256x8 fd=512
+dense + head 1.4 GB resident (experts 24.2 GB, PLE table 14 GB read row-wise from the file)
+card top5 [279, 264, 411, 9338, 864]  =  ref top5, in order
+generation 279 3516 4042 369           =  ref generate() from the streaming state
+plan: 31 to 256 of 256 experts/layer resident (4241 experts, 9.76 GB) -> 0.058-0.062 s/token (16-17 tok/s)
+ring mode (every pick streamed): 0.5-0.9 s/token
+```
+
+The per-layer streams match the reference's taps to 6e-3 at layer 0 growing to ~1.2e-2 by layer 39
+(fp32 reference vs int8-quantized integer dots), which is the same noise floor as the 122B.
+
+### Four bugs this uncovered
+
+- **`Q5_0`/`Q5_1` were missing from the decode table** (types 6/7): Qwen4's entire 14 GB PLE table is
+  the one Q5_0 tensor and Whittle's `hc_*_up` matrices are 81 Q5_1 tensors. Both now decode and both
+  are consumed by `moe_block_acc` as integer dots (`q5-16` fits int8; Q5_1 adds `m*sum(x)`), verified
+  against hand-built blocks at 4e-5.
+- **The oracle's `block_count` counts the MTP head** for this conversion (41 blocks, `blk.40` the
+  nextn head): `qwen4exp_ref` crashed on `blk.40.ssm_norm.weight`. The stack now ends before the block
+  that carries `nextn.eh_proj`, which also makes `mtp_logits`'s `blk.%d % L` index right (the head).
+- **The mixer's write gate missed the reference's `/ hc`**: `wr = 2 sigmoid(inj/hc)`, not
+  `2 sigmoid(inj)`. The wrong scale saturated three of four gates to 0 and zeroed the residual
+  injection (layer 0's output norm equalled its input to 7 digits).
+- **The PLE conv's taps are dilated lags 0/3/6/9**, not the four consecutive oldest rows: the
+  reference's `cat([prev, cur])` with dilation 3 reads window rows 0, 3, 6 and the current row. The
+  bug survived the `top5` check (the PLE contributes ~2.5 of a 7.3-norm stream) and showed only as a
+  0.47 relative error on the layer-1 tap.
+
+New HIP kernels: `k_moe_hc_mix` / `k_moe_hc_wr` / `k_moe_hc_write` (the gated residual mixers),
+`k_moe_silu_scale`, `k_moe_ple_gate` / `k_moe_sig_bcast` / `k_moe_ple_conv` / `k_moe_ple_push`,
+and `gsig` on `k_moe_gdnT` (sigmoid vs SiLU output gate). Q5_0/Q5_1 joined `fence.BLOCK`.
+
+### Where the 60 ms goes
+
+Dense is 45 MB/layer and the 8 routed experts 18 MB: about 2.6 GB/token, i.e. ~9 ms at the card's
+measured 300 GB/s. The other ~50 ms is ~800 launches per token at 60-75 us each (WDDM), so the next
+step is the per-token CUDA graph the A3B engine already uses (static buffers, device router, PLE rows
+and the embedding row copied into fixed staging buffers before the replay).

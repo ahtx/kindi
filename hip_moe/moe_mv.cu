@@ -86,6 +86,8 @@ static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
     if (ty == 1 || ty == 30) return (long long)cols * 2;      /* F16 / BF16: no blocks */
     if (ty == 8) return (long long)(cols >> 5) * 34;
     if (ty == 39) return (long long)(cols >> 5) * 17;
+    if (ty == 6) return (long long)(cols >> 5) * 22;          /* Q5_0: d + qh[4] + qs[16] */
+    if (ty == 7) return (long long)(cols >> 5) * 24;          /* Q5_1: d + m + qh[4] + qs[16] */
     return (long long)(cols >> 8) * ((ty == 12) ? 144 : (ty == 13) ? 176 : 210);
 }
 
@@ -133,6 +135,36 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
             S = sdot4(c4, xw[g], S);
         }
         return __fmaf_rn(0.5f * d * xs[b], (float)S, acc);
+    }
+    if (ty == 6 || ty == 7) {    /* Q5_0 (22 B) / Q5_1 (24 B) per 32 values, as qwen4exp_quant's _q5_0/_q5_1:
+                                    value j = qs[j] & 15 | high bit j of qh, value j+16 = qs[j] >> 4 | bit j+16;
+                                    Q5_0's value is q - 16 (fits int8), Q5_1's q*d + m. */
+        const int bs = (ty == 6) ? 22 : 24;
+        if ((long long)b * bs + bs > wlim) return acc;
+        const u8* qb = r + (long long)b * bs;
+        const int qo = (ty == 6) ? 2 : 4;
+        const unsigned int qh = (unsigned int)(qb[qo] | (qb[qo + 1] << 8) | (qb[qo + 2] << 16) |
+                                               ((unsigned int)qb[qo + 3] << 24));
+        const u8* qs = qb + qo + 4;
+        int S = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int hi = i >> 2;                     /* words 0-3: values 0..15, words 4-7: 16..31 */
+            int q4 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int jj = 4 * (i & 3) + k;
+                const int by = qs[jj];
+                const int q = (hi ? (by >> 4) : (by & 15)) | (int)((qh >> (jj + 16 * hi)) & 1) << 4;
+                const int val = (ty == 6) ? (q - 16) : q;
+                q4 |= (val & 0xFF) << (8 * k);
+            }
+            S = sdot4(q4, xw[i], S);
+        }
+        const float d = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
+        if (ty == 6) return __fmaf_rn(d * xs[b], (float)S, acc);
+        const float mm = h2f_bits((unsigned short)(qb[2] | (qb[3] << 8)));
+        return __fmaf_rn(d * xs[b], (float)S, __fmaf_rn(mm * xs[b], (float)xa[b], acc));
     }
     if ((long long)(b >> 3) * bb + bb > wlim) return acc;
     const u8* sb = r + (long long)(b >> 3) * bb;
@@ -521,6 +553,88 @@ extern "C" __global__ void k_moe_addgated(const float* A, const float* B, const 
     if (k < n) Y[k] = __fmaf_rn(1.f / (1.f + __expf(-SG[0])), B[k], A[k]);
 }
 
+/* ---- qwen4exp glue: hyper-connection mixers over hc streams of H, PLE branch, gated GDN ---- */
+/* X[h] = (1/hc) sum_g sigmoid(G[g*H + h]) * HN[g*H + h]   (the mixer's branch input) */
+extern "C" __global__ void k_moe_hc_mix(const float* G, const float* HN, float* X, int hc, int H) {
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= H) return;
+    float s = 0.f;
+    for (int g = 0; g < hc; g++) {
+        const float gv = G[(long long)g * H + h];
+        s = __fmaf_rn(1.f / (1.f + __expf(-gv)), HN[(long long)g * H + h], s);
+    }
+    X[h] = s / (float)hc;
+}
+
+/* WR[g] = 2 sigmoid(inj[g] * s), s = 1/hc: the residual write gates of a mixer */
+extern "C" __global__ void k_moe_hc_wr(const float* INJ, float* WR, int hc, float s) {
+    const int g = threadIdx.x;
+    if (g < hc) WR[g] = 2.f / (1.f + __expf(-INJ[g] * s));
+}
+
+/* HIN[g*H + h] += Y[h] * WR[g]: the gated residual of a mixer (hin is the pre-mixer h) */
+extern "C" __global__ void k_moe_hc_write(float* HIN, const float* Y, const float* WR, int hc, int H) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hc * H) return;
+    const int g = i / H, h = i % H;
+    HIN[i] = __fmaf_rn(Y[h], WR[g], HIN[i]);
+}
+
+/* V[i] = silu(V[i] * s): the mixer's low-rank branch, scaled by 1/hc before the SiLU */
+extern "C" __global__ void k_moe_silu_scale(float* V, int n, float s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = V[i] * s;
+    V[i] = x / (1.f + __expf(-x));
+}
+
+/* GATE[g] = sqrt(max(|d|, 1e-6)) * sign(d), d = (KEY[g] . QRY[g]) / sqrt(H): the PLE branch's gate */
+extern "C" __global__ void k_moe_ple_gate(const float* KEY, const float* QRY, float* GATE, int hc, int H) {
+    const int g = blockIdx.x, j = threadIdx.x;
+    __shared__ float s8[8];
+    const float* k = KEY + (long long)g * H;
+    const float* q = QRY + (long long)g * H;
+    float s = 0.f;
+    for (int i = j; i < H; i += blockDim.x) s = __fmaf_rn(k[i], q[i], s);
+    s = block_sum_w(s, s8, j, blockDim.x >> 5);
+    if (j == 0) {
+        const float d = s / sqrtf((float)H);
+        const float sg = (d > 0.f) ? 1.f : ((d < 0.f) ? -1.f : 0.f);
+        GATE[g] = sqrtf(fmaxf(fabsf(d), 1e-6f)) * sg;
+    }
+}
+
+/* GV[g*H + h] = sigmoid(SIG[g]) * VAL[h]: the gated PLE value broadcast over the streams */
+extern "C" __global__ void k_moe_sig_bcast(const float* SIG, const float* VAL, float* GV, int hc, int H) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hc * H) return;
+    const int g = i / H;
+    GV[i] = (1.f / (1.f + __expf(-SIG[g]))) * VAL[i % H];
+}
+
+/* one token's dilated causal conv1d of the PLE branch: Y[c] = silu(sum_j w_j x_j) with the taps at lags
+   (kw-1-j)*dil before the token: the old rows j*dil of PREV for j < kw-1 and the current row for j = kw-1.
+   The reference's cat([prev, cur]) with dilation kw-1 reads exactly these (its batch form too). */
+extern "C" __global__ void k_moe_ple_conv(const float* PREV, const float* CUR, const float* CW, float* Y,
+                                          int C, int kw, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float s = 0.f;
+    for (int j = 0; j < kw; j++) {
+        const float xv = (j < kw - 1) ? PREV[(long long)(j * dil) * C + c] : CUR[c];
+        s = __fmaf_rn(xv, CW[c * kw + j], s);
+    }
+    Y[c] = s / (1.f + __expf(-s));
+}
+
+/* DST = PREV shifted up one row with CUR appended (two buffers: no in-place race) */
+extern "C" __global__ void k_moe_ple_push(const float* PREV, const float* CUR, float* DST, int R, int C) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R * C) return;
+    const int r = i / C;
+    DST[i] = (r + 1 < R) ? PREV[(long long)(r + 1) * C + (i % C)] : CUR[i % C];
+}
+
 /* routed expert id -> its slot in the layer's resident set (-1: not resident). A miss gets slot 0
  * (a harmless read) and weight 0, so its contribution vanishes without a branch in the hot kernels. */
 extern "C" __global__ void k_moe_lookup(const int* IDX, const int* SLOT, int n, int* OUT,
@@ -776,7 +890,7 @@ static __device__ __forceinline__ float gdn_convT(const float* PREV, const float
 extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const float* B, const float* A,
                                       const float* CW, float* PREV, int kw, const float* SSMA,
                                       const float* DTB, const float* NORM, float* S, float* O,
-                                      int nk, int nv, int dk, int dv, int C, float eps, int T) {
+                                      int nk, int nv, int dk, int dv, int C, float eps, int T, int gsig) {
     const int h = blockIdx.x, j = threadIdx.x;
     const int gk = h % nk;
     __shared__ float sq[128], sk[128], sv[128], s2[2], s3[4];
@@ -810,8 +924,9 @@ extern "C" __global__ void k_moe_gdnT(const float* QKV, const float* Z, const fl
         }
         const float on = block_sum(out * out, s3, j);
         const float z = Z[(long long)t * nv * dv + h * dv + j];
-        O[(long long)t * nv * dv + h * dv + j] = out * rsqrtf(on / (float)dv + eps) * NORM[j] *
-                                                 (z / (1.f + __expf(-z)));
+        /* qwen4exp's gated norm uses sigmoid(z); qwen35moe's uses SiLU (z * sigmoid(z)) */
+        const float gz = gsig ? (1.f / (1.f + __expf(-z))) : (z / (1.f + __expf(-z)));
+        O[(long long)t * nv * dv + h * dv + j] = out * rsqrtf(on / (float)dv + eps) * NORM[j] * gz;
         __syncthreads();
     }
     /* The history for the next chunk: shift in this chunk's rows, oldest slot first. A chunk shorter

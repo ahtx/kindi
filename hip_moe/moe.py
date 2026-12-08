@@ -216,12 +216,61 @@ class Kernels(object):
         self.fn("k_moe_route")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
                                               pslot, ptok, pwt, np.int32(ns), sstart, slen))
 
-    def gdnT(self, qkv, z, b, a, cw, prev, kw, ssma, dtb, norm, s, o, nk, nv, dk, dv, c, eps, T):
-        """T Gated DeltaNet tokens in one launch (state and conv history advance across the chunk)."""
+    def gdnT(self, qkv, z, b, a, cw, prev, kw, ssma, dtb, norm, s, o, nk, nv, dk, dv, c, eps, T, gsig=0):
+        """T Gated DeltaNet tokens in one launch (state and conv history advance across the chunk).
+        gsig=1: the qwen4exp output gate sigmoid(z) instead of qwen35moe's SiLU z*sigmoid(z)."""
         self.fn("k_moe_gdnT")((int(nv),), (int(dk),),
                               (qkv, z, b, a, cw, prev, np.int32(kw), ssma, dtb, norm, s, o,
                                np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c),
-                               np.float32(eps), np.int32(T)))
+                               np.float32(eps), np.int32(T), np.int32(gsig)))
+
+    # ---- qwen4exp glue (hyper-connection mixers, PLE, sigmoid-gated GDN output) ----
+    def hc_mix(self, g, hn, x, hc, H):
+        """x[h] = mean_g sigmoid(g[g*H+h]) * hn[g*H+h] (the mixer's branch input)."""
+        fence.need(g, 0, 4 * int(hc) * int(H), "hc_mix G"); fence.need(hn, 0, 4 * int(hc) * int(H), "hc_mix HN")
+        fence.need(x, 0, 4 * int(H), "hc_mix X")
+        self.fn("k_moe_hc_mix")(((int(H) + 255) // 256,), (256,), (g, hn, x, np.int32(hc), np.int32(H)))
+
+    def hc_wr(self, inj, wr, hc, s=1.0):
+        """wr[g] = 2 sigmoid(inj[g] * s): the mixer's write gates (s = 1/hc)."""
+        fence.need(inj, 0, 4 * int(hc), "hc_wr INJ"); fence.need(wr, 0, 4 * int(hc), "hc_wr WR")
+        self.fn("k_moe_hc_wr")((1,), (32,), (inj, wr, np.int32(hc), np.float32(s)))
+
+    def hc_write(self, hin, y, wr, hc, H):
+        """hin[g*H+h] += y[h] * wr[g]."""
+        n = int(hc) * int(H)
+        fence.need(hin, 0, 4 * n, "hc_write HIN"); fence.need(y, 0, 4 * int(H), "hc_write Y")
+        fence.need(wr, 0, 4 * int(hc), "hc_write WR")
+        self.fn("k_moe_hc_write")(((n + 255) // 256,), (256,), (hin, y, wr, np.int32(hc), np.int32(H)))
+
+    def silu_scale(self, v, n, s):
+        """v[i] = silu(v[i] * s) in place."""
+        self.fn("k_moe_silu_scale")(((int(n) + 255) // 256,), (256,), (v, np.int32(n), np.float32(s)))
+
+    def ple_gate(self, key, qry, gate, hc, H):
+        """gate[g] = sqrt(max(|key.qry|/sqrt(H), 1e-6)) * sign(...): the PLE branch's gate."""
+        fence.need(key, 0, 4 * int(hc) * int(H), "ple_gate KEY"); fence.need(qry, 0, 4 * int(hc) * int(H), "ple_gate QRY")
+        fence.need(gate, 0, 4 * int(hc), "ple_gate GATE")
+        self.fn("k_moe_ple_gate")((int(hc),), (256,), (key, qry, gate, np.int32(hc), np.int32(H)))
+
+    def sig_bcast(self, sig, val, gv, hc, H):
+        """gv[g*H+h] = sigmoid(sig[g]) * val[h]."""
+        n = int(hc) * int(H)
+        fence.need(val, 0, 4 * int(H), "sig_bcast VAL"); fence.need(gv, 0, 4 * n, "sig_bcast GV")
+        self.fn("k_moe_sig_bcast")(((n + 255) // 256,), (256,), (sig, val, gv, np.int32(hc), np.int32(H)))
+
+    def ple_conv(self, prev, cur, cw, y, C, kw, dil):
+        """y[c] = silu(sum_j cw[c*kw+j] * x_j) with the taps at lags (kw-1-j)*dil before the token."""
+        fence.need(prev, 0, 4 * int(kw - 1) * int(dil) * int(C), "ple_conv PREV")
+        fence.need(cur, 0, 4 * int(C), "ple_conv CUR"); fence.need(y, 0, 4 * int(C), "ple_conv Y")
+        self.fn("k_moe_ple_conv")(((int(C) + 255) // 256,), (256,),
+                                  (prev, cur, cw, y, np.int32(C), np.int32(kw), np.int32(dil)))
+
+    def ple_push(self, prev, cur, dst, R, C):
+        """dst = prev shifted up one row with cur appended (host swaps the two buffers)."""
+        n = int(R) * int(C)
+        fence.need(prev, 0, 4 * n, "ple_push PREV"); fence.need(dst, 0, 4 * n, "ple_push DST")
+        self.fn("k_moe_ple_push")(((n + 255) // 256,), (256,), (prev, cur, dst, np.int32(R), np.int32(C)))
 
     def attn_ng(self, qg, kx, vx, qn, kn, invf, posd, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
         """one token, qwen3moe layout: q is nh*hd, no interleaved gate, ungated output."""
