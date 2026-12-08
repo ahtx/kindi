@@ -1965,3 +1965,27 @@ nodes at ~1.7 us is 2 ms, the token's weight traffic is 8 ms at DRAM rates, and 
 themselves running at 20-40% of DRAM (the same warp-per-row GEMV efficiency measured on the prefill
 engine). Further fusion on this model has no upside; faster GEMV forms (which eight mappings failed to
 produce on the prefill) or fewer MACs would be needed.
+## The MTP verdict, now arithmetic; and the head is already at DRAM peak
+
+After the f32mvT fix the chunk engine's cost is **flat in the chunk size**: a whole 40-layer forward costs
+~43 ms whether it carries 1, 2, 3 or 4 tokens (marginal token ~0.7 ms):
+
+```
+T=1  43.36 ms/chunk      T=3  44.03 ms/chunk
+T=2  43.83 ms/chunk      T=4  45.43 ms/chunk
+```
+
+That is the end of the speculative-decoding question in this engine: a 3-token verify pass costs 44 ms,
+three plain decode steps cost 3 x 15.6 = 47 ms - comparable, before paying for the draft step itself
+(~7 ms) and the rollback. MTP cannot win here; the 67% acceptance is real but the verify is not cheaper
+per token. Recorded instead of building a loop that would be slower than plain decoding (the loop also
+needs a GDN snapshot/restore, which at 63 MB is another 0.4 ms per verify).
+
+The head was the other candidate: `mv8i` on the 35B's 248320 x 2048 Q8_0 matrix (540 MB) takes **1.53 ms**,
+i.e. ~350 GB/s - already at DRAM peak, so nothing to gain. A four-rows-per-warp form was bit-equal and
+0.99x (no change) and has been removed. The 53B's Q6_K head is 0.91 ms for 330 MB, the same bandwidth.
+
+Where the 15.6 ms/token of the A3B decoder goes: the head 1.5, the expert weights ~1.6, the dense ~2.6 -
+about 6 ms of DRAM traffic - and the remaining ~10 ms is the 40-layer chain of small kernels running
+below DRAM rate, the same inefficiency that defeated eight expert mappings and two attention forms on the
+prefill side.
