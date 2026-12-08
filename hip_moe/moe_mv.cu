@@ -511,11 +511,18 @@ extern "C" __global__ void k_moe_gemm8c(const u8* W, int rows, int cols, const s
         for (int g = 0; g < ng; g++) {
             const int t = g * 4 + t0;
             if (t >= T) continue;
-            const int* xq = (const int*)(XQ + (long long)t * cols + ((long long)b << 5));
-            int s = 0;
-            #pragma unroll
-            for (int i = 0; i < 8; i++) s = sdot4(q[i], xq[i], s);
-            acc[g] = __fmaf_rn(d * XS[(long long)t * nb + b], (float)s, acc[g]);
+            const long long off = (long long)t * cols + ((long long)b << 5);
+            const uint4 xa = *(const uint4*)(XQ + off);        /* 16 bytes, aligned (32-byte blocks) */
+            const uint4 xb = *(const uint4*)(XQ + off + 16);
+            int s0 = sdot4(q[0], (int)xa.x, 0);
+            int s1 = sdot4(q[4], (int)xb.x, 0);
+            s0 = sdot4(q[1], (int)xa.y, s0);
+            s1 = sdot4(q[5], (int)xb.y, s1);
+            s0 = sdot4(q[2], (int)xa.z, s0);
+            s1 = sdot4(q[6], (int)xb.z, s1);
+            s0 = sdot4(q[3], (int)xa.w, s0);
+            s1 = sdot4(q[7], (int)xb.w, s1);
+            acc[g] = __fmaf_rn(d * XS[(long long)t * nb + b], (float)(s0 + s1), acc[g]);
         }
     }
     for (int g = 0; g < ng; g++) {

@@ -438,3 +438,23 @@ chains per group. Neither changes the arithmetic, so correctness stays bit-exact
 
 End-to-end 900+ remains unverified: the head alone at 2,500 tok/s caps a 32-token chunk read, and the
 batched attention/GDN/MoE over T are not built yet.
+## GEMM: vectorised activation loads + dual chains; the head is now 2,691 tok/s
+
+`k_moe_gemm8c` reads each token's 32-byte activation block as two uint4s (8 four-byte loads -> 2 vector
+loads) and uses two independent sdot4 chains per group (4+1 deep instead of 8). Exact (rel 3e-7).
+
+| matrix (T=32) | before | after |
+|---|---:|---:|
+| attn_qkv 8192x2048 | 78,763 tok/s | **80,050 tok/s** (0.400 ms) |
+| output head 248320x2048 | 2,500 tok/s | **2,691 tok/s** (11.890 ms) |
+
+The head is ~17% of the sdot4 peak; the weight blocks (34-byte stride, offset 2) remain unvectorisable
+loads, which is the next structural limit (a repacked Q8R weight layout would allow uint4 weight loads).
+
+### Implied end-to-end prefill ceiling with the current kernels
+
+Per 32-token chunk, from the measured matrix rates: GDN-layer dense ~1.5 ms x 30 = 45 ms, attention
+layers ~1.5 ms, head 11.9 ms, experts (still the T=1 kernel, ~0.09 ms per layer at T=1; batched over T
+the weight traffic is shared but the kernel is not written for T) ~20 ms -> roughly 78 ms per 32 tokens,
+about **400 tok/s**. So 900+ needs: the T-batched expert kernel, batched attention and GDN, and a faster
+head (Q8R weight loads). The 900+ target stays unverified until those exist.
