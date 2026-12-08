@@ -220,3 +220,9 @@ class Kernels(object):
         """RMS norm of T rows in one launch."""
         fence.need(x, 0, 4 * int(T) * int(n), "rmsT x"); fence.need(y, 0, 4 * int(T) * int(n), "rmsT y")
         self.fn("k_moe_rmsT")((int(T),), (256,), (x, w, y, np.int32(n), np.float32(eps), np.int32(T)))
+
+    def addgatedT(self, a, b, sg, y, n, T):
+        """y[t][k] = a + sigmoid(sg[t]) * b for a chunk."""
+        fence.need(a, 0, 4 * int(T) * int(n), "addgatedT a"); fence.need(b, 0, 4 * int(T) * int(n), "addgatedT b")
+        fence.need(sg, 0, 4 * int(T), "addgatedT sg")
+        self.fn("k_moe_addgatedT")(((int(n) + 255) // 256,), (256,), (a, b, sg, y, np.int32(n), np.int32(T)))

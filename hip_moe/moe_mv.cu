@@ -759,3 +759,13 @@ extern "C" __global__ void k_moe_rmsT(const float* X, const float* W, float* Y, 
     const float r = rsqrtf(s / (float)n + eps);
     for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < n) y[k] = v[i] * r * W[k]; }
 }
+
+/* y[t][k] = a[t][k] + sigmoid(sg[t]) * b[t][k]: the shared expert's gate for a whole chunk. */
+extern "C" __global__ void k_moe_addgatedT(const float* A, const float* B, const float* SG, float* Y, int n, int T) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    for (int t = 0; t < T; t++) {
+        const long long o = (long long)t * n + k;
+        Y[o] = __fmaf_rn(1.f / (1.f + __expf(-SG[t])), B[o], A[o]);
+    }
+}

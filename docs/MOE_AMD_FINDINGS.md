@@ -1004,3 +1004,35 @@ Negligible against the weight-bound blocks. The prefill assembly now has every k
 `silu_mul`, `addgated`, `topk`, `lookup`, `q8`). The remaining work is the per-chunk loop that drives
 them (host grouping of the T x 8 routed pairs by slot, then the same layer order as the token engine) and
 the 4K read measurement.
+## Prefill: the last missing kernel (per-token shared-expert gate) is exact
+
+`k_moe_addgatedT`: y[t][k] = a + sigmoid(sg[t]) * b for a chunk of T rows.
+
+```
+addgatedT vs 32x addgated: rel = 0.0000000
+```
+
+With it, every kernel of the prefill chunk exists and is exact against its per-token oracle:
+
+| kernel | verified |
+|---|---|
+| `rmsT` | rel 0, 0.013 ms/32-token chunk |
+| `addgatedT` | rel 0 |
+| `gemm8c` | rel 3e-7 (attn_qkv 80,050 tok/s; ssm_out 126,258; head 2,691) |
+| `attnT` | out/K/V rel 0 at T=2..32 |
+| `gdnT` | rel 0 at T=1..8 |
+| `gate_upT` / `downT` / `combineT` | rel 0 |
+| `addscale`, `silu_mul`, `topk`, `lookup`, `q8` | exact |
+
+The chunk loop is now pure host wiring, in this order per layer:
+1. `rmsT(h, attn_norm)`;
+2. GDN: `gemm8c` qkv/z, `gemm8c` beta/alpha (32 rows), `gdnT`, `gemm8c` ssm_out; attention: `gemm8c`
+   q/k/v, `attnT(pos0)`, `gemm8c` attn_output;
+3. `addscale(h, y)` then `rmsT(x, post_attention_norm)`;
+4. router `gemm8c(256 rows)`, `topk` per token, host-group the T x 8 pairs by slot (`PSLOT`, `PTOK`,
+   weights; misses as slot 0 / weight 0), `q8` of the rows, `gate_upT`, `q8`, `downT`, `combineT`;
+5. shared expert: `gemm8c` gate/up, `silu_mul`, `q8`, `gemm8c` down, `gemm8c` sh_g, `addgatedT`;
+6. `addscale(x, y)` into `h`;
+7. head: `rmsT(h, output_norm)`, `gemm8c(output)`, argmax of the last row.
+
+Check: the last row's argmax must be 11751 (the token engine's reference). Then 4K read.
