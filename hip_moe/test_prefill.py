@@ -24,7 +24,8 @@ from kindi.qwen35moe_ref import Model
 from kindi import qwen4exp_quant as Q
 from kindi.moe import MoESpec, Usage, plan
 
-XROUTE = int(os.environ.get("KINDI_MOE_X", "1"))
+GRAPH = int(os.environ.get("KINDI_PREFILL_GRAPH", "0"))   # measured: neutral on the batched path,
+                                                           # harmful when a dense matrix is per-row
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf")
 TMAX = int(os.environ.get("KINDI_PREFILL_T", "32"))
@@ -127,6 +128,7 @@ def main():
                pslot=cp.zeros(T * nused, cp.int32), ptok=cp.zeros(T * nused, cp.int32),
                pwt=cp.zeros(T * nused, cp.float32),
                sstart=cp.zeros(n_exp + 1, cp.int32), slen=cp.zeros(n_exp, cp.int32),
+               posd=cp.zeros(1, cp.int32),
                shg=cp.zeros((T, fd), cp.float32), shu=cp.zeros((T, fd), cp.float32), shh=cp.zeros((T, fd), cp.float32),
                shq=cp.zeros(T * fd, cp.int8), shs=cp.zeros(T * fd // 32, cp.float32), sha=cp.zeros(T * fd // 32, cp.int32),
                ysh=cp.zeros((T, H), cp.float32), sg=cp.zeros((T, 1), cp.float32),
@@ -156,10 +158,8 @@ def main():
                        cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]),
                        cp.ascontiguousarray(xa[t * nb:(t + 1) * nb]), yr)
 
-    def chunk(ids, pos0):
-        n = len(ids)
-        emb = m.w.rows("token_embd.weight", list(ids)).float().numpy()
-        buf["h"][:n] = cp.asarray(emb)
+    def chunk_dev(n):
+        """every kernel of one chunk, with no host reads: capturable as one graph."""
         for l in range(L):
             d = w[l]
             K.rmsT(buf["h"], d["attn_norm"], buf["x"], H, n, eps)
@@ -168,8 +168,8 @@ def main():
                 gmv(d["q"], d["ty_q"], 2 * nh * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["qg"], n, 2 * nh * hd)
                 gmv(d["k"], d["ty_k"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["kk"], n, nkv * hd)
                 gmv(d["v"], d["ty_v"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["vv"], n, nkv * hd)
-                K.attnT2(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, pos0, d["kc"], d["vc"],
-                         buf["o"], nh, nkv, hd, rdim, eps, scale, n, CTX)
+                K.attnT2(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, CTX - n, buf["posd"],
+                         d["kc"], d["vc"], buf["o"], nh, nkv, hd, rdim, eps, scale, n, CTX)
                 K.q8_into(buf["o"], n * nh * hd, buf["oq"], buf["os"], buf["oa"])
                 gmv(d["o"], d["ty_o"], H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"], n, H)
             else:
@@ -206,13 +206,60 @@ def main():
         K.rmsT(buf["h"], out_norm, buf["x"], H, n, eps)
         K.q8_into(buf["x"], n * H, buf["xq"], buf["xs"], buf["xa"])
         gmv(out_w, out_ty, out_rows, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["logits"], n, out_rows)
+
+    def chunk(ids, pos0, read=True):
+        """upload the chunk's embeddings and position, run the kernels (eager or as one graph)."""
+        n = len(ids)
+        st, ex = graph_for(n)
+        st.synchronize()                       # the previous replay must be done with buf["h"]
+        buf["h"][:n] = cp.asarray(m.w.rows("token_embd.weight", list(ids)).float().numpy())
+        buf["posd"][...] = pos0
+        if ex is None:
+            chunk_dev(n)
+            st.synchronize()
+        else:
+            cp.cuda.runtime.graphLaunch(ex, st.ptr)
+            if not read:
+                return None, None
+            st.synchronize()
         lg = cp.asnumpy(buf["logits"][n - 1])
         return int(np.argmax(lg)), lg
+
+    dense_keys = ("ty_q", "ty_k", "ty_v", "ty_o", "ty_qkv", "ty_agate", "ty_beta", "ty_alpha",
+                  "ty_ssm_out", "ty_router", "ty_sh_gate", "ty_sh_up", "ty_sh_down", "ty_sh_g")
+    dense_types = [d[k] for d in w.values() for k in dense_keys if k in d] + [out_ty]
+    if GRAPH == 1 and any(t not in (0, 8) for t in dense_types):
+        print("graph disabled: this model's dense path is per-row (too many nodes)", flush=True)
+        globals()["GRAPH"] = 0
+    graphs = {}
+
+    def graph_for(n):
+        if n in graphs:
+            return graphs[n]
+        st = cp.cuda.Stream()
+        if GRAPH != 1:
+            graphs[n] = (st, None)
+            return graphs[n]
+        try:
+            st.begin_capture()
+            with st:
+                chunk_dev(n)
+            g = st.end_capture()
+            ex = cp.cuda.runtime.cudaGraphInstantiate(g)
+            graphs[n] = (st, ex)
+            print("graph captured for %d-token chunks" % n, flush=True)
+        except Exception as e:                  # noqa: BLE001 - eager fallback is always available
+            print("graph capture unavailable for n=%d: %s" % (n, e), flush=True)
+            try:
+                st.end_capture()
+            except Exception:
+                st = cp.cuda.Stream()
+            graphs[n] = (st, None)
+        return graphs[n]
 
     ids_chk = [int(x) for x in os.environ.get("KINDI_PREFILL_IDS", "").split(",") if x.strip()] or PROMPT
     t0 = time.perf_counter()
     tok, lg = chunk(ids_chk, 0)
-    torch_free = cp.cuda.runtime.deviceSynchronize  # noqa: F841
     print("prefill %d ids -> last row argmax %d in %.2f s; top5 %s" % (
         len(ids_chk), tok, time.perf_counter() - t0, np.argsort(-lg)[:5].tolist()), flush=True)
     n = int(os.environ.get("KINDI_PREFILL_N", "256"))
@@ -225,9 +272,14 @@ def main():
         ids = (ids * (n // len(ids) + 1))[:n]
     ids = ids[:n]
     t0 = time.perf_counter()
+    last = None
     for p0 in range(0, len(ids), TMAX):
-        chunk(ids[p0:p0 + TMAX], p0)
+        last = ids[p0:p0 + TMAX]
+        chunk(last, p0, read=False)
+    cp.cuda.runtime.deviceSynchronize()          # the last chunk's work must be counted
     dt = time.perf_counter() - t0
+    lg_end = cp.asnumpy(buf["logits"][len(last) - 1])
+    print("last chunk logits argmax %d" % int(np.argmax(lg_end)), flush=True)
     print("prefill %d tokens in %d-token chunks: %.1f tok/s (%.2f ms/chunk)" % (len(ids), TMAX, len(ids) / dt, 1000 * dt / ((len(ids) + TMAX - 1) // TMAX)))
 
 

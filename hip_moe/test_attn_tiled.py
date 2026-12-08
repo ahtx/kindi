@@ -61,7 +61,8 @@ def check(pos0, T):
     for nm, fn in (("t2", K.attnT2),):
         kc2 = kc0.copy(); vc2 = vc0.copy()
         o2 = cp.zeros((T, nh * hd), cp.float32)
-        fn(qg, kx, vx, qn, kn, invf, pos0, kc2, vc2, o2, nh, nkv, hd, rdim, eps, scale, T, CTX)
+        posd[...] = pos0
+        fn(qg, kx, vx, qn, kn, invf, pos0, posd, kc2, vc2, o2, nh, nkv, hd, rdim, eps, scale, T, CTX)
         torch.cuda.synchronize()
         ro = float(cp.linalg.norm(o1 - o2) / (cp.linalg.norm(o1) + 1e-9))
         rk = float(cp.linalg.norm(kc - kc2) / (cp.linalg.norm(kc) + 1e-9))
@@ -82,7 +83,8 @@ kc = cp.zeros((CTX, nkv, hd), cp.float32); vc = cp.zeros((CTX, nkv, hd), cp.floa
 for p0 in (0, 2048, 4096 - 32):
     old = timeit(lambda: [K.attnT(qg32, kx32, vx32, qn, kn, invf, p0, kc, vc, o32, nh, nkv, hd, rdim, eps, scale, 32)
                           for _ in range(10)])
-    new = timeit(lambda: [K.attnT2(qg32, kx32, vx32, qn, kn, invf, p0, kc, vc, o32, nh, nkv, hd, rdim, eps, scale, 32, CTX)
+    posd[...] = p0
+    new = timeit(lambda: [K.attnT2(qg32, kx32, vx32, qn, kn, invf, p0, posd, kc, vc, o32, nh, nkv, hd, rdim, eps, scale, 32, CTX)
                           for _ in range(10)])
     print("T=32 pos0=%4d  10 layers: old %7.1f ms   tiled %7.1f ms" % (p0, old, new), flush=True)
 print("free %.1f GB" % (torch.cuda.mem_get_info()[0] / 1e9))

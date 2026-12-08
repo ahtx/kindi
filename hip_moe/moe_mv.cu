@@ -827,10 +827,10 @@ static __device__ __forceinline__ float block_max8(float v, float* red, int j) {
 /* Write the chunk's own k/v rows (norm + RoPE) to the cache. Separate launch so the attention kernel
  * only ever reads rows that are already final - no block reads a row another block is writing. */
 extern "C" __global__ void k_moe_attnKV(const float* KX, const float* VX, const float* KN,
-                                        const float* INVF, int pos0, float* KC, float* VC,
+                                        const float* INVF, const int* POS0, float* KC, float* VC,
                                         int nkv, int hd, int rdim, float eps, int T, int cap) {
     const int kv = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
-    const int pos = pos0 + t;
+    const int pos = *POS0 + t;
     if (t >= T || pos >= cap) return;
     __shared__ float sk[256], s8[8];
     float k = KX[((long long)t * nkv + kv) * hd + j];
@@ -854,11 +854,11 @@ extern "C" __global__ void k_moe_attnKV(const float* KX, const float* VX, const 
  * per key (each lane holds hd/32 dims), so there is no per-key block reduction; the scores land in
  * shared for a block-wide softmax, and the value pass is one fma per key with coalesced reads. */
 #define MOE_CTX_MAX 4096
-extern "C" __global__ void k_moe_attnT2(const float* QG, const float* QN, const float* INVF, int pos0,
+extern "C" __global__ void k_moe_attnT2(const float* QG, const float* QN, const float* INVF, const int* POS0,
                                         const float* KC, const float* VC, float* O, int nh, int nkv,
                                         int hd, int rdim, float eps, float scale, int T, int cap) {
     const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
-    const int pos = pos0 + t;
+    const int pos = *POS0 + t;
     if (t >= T || pos >= cap || pos >= MOE_CTX_MAX) return;
     const int rep = nh / nkv, kv = h / rep;
     __shared__ float sq[256], ssc[MOE_CTX_MAX], s8[8], s8b[8];

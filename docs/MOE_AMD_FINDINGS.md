@@ -1379,3 +1379,44 @@ all three: first token 11751, next 13 (reference sequence unchanged)
 
 The decode kernels call `moe_row_dot`, which now runs the same vectorised block decode, so the gain
 applies there as well - and the reference tokens prove the bit identities did not change any result.
+## Chunk graph: implemented, measured, neutral on the batched path and harmful with per-row dense
+
+The chunk loop is now position-independent: `k_moe_attnKV`/`k_moe_attnT2` read the position from a device
+scalar (the decode kernel already did), the embedding upload and the logits read are outside the kernels,
+and `chunk_dev(n)` is pure device work, so it captures as one HIP graph per chunk size.
+
+```
+Ornith 4K, T=128:  eager 182.2 tok/s   graph 182.7 tok/s
+Ornith 256 tokens: eager 192.2 tok/s   graph 192.7 tok/s
+Qwen3.5 32 tokens: eager 101.2 tok/s   graph  65.5 tok/s     <- graph is 1.5x SLOWER
+```
+
+Replay is numerically identical: 5-id check through the graph -> 11751 (top5 unchanged), and the 4K read
+ends on the same last-chunk argmax (6481) graph or eager, at T=32/64/128.
+
+Why it does not help: Python's ~13 ms of launch work per chunk is already issued while the GPU is busy
+for 166-700 ms, so the host is hidden. Why it hurts Qwen: its dense matrices are per-row, which makes
+~8000 graph nodes per chunk and node dispatch costs ~21 us on this driver. Default is therefore off
+(`KINDI_PREFILL_GRAPH=1` to enable), with an automatic refusal when any dense matrix is per-row.
+
+### A timing bug this uncovered
+
+The read loop never waited for the *last* chunk, so earlier numbers counted 127 of 128 (or 7 of 8) chunks:
+
+```
+256 tokens, T=32:  218.4 -> 192.2 tok/s   (the 218 was 7/8 of the work)
+4K, T=32:          182.2 -> 177.3 tok/s
+4K, T=64:          187.9 -> 183.5 tok/s
+4K, T=128:         189.1 -> 182.5 tok/s
+```
+
+All four now end with `deviceSynchronize` and read the last chunk's logits back (argmax 6481 at 4K, the
+same for every chunk size - an extra invariant across the two chunkings).
+
+### Consequence for the budget
+
+The "~27 ms/chunk of Python/launch overhead" was not on the critical path: the chunk's time is device
+work. At 4K/T=32 (180.5 ms) that is attention 36.6 ms (measured), dense 14.8, gdn 14.0, norms 6.2, head
+4.4, routing 2.5, and the routed experts + their traffic the rest (~100 ms; the 74.8 ms stage number was
+measured on one layer's 183 slots with gate=up, so it is a lower bound). Experts and attention remain the
+two walls.
