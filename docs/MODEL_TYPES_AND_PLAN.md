@@ -88,3 +88,39 @@ that:
    concentrated layer), `gemm8c` (exact); attention over T is written but writes wrong K/V — fix before
    the 4K/900+ measurement.
 5. qwen4exp engine (Qwen4, Whittle) and the Inkling Win32 port, in that order.
+## Prefill status (verified) and the next kernel design
+
+### Verified numbers (batched prefill, 32-token chunks, 8 GB resident)
+
+| model | 5-id check | 256/32-token read |
+|---|---|---|
+| Ornith-35B Q4_K/Q5_K | 11751, top5 [11751, 264, 271, 198, 279] | 176.9 tok/s |
+| Qwen3.5-35B MXFP4 | 11751, top5 [11751, 264, 198, 1076, 7172] | 106.7 tok/s (dense on the per-row typed path) |
+| Tiel-35B Q5_K | 11751, top5 [11751, 264, 271, 279, 198] | 152.0 tok/s |
+
+Progress: 25.1 -> 63.6 -> 76.0 -> 110.0 -> 153.9 -> 177.9 tok/s, every step re-verified at 11751.
+
+### Where the remaining 180 ms goes (Ornith)
+
+experts ~95 ms (gate_up 47.5, down 75.1 -> 53 with the half-warp form, q8 0.3, combine 2.0), dense 14.8,
+gdn 14.0, norms 6.3, head 4.4, routing 2.5, attention 0.9, ~40 ms of unattributed launches.
+
+Expert time is **issue-bound, not traffic-bound**: np=256 over 8 slots (0.6 GB) and over 183 slots
+(19.4 GB) both take ~90-125 ms per 40 layers. It scales with np*rows = number of (pair,row) products.
+
+### Why the lane-per-row expert kernels lost (measured, do not repeat)
+
+One lane per (pair,row) with a serial block scan and no cross-lane reduce: exact (2.7e-7) but 143.6 vs
+110.6 ms concentrated and 680.3 vs 123.7 ms spread. Failure mode: 32 different weight rows per warp,
+scattered 4-byte loads, no broadcast of a row block to the lanes that share it, and no lane to hide the
+dependent block chain. Four rows per warp: also slower (163.5 vs 123.7) because 32-thread workgroups cap
+the CU at ~16 resident warps, so fewer/longer warps lower occupancy.
+
+### Next kernel: gemm8c-form experts (8 rows x 4 pairs per warp)
+
+The dense `gemm8c` (lane = (row, token), lane sums the whole row, weight block loaded once and reused for
+the 4 token lanes) sustains 1.34 TMAC/s; the expert kernels sustain ~0.3. The expert version needs, per
+layer, the slot pair ranges (SSTART/SLEN from `k_moe_route`) and lane = (8 rows of one slot, 4 of that
+slot's pairs), looping pair groups with acc[4]. Weight traffic per token drops up to 4x and warp count
+per layer from np*rows to nslots*rows/8 (down: 524k -> 47k). Expected 95 -> ~25-30 ms, i.e. ~300 tok/s.
+It is the non-exact (serial-block) summation, so it must be re-verified at 11751 like gemm8c was (1.7e-7).
