@@ -1334,3 +1334,10 @@ barriers per 8-key tile. Removed.
 Conclusion recorded: `attnT2` (one warp per key, one block per (head, token)) is within ~2x of the
 instruction limit at ~2.6 ms per layer for a 32-token chunk at pos 4096, and attention is no longer the
 first-order cost (36.6 ms of a 198 ms chunk).
+## attnT2: accumulator split rejected
+
+Splitting the key dot into two chains (score) and the value sum into four accumulators (V pass) to shorten
+the dependency chains: verified correct (O rel 1.5e-6) but slower - 39.2 vs 36.6 ms at pos 4064, T=32.
+Reverted. The kernel stays as committed in `f072e4d`; at ~2.6 ms per layer for a 32-token chunk at a 4K
+prefix, attention is now 18% of the chunk and the remaining costs are the expert block decode (~94 ms)
+and ~25 ms of per-chunk launch/Python overhead.
