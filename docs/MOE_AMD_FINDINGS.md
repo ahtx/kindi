@@ -730,3 +730,27 @@ streaming: 16 slots/layer (1.23 GB resident), on-demand uploads: 314.6 ms/token 
 and the one sync per copy; double-buffering the staging and raising the resident set (the plan's 95.5%
 at 8 GB leaves 4.5% = ~27 MB/token) are the next steps, and xstore can replace the mmap read behind the
 same staging call.
+## Memory map and the potential it implies (measured)
+
+VRAM (12.87 GB total):
+
+| configuration | dense | head | experts | states/KV | total | measured |
+|---|---:|---:|---:|---:|---:|---|
+| 8 GB plan (95.5% picks) | 1.60 | 0.54 | 8.00 | ~0.1 | ~10.2 GB | 58.23 tok/s |
+| 16 slots/layer | 1.60 | 0.54 | 1.22 | ~0.1 | ~3.4 GB | 3.18 tok/s (exact) |
+| 0 hot (all streamed) | 1.60 | 0.54 | 0.00 | ~0.1 | ~2.2 GB | 5.33 tok/s (pre-fix dense) |
+
+Host RAM (48 GB): CPU `file` 20.8 GB (page cache) 7.76 tok/s; CPU `ram` 27.5 GB 3.17 cold;
+CPU nvme store 1 GB = 5.40, 8 GB (3456 experts) = 6.38; card streaming 1.23 GB VRAM + page cache 3.18.
+
+Implication: decode is bandwidth-bound, not capacity-bound - ~2.97 GB/token at 384 GB/s is an 8 ms
+floor (~125 tok/s); the measured 17.2 ms is ~47% of peak, and the 8 GB expert set is not the limiter.
+The 35B file (20.8 GB) fits RAM, so capacity never binds; the card wins on bandwidth (384 vs ~20 GB/s).
+The 122B (73.9 GB experts) is where capacity binds: ~4300 experts in 12 GB VRAM (~11%) and ~20000 in
+48 GB RAM (~52%), so ~37% of picks stream from disk every token - low single-digit tok/s, and only
+after the sectional RoPE + parameterisation.
+
+### gdnT isolation (recorded, still wrong)
+
+T=1 exact (rel 0.00e+00, S rel 0); T=2 token 0 exact, token 1 rel 9.13e-01, S rel 0.93. The divergence
+is the t>=1 conv / norm handoff, not the recurrence. Unused; k_moe_gdn stays the oracle.
