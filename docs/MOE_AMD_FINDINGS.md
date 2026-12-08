@@ -1506,3 +1506,27 @@ independently of the GPU code (both tokens of the reference chain also match).
 
 Tiel-APEX is now the fourth model decoding on the card. Its MTP layer is no longer blocked on a kernel
 (BF16 routers already dispatch); what remains is the drafter wiring itself.
+## Tiel-APEX MTP drafter: forward implemented and verified against the oracle
+
+`hip_moe/test_mtp.py` runs blk.40 as a pure function (hidden state h, next token id, position) -> logits
+with the existing kernels: rms, the two column halves of `nextn.eh_proj` (Q8_0, block-aligned split),
+gated attention with its own KV cache (`k_moe_attn`), the block's MoE (BF16 router via `bf16mv`, Q8_0
+experts through `gate_upT`/`downT`/`combineT`, BF16 shared gate), then `shared_head_norm` + the Q6_K head.
+
+Verification against `kindi.qwen35moe_ref.Model.mtp_logits` on identical inputs:
+
+```
+random h : gpu argmax 710, oracle argmax 710, top5 identical, logits rel 1.2e-2
+real   h : gpu argmax 13,  oracle argmax 13   (13 is the model's true next token after 11751)
+           top5 gpu [13, 11, 318, 30, 271] / ora [13, 11, 318, 271, 198]
+one draft step: 6.8-14.5 ms (head 248320 x 2048 Q6_K dominates)
+```
+
+Stage-by-stage on the real input: eh_proj 1.1e-2, after attention 1.2e-2, after MoE 9.1e-2, logits
+1.1e-1. The composition is exact (`|h1+y-h2| = 3e-8`), the eight routed experts are **identical** to the
+oracle's, both MoE branches match to ~1e-2, and the shared gate matches (raw -0.81982 -> sigmoid 0.30580
+= oracle 0.30580). The gap is the q8 activation path (the main model's decode/prefill uses the same
+quantised activations and still reproduces the reference tokens), so the *argmax* agrees in both tests.
+
+What is left for MTP: the loop (propose K drafts, run the T=3 verify pass through the accepted-token
+forward, accept/reject on the device) and the acceptance measurement.

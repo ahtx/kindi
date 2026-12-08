@@ -80,8 +80,9 @@ that:
 
 1. Reboot; run the probes; run **Qwen3.5** (MXFP4 + dispatch complete) and **Tiel UD-Q5** (down=8 fixed).
    Both are the same 35B shape, so the token engine applies unchanged.
-2. Tiel MTP-APEX: **base model done** (f16mv/bf16mv, oracle-verified). Next is the drafter: `blk.40`
-   layer is already skipped.
+2. Tiel MTP-APEX: **base model done** (f16mv/bf16mv, oracle-verified). **Drafter forward done**
+   (`hip_moe/test_mtp.py`: blk.40 as (h, id, pos) -> logits, argmax 13 on the real hidden state, matching
+   `mtp_logits`; identical top5 on a random h). Next: the K-draft + T=3 verify loop and its acceptance rate.
 3. Parameterise the engine from the GGUF (H, L, Fd, nv, heads, rope sections) and implement the
    **sectional RoPE [11,11,10,0]**; then Ornith-122B with the disk tier.
 4. Batched prefill: `gdnT` (exact, T=1..8 verified), the T-batched expert kernels (exact, 5x on a
