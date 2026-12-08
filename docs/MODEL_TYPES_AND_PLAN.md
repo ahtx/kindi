@@ -17,7 +17,7 @@ ones: 0 F32, 1 F16, 6 Q5_0, 7 Q5_1, 8 Q8_0, 10 Q2_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 
 | 39 MXFP4 | 32 / 17 B | E2M1 code x E8M0 `2^(e-127)` | `sdot4` on `code*2` (exact), 0.5 factor |
 
 Missing for other models: 1 F16, 10 Q2_K, 16-23 I-quants, 26, 30 BF16, 40 NVFP4, 42 Q2_0,
-142/143 Kindi ternary. Of those, this engine needs **1 F16** next: Tiel MTP-APEX has F16 dense
+142/143 Kindi ternary. F16 (1) and BF16 (30) are now implemented as row kernels (`f16mv`/`bf16mv`);
 `ssm_beta`/`ssm_alpha` (2 x 2048 x 32) - add an `f16mv` row kernel (2 bytes/value, `h2f_bits`) and map
 ty 1 in `dmv`. All other F16/BF16 dense tensors on this machine belong to engines not yet run here
 (qwen4exp indexer/PLE in Qwen4 and Whittle, Inkling sink/k-conv, the MTP drafter files).
@@ -49,7 +49,7 @@ F32-only kernel) and Tiel's `down = Q8_0` layers (K-quant stride).
 | Unsloth-Ornith-1.5-35B-A3B | qwen35moe | 22.4 GB | L40 H2048 Fd512 nv32 | 0,8,12,13,14 | **running: 58.67 tok/s, tokens 11751 -> 13**; exact path 9.14; streaming 3.18 |
 | Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 19.7 GB | L40 H2048 Fd512 | 0,8,12,13,14,**39** | **running: 68.54 tok/s (14.6 ms), tokens 11751 -> 13**, 96.8% picks |
 | Tiel-Coder-35B-A3B-UD-Q5_K_XL | qwen35moe | 26.6 GB | L40 H2048 Fd512 | 0,8,13,14 | **running: 57.93 tok/s (17.3 ms), tokens 11751 -> 13**, 91.6% picks |
-| Tiel-Coder-35B-A3B-MTP-APEX | qwen35moe | 26.7 GB | L41 (L40 + MTP) | 0,**1**,8,13,14,**30** | **needs `f16mv`**: `ssm_beta`/`alpha` are F16 dense (the only such case in this engine's models). Its BF16 tensors are `blk.40.*` (the MTP layer), which the token engine skips; experts include down=8 |
+| Tiel-Coder-35B-A3B-MTP-APEX | qwen35moe | 26.7 GB | L41 (L40 + MTP) | 1,8,13,14,30 | **running: 64.69 tok/s (15.5 ms), tokens 11751 -> 13, top5 matches the CPU oracle exactly**; F16 ssm_beta/alpha via `f16mv`, BF16 `blk.40` routers supported; MTP drafter not wired |
 | Ornith-1.5-122B | qwen35moe | 79.4 GB | **L49 H3072 Fd1024 nv64**, rope sections | 0,8,12,14 (all supported) | blocked on parameterisation (H/L/Fd/nv are hard-coded) + sectional RoPE + disk tier (48 GB RAM) |
 | Qwen4-35B-A3B | **qwen4exp** | 38.6 GB | L41 H2048 | 0,6,8,12,13,14,30 | needs the qwen4exp engine (4 residual streams, n-gram table); only the CUDA shim has it, and it is wrong on AMD |
 | Inkling-2-Mini (IQ3_S / UD-Q2_K_XL) | inkling2_loop | 11.4 / 9.1 GB | L24 H2304 | 0,8,12,13,14,16-23,30,39,40,42 | **Windows port done** (builds, loads, ik_reset ok); still needs type 19 IQ1_S in `_BLK_PARAMS` + a C decode/dot path for it. The Q8_0 file on disk is `dflash`, a different engine |
@@ -80,7 +80,7 @@ that:
 
 1. Reboot; run the probes; run **Qwen3.5** (MXFP4 + dispatch complete) and **Tiel UD-Q5** (down=8 fixed).
    Both are the same 35B shape, so the token engine applies unchanged.
-2. Tiel MTP-APEX: check whether its F16/BF16 tensors are dense (add type 1/30 branches if so); its MTP
+2. Tiel MTP-APEX: **base model done** (f16mv/bf16mv, oracle-verified). Next is the drafter: `blk.40`
    layer is already skipped.
 3. Parameterise the engine from the GGUF (H, L, Fd, nv, heads, rope sections) and implement the
    **sectional RoPE [11,11,10,0]**; then Ornith-122B with the disk tier.
