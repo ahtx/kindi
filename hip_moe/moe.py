@@ -253,6 +253,19 @@ class Kernels(object):
                                  np.int32(hd), np.int32(rdim), np.float32(eps), np.float32(scale),
                                  np.int32(T), np.int32(cap)))
 
+    def rmsq8(self, x, w, y, n, T, eps, xq, xs, xa):
+        """fused RMS norm + Q8 activation: one block per row, one launch."""
+        fence.need(x, 0, 4 * int(T) * int(n), "rmsq8 x"); fence.need(y, 0, 4 * int(T) * int(n), "rmsq8 y")
+        self.fn("k_moe_rmsq8")((int(T),), (256,), (x, w, y, xq, xs, xa, np.int32(n), np.float32(eps)))
+
+    def qkv(self, d, cols, xq, xs, xa, qg, kk, vv, nh, nkv, hd):
+        """q/k/v projections of one token in one dispatch (ty taken from d)."""
+        self.fn("k_moe_qkv")((int(nh * hd + 2 * nkv * hd),), (32,),
+                             (np.int32(d["ty_q"]), d["q"], np.int32(nh * hd),
+                              np.int32(d["ty_k"]), d["k"], np.int32(nkv * hd),
+                              np.int32(d["ty_v"]), d["v"], np.int32(nkv * hd), np.int32(cols),
+                              xq, xs, xa, qg, kk, vv))
+
     def rmsT(self, x, w, y, n, T, eps):
         """RMS norm of T rows in one launch."""
         fence.need(x, 0, 4 * int(T) * int(n), "rmsT x"); fence.need(y, 0, 4 * int(T) * int(n), "rmsT y")

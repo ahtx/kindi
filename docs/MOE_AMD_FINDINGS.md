@@ -1940,3 +1940,28 @@ next lever for this model; the expert stage is already in its batched form.
 
 State after the turn: 49.4 ms/token (graph), 59.1 without, prompt top5 [15801, 75698, 421, 42464, 264]
 (argmax 15801 = reference), continuation [15801, 23735, 284, 508, 15, 11] -> ' fib_sequence = [0,'.
+## Per-layer fusions: bit-identical, 5% eager, nothing under the graph
+
+Two fused kernels for the 53B's per-layer small ops:
+
+- `k_moe_rmsq8`: one block per row; the same `block_sum8` RMS reduction, then the Q8 quantisation in the
+  same pass (four lanes own one 32-value block, the same amax and integer sum). Replaces rms + q8 at both
+  norm sites.
+- `k_moe_qkv`: one dispatch for the q, k and v projections, one warp per (matrix, row), the same
+  `moe_row_dot` per output.
+
+Both are bit-identical to the unfused path (the first cut differed by one ulp because it computed
+`v*(r*W)` instead of `(v*r)*W`; the top5's 2nd/3rd swap betrayed it, and after matching the association
+the top5 is exactly `[15801, 75698, 421, 42464, 264]` on both paths).
+
+```
+eager   FUSE=0 58.8 ms/token   FUSE=1 55.7 ms/token   (-5%)
+graph   FUSE=0 50.0 ms/token   FUSE=1 49.4 ms/token   (noise)
+```
+
+So the fusion answer is: it removes launches, and the graph had already amortised those. That corrects
+last turn's attribution - the 49 ms is **kernel execution**, not the serial launch chain: ~1176 graph
+nodes at ~1.7 us is 2 ms, the token's weight traffic is 8 ms at DRAM rates, and the rest is the kernels
+themselves running at 20-40% of DRAM (the same warp-per-row GEMV efficiency measured on the prefill
+engine). Further fusion on this model has no upside; faster GEMV forms (which eight mappings failed to
+produce on the prefill) or fewer MACs would be needed.

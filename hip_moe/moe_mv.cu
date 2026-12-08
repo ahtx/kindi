@@ -1052,6 +1052,64 @@ extern "C" __global__ void k_moe_rmsT(const float* X, const float* W, float* Y, 
     for (int i = 0; i < 8; i++) { const int k = j * 8 + i; if (k < n) y[k] = v[i] * r * W[k]; }
 }
 
+/* Fused RMS norm + Q8 activation: one block per row computes the norm (the same block_sum8 reduction
+ * as k_moe_rms), writes the float row, and quantizes it in the same pass (the same per-32-value amax,
+ * rintf and integer sum as k_moe_q8; four lanes own one 32-value block). One launch instead of two and
+ * the row is read and written once. */
+extern "C" __global__ void k_moe_rmsq8(const float* X, const float* W, float* Y, signed char* XQ,
+                                       float* XS, int* XA, int n, float eps) {
+    __shared__ float s8[8];
+    const int j = threadIdx.x;                     /* 256 threads x 8 values */
+    const int base = j * 8;
+    float v[8], s = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) { const int k = base + i; v[i] = (k < n) ? X[k] : 0.f; s = __fmaf_rn(v[i], v[i], s); }
+    s = block_sum8(s, s8, j);
+    const float r = rsqrtf(s / (float)n + eps);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) { const int k = base + i; if (k < n) { v[i] = v[i] * r * W[k]; Y[k] = v[i]; } }
+    /* q8: lanes 4b..4b+3 hold block b */
+    float amax = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) amax = fmaxf(amax, fabsf(v[i]));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 4));
+    const float dx = amax / 127.0f;
+    int qs = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int k = base + i;
+        if (k < n) {
+            const int q = (dx > 0.f) ? (int)rintf(v[i] / dx) : 0;
+            XQ[k] = (signed char)q;
+            qs += q;
+        }
+    }
+    qs += __shfl_xor(qs, 1, 4);
+    qs += __shfl_xor(qs, 2, 4);
+    if ((j & 3) == 0 && (j >> 2) < (n >> 5) + 1) { XS[j >> 2] = dx; XA[j >> 2] = qs; }
+}
+
+/* q/k/v in one dispatch: one warp per (matrix, row), the same per-row dot as k_moe_mv4k, with the row
+ * index selecting the matrix. Three launches per layer become one; the arithmetic per output is
+ * unchanged, so the results are bit-identical. */
+extern "C" __global__ void k_moe_qkv(int tyq, const u8* Wq, int rq, int tyk, const u8* Wk, int rk,
+                                     int tyv, const u8* Wv, int rv, int cols,
+                                     const signed char* XQ, const float* XS, const int* XA,
+                                     float* QG, float* KK, float* VV) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    int ty = tyq, rr = row, rows = rq;
+    const u8* W = Wq; float* out = QG;
+    if (row >= rq) {
+        if (row < rq + rk) { ty = tyk; W = Wk; rr = row - rq; rows = rk; out = KK; }
+        else { ty = tyv; W = Wv; rr = row - rq - rk; rows = rv; out = VV; }
+    }
+    if (rr < 0 || rr >= rows) return;
+    const long long rb = moe_rb(ty, cols);
+    const float a = moe_row_dot(ty, W + (long long)rr * rb, cols >> 5, XQ, XS, XA, lane);
+    if (lane == 0) out[rr] = a;
+}
+
 /* y[t][k] = a[t][k] + sigmoid(sg[t]) * b[t][k]: the shared expert's gate for a whole chunk. */
 extern "C" __global__ void k_moe_addgatedT(const float* A, const float* B, const float* SG, float* Y, int n, int T) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;

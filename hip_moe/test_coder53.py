@@ -43,8 +43,10 @@ TRACE = None
 GRAPH = int(os.environ.get("KINDI_GRAPH", "0"))
 # NB: stage-skipping probes are not used here - removing a stage changes the chosen tokens, hence the
 # routing and the expert working set, so their deltas are not attributable costs.
-PROF_L = int(os.environ.get("KINDI_PROF_L", "-1"))   # per-layer marks; each includes host launch time
 PROF_L = int(os.environ.get("KINDI_PROF_L", "-1"))
+FUSE = int(os.environ.get("KINDI_FUSE", "0"))   # per-layer marks; each includes host launch time
+PROF_L = int(os.environ.get("KINDI_PROF_L", "-1"))
+FUSE = int(os.environ.get("KINDI_FUSE", "0"))
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
@@ -171,21 +173,30 @@ def step_dev():
             now = time.perf_counter()
             prof[nm] = prof.get(nm, 0.0) + now - tp[0]
             tp[0] = now
-        K.rms(h, d["an"], x, H, eps)
-        K.q8_into(x, H, xq, xs, xa)
+        if FUSE:
+            K.rmsq8(h, d["an"], x, H, 1, eps, xq, xs, xa)
+        else:
+            K.rms(h, d["an"], x, H, eps)
+            K.q8_into(x, H, xq, xs, xa)
         mk("norm+q8")
         if True:
-            gmv(d["q"], d["ty_q"], nh * hd, H, xq, xs, xa, x, qg, nh * hd)
-            gmv(d["k"], d["ty_k"], nkv * hd, H, xq, xs, xa, x, kk, nkv * hd)
-            gmv(d["v"], d["ty_v"], nkv * hd, H, xq, xs, xa, x, vv, nkv * hd)
+            if FUSE:
+                K.qkv(d, H, xq, xs, xa, qg, kk, vv, nh, nkv, hd)
+            else:
+                gmv(d["q"], d["ty_q"], nh * hd, H, xq, xs, xa, x, qg, nh * hd)
+                gmv(d["k"], d["ty_k"], nkv * hd, H, xq, xs, xa, x, kk, nkv * hd)
+                gmv(d["v"], d["ty_v"], nkv * hd, H, xq, xs, xa, x, vv, nkv * hd)
             K.attn_ng(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], o, nh, nkv, hd, hd, eps, scale)
             K.q8_into(o, nh * hd, oq, os_, oa)
             gmv(d["o"], d["ty_o"], H, nh * hd, oq, os_, oa, o, y, H)
             K.addscale(h, y, x, H, 1.0)
         mk("attention")
         mk("ffn norm")
-        K.rms(x, d["fn"], h, H, eps)
-        K.q8_into(h, H, xq, xs, xa)
+        if FUSE:
+            K.rmsq8(x, d["fn"], h, H, 1, eps, xq, xs, xa)
+        else:
+            K.rms(x, d["fn"], h, H, eps)
+            K.q8_into(h, H, xq, xs, xa)
         gmv(d["router"], d["ty_r"], n_exp, H, xq, xs, xa, h, r, n_exp)
         K.topk(r, n_exp, nused, idx, wt)
         mk("router+topk")
