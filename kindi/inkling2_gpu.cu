@@ -4450,12 +4450,13 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
     int fd = open(gguf_path, O_RDONLY);
     if (fd < 0) { perror("ik_gpu_init open"); return NULL; }
     struct stat st_f;
-    if (fstat(fd, &st_f) != 0) { close(fd); return NULL; }
+    if (fstat(fd, &st_f) != 0) { perror("ik_gpu_init fstat"); close(fd); return NULL; }
     uint8_t* mmap_ptr = (uint8_t*)mmap(NULL, (size_t)st_f.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    if (mmap_ptr == MAP_FAILED) { close(fd); return NULL; }
+    if (mmap_ptr == MAP_FAILED) { perror("ik_gpu_init mmap"); close(fd); return NULL; }
     const uint8_t* base = mmap_ptr + data_start;
 
     GpuState* G = (GpuState*)calloc(1, sizeof(GpuState));
+    if (!G) return NULL;
     G->mode = mode;
     G->n_dev = n_dev;
     G->ctx_cap = ctx;

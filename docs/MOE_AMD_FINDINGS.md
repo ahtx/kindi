@@ -2562,3 +2562,36 @@ Profile totals: CPU 10.16 s vs HIP 4.73 s; MoE 6.44 s vs 1.38 s. The remaining d
 dense/attention/head (~150 ms/token) plus one stream sync per layer (~1-3 ms); the three HIP kernels themselves
 are 223-399 us/layer (gu+quant+down). Next target: move dense/attention to the same stream so the per-layer
 sync and the CPU work disappear together.
+
+
+### Full-GPU Inkling on the RX 6700 XT: HIP host + HSACO (the CUDA-engine port)
+
+The full Kindi GPU engine (`kindi/inkling2_gpu.cu`, the same one the CUDA numbers come from) now builds and runs
+on gfx1031:
+
+- Device section: compiled by hipRTC after the `kindi_hip` transpiler rewrites the inline PTX and injects the
+  exact FP16 conversion (`kindi_hip/compat.h`); the result is a 202 KB HSACO loaded with `hipModuleLoadData`.
+- Host section: the 5,142-line C11 orchestration is compiled by MinGW gcc against `amdhip64` through
+  `kindi/inkling2_gpu_hip.h` (CUDA runtime/graph names mapped to HIP). `_compile_gpu` does both, caches them,
+  and keeps the CUDA/NVRTC path behind `KINDI_INKLING2_HIP=0`.
+- The `mmap`/`fstat` include order in the host was fixed so 64-bit file offsets are active (the 7.95 GB GGUF
+  otherwise failed to map).
+
+The model must be the **AH IQ2_M** file (7.4 GiB, ahtx/AH-Inkling-2-Mini, Kindi types 116/117 + Q4_0 + Q8_0);
+the generic IQ3_S/UD-Q2_K files are not supported by the host's dense repackers.
+
+Measured on the RX 6700 XT, 12 threads, greedy, ctx 2048 (`hip_moe/test_ik_full_gpu.py`):
+
+| workload | prefill | decode |
+|---|---|---|
+| 20-token prompt | 0.16 s / **126.3 tok/s** | 23 steps / **28.51 tok/s** |
+| 512-token prompt | 2.97 s / **172.1 tok/s** | 15 steps / **25.25 tok/s** |
+
+Both runs reproduce the reference chain exactly (`200001, 200008, 371, 150409, ...`). For comparison, the
+quoted GTX 1080 numbers are 120.9 prefill / 19.8 decode and the RTX 3080 523 / 29.4. Load time is 5.8-10 s
+including the HIP host build and the 7.95 GB upload.
+
+The GPU DSpark path is not enabled yet: the 504 MB `dspark-Inkling-2-Mini-Q8_0.gguf` published today is the
+**new** `markov_ctx`/`markov_w2` layout, while the existing GPU `DsModelSpec`/`ik_gpu_ds_*` expects the older
+`dspark_fuse`/`dspark_hidden_out` layout. The CPU DSpark path handles the new layout; the GPU head still needs the
+new-layout markov kernels.
