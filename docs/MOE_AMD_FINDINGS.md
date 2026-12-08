@@ -1827,3 +1827,26 @@ the rotary is the full head (128) - a 64-dim rotary test gave 3.3e-1, so `rope_d
 
 What remains for the 53B: the full 84-layer loop plus the resident expert set (~13.7 GB of experts, 8 GB
 resident, 0.55 GB dense - it fits the 12 GB card), then the token check against `qwen3moe_ref`.
+## Qwen3-Coder-53B-A3B runs on the card, verified against its CPU reference
+
+`hip_moe/test_coder53.py`: the full 84-layer qwen3moe loop, token by token - RMS norm, GQA with per-head
+Q/K norms and rotary (`k_moe_attn_ng`), `ffn_norm`, F32 router, top-10, Q4_K/Q6_K experts, no shared
+expert, Q6_K head. The 33 GB of experts are streamed from the mmap into a 16-slot cache per layer (the
+dense weights are only 0.55 GB for all 84 layers), so the whole 53B fits the 12 GB card.
+
+```
+prompt "def fibonacci(n):\n    " (5 tokens)  1.8 s/token, 3015 expert uploads
+card top5  [15801, 421, 75698, 264, 42464]
+ref  top5  [15801, 421, 75698, 42464, 264]     argmax identical, the same five tokens
+generated 6 tokens -> ' fib_sequence = [0,'    coherent code continuation
+```
+
+That is the fifth model running on the card and the second verified against an independent CPU reference
+(the first being the four qwen35moe files at 11751 -> 13).
+
+Speed is not the story yet: 1.3-1.8 s/token because every layer's routing is copied to the host and each
+miss re-uploads ~3 MB through a synchronous H2D - 3015 uploads for 5 tokens. The fixes are known and are
+those the A3B engine already uses: a usage-plan resident set instead of a 16-slot round-robin (the A3B
+plan reaches 90-96% of picks in 8 GB), and device-side routing (`k_moe_route`). With those, the per-token
+traffic is ~1.2 GB of experts (10 per layer x 84 x 1.28 MB) plus 0.55 GB of dense, i.e. ~5 ms at DRAM
+rates, so ~10-20 ms/token is the expectable range rather than 1.8 s.
