@@ -365,9 +365,15 @@ int xs_start(double budget, int threads, long chunk) {
     for (int i = 0; i < XS.nf; i++) {
         XsFile* F = &XS.f[i];
         int nod = getenv("KINDI_XS_DIRECT") && !atoi(getenv("KINDI_XS_DIRECT"));
+#if defined(_WIN32) || defined(__CYGWIN__)
+        F->fd = nod ? -1 : kindi_open_overlapped(F->path);
+        F->direct = 0;                                    /* buffered, but with a real 64-bit offset */
+        if (F->fd < 0) F->fd = open(F->path, O_RDONLY);
+#else
         F->fd = nod ? -1 : open(F->path, O_RDONLY | O_DIRECT);
         F->direct = F->fd >= 0;
         if (F->fd < 0) F->fd = open(F->path, O_RDONLY);   /* a file system without O_DIRECT: plain reads */
+#endif
         if (F->fd < 0) { fprintf(stderr, "xstore: cannot open %s\n", F->path); return -4; }
         ndirect += F->direct;
     }

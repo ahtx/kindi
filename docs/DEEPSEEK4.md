@@ -303,6 +303,33 @@ x = HC(attn/ffn as a normal layer)                    # ratio from compress_rati
 y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or output)
 ```
 
+## Streaming store verified on Windows
+
+`tools/test_xstore_dsv4.py` registers all 43 expert layers (160 experts each) of the K160
+GGUF with `kindi/xstore.c`, starts a **0.30 GB** RAM budget (42 slots of 6.8 MB) and
+acquires six real experts of layer 0, then prefetches layer 1:
+
+```
+xstore: 42 of 6880 experts fit the cache (0.30 GB, 6.8 MB per slot), 8 I/O threads, 1024 KB reads
+acquire layer 0: miss 6, 0.016 s, 2651.9 MB/s
+byte-identical: True            # KINDI_XS_CHECK=1 compares every read with the mapping
+acquire again: miss 0 (cache hit), 0.0000 s
+prefetch layer 1: 6 reads
+acquire layer 1 after prefetch: miss 0, 0.017 s
+stats: experts_read 6 bytes 48.0 MB slots 42 resident 6
+```
+
+The 48.7 GB expert set is never resident; the store reads only the routed experts, with
+the 48 GB RAM cache and the 12 GB VRAM hot plan as the tiers above it. 2.65 GB/s is the
+NVMe's measured rate with the K2 64K run still reading the same disk.
+
+The Windows port had a real bug this exposed: MinGW's `open()` creates a **synchronous**
+handle, so `ReadFile` ignores the `OVERLAPPED` offset and the store would read from the
+file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (CreateFile with
+`FILE_FLAG_OVERLAPPED`) and `xstore.c` uses it for expert files on Windows. The read is
+still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
+64-bit file position. Linux keeps the existing `O_DIRECT` path.
+
 ## Reference loader smoke test (real weights)
 
 `kindi/deepseek4_ref.py` loads the K160 GGUF lazily. A real layer-0 pass (token 100,

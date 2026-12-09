@@ -235,6 +235,19 @@ static inline int posix_memalign(void **memptr, size_t alignment, size_t size) {
     return 0;
 }
 
+/* ---- overlapped expert-file handles ----
+ * MinGW's open() makes a SYNCHRONOUS handle; ReadFile then ignores the OVERLAPPED offset and
+ * the store would read every expert from the file pointer. CreateFile with FILE_FLAG_OVERLAPPED
+ * makes the pread below use the 64-bit offset for real. */
+static inline int kindi_open_overlapped(const char *path) {
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+    if (fd < 0) CloseHandle(h);
+    return fd;
+}
+
 /* ---- pread ---- */
 static inline long long pread(int fd, void *buf, size_t count, long long offset) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
