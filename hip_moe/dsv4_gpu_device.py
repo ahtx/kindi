@@ -395,6 +395,7 @@ class DevEngine(ResidentEngine):
         Dh, Dh2 = v["h"], v["h2"]
         self._vlay = [] if os.environ.get("KINDI_VDBG") else None
         self.t_attn = self.t_moe = self.t_ffnrest = 0.0
+        sync = os.environ.get("KINDI_SYNC")
         for l in range(c["n_layer"]):
             a = self.attrs_d(l)
             p = "blk.%d." % l
@@ -491,6 +492,8 @@ class DevEngine(ResidentEngine):
                     v["x"][t * H:], a["ffn_norm"], v["xn"][t * H:], v["qx"][t * H:],
                     v["sx"][t * H // 32:], v["ax"][t * H // 32:], H, eps, 1))
             wgi, ne, ty = self.dev(p + "ffn_gate_inp.weight")
+            if sync:
+                cp.cuda.Stream.null.synchronize()
             self.t_attn += time.perf_counter() - ta
             tm = time.perf_counter()
             K.gemmF16B(wgi, NE, H, v["xn"], v["router"], T, NE)
@@ -516,6 +519,8 @@ class DevEngine(ResidentEngine):
             K.q8_into(v["he"], npair * FD, v["hq"], v["hs"], v["ha"])
             K.downT(tyd, wd, H, FD, v["hq"], v["hs"], v["ha"], v["pslot"], npair, v["parts"])
             K.combineT(v["parts"], v["pwt"], v["ptok"], npair, H, T, v["moe"])
+            if sync:
+                cp.cuda.Stream.null.synchronize()
             self.t_moe += time.perf_counter() - tm
             tf = time.perf_counter()
             wsg, ne, ty = self.dev(p + "ffn_gate_shexp.weight")
@@ -543,7 +548,10 @@ class DevEngine(ResidentEngine):
                     v["comb"][t * HC * HC:], Dh[t * HC * H:], H, HC))
             if self._vlay is not None:
                 self._vlay.append(cp.asnumpy(Dh[:HC * H]).copy())
+            if sync:
+                cp.cuda.Stream.null.synchronize()
             self.t_ffnrest += time.perf_counter() - tf
+        th = time.perf_counter()
         hfn = self._raw("output_hc_fn.weight")
         hfs = self._vec_dev("output_hc_scale.weight")
         hfb = self._vec_dev("output_hc_base.weight")
@@ -556,6 +564,9 @@ class DevEngine(ResidentEngine):
                 v["sfin"][t * H // 32:], v["afin"][t * H // 32:], H, eps, 1))
         wo, ne, ty = self.dev("output.weight")
         K.gemmT8B(wo, c["vocab"], H, v["qfin"], v["sfin"], v["logits"], T, c["vocab"])
+        if sync:
+            cp.cuda.Stream.null.synchronize()
+        self.t_head = time.perf_counter() - th
         if os.environ.get("KINDI_VDBG"):
             np.savez(os.path.join(os.environ.get("TEMP", "."), "opencode", "vfinal.npz"),
                      h=cp.asnumpy(Dh).copy(), hc=cp.asnumpy(v["x"]).copy(),
@@ -596,15 +607,15 @@ def main():
         for s in range(0, len(ids[:a.max]), a.chunk):
             chunk = ids[s:s + a.chunk]
             e.pos = s
-            e.t_up = e.t_cp = e.t_h2d = e.t_sy = 0.0
+            e.t_up = e.t_cp = e.t_h2d = e.t_sy = e.t_acq = 0.0
             t1 = time.time()
             lgs = e.verify(chunk)
             dt = time.time() - t1
             for j in range(len(chunk)):
                 top = torch.topk(lgs[j], 5)
-                print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f attn %.2f moe %.2f rest %.2f)"
+                print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f acq %.2f attn %.2f moe %.2f rest %.2f head %.2f)"
                       % (s + j, chunk[j], int(top.indices[0]), top.indices.tolist(), dt / len(chunk),
-                         e.t_up, e.t_attn, e.t_moe, e.t_ffnrest), flush=True)
+                         e.t_up, e.t_acq, e.t_attn, e.t_moe, e.t_ffnrest, e.t_head), flush=True)
         if e.xs is not None:
             st, sec = e.xs.stats()
             print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"

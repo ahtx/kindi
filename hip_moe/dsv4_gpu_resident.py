@@ -146,7 +146,9 @@ class ResidentEngine(BaseEngine):
         wg = self._slab("g", tyg, rows, cols, nt)
         wu = self._slab("u", tyg, rows, cols, nt)
         wd = self._slab("d", tyd, drows, dcols, nt)
+        t_acq0 = time.perf_counter()
         ptrs, miss = self.xs.acquire(l, ids)
+        self.t_acq = getattr(self, "t_acq", 0.0) + (time.perf_counter() - t_acq0)
         rg = Q.nbytes(tyg, cols) * rows
         rd = Q.nbytes(tyd, dcols) * drows
         t0 = time.perf_counter()

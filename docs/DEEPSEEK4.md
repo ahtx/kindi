@@ -789,3 +789,25 @@ kernels are queued behind attention on stream 0, so the host round trip - not th
 copy - is the critical path. That is what the chunk path amortises. T=8 regresses
 because the expert slab grows to ~40 experts (~283 MB) and the grouped kernels
 become memory-bound; the fix is the shared-memory tiled expert GEMM.
+
+## Where the T=8 chunk time actually goes (measured, synced)
+
+Per-chunk attribution with `KINDI_SYNC=1` (8 tokens, cold xstore):
+
+| phase | s | note |
+|-------|---|------|
+| expert upload (copy+H2D) | 0.96 | ~306 MB at ~320 MB/s |
+| xstore acquire wait | 0.86 | cold misses |
+| attention (per token) | 0.69 | 8 x 43 layers |
+| FFN shared/rest | 0.75 | |
+| head (vocab GEMM) | 0.34 | |
+| MoE kernels | 0.03 | gate_upT 361 Gop/s, downT 422 Gop/s |
+
+`tools/bench_moe_chunk.py` times the grouped kernels in isolation: T=8 (48
+pairs, 45 experts) gate_upT 2.2 ms + q8 0.1 + downT 1.0 + combineT 0.1 =
+3.4 ms. **The expert kernels are not the bottleneck** - a shared-memory tiled
+GEMM would optimise 0.5% of the chunk. The cost is the expert path itself:
+staging 40+ experts per layer through the pinned buffer at only ~320 MB/s
+(the same copy runs at 8-9 GB/s when the GPU is idle), plus cold-cache
+acquire waits. Next lever is the staging path (copies under GPU load and
+prefetch distance), not the compute.
