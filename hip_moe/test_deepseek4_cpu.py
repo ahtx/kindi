@@ -144,7 +144,18 @@ class CpuModel(R.Model):
         self.lib.dsv4_mv.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         self._small = {}
+        self._qb = {}
         self.xs = XStore(self.W, xstore_gb) if use_xstore else None
+
+    def q8c(self, x):
+        """C quantiser (per-32 amax/127) into reusable buffers; identical to q8()."""
+        x32 = np.ascontiguousarray(x.detach().cpu().numpy() if torch.is_tensor(x) else x, np.float32)
+        n = x32.size
+        if n not in self._qb:
+            self._qb[n] = (np.empty(n, np.int8), np.empty(n // 32, np.float32))
+        q, sc = self._qb[n]
+        self.lib.dsv4_q8_rows(pv(x32), 1, n, pv(q), pv(sc))
+        return q, sc
 
     def _attrs(self, l):
         if l in self._small:
@@ -182,11 +193,29 @@ class CpuModel(R.Model):
         x32 = np.asarray(x.detach().cpu().numpy() if torch.is_tensor(x) else x, np.float32)
         y = np.zeros(rows, np.float32)
         if ty in (8, 10, 16):
-            xq, xs = q8(x32)
+            xq, xs = self.q8c(x32)
             self.lib.dsv4_mv(ty, ctypes.c_void_p(ptr), rows, cols, pv(xq), pv(xs), None, pv(y))
         else:
             self.lib.dsv4_mv(ty, ctypes.c_void_p(ptr), rows, cols, None, None, pv(x32), pv(y))
         return torch.from_numpy(y)
+
+    @staticmethod
+    def sparse_attn_fast(q, kv, sink, idxs, scale):
+        # numpy BLAS: torch's CPU GEMM is ~100x slower than numpy here (small M)
+        qn = q.detach().numpy()
+        kn = kv.detach().numpy()
+        sn = sink.detach().numpy()
+        ix = idxs.numpy()
+        valid = ix >= 0
+        g = kn[np.maximum(ix, 0)]
+        s = (qn @ g.T) * scale
+        s[:, ~valid] = -np.inf
+        mx = s.max(1, keepdims=True)
+        mx[~np.isfinite(mx)] = 0.0
+        e = np.exp(s - mx)
+        e[:, ~valid] = 0.0
+        den = e.sum(1, keepdims=True) + np.exp(sn[:, None] - mx)
+        return torch.from_numpy((e @ g) / den)
 
     def cmv(self, ty, ptr, rows, cols, xq, xs):
         y = np.zeros(rows, np.float32)
@@ -220,7 +249,7 @@ class CpuModel(R.Model):
         n = min(pos + 1, win)
         idxs = [(pos - k) % win for k in range(n)] + [-1] * (win - n)
         idxs += [win + i for i in range(n_comp[0])]
-        o = R.sparse_attn(q, cache, a["sink"], torch.tensor(idxs, dtype=torch.long), hd ** -0.5)
+        o = self.sparse_attn_fast(q, cache, a["sink"], torch.tensor(idxs, dtype=torch.long), hd ** -0.5)
         o = torch.cat([o[:, :hd - rd], R.apply_rope(o[:, hd - rd:], fc[pos], inverse=True)], dim=-1)
         g, gr = c["o_groups"], c["o_lora"]
         gw = H * hd // g
@@ -240,7 +269,7 @@ class CpuModel(R.Model):
         ids = [int(e) for e in idx[0]]
         tyg = self.W.t[p + "ffn_gate_exps.weight"][1]
         tyd = self.W.t[p + "ffn_down_exps.weight"][1]
-        xq, xs = q8(x.numpy())
+        xq, xs = self.q8c(x)
         y = torch.zeros(n)
         if self.xs is not None:
             ptrs, miss = self.xs.acquire(l, ids)
@@ -253,8 +282,8 @@ class CpuModel(R.Model):
                 gp, up, dp = self._expert_ptr(l, k, ids[k])
             g_ = self.cmv(tyg, gp, fd, n, xq, xs)
             u_ = self.cmv(tyg, up, fd, n, xq, xs)
-            he = R.swiglu(g_, u_, c["swiglu"]).numpy()
-            hq, hs = q8(he)
+            he = R.swiglu(g_, u_, c["swiglu"])
+            hq, hs = self.q8c(he)
             part = self.cmv(tyd, dp, n, fd, hq, hs)
             y = y + float(w[0, k]) * part
         if self.xs is not None:
@@ -291,6 +320,7 @@ class CpuModel(R.Model):
             h = R.hc_post(x, residual, post, comb, self.hc)
             if l % 8 == 0:
                 print("  L%02d |h| %.3f" % (l, float(h.norm())), flush=True)
+        self.last_h = h
         fn = self.W.dense("output_hc_fn.weight", torch.float32)
         fs = self.W.dense("output_hc_scale.weight", torch.float32)
         fb = self.W.dense("output_hc_base.weight", torch.float32)

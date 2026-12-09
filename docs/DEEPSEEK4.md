@@ -424,6 +424,75 @@ file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (Creat
 still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
 64-bit file position. Linux keeps the existing `O_DIRECT` path.
 
+## CPU AVX2 kernels + MTP speculative decode (measured)
+
+### Kernels (`kindi/dsv4_cpu.c`)
+
+Q8_0/Q2_K/IQ2_XXS integer dots (vpmaddubsw + vpmaddwd, no dequantisation), with
+tight 1-token and 6-token register paths and `dsv4_mv_batch` (one weight load for
+N rows, the MTP verify kernel). Validated against the Python decoder:
+
+```
+dense q_a        Q8_0 1024x4096  rel 4.6e-07 cos 1.000000
+gate expert 136  IQ2  2048x4096  rel 4.4e-07 cos 1.000000
+down expert 136  Q2_K 4096x2048  rel 3.1e-07 cos 1.000000
+batch6 vs 6x single: maxdiff 0.0 (Q8), 1e-6 (IQ2/Q2K)
+q8_rows C vs numpy: q identical, scale identical
+```
+
+Hot-matrix micro-benchmark: Q8 1024x4096 **42.8 GMAC/s** single-token, **148 GMAC/s**
+for 6 tokens (a 4 MB matrix in L3); IQ2 expert 22 GMAC/s, Q2_K 18 GMAC/s. The engine
+per token is 0.9 s steady (dense Q8 0.52 s, experts 0.32 s, mHC 0.07 s), because the
+5.72 GB dense + 1.8 GB expert read per token is the floor; top-5 unchanged:
+token 100 [201,271,20,539,12403] (oracle [201,20,271,19,12403]) and token 200
+[982,200,1778,1718,835] identical to the GPU engine.
+
+### MTP drafter (`hip_moe/dsv4_mtp.py`)
+
+The 1.31 GB `deepseek4-dspark` file is a single DeepSeek-V3-style MTP block with the
+split eh_proj: `x[j] = e_proj(rms(emb,enorm)) + h_proj(rms(h[j],hnorm))`, one full
+K160 decoder layer (HC, raw SWA window 128 + sink, 160-expert MoE top6), then
+`hc_head` + the target norm/head. Tensor order checked by swapping e_proj/h_proj:
+correct 4/7 top-1 vs 0/5 swapped.
+
+```
+draft step 0.048-0.070 s (vs 0.90-1.00 s target token)
+teacher-forced top-1 50-57%, top-5 71-80% on natural text / greedy sequences
+```
+
+### Batched verify + TPP (`hip_moe/dsv4_tpp.py`)
+
+One verify pass runs `[token, d1..dK]` through the target with `dsv4_mv_batch`
+(dense read once) and groups tokens per expert (union 890/1548 = 57.5% for 6 tokens,
+mean 20.7/layer). Gate results:
+
+```
+6-token batch 2.37 s vs 6 serial 4.43 s = 1.87x   (batch per token 0.40 s vs 0.74 s)
+argmax parity 6/6, top5 overlap 4-5/5
+FFN with identical input: serial vs batch 5.03e-08
+oracle-draft verify: 6/6 argmax, stream identical
+compressor snapshot+replay is exact for committed prefixes
+```
+
+Greedy stream vs serial diverges only at near-ties: the batch's per-token float
+accumulation order re-quantises q8 activations (the engine's established 1e-2
+end-to-end noise vs the oracle), flipping occasional argmaxes. The batch engine is
+self-consistent (causal, same arithmetic for n>=2), so the speculative output is
+exact for *that* engine; it is not bit-identical to the serial engine.
+
+TPP economics on the CPU (14-token prompt, K drafts, measured):
+
+```
+K=5: 2.37 s/pass, 0.62 accepted/round -> 0.51 tok/s
+K=1: 1.11 s/pass, 0.50 accepted/round -> 1.25 tok/s   (serial 1.27 tok/s)
+```
+
+The pass pays the 5.72 GB dense read, but the CPU also pays 6x the *compute*, and
+the IQ2/Q2K expert kernels are 18-22 GMAC/s. On the CPU the TPP therefore breaks
+even. On the GPU the same pass reads 6.6 GB of dense at ~384 GB/s (17-19 ms) while
+46 GMAC at int8 is ~1 ms, so the batched read dominates and K+1 tokens per pass is
+the 40-60 tok/s lever; the MTP (0.05 s/step on CPU) is 1/20th of a target token.
+
 ## CPU-first engine validated (28 GB xstore)
 
 `hip_moe/test_deepseek4_cpu.py` runs the whole 43-layer K160 on the CPU: the int8 kernels
