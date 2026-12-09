@@ -424,6 +424,38 @@ file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (Creat
 still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
 64-bit file position. Linux keeps the existing `O_DIRECT` path.
 
+## CPU-first engine validated (28 GB xstore)
+
+`hip_moe/test_deepseek4_cpu.py` runs the whole 43-layer K160 on the CPU: the int8 kernels
+for every dense/expert matrix, the reference mHC/rope/attention, and the 28 GB xstore
+resident cache. Two real tokens:
+
+```
+xstore: 3,949 of 6,880 experts (28 GB, 6.8 MB/slot), 8 I/O threads
+pos 0 tok 100 -> argmax 201 top5 [201,271,20,539,12403]  3.3 s  miss 258, 0 fallbacks, 0 rfail
+pos 1 tok 200 -> argmax 982 top5 [982,200,1778,1718,835]  2.9 s  miss 217, 0 fallbacks, 0 rfail
+```
+
+Token 100 has the oracle's argmax and 4/5 top-5 (`[201,20,271,19,12403]`); token 200 is
+identical to the GPU engine. The 28 GB budget is clean (the 31 GB first token was clean,
+the second token hit the 48 GB commit limit; 36 GB showed 40 fallbacks/305 read failures).
+Making `mv` point directly into the model mapping (zero copy, no `W.raw` bytes) cut the
+first token from 8.3-8.9 s to 3.3 s; the steady state is 2.9 s (0.34 tok/s) with the
+scalar int8 dot.
+
+## MTP / batch: the dense read is the CPU wall, the verify pass amortises it
+
+The 8.77 GB dense is read per token; at 2.9 s/token the CPU engine is compute-bound on
+the scalar int8 dot now, but the dense read (8.77 GB at DDR4 ~45 GB/s = 0.2 s) is the
+floor. The model's **MTP head** (the nextn layer / the 1.3 GB `deepseek4-dspark` file)
+is the lever: a speculative verify pass of K+1 tokens through the target reads the dense
+matrix **once** and applies it to K+1 activations, so the batch kernel amortises the
+dense read while the compute grows K+1. A 5-token pass at ~3 accepted tokens is ~1.5-2x
+the serial per-token time instead of 5x, i.e. the tokens-per-pass (TPP) gain the user
+asked for. The order is: AVX2 int8 (the 2 ms/matrix scalar dot to ~0.3 ms), the K-token
+batch MV (one weight row, K activations), then the MTP/DSpark verify pass and acceptance
+measurement; the GPU dense/hot path and the CSA/HCA+indexer for 64K follow.
+
 ## CPU int8 kernels validated (no weight dequantisation)
 
 `kindi/dsv4_cpu.c` does the integer dot **directly on the stored GGUF blocks** for
