@@ -34,23 +34,42 @@ def lib():
         os.makedirs(cache, exist_ok=True)
         hdr = open(os.path.join(HERE, "moeaccel.h"), encoding="utf-8").read()
         tag = hashlib.sha1(("qx1" + grids + hdr + "".join(srcs)).encode()).hexdigest()[:12]
-        so = os.path.join(cache, "qx_cpu_%s.so" % tag)
+        ext = ".dll" if sys.platform == "win32" else ".so"
+        so = os.path.join(cache, "qx_cpu_%s%s" % (tag, ext))
         if not os.path.exists(so):
             objs = []
             for name, src in zip(SOURCES, srcs):
                 c = os.path.join(cache, "%s_%s.c" % (name[:-2], tag))
                 with open(c, "w", encoding="utf-8", newline="") as f:
                     f.write(src)
-                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-ffp-contract=off",
-                                       "-I", HERE, "-c", "-o", c + ".o", c])
+                if sys.platform == "win32":
+                    # No -fPIC on Windows: it breaks __declspec(thread) (TLS) on MinGW.
+                    subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-ffp-contract=off",
+                                           "-I", HERE, "-c", "-o", c + ".o", c])
+                else:
+                    subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-ffp-contract=off",
+                                           "-I", HERE, "-c", "-o", c + ".o", c])
                 objs.append(c + ".o")
-            subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
+            if sys.platform == "win32":
+                subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm"])
+            else:
+                subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
             os.replace(so + ".tmp", so)
             for o in objs:
-                os.remove(o)
-                os.remove(o[:-2])
+                try: os.remove(o)
+                except OSError: pass
+                try: os.remove(o[:-2])
+                except OSError: pass
+        if sys.platform == "win32":
+            # MinGW runtime DLLs (libwinpthread-1.dll etc.) must be findable.
+            for d in ("C:\\Strawberry\\c\\bin", "C:\\msys64\\mingw64\\bin", os.environ.get("KINDI_MINGW_BIN", "")):
+                if d and os.path.isdir(d):
+                    try: os.add_dll_directory(d)
+                    except (AttributeError, OSError): pass
+                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                    break
         L = ctypes.CDLL(so)
-        V, I, Fl, D, Lo = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_double, ctypes.c_long
+        V, I, Fl, D, Lo = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_double, ctypes.c_longlong
         L.moe_pool_init.argtypes = [V, I, I, Fl]
         L.moe_pool_init.restype = I
         L.moe_pool_stop.restype = None
@@ -216,7 +235,7 @@ class Experts(object):
         self.files, t = [], {}
         for p in shards(path):
             g = GGUF(p)
-            size = ctypes.c_long()
+            size = ctypes.c_longlong()
             base = L.qx_map(p.encode(), ctypes.byref(size))
             if not base:
                 raise OSError("qx_cpu: cannot map %s" % p)
@@ -279,7 +298,13 @@ class Experts(object):
             arr = (ctypes.c_int * len(order))(*order)
             if L.moe_pool_init(arr, n0, n1, (n0 / float(n0 + n1)) if n1 else 1.0) != 0:
                 raise RuntimeError("qx_cpu: pool init failed")
-            L.moe_pool_set_spin(int(os.environ.get("KINDI_MOE_SPIN", "4000000")))
+            # Idle spin before a worker sleeps. The Linux default (4e6 pauses) keeps the pool awake
+            # between the per-layer calls, but on Windows the spinning workers hold every logical CPU
+            # while the main thread submits the next GPU stage: the GPU sits idle and decode collapses
+            # (measured: 2219 ms/token at 4e6 vs 226 ms/token at 2000 on a 6c/12t host). A short spin
+            # keeps the wake cheap without stealing the main thread's cores.
+            _spin_default = "2000" if sys.platform == "win32" else "4000000"
+            L.moe_pool_set_spin(int(os.environ.get("KINDI_MOE_SPIN", _spin_default)))
             if os.environ.get("KINDI_QX_HOSTPIN", "1") == "0":
                 os.sched_setaffinity(0, keep)
             ctypes.c_int.in_dll(L, "qx_numa").value = 1 if split else 0

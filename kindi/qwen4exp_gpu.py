@@ -44,6 +44,10 @@ GEMM_MIN_T = int(os.environ.get("KINDI_QXG_GEMM_T", "32")) or 1 << 30
 # of the picks to the host), as the A3B engine has done since 0.9 (kindi/qwen35moe_gpu.py CARDGRAPH);
 # KINDI_QXG_CARDGRAPH=0: the per-layer graphs. The same kernels in the same order: the same bits.
 CARDGRAPH = os.environ.get("KINDI_QXG_CARDGRAPH", "1") != "0"
+
+# Per-layer host-stall instrumentation (KINDI_QXG_TIMING=1): the synchronous copies in the expert
+# path are the decode bottleneck on WDDM; these counters make the cost visible in Model.times.
+_TIMING = os.environ.get("KINDI_QXG_TIMING", "0") == "1"
 # KINDI_PF_MOE (P4 of the 1.0 engine, q4perf; default on, 0 off): a layer whose experts are all on an sm_80+ card
 # groups its prompt's routed pairs on the card (k_moe_sort) and runs the tiled int8 expert GEMMs over a padded tile
 # list: no host round trip a layer. The same rows as the host-grouped path.
@@ -1631,7 +1635,10 @@ class Model(object):
             r = self._experts_dev(l, x, idx, top, K, Fd)
             if r is not None:
                 return r
+        _t0 = time.perf_counter() if _TIMING else 0.0
         idx_h = idx.int().cpu().numpy()
+        if _TIMING:
+            self.times["tm_idx_cpu"] = self.times.get("tm_idx_cpu", 0.0) + time.perf_counter() - _t0
         hot = self.slot[l][idx_h] >= 0                         # [T, n]
         parts = torch.empty((T, n, K), dtype=torch.float32, device=dv)
         L = lib()
@@ -1657,7 +1664,11 @@ class Model(object):
             for u, e in enumerate(uexp):
                 a = base + int(self.slot[l][e]) * rowb
                 mats[3 * u], mats[3 * u + 1], mats[3 * u + 2] = a, a + gb, a + 2 * gb
-            tcx = getattr(self, "tcx", False) and torch.cuda.get_device_capability(dv)[0] >= 8
+            _cc = getattr(self, '_dev_cc', None)
+            if _cc is None:
+                _cc = torch.cuda.get_device_capability(dv)
+                self._dev_cc = _cc
+            tcx = getattr(self, "tcx", False) and _cc[0] >= 8
             xt = None
             if tcx and L.XTILE:                              # the tiled expert GEMM's tile list
                 tl, tstart = xtiles(pstart, L.XT_BN)
@@ -1703,13 +1714,21 @@ class Model(object):
                                       top.float().cpu().numpy())
             return out + torch.from_numpy(cs).to(dv), parts
         if not hot.all():
-            import time
-            t0 = time.time()
+            _t1 = time.perf_counter() if _TIMING else 0.0
             ph = np.zeros((T, n, K), np.float32)
             self.cpu.forward_parts(l, x.float().cpu().numpy(), idx_h, hot.astype(np.uint8), ph)
+            if _TIMING:
+                _t2 = time.perf_counter()
+                self.times["tm_cpu"] = self.times.get("tm_cpu", 0.0) + _t2 - _t1
             cold = torch.from_numpy(~hot).to(dv)
+            if _TIMING:
+                _t3 = time.perf_counter()
+                self.times["tm_hot_mask_h2d"] = self.times.get("tm_hot_mask_h2d", 0.0) + _t3 - _t2
             parts[cold] = torch.from_numpy(ph[~hot]).to(dv)   # only the CPU's rows cross the link
-            self.times["cpu_experts"] += time.time() - t0
+            if _TIMING:
+                self.times["tm_parts_h2d_scatter"] = self.times.get("tm_parts_h2d_scatter", 0.0) + time.perf_counter() - _t3
+            if _TIMING:
+                self.times["cpu_experts"] = self.times.get("cpu_experts", 0.0) + time.perf_counter() - _t1
         out = torch.empty((T, K), dtype=torch.float32, device=dv)
         w = top.float().contiguous()
         L.combine(*_st(out), T, n, K, _p(w), _p(parts), _p(out))
@@ -1722,7 +1741,10 @@ class Model(object):
         its own input with the same integer sums and float steps. None when a kernel does not take this layer."""
         m, L = self.ref, lib()
         dv = x.device
-        if not getattr(self, "tcx", False) or not L.XTILE or torch.cuda.get_device_capability(dv)[0] < 8:
+        _cc = getattr(self, '_dev_cc', None)
+        if _cc is None:
+            _cc = torch.cuda.get_device_capability(dv); self._dev_cc = _cc
+        if not getattr(self, "tcx", False) or not L.XTILE or _cc[0] < 8:
             return None
         gty = m.w.t["blk.%d.ffn_gate_exps.weight" % l][3]
         dty = m.w.t["blk.%d.ffn_down_exps.weight" % l][3]

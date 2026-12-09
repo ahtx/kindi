@@ -23,6 +23,9 @@
 
    Threads: the engine's calls (acquire, release, prefetch) come from one thread at a time per store, or from a
    predictor thread (prefetch only); everything is under one mutex. The I/O threads never hold it during a read. */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include "windows_port.h"
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -35,6 +38,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #define XS_ALIGN 4096
 #define XS_MAXF 64
@@ -45,7 +49,7 @@ typedef struct { const uint8_t* base; size_t size; int fd, direct, drive; char p
 #define XS_MAXD 4                 /* drives, each with its own read queues and threads */
 typedef struct {
     const uint8_t* mm[3];         /* the matrices in the mapped file (gate, up, down) */
-    int file[3]; long off[3];     /* their place in the file */
+    int file[3]; int64_t off[3];     /* their place in the file */
     size_t len[3];
     int slot;                     /* -1: not in RAM */
     uint8_t state;                /* 0 absent, 1 loading, 2 ready, 3 failed */
@@ -57,7 +61,7 @@ typedef struct {
     unsigned miss, miss_dec;      /* demand reads (all calls / calls of at most 8 tokens: decode), for KINDI_XS_MISS_LOG */
     unsigned last;                /* clock of the last use or prefetch */
 } XsExp;
-typedef struct { int key, mat; long off; size_t len; uint8_t* dst; } XsReq;
+typedef struct { int key, mat; int64_t off; size_t len; uint8_t* dst; } XsReq;
 typedef struct { XsReq* q; int head, tail, cap; } XsRing;
 
 static struct {
@@ -94,7 +98,7 @@ static size_t up4k(size_t n) { return (n + XS_ALIGN - 1) & ~(size_t)(XS_ALIGN - 
 
 /* ---------------------------------------------------------------- registration (before xs_start) */
 /* a mapped model file: base .. base + size is the mapping of path */
-int xs_add_file(const void* base, long size, const char* path) {
+int xs_add_file(const void* base, int64_t size, const char* path) {
     if (XS.nf == XS_MAXF) return -1;
     XsFile* f = &XS.f[XS.nf];
     f->base = base; f->size = (size_t)size; f->fd = -1;
@@ -109,14 +113,14 @@ int xs_file_range(const void* p, const void** base, long* size) {
         }
     return -1;
 }
-static int xs_locate(const uint8_t* p, size_t len, int* file, long* off) {
+static int xs_locate(const uint8_t* p, size_t len, int* file, int64_t* off) {
     for (int i = 0; i < XS.nf; i++)
-        if (XS.f[i].base && p >= XS.f[i].base && p + len <= XS.f[i].base + XS.f[i].size) { *file = i; *off = (long)(p - XS.f[i].base); return 0; }
+        if (XS.f[i].base && p >= XS.f[i].base && p + len <= XS.f[i].base + XS.f[i].size) { *file = i; *off = (int64_t)(p - XS.f[i].base); return 0; }
     return -1;
 }
 /* a layer of E experts; gate/up/down point at expert 0 in the mapping, experts are gb (gate, up) and db (down) bytes
    apart. Returns the store's layer id. */
-int xs_add_layer(int E, const void* gate, const void* up, const void* down, long gb, long db) {
+int xs_add_layer(int E, const void* gate, const void* up, const void* down, int64_t gb, int64_t db) {
     if (XS.nl == XS_MAXL) return -1;
     if (XS.nx + E > XS.capx) {
         XS.capx = (XS.nx + E) * 2;
@@ -227,6 +231,11 @@ static void* xs_worker(void* a) {
         pthread_mutex_unlock(&XS.mu);
         XsExp* X = &XS.x[q.key];
         const XsFile* F = &XS.f[X->file[q.mat]];
+        if (getenv("KINDI_XS_DEBUG")) {
+            fprintf(stderr, "xs_worker %d: key=%d mat=%d file=%d off=%lld len=%zu fd=%d dst=%p\n",
+                    dv, q.key, q.mat, X->file[q.mat], (long long)q.off, q.len, F->fd, (void*)q.dst);
+            fflush(stderr);
+        }
         double t0 = xs_now();
         size_t got = 0; int bad = 0;
         while (got < q.len) {
@@ -300,10 +309,10 @@ static void issue(int key, int slot, int prefetch) {
     uint8_t* s = XS.arena + (size_t)slot * XS.slot_bytes;
     for (int m = 0; m < 3; m++) {
         uint8_t* dst = s + (m == 0 ? 0 : m == 1 ? XS.mat_cap[0] : XS.mat_cap[0] + XS.mat_cap[1]);
-        long a = X->off[m] & ~(long)(XS_ALIGN - 1);
+        int64_t a = X->off[m] & ~(int64_t)(XS_ALIGN - 1);
         size_t n = up4k((size_t)(X->off[m] - a) + X->len[m]);
         for (size_t o = 0; o < n; o += XS.chunk) {
-            XsReq q = {key, m, a + (long)o, n - o < XS.chunk ? n - o : XS.chunk, dst + o};
+            XsReq q = {key, m, a + (int64_t)o, n - o < XS.chunk ? n - o : XS.chunk, dst + o};
             const int dv = XS.f[X->file[m]].drive;
             ring_push(prefetch ? &XS.pq[dv] : &XS.dq[dv], q);
             X->pend++;
@@ -356,9 +365,15 @@ int xs_start(double budget, int threads, long chunk) {
     for (int i = 0; i < XS.nf; i++) {
         XsFile* F = &XS.f[i];
         int nod = getenv("KINDI_XS_DIRECT") && !atoi(getenv("KINDI_XS_DIRECT"));
+#if defined(_WIN32) || defined(__CYGWIN__)
+        F->fd = nod ? -1 : kindi_open_overlapped(F->path);
+        F->direct = 0;                                    /* buffered, but with a real 64-bit offset */
+        if (F->fd < 0) F->fd = open(F->path, O_RDONLY);
+#else
         F->fd = nod ? -1 : open(F->path, O_RDONLY | O_DIRECT);
         F->direct = F->fd >= 0;
         if (F->fd < 0) F->fd = open(F->path, O_RDONLY);   /* a file system without O_DIRECT: plain reads */
+#endif
         if (F->fd < 0) { fprintf(stderr, "xstore: cannot open %s\n", F->path); return -4; }
         ndirect += F->direct;
     }

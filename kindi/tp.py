@@ -56,16 +56,99 @@ def g5_blob(B, S):
     return out.reshape(-1).view(np.uint32)
 
 
+_G5_PACK_SRC = r"""
+extern "C" __global__ void k_g5_pack(const unsigned char* __restrict__ B,
+                                     const unsigned char* __restrict__ S,
+                                     unsigned char* __restrict__ O,
+                                     int R, int NG, int lane) {
+    int g = blockIdx.y;
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= R || g >= NG) return;
+    unsigned char tr[128];
+    const unsigned char* b = B + (size_t)(g * 32) * R + r;
+    #pragma unroll
+    for (int k = 0; k < 32; k++) {
+        unsigned v = b[(size_t)k * R];
+        tr[4 * k + 0] = (unsigned char)(v % 3);
+        tr[4 * k + 1] = (unsigned char)((v / 3) % 3);
+        tr[4 * k + 2] = (unsigned char)((v / 9) % 3);
+        tr[4 * k + 3] = (unsigned char)(v / 27);
+    }
+    unsigned char o[28];
+    for (int j = 0; j < 24; j++) {
+        unsigned s = 0, p = 1;
+        for (int m = 0; m < 5; m++) { s += (unsigned)tr[5 * j + m] * p; p *= 3; }
+        o[j] = (unsigned char)s;
+    }
+    o[24] = (unsigned char)(tr[120] + 3 * tr[121] + 9 * tr[122] + 27 * tr[123]);
+    o[25] = (unsigned char)(tr[124] + 3 * tr[125] + 9 * tr[126] + 27 * tr[127]);
+    o[26] = S[(size_t)(g * R + r) * 2 + 0];
+    o[27] = S[(size_t)(g * R + r) * 2 + 1];
+    if (!lane) {
+        unsigned char* d = O + (size_t)(g * R + r) * 28;
+        for (int j = 0; j < 28; j++) d[j] = o[j];
+    } else {
+        int m = r >> 4, i = r & 15;
+        unsigned char* d = O + (size_t)(g * (R / 16) + m) * 28 * 16;
+        for (int j = 0; j < 28; j++) d[j * 16 + i] = o[j];
+    }
+}
+"""
+
+
+def g5_pack_gpu(B_host, S_host, NG, R, lane, out=None):
+    """5-trit repack on the card: B_host (NG*32, R) uint8 4-trit bytes, S_host (NG, R) fp16 bits ->
+    (NG*R*28) bytes in the row layout (lane=False) or the 16-row lane layout (lane=True)."""
+    global _G5_PACK_FN
+    if _G5_PACK_FN is None:
+        mod = cp.RawModule(code=_G5_PACK_SRC)
+        _G5_PACK_FN = mod.get_function("k_g5_pack")
+    B = cp.asarray(np.ascontiguousarray(B_host))
+    S = cp.asarray(np.ascontiguousarray(S_host)).view(cp.uint8)
+    n = NG * R * 28
+    O = out if out is not None else cp.empty(n, dtype=cp.uint8)
+    bx = (R + 127) // 128
+    _G5_PACK_FN(((bx, NG),), (128,), (B, S, O, np.int32(R), np.int32(NG), np.int32(1 if lane else 0)))
+    return O
+
+
+_G5_PACK_FN = None
+
+
 def g5_shape(R, NG):
-    """threads, rows per thread, column splits for the 5-trit GEMV (measured best on the GTX 1080)."""
+    """threads, rows per thread, column splits for the 5-trit GEMV (measured best on the GTX 1080).
+
+    KINDI_G5_SHAPE="threads,rows_per_thread,splits" overrides it for a card the preset was not
+    measured on (gfx1031: the lane kernel is untuned there)."""
+    v = os.environ.get("KINDI_G5_SHAPE", "")
+    if v:
+        t, r, p = (int(x) for x in v.split(","))
+        return t, r, max(1, min(p, NG))
     rpt = 8 if R >= 8192 else 4
     sp = 8 if R >= 16384 else 16
     return 512, rpt, max(1, min(sp, NG))
 
 
+def g5n_name():
+    """lane GEMV variant: k_g5n4 is the GTX-1080 shape; on HIP k_g5n2 (2 tiles/warp, 512 threads) measures
+    ~9% faster on the 27B (35.5 against 32.7 tok/s, same tokens). KINDI_G5N=4 restores the old shape."""
+    v = os.environ.get("KINDI_G5N")
+    if v in ("2", "4", "8"):
+        return v
+    return "2" if rt.is_hip else "4"
+
+
+def g5n_pick(K):
+    return getattr(K, "k_g5n" + g5n_name())
+
+
 def g5_gx(R, nt, rpt):
-    """blocks along the rows: rpt 0 = the lane kernel (k_g5n4: 4 tiles of 16 rows per warp)"""
-    return (R // 16 + nt // 8 - 1) // (nt // 8) if rpt == 0 else (R + nt * rpt - 1) // (nt * rpt)
+    """blocks along the rows: rpt 0 = a lane kernel (k_g5n<N>, tiles = KINDI_G5N of 16 rows per warp)"""
+    if rpt == 0:
+        tiles = int(g5n_name())
+        per_block = (nt // 32) * (tiles if tiles in (2, 4, 8) else 4)
+        return (R // 16 + per_block - 1) // per_block
+    return (R + nt * rpt - 1) // (nt * rpt)
 
 
 # (rows, 128-column groups, row-parallel) -> (threads, rows per thread, splits): measured bests per GPU (the best
@@ -139,11 +222,13 @@ def g5_tuned(s, name, R, NG, rowpar):
         Ws = [w[1] for w in s.w.values() if w[0] == "g5" and int(w[2]) == R and int(w[3]) == 128 * NG][:24] or [W5]
     Wt = (Ws * 10)[:max(10, len(Ws))]
     x = cp.zeros(128 * NG, dtype=cp.float32)
-    fns = {0: K.k_g5n4, 1: K.k_g5r1, 2: K.k_g5r2, 4: K.k_g5r4, 8: K.k_g5r8}
+    fns = {0: g5n_pick(K), 1: K.k_g5r1, 2: K.k_g5r2, 4: K.k_g5r4, 8: K.k_g5r8}
     best = None
     ev0, ev1 = cp.cuda.Event(block=os.environ.get("KINDI_BLOCKING_SYNC", "1") == "1"), cp.cuda.Event(block=os.environ.get("KINDI_BLOCKING_SYNC", "1") == "1")
     for rpt in ((0,) if s.g5l else (2, 4, 8)):
-        for nt in ((256,) if s.g5l else (256, 512)):
+        # 512 threads only for the RDNA2 lane variants (k_g5n2/k_g5n8 are bound at 512; k_g5n4 is bound at 256)
+        _nts = (256, 512) if (s.g5l and g5n_name() in ("2", "8")) else ((256,) if s.g5l else (256, 512))
+        for nt in _nts:
             gx = g5_gx(R, nt, rpt)
             for sp in (1, 2, 4, 8, 16, 32):
                 # HIP: row-parallel products with 16 splits fail the 27B verify (840M), so 8 at most there
@@ -411,6 +496,8 @@ class Shard(object):
             # concatenation held two - ~7 GB per card for the 27B - and stalled a 15 GB host without swap)
             nb = nd = 0
             for name, (rows, cols) in tern_load.items():
+                if name.startswith("blk.64."):
+                    continue          # the MTP head (bonsai25-mtp.npz), not part of the main plan
                 rec = tp.bi[name]
                 r = len(rows) if rows is not None else rec["rows"]
                 c = (cols[1] - cols[0]) if cols is not None else rec["ne0"]
@@ -418,6 +505,8 @@ class Shard(object):
             hostram.check(nb + 2 * nd, "card %d's weights" % self.card, self.log)
             bc_all, dp_all = np.empty(nb, dtype=np.uint8), np.empty(nd, dtype=np.uint16)
         for name, (rows, cols) in tern_load.items():
+            if name.startswith("blk.64."):
+                continue              # the MTP head (bonsai25-mtp.npz), not part of the main plan
             rec = tp.bi[name]
             R, C = rec["rows"], rec["ne0"]
             ns, P = C // 4, C // 128
@@ -442,7 +531,26 @@ class Shard(object):
             ipath = os.path.join(tp.pack, "g5_%s.json" % key)
             lpath = os.path.join(tp.pack, "g5n_%s.bin" % key)
             lane = False
-            dual = not self.g5l and os.environ.get("KINDI_G5_DUAL", "1" if rt.is_hip else "0") == "1"
+            # row-layout decode weights + the lane copy for the chunked prompt GEMM. Auto (the default)
+            # enables both layouts when both fit in the card's free memory: the 2B gets row decode (~260
+            # tok/s) and lane prompts (~5,100 tok/s); a 27B (5.6 GB of weights twice) does not fit and
+            # stays on the single layout. KINDI_G5_DUAL=0/1 forces it.
+            _dual_env = os.environ.get("KINDI_G5_DUAL")
+            if _dual_env in ("0", "1"):
+                dual = not self.g5l and _dual_env == "1"
+            else:
+                dual = False
+                if not self.g5l and rt.is_hip:
+                    try:
+                        _bc = os.path.getsize(os.path.join(tp.pack, "bcodes.bin"))
+                        _free, _ = rt.memGetInfo()
+                        dual = 2 * _bc + (1536 << 20) < _free
+                        if os.environ.get("KINDI_G5_DEBUG"):
+                            self.log("g5 dual auto: bc=%d free=%d -> %s" % (_bc, _free, dual))
+                    except Exception as _e:
+                        dual = False
+                        if os.environ.get("KINDI_G5_DEBUG"):
+                            self.log("g5 dual auto: %s" % (_e,))
             # (re)built when a file this card uses is missing: a row cache made without the lane copy (by an older
             # build, or a run with dual off) left HIP prompts token by token (780M 27B read 10.8 tok/s)
             # a cache without one of this card's tensors (made before the tied-head alias: the 2B / 4B's output.weight)
@@ -461,8 +569,11 @@ class Shard(object):
                     packcheck.check(tp.pack, "fast", tp.man)
                 except packcheck.PackError as e:
                     raise SystemExit("kindi: %s" % e)
-            if stale or not (os.path.exists(cpath) and os.path.exists(ipath)) or \
-                    ((self.g5l or dual) and not os.path.exists(lpath)):
+            need = lpath if self.g5l else cpath
+            need_lane = bool(dual) and not self.g5l
+            built_mem = False
+            if stale or not (os.path.exists(need) and os.path.exists(ipath)) or \
+                    (need_lane and not os.path.exists(lpath)):
                 # one tensor at a time, from the pack's memory maps to the cache files (the row layout, and the 16-row
                 # lane layout when it is used: k_g5n4 decode, or the chunked prompt GEMM next to row decode): the host
                 # holds one tensor's blob, not the card's weights (a 2 GiB container loads the 27B)
@@ -473,15 +584,70 @@ class Shard(object):
                     except packcheck.PackError as e:
                         raise SystemExit("kindi: %s" % e)
                     tp._pack_checked = True
-                offs, o = {}, 0
-                fr = open(cpath + ".tmp", "wb")
-                fl = open(lpath + ".tmp", "wb") if (self.g5l or dual) else None
+                # The blobs are independent, so the build runs on a thread pool (numpy releases the GIL
+                # on the big elementwise steps); each worker pwrites its own offset of a pre-sized temp
+                # file, so no blob has to be held by the parent. On a 6-core host this cuts the 27B's
+                # one-time cache build from ~100 s to a few tens of seconds.
+                jobs, offs, o = [], {}, 0
                 for name, (rows, cols) in tern.items():
+                    if name.startswith("blk.64."):
+                        continue          # the MTP head (bonsai25-mtp.npz), not part of the main plan
                     rec = tp.bi[name]
                     R, C = rec["rows"], rec["ne0"]
-                    ns, P = C // 4, C // 128
-                    B = tp.bcm[rec["bc_off"]:rec["bc_off"] + ns * R].reshape(ns, R)
-                    S = tp.dpm[rec["dpm_off"] // 2:rec["dpm_off"] // 2 + P * R].reshape(P, R)
+                    if rows is not None:
+                        R = len(rows)
+                    if cols is not None:
+                        C = cols[1] - cols[0]
+                    NG = C // 128
+                    size = NG * R * 7                    # uint32 words: 28 bytes per 128 columns per row
+                    offs[name] = (o, R, C)
+                    jobs.append((name, rows, cols, o, size))
+                    o += size
+                ctmp, ltmp = cpath + ".tmp", lpath + ".tmp"
+                use_lane = self.g5l or bool(dual)
+                # KINDI_G5_CACHE=0 (default): build the 5-trit layout in RAM in 512 MB batches and upload
+                # it straight into the card's array -- no cache file is written and the host never holds
+                # more than one batch (the pack's memmap stays read-only). KINDI_G5_CACHE=1: write the
+                # cache files (subsequent starts load them in ~2 s instead of rebuilding).
+                # KINDI_G5_CACHE=0 (default): build the 5-trit layout in RAM in 512 MB batches and upload
+                # it straight into the card's array. No cache file is written, and the host never holds more
+                # than one batch, so the pack's memmap stays the only large host mapping. KINDI_G5_CACHE=1
+                # writes the cache files instead (a later start loads them in ~2 s).
+                persist = os.environ.get("KINDI_G5_CACHE", "1") == "1"
+                built_mem = False
+
+                _cpk = getattr(tp, "_g5_cpack", None)
+                if _cpk is None:
+                    try:
+                        from . import qx_cpu
+                        _l = qx_cpu.lib()
+                        _f = _l.qx_g5_pack
+                        _f.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                        _f.restype = None
+                        _cpk = tp._g5_cpack = _f
+                        if os.environ.get("KINDI_G5_DEBUG"):
+                            self.log("g5 pack: the C packer is in use")
+                    except Exception as _e:
+                        _cpk = tp._g5_cpack = False
+                        if os.environ.get("KINDI_G5_DEBUG"):
+                            self.log("g5 pack: C packer unavailable (%s); the numpy path runs" % (_e,))
+
+                def _blob_bytes(job, lane_layout):
+                    name, rows, cols, off, size = job
+                    rec = tp.bi[name]
+                    R0, C0 = rec["rows"], rec["ne0"]
+                    if _cpk and rows is None and cols is None:
+                        # the C packer (ctypes releases the GIL, so the thread pool scales): same bits
+                        Bc = tp.bcm[rec["bc_off"]:rec["bc_off"] + (C0 // 4) * R0]
+                        Sc = tp.dpm[rec["dpm_off"] // 2:rec["dpm_off"] // 2 + (C0 // 128) * R0 * 2]
+                        out = np.empty(size * 4, dtype=np.uint8)
+                        _cpk(Bc.ctypes.data, Sc.ctypes.data, out.ctypes.data,
+                             R0, C0 // 128, 1 if lane_layout else 0)
+                        return out.tobytes()
+                    ns, P = C0 // 4, C0 // 128
+                    B = tp.bcm[rec["bc_off"]:rec["bc_off"] + ns * R0].reshape(ns, R0)
+                    S = tp.dpm[rec["dpm_off"] // 2:rec["dpm_off"] // 2 + P * R0].reshape(P, R0)
                     if rows is not None:
                         B, S = B[:, rows], S[:, rows]
                     if cols is not None:
@@ -489,37 +655,124 @@ class Shard(object):
                     R, C = B.shape[1], B.shape[0] * 4
                     blob = g5_blob(B, S)
                     del B, S
-                    offs[name] = (o, R, C)
-                    o += blob.size
-                    blob.tofile(fr)
-                    if fl is not None:
-                        # 16-row tiles, byte position major: tile m of group g = 28 x 16 bytes, byte p of rows 16m .. 16m+15
-                        NG = C // 128
-                        v = blob.view(np.uint8).reshape(NG, R // 16, 16, 28)
-                        np.ascontiguousarray(v.transpose(0, 1, 3, 2)).tofile(fl)
-                    del blob
-                fr.close()
-                os.replace(cpath + ".tmp", cpath)
-                if fl is not None:
-                    fl.close()
-                    os.replace(lpath + ".tmp", lpath)
-                json.dump(offs, open(ipath, "w"))
-                if src:
-                    with open(spath, "w") as f:
-                        f.write(src + "\n")
-            offs = {n: tuple(v) for n, v in load_json(ipath).items()}
-            lane = self.g5l and os.path.exists(lpath)
-            if self.g5l and not lane:
-                raise SystemExit("kindi: the lane-layout cache %s is missing; delete %s to rebuild both" % (lpath, cpath))
-            del bparts, dparts
-            self.bc = _stream_to_card(lpath if lane else cpath)       # 256 MB at a time
+                    assert blob.size == size, (name, blob.size, size)
+                    if not lane_layout:
+                        return blob.tobytes()
+                    NG = C // 128
+                    v = blob.view(np.uint8).reshape(NG, R // 16, 16, 28)
+                    return np.ascontiguousarray(v.transpose(0, 1, 3, 2)).tobytes()
+
+                if not persist:
+                    # Build the 5-trit layout in RAM in batches (thread pool; numpy releases the GIL on
+                    # the big steps) and upload each batch straight into the card array. No cache file is
+                    # written and the host holds one batch at a time.
+                    CH = 384 << 20
+                    dev_bc = cp.empty(o, dtype=cp.uint32)
+                    dev_bl = cp.empty(o, dtype=cp.uint32) if (dual and not self.g5l) else None
+                    lane_layout = bool(self.g5l)
+                    from concurrent.futures import ThreadPoolExecutor
+                    nw = max(1, min(6, os.cpu_count() or 1))
+
+                    def _upload(dev, buf, start, n):
+                        if n:
+                            dev[start:start + n].set(np.frombuffer(buf, dtype=np.uint32, count=n))
+
+                    def _run(batch, dev, lane):
+                        with ThreadPoolExecutor(max_workers=nw) as ex:
+                            parts = list(ex.map(lambda j: _blob_bytes(j, lane), batch))
+                        buf = b"".join(parts)
+                        del parts
+                        _upload(dev, buf, batch[0][3], len(buf) // 4)
+
+                    if dev_bl is None:
+                        batch, bsize = [], 0
+                        for job in jobs:
+                            est = job[4] * 4
+                            if batch and bsize + est > CH:
+                                _run(batch, dev_bc, lane_layout)
+                                batch, bsize = [], 0
+                            batch.append(job)
+                            bsize += est
+                        if batch:
+                            _run(batch, dev_bc, lane_layout)
+                    else:
+                        batch, bsize = [], 0
+                        for job in jobs:
+                            est = job[4] * 8
+                            if batch and bsize + est > CH:
+                                rowp = None
+                                with ThreadPoolExecutor(max_workers=nw) as ex:
+                                    rowp = list(ex.map(lambda j: _blob_bytes(j, False), batch))
+                                with ThreadPoolExecutor(max_workers=nw) as ex:
+                                    lanep = list(ex.map(lambda j: _blob_bytes(j, True), batch))
+                                _upload(dev_bc, b"".join(rowp), batch[0][3], len(b"".join(rowp)) // 4)
+                                _upload(dev_bl, b"".join(lanep), batch[0][3], len(b"".join(lanep)) // 4)
+                                del rowp, lanep
+                                batch, bsize = [], 0
+                            batch.append(job)
+                            bsize += est
+                        if batch:
+                            with ThreadPoolExecutor(max_workers=nw) as ex:
+                                rowp = list(ex.map(lambda j: _blob_bytes(j, False), batch))
+                            with ThreadPoolExecutor(max_workers=nw) as ex:
+                                lanep = list(ex.map(lambda j: _blob_bytes(j, True), batch))
+                            _upload(dev_bc, b"".join(rowp), batch[0][3], len(b"".join(rowp)) // 4)
+                            _upload(dev_bl, b"".join(lanep), batch[0][3], len(b"".join(lanep)) // 4)
+                            del rowp, lanep
+                    self.bc = dev_bc
+                    if dev_bl is not None:
+                        self.bcl = dev_bl
+                    built_mem = True
+                else:
+                    want_row = not self.g5l          # the lane layout alone serves g5l decode + prompts
+                    for path in (([ctmp] if want_row else []) + ([ltmp] if use_lane else [])):
+                        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o666)
+                        os.ftruncate(fd, o * 4)
+                        os.close(fd)
+
+                    def _write_at(path, data, off):
+                        # Windows has no os.pwrite: each worker opens its own handle so the file position is
+                        # private to it (this build is not on the decode hot path).
+                        with open(path, "r+b") as f:
+                            f.seek(off)
+                            f.write(data)
+
+                    def _build(job):
+                        name, rows, cols, off, size = job
+                        if want_row:
+                            _write_at(ctmp, _blob_bytes(job, False), off * 4)
+                        if use_lane:
+                            _write_at(ltmp, _blob_bytes(job, True), off * 4)
+
+                    from concurrent.futures import ThreadPoolExecutor
+                    nw = max(1, min(8, os.cpu_count() or 1))
+                    with ThreadPoolExecutor(max_workers=nw) as ex:
+                        for _ in ex.map(_build, jobs):
+                            pass
+                    if want_row:
+                        os.replace(ctmp, cpath)
+                    if use_lane:
+                        os.replace(ltmp, lpath)
+                    json.dump(offs, open(ipath, "w"))
+                    if src:
+                        with open(spath, "w") as f:
+                            f.write(src + "\n")
+            if not built_mem:
+                offs = {n: tuple(v) for n, v in load_json(ipath).items()}
+                lane = self.g5l and os.path.exists(lpath)
+                if self.g5l and not lane:
+                    raise SystemExit("kindi: the lane-layout cache %s is missing; delete %s to rebuild both"
+                                     % (lpath, cpath))
+                del bparts, dparts
+                self.bc = _stream_to_card(lpath if lane else cpath)   # 256 MB at a time
+                if dual and os.path.exists(lpath):
+                    self.bcl = _stream_to_card(lpath)
             self.dp = cp.zeros(1, dtype=cp.uint16)
             self.w = {n: ("g5", self.bc[o:], i32(R), i32(C)) for n, (o, R, C) in offs.items()}
             # row-layout decode weights plus the lane-layout copy for the chunked prompt GEMM (k_mm_g5n needs it):
             # KINDI_G5_DUAL=1, the default on HIP, where the card's memory is the host's (unified memory)
             self.wl = None
-            if dual and os.path.exists(lpath):
-                self.bcl = _stream_to_card(lpath)
+            if getattr(self, "bcl", None) is not None:
                 self.wl = {n: ("g5", self.bcl[o:], i32(R), i32(C)) for n, (o, R, C) in offs.items()}
         else:
             bc, dp = bc_all, dp_all
@@ -716,7 +969,7 @@ class Shard(object):
                 R, NG = int(R), int(C) // 128
                 nt, rpt, sp = g5_tuned(s, n, R, NG, part is not None and R == D)
                 var = s.__dict__.get("g5var", {}).get((R, NG, part is not None and R == D), "r")
-                f = ({0: K.k_g5n4, 1: K.k_g5r1, 2: K.k_g5r2, 4: K.k_g5r4, 8: K.k_g5r8} if var != "a" else
+                f = ({0: g5n_pick(K), 1: K.k_g5r1, 2: K.k_g5r2, 4: K.k_g5r4, 8: K.k_g5r8} if var != "a" else
                      {1: K.k_g5a1, 2: K.k_g5a2, 4: K.k_g5a4, 8: K.k_g5a8})[rpt]
                 gx = g5_gx(R, nt, rpt)
                 if part is not None and R == D:
@@ -883,6 +1136,15 @@ class TPEngine(object):
         self.tied_head = "output.weight" not in self.bi   # tied embeddings (2B, 4B): the head is token_embd
         if self.tied_head:
             self.bi["output.weight"] = self.bi["token_embd.weight"]
+        # a checkpoint with a NextN block keeps it out of the main pack (it is the external MTP head,
+        # bonsai25-mtp.npz), so the manifest's block_count can be one more than the pack's layers: the
+        # layer plan follows the tensors that are actually here
+        blks = [n for n in self.bi if n.startswith("blk.")]
+        if blks:
+            nl = 1 + max(int(n.split(".")[1]) for n in blks)
+            if nl < self.NL:
+                self.log("pack has %d main layers; layer %d is the MTP head (bonsai25-mtp.npz)" % (nl, self.NL - 1))
+                self.NL = nl
         if self.W == 2:
             self._auto_split(int(ctx), log)
         self.bcm = np.memmap(os.path.join(pack, "bcodes.bin"), dtype=np.uint8, mode="r")
@@ -1021,6 +1283,29 @@ class TPEngine(object):
         exchange whose other half is not launched yet."""
         if pos >= self.ctx:
             raise OverflowError("position %d is past the context (%d)" % (pos, self.ctx))
+        import os as _os
+        if _os.environ.get("KINDI_HIP_GRAPH", "0") == "1" and len(self.cards) == 1:
+            # explicit HIP graph per plan: one graph launch per token instead of hundreds of kernel launches
+            s = self.cards[0]
+            if head:
+                s.plan_body.set(tok, pos)
+                s.plan_head.set(tok, pos)
+                segs = s.plan_body.segs + s.plan_head.segs
+                dyn = {id(h) for h, _ in s.plan_body.dyn + s.plan_head.dyn}
+            else:
+                s.plan_feed.set(tok, pos)
+                segs = s.plan_feed.segs
+                dyn = {id(h) for h, _ in s.plan_feed.dyn}
+            cache = self.__dict__.setdefault("_pg", {})
+            g = cache.get(head)
+            if g is None:
+                from kindi_hip.plan_graph import PlanGraph
+                g = PlanGraph(None, segs, dyn)
+                cache[head] = g
+            g.replay()
+            if _os.environ.get("KINDI_GRAPH_NO_SYNC", "0") != "1":
+                g.h.hipStreamSynchronize(g.stream)
+            return
         drv = _drv()
         L = drv.cuLaunchKernel
         plans = []
@@ -1230,7 +1515,7 @@ def build_batch_plan(s, NB):
                 R, NG = int(R), int(C) // 128
                 nt, rpt, sp = g5_tuned(s, n, R, NG, part is not None and R == D)
                 var = s.__dict__.get("g5var", {}).get((R, NG, part is not None and R == D), "r")
-                f = ({0: K.k_g5n4, 1: K.k_g5r1, 2: K.k_g5r2, 4: K.k_g5r4, 8: K.k_g5r8} if var != "a" else
+                f = ({0: g5n_pick(K), 1: K.k_g5r1, 2: K.k_g5r2, 4: K.k_g5r4, 8: K.k_g5r8} if var != "a" else
                      {1: K.k_g5a1, 2: K.k_g5a2, 4: K.k_g5a4, 8: K.k_g5a8})[rpt]
                 gx = g5_gx(R, nt, rpt)
                 if part is not None and R == D:

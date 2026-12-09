@@ -2240,6 +2240,16 @@ extern "C" __global__ void __launch_bounds__(256) k_g5n4(const uint4* __restrict
   /* 256 threads, 4 tiles (64 rows) per warp: the measured best on the GTX 1080 */
   g5n_core<4>(W, y, R, NG, x);
 }
+extern "C" __global__ void __launch_bounds__(512) k_g5n2(const uint4* __restrict__ W, float* __restrict__ y,
+                                                         int R, int NG, const float* __restrict__ x){
+  /* RDNA2 variant: 2 tiles (32 rows) per warp, 512 threads (more warps in flight) */
+  g5n_core<2>(W, y, R, NG, x);
+}
+extern "C" __global__ void __launch_bounds__(512) k_g5n8(const uint4* __restrict__ W, float* __restrict__ y,
+                                                         int R, int NG, const float* __restrict__ x){
+  /* RDNA2 variant: 8 tiles (128 rows) per warp, 512 threads (fewer blocks, longer runs) */
+  g5n_core<8>(W, y, R, NG, x);
+}
 
 
 /* ---------------------------------------------------------------- LoRA adapter (kindi/lora.py) */

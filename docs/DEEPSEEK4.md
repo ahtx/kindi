@@ -1,0 +1,768 @@
+# DeepSeek-V4-Flash (`deepseek4`) port
+
+Model on disk: `E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf`
+(57.5 GB, 1,328 tensors). Reference implementation: llama.cpp `c81901a57`,
+`src/models/deepseek4.cpp` (1,501 lines) and `src/llama-graph.cpp:2060` (`build_moe_ffn`).
+The drafter file is `E:\DeepSeek-V4-Flash-0731-K160-REAP-MTP-...-ROCm.gguf`
+(`general.architecture: deepseek4-dspark`, 32 tensors, 1.3 GB).
+
+Published architecture: **DeepSeek-V4: Towards Highly Efficient Million-Token Context
+Intelligence**, arXiv:2606.19348 (V4-Flash: 284B total, 13B activated, 1M context, CSA+HCA,
+mHC, sqrtsoftplus, hash routing, FP4 routed experts, MTP). The V4.1 report
+(arXiv:2609.19969) is a different, newer architecture (CED/CSA2) and does not describe this
+file. The V4 report's MoE kernel "fully overlaps computation, communication, and memory
+access"; that is the streaming contract this engine has to implement.
+
+## Memory: stream, never resident
+
+The 57.5 GB file must **never** be loaded fully into RAM or VRAM on this machine. The engine
+keeps only:
+
+- the dense trunk resident: attention q/kv/output projections, HC matrices, norms,
+  embeddings and the output head (roughly 6-10 GB at the file's Q8/F16 mix), and
+- one layer's routed-expert slot set on the GPU (6 of 256 experts, ~2.2 GB per layer at
+  IQ2_XXS/Q2_K; the 12 GB card holds the dense part plus the current/next layer's slots),
+- a bounded host expert cache (a few GB) that is refilled by streaming.
+
+Every routed expert tensor is read once per (layer, token) from the NVMe at 2.4 GB/s
+(~2.2 GB/token, ~0.9 s/token floor) into a double-buffered slot while the GPU computes the
+previous layer. No `mmap` residency of the whole file, no page-cache dependence and no
+`--no-mmap` load: the loader must use explicit reads (direct I/O on Windows/Linux or the
+existing `kindi/xstore.c` store) into fixed slots, with eviction, so the resident set is
+bounded by design. This is the same contract as the 122B Kindi engine: layer-major slabs,
+hot/shared weights resident, only the routed experts streamed.
+
+At 64K the KV-side state is tiny (raw ring 128, one compressed row per 4 or 128 tokens), so
+the streaming experts, not the cache, are the memory problem. The `dsv41` engine's `stream`
+mode (`xstore.c`, direct I/O into a RAM cache) is the reusable piece; the `deepseek41`
+architecture in that engine is not.
+
+## Why the dsv41 engine is not this model
+
+`kindi/dsv41.py` / `dsv41_cpu.c` implement **DeepSeek-V4.1-Flash (552B)** with engram/PLE
+tables and MXFP4 (type 39) experts. This file is the smaller **DeepSeek-V4-Flash**:
+
+- GGUF type 16 (IQ2_XXS) expert tensors and type 26 in places, not MXFP4. The dsv41 loader
+  rejects it (`docs/MOE_AMD_FINDINGS.md:2614`).
+- Different tensors: `hc_*` hyper-connections, `attn_compressor_*`, `indexer*`,
+  `ffn_gate_tid2eid`, `exp_probs_b`, no engram/PLE.
+- `dsv41` reads `deepseek41.*` metadata keys; this file is `deepseek4.*`.
+
+It needs its own engine. The llama.cpp graph above is the semantic reference.
+
+## External code assessment (2026-12)
+
+| repo | what it is | useful here? |
+|---|---|---|
+| `IST-DASLab/MoESQ` (Apache-2.0) | joint paired-4:8 sparsity + NVFP4 W4A4, compressed-tensors checkpoints + patched vLLM, SM100/SM120 sparse tensor cores; supports Qwen3.8-Flash-Next | **not runnable on the 6700 XT** (no Blackwell sparse tensor cores, no CUDA, no GGUF); useful as a compression reference only. It does not wrap K2-Horizon or DeepSeek-V4. |
+| `IST-DASLab/influence_distillation` | influence-function data selection for training | no (training data curation) |
+| `IST-DASLab/ScalableMNN` | linear-time mechanistic neural network ODE solver | no (scientific ML, not LLM inference) |
+| `IST-DASLab/DarwinLM` | evolutionary structured pruning + post-training | no (training/compression; our checkpoints are already pruned/quantized) |
+| `IST-DASLab/MicroAdam` | memory-efficient adaptive optimizer | no (training) |
+| `oldnordic/ROCmForge` (GPL-3.0) | Rust HIP inference engine: RDNA2 DP4A, flash attention, KV cache, GPU decode graph, MoE VRAM paging, Q4_0/Q4_K/Q6_K/Q8_0, Qwen/Gemma | **yes as a reference** for the K2 tiled attention and the DeepSeek decode graph. No Q5_0, no DeepSeek/K2, and GPL-3.0 means study/port ideas, not copy wholesale. |
+| `HiImSunny/ROCmForge` | agentic multi-agent CUDA-to-HIP porting swarm (Python, no license, 0 stars) | not a runtime; an optional porting assistant, not on the critical path |
+
+The only directly useful inference reference is `oldnordic/ROCmForge`; the DeepSeek/K2
+kernels still have to be ours (types, layouts and the streaming store are model-specific).
+
+## Council verdict on the 60 tok/s / 2,000 tok/s contract
+
+Three independent voices (Skeptic, Pragmatist, Critic) plus the architect, with the real
+RDNA2 data (no matrix units; wave32; 64 KB LDS/block, 128 KB/WGP; 16 KB L0/CU, 128 KB L1,
+3 MB L2, 96 MB Infinity Cache; 192-bit/384 GB/s; PCIe 4.0 x16 = 256 Gbit/s = 32 GB/s;
+FP32 13.21 TFLOP/s, FP16 26.43): the **60 tok/s single-stream decode target is not
+physical** on a 12 GB card with this dense trunk.
+
+- All-VRAM floor is 4.8 ms/token (208 tok/s), but the dense attention + output head (~7.7 GB)
+  must stay on the card; ~4.3 GB of experts fit (~14 of 160 per layer), so 70-80% of the
+  1.83 GB/token must cross PCIe/RAM.
+- 100% PCIe at 32 GB/s is 57 ms/token (17.5 tok/s); at a realistic 30-50% hot residency it
+  is 31-44 ms (23-32 tok/s) with zero compute and zero misses. The voices put the honest
+  base at **15-20 tok/s**, 25-35 only with a perfect hot plan, and 30-50 only as
+  **DSpark-amortised** throughput.
+- The 2,000 tok/s prefill target needs ~26 TFLOP/s int8 for the 850 TFLOP of MoE; the
+  measured 2 TMAC/s gives ~300 tok/s. 400-800 tok/s is the realistic slab target; 2,000 is
+  the stretch that requires the shared-memory 32x32 tiled GEMM near the int8 dot peak
+  (measured 16.6 TMAC/s on this card).
+- The 60/2,000 figures stay as **stretch/upper-bound**, not acceptance numbers. Acceptance:
+  base decode >=15 tok/s at 64K, >=30 tok/s with DSpark, prefill >=400 tok/s, all
+  top-5-validated; then measure the hot-plan hit rate and scale.
+
+## Performance contract (beat the starters)
+
+The community streaming engines are the floor, not the target:
+
+| engine | decode | prefill | notes |
+|---|---:|---:|---|
+| colibri, 284B official | 0.93-1.24 tok/s (32-63 GB CPU), 1.5-1.6 tok/s (CUDA) | 3,324-token prompt in 90 s (~37 tok/s) | per-token expert streaming, CPU/Vulkan/CUDA; no layer-major slab |
+| deepseek-v4-in-c | 1.62-1.74 s/token with GPU (~0.6 tok/s) | n/a in the README | 3.2 GB RSS, correctness-first |
+| existing CPU methods | 12+ tok/s | 400+ tok/s | the bar on the CPU side |
+| **this engine on the 6700 XT** | **>= 60 tok/s (5x the CPU bar)** | **>= 2,000 tok/s (5x)** | dense + hot plan in VRAM, warm in 48 GB RAM, cold on NVMe; layer-major slab + 32-token HIP MoE |
+
+The exact split measured from the GGUF (not guessed):
+
+| part | bytes | detail |
+|---|---:|---|
+| dense trunk | **8.77 GB** | Q8_0 attention 6.60 GB, F16 token_embd 2.16 GB, F32/I32 11 MB |
+| experts | **48.70 GB** | gate+up IQ2_XXS 29.76 GB, down Q2_K 18.94 GB |
+| total | **57.46 GB** | 1,328 tensors; `tid2eid` values are 0..159 |
+
+The routed experts are 6 of **160** per layer, 43 layers. Gate/up are IQ2_XXS (2.16 MB per
+expert each), down is Q2_K (2.75 MB), so one token's route is 6 x 7.08 MB x 43 = **~1.83 GB
+of expert bytes**. The full expert set is 43 x 160 x 7.08 MB = **48.70 GB**. RAM 48 GB +
+VRAM 12 GB = 60 GB, so the file fits with ~2.5 GB headroom: 8.77 GB of dense in RAM leaves
+~39 GB of RAM for experts, and the card holds the remaining ~9.5 GB of experts (about **31
+experts per layer**) as the hot plan, plus workspace and the KV state. The alternative split
+(dense on the card, 11 experts/layer hot) is worse for the MoE; measure both.
+
+12 tok/s is ~22 GB/s; the 5x target (60 tok/s) is ~110 GB/s. The card's ~384 GB/s HBM plus
+PCIe 4.0 x16 (~32 GB/s) can serve that only if most active bytes come from VRAM, so the
+hot-expert plan is the whole game: calibrate the routing on the prompt, pin the top ~31
+experts per layer on the card, keep the rest in RAM, and let only the cold tail hit the
+NVMe. 2,000 tok/s prefill is 64K in 33 s; layer-major slabs read each expert once per layer
+and apply it to every routed pair, so the 48.7 GB of experts is read about once per prompt
+instead of once per token. The measured hit rate and tok/s are the acceptance test.
+
+How the numbers are reached:
+
+1. **Layer-major slab prefill** (2K-4K tokens): route all tokens of the slab, then run each
+   expert once over all its pairs with the 32-token `k_moe_gemm_k32`/`r2` kernels. This is
+   the same structure that gives the 35B 258 tok/s at 64K and the 122B 16 tok/s at 64K; the
+   per-token streaming engines re-read each expert for every token.
+2. **Hot-expert plan**: a calibration prompt records the routing histogram; the top experts
+   by use are pinned in RAM (and the hottest in VRAM), the rest are served by `xstore.c`'s
+   direct-I/O slot cache with prefetch of the next layer. 48 GB holds most of the 57.5 GB
+   file, so the miss path is the exception, not the rule.
+3. **Decode batching**: one token routes 6 experts per layer; acquire them as a union, run
+   the fused gate/up/down GEMM, prefetch layer L+1 while layer L computes, release.
+4. **Compressed attention**: raw 128-token ring + one compressed row per 4 (CSA) or 128
+   (HCA) tokens, indexer top-512. No O(N^2) at 64K; the KV state is a few hundred MB.
+5. **Validation**: top-5 against llama.cpp `deepseek4` (runnable here) and colibri's
+   satetensors engine where it loads; the CPU reference (`deepseek-v4-in-c`'s
+   `tools/dsv4_ref.py`, Apache-2.0) is the per-op oracle.
+
+## Reference implementations
+
+| source | what it gives us | can it run here? |
+|---|---|---|
+| llama.cpp `c81901a57` `src/models/deepseek4.cpp` | the exact V4-Flash graph, tensor names, HC/compressor/indexer math, MTP | yes (HIP/CPU build on this box); used as the top-5 oracle |
+| DeepSeek `DeepInfer` (github.com/deepseek-ai/DeepInfer, Apache-2.0, commit 68f0edb) | official production modules: `v4_modules/hc.py`, `mhc_ops.py` (pre/post/sinkhorn/head), `attn.py` (CSA/HCA/SWA), `compress.py`, `index_attn.py` (LID), `mlp.py` (MoE), `dflash.py`/`sampler` (DSpark), SWA replay, EPLB | **no**: SM100 CUDA 13.2 or Ascend 950 only, HF safetensors (not GGUF), V4.1-Flash modules; the custom kernels are CUDA/TileLang |
+| arXiv:2606.19348 (V4) | architecture, FP4 experts, mHC, CSA/HCA, efficiency | paper |
+
+DeepInfer is useful as a second, production-grade semantic reference for the parts that are
+shared with V4-Flash (mHC pre/post/sinkhorn, the compressor and indexer, DSpark scheduling,
+SWA-bounded replay) and confirms the llama.cpp formulas (the `mhc_pre_norm_fn` RMS group is
+the flattened `hc_mult*hidden`, `mhc_pre_split_mixes` produces 4 pre + 4 post + 16 comb,
+`mhc_post` is the same `x*post + residual@comb`). It is **not** a drop-in: it does not
+implement the V4.1-only engram/cross-layer/CED parts that this 0731 file does not have
+either, it cannot load a GGUF, and it cannot execute on gfx1031. Do not port its CUDA/TileLang
+kernels; port the formulas into `moe_mv.cu`-style HIP kernels and keep the streaming in
+`kindi/xstore.c` (the store is format-agnostic and the direct-I/O slot cache is exactly the
+"never resident" contract).
+
+The V4.1 report (arXiv:2609.19969) and DeepInfer's V4.1 modules are a **different model**:
+our file's metadata has no engram/PLE, no CED, per-layer indexer and ratio 4/128 CSA/HCA.
+Use them only where a formula is explicitly shared.
+
+## Dimensions (from the GGUF metadata)
+
+| field | value |
+|---|---|
+| blocks | 43 (plus 1 MTP block, `blk.43.nextn.*`) |
+| hidden | 4096 |
+| heads | 64, KV heads 1, head dim 512 (rope 64 + nope 448) |
+| q LoRA | `wq_a` 4096→1024, `attn_q_a_norm` 1024, `wq_b` 1024→64×512 |
+| KV | `wkv` 4096→512, `attn_kv_norm` 512 |
+| output LoRA | 8 groups, `wo_a` per group 4096→1024, `wo_b` 8192→4096 |
+| experts | **160 in this file** (K160; metadata says 256, the tensors are 160), top-6, shared 1, FFN 2048, SwiGLU clamp 10 |
+| gating | `sqrtsoftplus` (type 4), `expert_weights_norm`, scale 1.5 |
+| hash layers | 0, 1, 2 (`ffn_gate_tid2eid` [6, vocab]) |
+| compress ratios | `[0, 0, 4, 128, 4, 128, ...]` (layer 0/1 raw, even ≥2 CSA, odd ≥3 HCA) |
+| SWA | 128 for every layer |
+| indexer | 64 heads × 128, top-512 compressed rows |
+| hyper-connections | 4, Sinkhorn 20 iterations, eps 1e-6 |
+| rope | yarn, base 10000, factor 16, orig ctx 65536, beta fast 32 / slow 1; compressed paths base 160000 |
+| vocab | 129280 |
+| max ctx | 1,048,576 |
+
+## Tensor names (trunk)
+
+```
+token_embd.weight, output_norm.weight, output.weight,
+output_hc_base.weight (4), output_hc_fn.weight (16384,4), output_hc_scale.weight (1)
+blk.N.attn_norm.weight
+blk.N.attn_sinks.weight (64)
+blk.N.attn_q_a.weight (4096,1024), blk.N.attn_q_a_norm.weight (1024)
+blk.N.attn_q_b.weight (1024,32768), blk.N.attn_kv.weight (4096,512), blk.N.attn_kv_a_norm.weight (512)
+blk.N.attn_output_a.weight (4096,1024,8), blk.N.attn_output_b.weight (8192,4096)
+blk.N.hc_attn_{fn (16384,24), base (24), scale (3)}
+blk.N.hc_ffn_{fn,base,scale}
+blk.N.ffn_norm.weight
+blk.N.ffn_gate_inp.weight (4096,160)
+blk.N.exp_probs_b.bias (160)            # layers >= hash_layer_count
+blk.N.ffn_gate_tid2eid.weight (6,vocab, I32) # layers <  hash_layer_count
+blk.N.ffn_{gate,up,down}_exps.weight (160 experts; gate/up IQ2_XXS=16, down Q2_K=10)
+blk.N.ffn_{gate,up,down}_shexp.weight (shared expert)
+# ratio 4 layers only
+blk.N.indexer.proj.weight (4096,64)
+blk.N.indexer.attn_q_b.weight (1024,8192)
+blk.N.indexer_compressor_{kv,gate}.weight (4096,256)
+blk.N.indexer_compressor_ape.weight (256,4), blk.N.indexer_compressor_norm.weight (128)
+# ratio 4 and 128 layers
+blk.N.attn_compressor_{kv,gate}.weight (4096,1024 / 512)
+blk.N.attn_compressor_ape.weight (1024,4 / 512,128), blk.N.attn_compressor_norm.weight (512)
+# MTP
+blk.43.nextn.{eh_proj (8192,4096), enorm (4096), hnorm (4096),
+             embed_tokens, shared_head_head, shared_head_norm}
+```
+
+## Hyper-connections (HC)
+
+The residual stream is `x` of shape `[4096, hc=4, n_tokens]`, initialised by repeating the
+embedding 4 times. Each attention/FFN sublayer wraps in `hc_pre` / `hc_post`
+(`deepseek4.cpp:353` and `:411`):
+
+```
+flat      = x.reshape(16384, nt)
+flat_norm = rms_norm(flat, eps)                  # one norm over the 4 streams
+mixes     = hc_fn @ flat_norm                    # [24, nt]
+scale = hc_scale (3 values), base = hc_base (24 values)
+pre  = sigmoid(mixes[0:4]  * scale[0] + base[0:4])  + eps
+post = 2 * sigmoid(mixes[4:8] * scale[1] + base[4:8])
+comb = mixes[8:24] * scale[2] + base[8:24]       # [4,4] per token
+comb = sinkhorn(comb, eps, 20)
+cur  = sum_h pre[h] * x[:, h]                    # [4096, nt]
+```
+
+`hc_post` writes the next residual stream:
+
+```
+out[dst] = cur * post[dst] + sum_src residual[src] * comb[dst, src]
+```
+
+Sinkhorn (`deepseek4.cpp:316`): `comb = softmax(comb, axis=dst) + eps`; then column
+normalise (`/ (sum over dst + eps)`), then 19 times row-normalise and column-normalise.
+Column normalisation is over the destination axis; row normalisation over the source axis
+(the code permutes ne0/ne1, so mirror it with a test).
+
+Output head (`deepseek4.cpp:448`): `mixes = hc_head_fn @ rms_norm(flat)` (4 values),
+`pre = sigmoid(mixes * hc_head_scale + hc_head_base) + eps`,
+`cur = sum_h pre[h] * x[:, h]`; then `output_norm` (RMS) and `output` matmul.
+
+## Attention
+
+`deepseek4.cpp:878`. Scale is `1/sqrt(512)`; all layers use the 128-token sliding window,
+and layers with a non-zero compress ratio add compressed rows.
+
+```
+qr = wq_a @ x                       # 1024
+qr = rms_norm(qr, attn_q_a_norm)
+q  = wq_b @ qr                      # [512, 64]
+q  = rms_norm(q, eps)               # per head, no weight
+q  = rope(q, pos, 64 of 512, base 10000 or 160000 for compressed layers, offset 448)
+kv = wkv @ x                        # 512
+kv = rms_norm(kv, attn_kv_norm)
+kv = rope(kv, pos, ...)             # one KV head
+# attention over raw cache (last <=128 tokens) and compressed rows
+out = attn(q, k_all, v_all, mask, sinks) * ...
+out = derope(out, ...)              # inverse rope, same parameters
+out = reshape(out, [4096, 8 groups])
+oa  = wo_a[group] @ out[group]      # 4096 -> 1024 per group
+out = wo_b @ concat(oa)             # 8192 -> 4096
+```
+
+`attn_sinks` is one learned logit per head added to the softmax denominator (a virtual
+always-visible key). The Hadamard `k_rot` (`llama_mul_mat_hadamard`) is applied to q and k
+before the dot and inverted on the output; it is orthogonal, so an fp32 reference can omit
+it (verify against llama.cpp before relying on that).
+
+## Compression state
+
+Every layer has a raw 128-token KV ring. Layers with ratio `r != 0` also keep compressed
+rows:
+
+- **HCA, r=128** (`build_hca_compressed_kv_from_state`, `:470`): per token
+  `state_kv = attn_compressor_kv @ x` (512), `state_score = attn_compressor_gate @ x +
+  attn_compressor_ape[:, pos % 128]` (512). Every 128 tokens:
+  `w = softmax(state_score over the 128 rows)`, `comp = sum_r w[r] * state_kv[r]`,
+  `comp = rms_norm(comp, attn_compressor_norm)`,
+  `comp = rope(comp, block_pos, 64, base 160000, offset 448)`.
+- **CSA, r=4, overlap** (`build_overlap_compressed_kv_from_state`, `:517`): the state is
+  2×512 = 1024 (`coff=2`), APE is [1024,4]. A compressed row is produced from 8 consecutive
+  state rows: the previous 4 (`kv_prev`, `score_prev`) and the current 4 (`kv_cur`,
+  `score_cur`), concatenated to 8, softmax over the 8 scores, weighted sum of the 8 kv
+  halves -> 512, RMS norm, rope with base 160000 at the block position. The next block's
+  "previous" is this block's "current", hence the overlap.
+- **Indexer compressor, r=4** (same overlap code, `:1054`): `indexer_compressor_{kv,gate}`
+  4096→256 (2×128), APE [256,4], norm 128; produces a 128-d compressed key per 4 tokens.
+- **LID/indexer top-k** (`build_lid_top_k`, `:590`):
+  `indexer_q = indexer_attn_q_b @ qr` (64×128), rope 64 (base 160000, offset 64),
+  Hadamard; `indexer_weights = indexer_proj @ cur` (64) / sqrt(8192);
+  `score = sum_h ReLU(indexer_q[h] · indexer_k[h]) * indexer_weights[h]`;
+  top-512 compressed rows; the CSA attention mask allows the raw window plus only those
+  top-512 compressed rows.
+- Layers with ratio 0 (0 and 1) use the raw SWA cache only.
+
+At 64K the state is small: raw ring 128×512×43, CSA rows 16,384×512×21, HCA rows 512×512×21,
+indexer rows 16,384×128×21 (~0.3 GB fp32, less quantised). The per-token attention is over
+~640 keys, not 64K.
+
+## FFN
+
+`deepseek4.cpp:1279` and `llama-graph.cpp:2060`:
+
+```
+cur = rms_norm(hc_cur, ffn_norm)
+if layer < 3:  selected = tid2eid[token]                 # [6], no router, no bias
+else:
+    logits   = ffn_gate_inp @ cur                        # 160
+    scores   = sqrt(softplus(logits))
+    selection= scores + exp_probs_b                      # bias only for selection
+    selected = top-6(selection)
+    weights  = scores[selected]; normalise (clamp sum 6.1e-5); *= 1.5
+moe = sum_e weights[e] * down_e( silu(min(gate_e,10)) * clamp(up_e,-10,10) )
+shexp = down_s( silu(min(gate_s,10)) * clamp(up_s,-10,10) )
+ffn = moe + shexp
+```
+
+The shared expert is added unweighted. `exp_probs_b` is only a selection bias; the weights
+come from the unbiased scores. The SwiGLU clamp is `min(gate, 10)` and
+`clamp(up, -10, 10)` (`ggml-cpu/ops.cpp:3613`).
+
+## MTP block (DSpark candidate)
+
+`deepseek4.cpp:1361`. Block 43 is a full decoder layer with `nextn` glue:
+
+```
+e = rms_norm(token_embd[token], nextn.enorm)          # [4096], repeated 4x
+h = rms_norm(h_state, nextn.hnorm)                    # [16384]
+x = nextn.eh_proj @ concat(e, h)                      # 16384 -> 16384
+x = HC(attn/ffn as a normal layer)                    # ratio from compress_ratios[43]
+y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or output)
+```
+
+## Roofline with the real bus (192-bit, 384 GB/s; PCIe 4.0 x16 = 256 Gbit/s = 32 GB/s)
+
+The RX 6700 XT has a **192-bit** GDDR6 bus at 16 Gbps = **384 GB/s**, not 256-bit. The
+PCIe 4.0 x16 link is 256 Gbit/s total, ~32 GB/s in each direction. With 1.83 GB of expert
+bytes per token:
+
+| hot-plan hit fraction f (bytes from VRAM) | time/token | decode |
+|---:|---:|---:|
+| 0.25 | 44.1 ms | 22.7 tok/s |
+| 0.50 | 31.0 ms | 32.3 tok/s |
+| 0.70 | 20.5 ms | 48.8 tok/s |
+| 0.80 | 15.3 ms | 65.6 tok/s |
+
+`t = 1.83 GB * (f / 384 + (1-f) / 32)`. The dense attention + output head (~7.7 GB) must
+stay in VRAM for speed, leaving ~4.3 GB = **~14 experts/layer** on the card; the other 146
+experts/layer live in the 48 GB of RAM. 14/160 is 8.75% if routing is uniform, so 60 tok/s
+requires a **prompt-calibrated hot plan covering 70-80% of the routed bytes**, or
+speculative decoding (DSpark) to amortise the miss cost over accepted tokens. A 25-35 tok/s
+base plus 2x DSpark acceptance is the realistic path to 50-60 tok/s; the plain 60 tok/s
+claim needs the hot plan to be exceptionally concentrated.
+
+Prefill is different: layer-major slabs read the 48.7 GB expert set **once per prompt**
+(18.4 s at 2.65 GB/s) and the MoE compute is ~850 TFLOP for 64K. At the measured 2 TMAC/s
+(4 TFLOP/s) that is ~212 s -> ~300 tok/s; at 10 TMAC/s it is ~85 s -> ~770 tok/s; 2000
+tok/s needs ~26 TFLOP/s (near the int8 peak) or the shared-memory tiled GEMM. The 400
+tok/s CPU bar is the first target; 2000 tok/s is the stretch that depends on the tiled
+kernel. These numbers are the contract the engine must be measured against, not promises.
+
+## Resident RAM plan: MoE hot set first, then shrink
+
+The first non-test budget is the **whole RAM**, not a 0.3 GB cache. With
+`KINDI_XS_GB=36` the store fits **5,077 of 6,880 experts** (74%) and, with the page
+cache warm:
+
+```
+pass 1: 258 misses, 1914 MB, 0.196 s   (all six experts of all 43 layers)
+pass 2: 251 misses (7 hits), 1780 MB, 0.195 s, resident 521, fallbacks 0, rfail 0
+```
+
+At 40 GB it fits 5,641 of 6,880 (82%), but 40 GB + the dense + the process is at the
+48 GB commit limit (the 40 GB pass hit a memory-pressure failure); 36 GB is the safe
+initial budget and still leaves ~12 GB of headroom for the dense/page cache. The MoE
+only needs the **active 6 of 160 per layer**; the 36 GB cache + the hot plan covers the
+routed set, and the cold 26% streams from the NVMe at 2.65 GB/s (0.48 GB/token worst
+case). The engine will start with this full-RAM plan and shrink the cache only after the
+routing histogram says which experts are actually cold.
+
+CPU ceiling on this box: the dense 8.77 GB (7.6 GB excluding the one-row embedding) is
+read per token; at the measured DDR4 ~45 GB/s that is ~5 tok/s **before** any expert or
+compute cost. That is consistent with llama.cpp CPU at 1.2-1.7 tok/s (its page cache
+cannot hold the 57.5 GB file). The CPU-first target is therefore the ~5 tok/s memory
+ceiling with the 36 GB hot cache and a CPU expert kernel; the GPU (384 GB/s dense +
+hot experts in VRAM) is what takes decode to the 15-60 tok/s range and prefill to the
+slab/tiled-GEMM numbers. The RAM plan is the base the GPU path will reuse (the same
+xstore slots, copied to the GPU slots per layer).
+
+## Streaming store verified on Windows
+
+`tools/test_xstore_dsv4.py` registers all 43 expert layers (160 experts each) of the K160
+GGUF with `kindi/xstore.c`, starts a **0.30 GB** RAM budget (42 slots of 6.8 MB) and
+acquires six real experts of layer 0, then prefetches layer 1:
+
+```
+xstore: 42 of 6880 experts fit the cache (0.30 GB, 6.8 MB per slot), 8 I/O threads, 1024 KB reads
+acquire layer 0: miss 6, 0.016 s, 2651.9 MB/s
+byte-identical: True            # KINDI_XS_CHECK=1 compares every read with the mapping
+acquire again: miss 0 (cache hit), 0.0000 s
+prefetch layer 1: 6 reads
+acquire layer 1 after prefetch: miss 0, 0.017 s
+stats: experts_read 6 bytes 48.0 MB slots 42 resident 6
+```
+
+The 48.7 GB expert set is never resident; the store reads only the routed experts, with
+the 48 GB RAM cache and the 12 GB VRAM hot plan as the tiers above it. 2.65 GB/s is the
+NVMe's measured rate with the K2 64K run still reading the same disk.
+
+The Windows port had a real bug this exposed: MinGW's `open()` creates a **synchronous**
+handle, so `ReadFile` ignores the `OVERLAPPED` offset and the store would read from the
+file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (CreateFile with
+`FILE_FLAG_OVERLAPPED`) and `xstore.c` uses it for expert files on Windows. The read is
+still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
+64-bit file position. Linux keeps the existing `O_DIRECT` path.
+
+## GPU resident engine: 4.53 s -> 0.85 s/token (validated)
+
+`hip_moe/dsv4_gpu_resident.py` keeps the dense in VRAM, takes the six routed experts
+from the 28 GB xstore (host RAM, no disk), stages them with a parallel host copy into
+pinned memory + an async H2D into a persistent device slab, and uses pooled device
+buffers and the numpy attention. Same top-5 as the CPU/GPU references:
+
+```
+pos 0 tok 100 -> argmax 201 top5 [201, 271, 20, 12403, 539]  (5.20 s cold)
+pos 1 tok 200 -> argmax 982 top5 [982, 200, 1778, 1718, 835]  (0.85 s; upload 0.24, experts 0.10)
+```
+
+The reference engine was 4.53 s/token; the FFN dropped from 3.91 s to 0.34 s
+(0.24 staging + 0.10 kernels). Remaining 0.85 s: expert staging 0.24 (1.8 GB at
+7.5 GB/s through host memcpy + PCIe), expert kernels 0.10, dense gmvs 0.28 (7.7 GB at
+135 GB/s, plus ~0.2 s of per-call overhead), mHC 0.07, torch/cupy glue ~0.16.
+
+The 1.8 GB/token expert stream is the structural wall on a 12 GB card: with the 4 GB
+left after the 7.7 GB dense, a VRAM cache holds ~2.2 tokens of experts, and a 6-token
+verify pass needs a 6.3 GB union. Pinned source or PCIe cannot fix 1.8 GB/token to
+60 tok/s (that needs 108 GB/s of expert traffic); the byte reductions in the plan
+(4:8-sparse/low-bit experts, dense Q6/Q4) are the route, not more plumbing. The
+measured GPU decode ceiling with the current bytes is ~2-5 tok/s single-token and
+similar with the MTP verify (the union's 3.5x expert bytes offset the dense read
+amortisation).
+
+## GPU resident-engine cost model (measured, RX 6700 XT 12 GB)
+
+`tools/bench_gpu_dense.py` uploads the dense (attention q_a/q_b/kv/o_a/o_b, shared
+experts + the 129,280-row head = **7.70 GB in 5.5 s**) as the GGUF's own bytes and
+times a full 43-layer dense pass device-side with one sync:
+
+```
+T=1   dense 0.057 s  (135 GB/s effective weight read)  -> 17.5 tok/s dense-only
+T=6   dense 0.120 s                                     -> 50.2 tok/s dense-only
+T=32  dense 0.234 s                                     -> 136.6 tok/s dense-only
+expert layer (6 experts, 42 MB): 0.40 ms -> x43 = 17 ms/token compute
+1000 launches: 9.6 ms (9.6 us/launch)
+```
+
+Measured steady-state split of the existing engine (token 2): total **4.53 s** =
+FFN **3.91 s** + attention 0.51 s + head 0.28 s. The FFN is not the kernels: the
+routed experts are staged per layer through pageable `bytes` + `cp.asarray`
+(~42 MB/layer at ~2 GB/s) instead of pinned async copies; a sync is only 0.08 ms and
+a launch 9.6 us, so the 5.5 s is expert staging + per-call cupy buffers. Fixes, in
+order: pinned `upload_pinned` staging (or a VRAM expert hot cache), reusable device
+buffers per shape, then the device small math.
+
+The existing `hip_moe/test_deepseek4.py` is 5.5 s/token because every `gmv` does a
+`cp.asnumpy` D2H (about 1300 syncs/token), not because of the model: the same kernels
+run the whole dense in 57 ms device-side. The GPU plan, in order:
+
+1. **Resident dense** (7.7 GB VRAM) + one D2H per token (logits only).
+2. **Expert hot cache in VRAM** (~4 GB after the dense) + the 36 GB xstore as the
+   host backing; a 6-token verify pass needs the union (890 experts, 6.3 GB) which
+   does not fit, so hits are pinned by routing frequency and misses stream at
+   PCIe 32 GB/s (1.8 GB/token = 56 ms if nothing is resident).
+3. **GPU small math** (mHC/rope/rmsnorm/attention/compressor; the kernels already
+   exist in `moe_mv.cu` / `dsv41_gpu_fwd.cuh`) to remove the ~0.1 s/token CPU math.
+4. **MTP verify pass** at T=6: 120 ms dense + ~60 ms expert union (resident) + ~15 ms
+   launches = ~0.2 s/pass -> 30 tok/s raw, 7-13 tok/s at the measured acceptance.
+5. The 60 tok/s decode target needs the expert stream and/or dense below their
+   current bytes (4:8-sparse/low-bit experts, dense Q8->Q6/Q4) plus better MTP
+   acceptance; 2000 tok/s prefill is above this GPU's FLOPs for the 5.7 GMAC/token
+   dense alone and is not an achievable contract here.
+
+## CPU AVX2 kernels + MTP speculative decode (measured)
+
+### Kernels (`kindi/dsv4_cpu.c`)
+
+Q8_0/Q2_K/IQ2_XXS integer dots (vpmaddubsw + vpmaddwd, no dequantisation), with
+tight 1-token and 6-token register paths and `dsv4_mv_batch` (one weight load for
+N rows, the MTP verify kernel). Validated against the Python decoder:
+
+```
+dense q_a        Q8_0 1024x4096  rel 4.6e-07 cos 1.000000
+gate expert 136  IQ2  2048x4096  rel 4.4e-07 cos 1.000000
+down expert 136  Q2_K 4096x2048  rel 3.1e-07 cos 1.000000
+batch6 vs 6x single: maxdiff 0.0 (Q8), 1e-6 (IQ2/Q2K)
+q8_rows C vs numpy: q identical, scale identical
+```
+
+Hot-matrix micro-benchmark: Q8 1024x4096 **42.8 GMAC/s** single-token, **148 GMAC/s**
+for 6 tokens (a 4 MB matrix in L3); IQ2 expert 22 GMAC/s, Q2_K 18 GMAC/s. The engine
+per token is 0.9 s steady (dense Q8 0.52 s, experts 0.32 s, mHC 0.07 s), because the
+5.72 GB dense + 1.8 GB expert read per token is the floor; top-5 unchanged:
+token 100 [201,271,20,539,12403] (oracle [201,20,271,19,12403]) and token 200
+[982,200,1778,1718,835] identical to the GPU engine.
+
+### MTP drafter (`hip_moe/dsv4_mtp.py`)
+
+The 1.31 GB `deepseek4-dspark` file is a single DeepSeek-V3-style MTP block with the
+split eh_proj: `x[j] = e_proj(rms(emb,enorm)) + h_proj(rms(h[j],hnorm))`, one full
+K160 decoder layer (HC, raw SWA window 128 + sink, 160-expert MoE top6), then
+`hc_head` + the target norm/head. Tensor order checked by swapping e_proj/h_proj:
+correct 4/7 top-1 vs 0/5 swapped.
+
+```
+draft step 0.048-0.070 s (vs 0.90-1.00 s target token)
+teacher-forced top-1 50-57%, top-5 71-80% on natural text / greedy sequences
+```
+
+### Batched verify + TPP (`hip_moe/dsv4_tpp.py`)
+
+One verify pass runs `[token, d1..dK]` through the target with `dsv4_mv_batch`
+(dense read once) and groups tokens per expert (union 890/1548 = 57.5% for 6 tokens,
+mean 20.7/layer). Gate results:
+
+```
+6-token batch 2.37 s vs 6 serial 4.43 s = 1.87x   (batch per token 0.40 s vs 0.74 s)
+argmax parity 6/6, top5 overlap 4-5/5
+FFN with identical input: serial vs batch 5.03e-08
+oracle-draft verify: 6/6 argmax, stream identical
+compressor snapshot+replay is exact for committed prefixes
+```
+
+Greedy stream vs serial diverges only at near-ties: the batch's per-token float
+accumulation order re-quantises q8 activations (the engine's established 1e-2
+end-to-end noise vs the oracle), flipping occasional argmaxes. The batch engine is
+self-consistent (causal, same arithmetic for n>=2), so the speculative output is
+exact for *that* engine; it is not bit-identical to the serial engine.
+
+TPP economics on the CPU (14-token prompt, K drafts, measured):
+
+```
+K=5: 2.37 s/pass, 0.62 accepted/round -> 0.51 tok/s
+K=1: 1.11 s/pass, 0.50 accepted/round -> 1.25 tok/s   (serial 1.27 tok/s)
+```
+
+The pass pays the 5.72 GB dense read, but the CPU also pays 6x the *compute*, and
+the IQ2/Q2K expert kernels are 18-22 GMAC/s. On the CPU the TPP therefore breaks
+even. On the GPU the same pass reads 6.6 GB of dense at ~384 GB/s (17-19 ms) while
+46 GMAC at int8 is ~1 ms, so the batched read dominates and K+1 tokens per pass is
+the 40-60 tok/s lever; the MTP (0.05 s/step on CPU) is 1/20th of a target token.
+
+## CPU-first engine validated (28 GB xstore)
+
+`hip_moe/test_deepseek4_cpu.py` runs the whole 43-layer K160 on the CPU: the int8 kernels
+for every dense/expert matrix, the reference mHC/rope/attention, and the 28 GB xstore
+resident cache. Two real tokens:
+
+```
+xstore: 3,949 of 6,880 experts (28 GB, 6.8 MB/slot), 8 I/O threads
+pos 0 tok 100 -> argmax 201 top5 [201,271,20,539,12403]  3.3 s  miss 258, 0 fallbacks, 0 rfail
+pos 1 tok 200 -> argmax 982 top5 [982,200,1778,1718,835]  2.9 s  miss 217, 0 fallbacks, 0 rfail
+```
+
+Token 100 has the oracle's argmax and 4/5 top-5 (`[201,20,271,19,12403]`); token 200 is
+identical to the GPU engine. The 28 GB budget is clean (the 31 GB first token was clean,
+the second token hit the 48 GB commit limit; 36 GB showed 40 fallbacks/305 read failures).
+Making `mv` point directly into the model mapping (zero copy, no `W.raw` bytes) cut the
+first token from 8.3-8.9 s to 3.3 s; the steady state is 2.9 s (0.34 tok/s) with the
+scalar int8 dot.
+
+## The MTP drafter: the `deepseek4-dspark` 1.3 GB file
+
+The main K160 GGUF has **no** `blk.43`/nextn/dspark tensors; the drafter is the separate
+`E:\DeepSeek-V4-Flash-0731-K160-REAP-MTP-IQ2XXS-w2Q2K-AttnQ8-SExpQ8-ROCm.gguf`:
+
+```
+arch deepseek4-dspark, 32 tensors, 1.3 GB
+dspark.block_size 5, markov_rank 256, noise_token_id 128799,
+dspark.target_layer_ids [40, 41, 42], stage_count 1, n_layers 1
+```
+
+Tensors: a full MTP decoder layer (`mtp.0.attn_q_a/q_b/kv`, `attn_output_a/b`, `attn_sinks`,
+q/kv norms, `hc_attn_*`, `hc_ffn_*`, `ffn_{gate,up,down}_exps` 160 experts IQ2/Q2K,
+`ffn_{gate,up,down}_shexp`, `ffn_gate_inp`, `exp_probs_b`, norms) plus the MTP glue
+`e_proj` [4096,4096], `h_proj` [4096,4096], `enorm`/`hnorm` [4096], `norm` [4096],
+`hc_head_fn/base/scale`. The `e_proj`/`h_proj` are the split of the main MTP's `eh_proj`
+(concat of the token-embedding norm and the hidden norm).
+
+Forward (llama.cpp `graph_mtp` + the split):
+
+```
+x = e_proj(rms(emb[token], enorm)) + h_proj(rms(h_state, hnorm))
+x = HC attn pre/norm -> attention (raw SWA + target-layer 40-42 context) -> HC post
+x = HC ffn pre/norm  -> 160-expert MoE + shared (SwiGLU clamp 10) -> HC post
+x = hc_head -> norm -> the main output head -> draft logits
+```
+
+The DSpark block is 5 tokens; the target verifies the drafts in one `dg_forward_split`
+style pass (the dsv41 pipeline). The `target_layer_ids` [40,41,42] are the target's
+attention inputs used to condition the draft.
+
+## CPU TPP with the MTP batch
+
+The verify pass of K+1 tokens through the target reads the 8.77 GB dense matrix **once**
+and applies it to K+1 activations; the batch MV (`dsv4_mv_batch`: one weight row, K
+activations) amortises the dense read. A 5-token pass at ~3 accepted tokens costs
+~0.2 s dense read + (K+1) x compute instead of (K+1) x the serial 2.9 s. At the current
+scalar int8 (~0.3 s/token compute) the pass is ~2 s vs ~17 s serial, and the AVX2/batch
+makes the compute ~0.1 s/token. The MTP layer itself is one extra decoder layer per
+draft (the 1.3 GB `mtp.0` weights, IQ2/Q2K) and is computed on the same batch path.
+
+## MTP / batch: the dense read is the CPU wall, the verify pass amortises it
+
+The 8.77 GB dense is read per token; at 2.9 s/token the CPU engine is compute-bound on
+the scalar int8 dot now, but the dense read (8.77 GB at DDR4 ~45 GB/s = 0.2 s) is the
+floor. The model's **MTP head** (the nextn layer / the 1.3 GB `deepseek4-dspark` file)
+is the lever: a speculative verify pass of K+1 tokens through the target reads the dense
+matrix **once** and applies it to K+1 activations, so the batch kernel amortises the
+dense read while the compute grows K+1. A 5-token pass at ~3 accepted tokens is ~1.5-2x
+the serial per-token time instead of 5x, i.e. the tokens-per-pass (TPP) gain the user
+asked for. The order is: AVX2 int8 (the 2 ms/matrix scalar dot to ~0.3 ms), the K-token
+batch MV (one weight row, K activations), then the MTP/DSpark verify pass and acceptance
+measurement; the GPU dense/hot path and the CSA/HCA+indexer for 64K follow.
+
+## CPU int8 kernels validated (no weight dequantisation)
+
+`kindi/dsv4_cpu.c` does the integer dot **directly on the stored GGUF blocks** for
+Q8_0 (34 B/32), Q2_K (84 B/256) and IQ2_XXS (66 B/256); only the native F16/F32 dense
+values are read as floats. On real matrices (`tools/test_dsv4_cpu.py`, 6-core CPU):
+
+```
+gate expert 136  IQ2_XXS 2048x4096  C 0.0020 s  python 0.097 s  rel 4.5e-07  cos 1.000000
+down expert 136  Q2_K    4096x2048  C 0.0013 s  python 0.139 s  rel 3.2e-07  cos 1.000000
+dense q_a        Q8_0    1024x4096  C 0.0006 s  python 0.012 s  rel 4.5e-07  cos 1.000000
+```
+
+The C is 25-100x the Python dequant+matmul because it never materialises the float
+matrix. This is the CPU-first engine's kernel: a token is 258 expert matrices + ~43
+layers of dense Q8; the 2 ms/1.3 ms per expert gives ~0.9 s/token single-threaded
+before AVX2/threads, with the hot 36 GB cache feeding the slots. The remaining CPU
+wall is the 8.77 GB dense read at DDR4 (~5 tok/s); the GPU dense/hot path is the next
+tier.
+
+`lyogavin/airllm` is a useful reference for the layer-wise loading + prefetch/overlap
+(load a layer, compute, free, prefetch the next); its whole-layer granularity re-reads
+the 57.5 GB per token, so our expert-level hot plan is the finer version. The prefetch
+pattern maps to the xstore `xs_prefetch`/copier design already in the repo.
+
+## GPU expert path validated
+
+`hip_moe/test_dsv4_moe.py` runs layer 0's real six routed experts (IQ2_XXS gate/up,
+Q2_K down) through the per-token GPU kernels and compares against the CPU reference:
+
+```
+gate/up vs ref:            rel 2.9016e-07  cos 1.000000
+down vs GPU-he ref:        rel 2.2228e-07  cos 1.000000
+gate/up clamp(10) vs ref:  rel 2.9476e-07  cos 1.000001  (gate_max 16.65, up_max 15.92)
+GPU vs float32 ref:        rel 1.0202e-02  cos 0.999948
+```
+
+The 0.009 of the end-to-end float32 comparison is the q8 activation (the engine's
+chosen path), not the kernels: with the intermediate `he` quantised exactly as the
+engine does, both kernels agree to 2e-7. The DeepSeek SwiGLU clamp is implemented in
+`k_moe_gate_upT` / `k_moe_gate_up_multi8` (default `limit=0` keeps Qwen4/122B exactly
+as before) and in a new `k_moe_silu_mul_clamp` for the slab path; the scaled test above
+has gate/up above 10 and still matches at 2.9e-7.
+
+## The K160 metadata bug and the mature-engine baselines
+
+The file says `deepseek4.expert_count = 256` while every expert tensor is 160
+(`ffn_gate_inp` [4096,160], gate/up/down [..,160]). llama.cpp refuses it:
+
+```
+check_tensor_dims: tensor 'blk.0.ffn_gate_inp.weight' has wrong shape;
+expected 4096, 256, got 4096, 160
+```
+
+`tools/fix_dsv4_expert_count.py` patches the uint32 (offset 1723) from 256 to the tensor
+shape (160) after backing up the whole 5,334,719-byte metadata prefix; `--restore` puts it
+back. With the fix, llama.cpp `c81901a57` loads and runs the K160 file. Measured on this
+box, 8 generated tokens, greedy:
+
+| path | prompt | generation |
+|---|---:|---:|
+| llama.cpp CPU (`-ngl 0`) | 1.3 tok/s | **1.7 tok/s** |
+| dense on GPU + experts on CPU (`-ngl 99 --cpu-moe`) | 0.9 | 1.5 |
+| 41 CPU MoE layers, 2 GPU (`-ngl 99 --n-cpu-moe 41`) | 0.9 | 1.5 |
+
+The generic loader has no per-expert hot plan: `--cpu-moe`/`--n-cpu-moe` are per layer, so
+the 12 GB card cannot keep the 48.7 GB expert set and the CPU experts dominate. Our
+per-expert engine is the only path to the 60/2000 contract:
+1.83 GB of active expert bytes per token; the hot plan must put 26-31 experts/layer
+(~6-7.5 GB) in VRAM, with the dense on the card too. If the Q8 attention (6.6 GB) is
+re-quantised to Q6/Q4, 6-8 GB is freed for experts; that plus a 70-80% hot hit rate is
+what makes >60 tok/s possible. 2000 tok/s prefill needs the 850 TFLOP of MoE at ~26
+TFLOP/s int8 and the 48.7 GB expert set read once per prompt, which is the shared-memory
+tiled GEMM + layer-major slab. The generic 1.5 tok/s results do not test either.
+
+## First full-token engine vs the CPU oracle
+
+`hip_moe/test_deepseek4.py` ran all 43 layers of token 100 (dense Q8/F16 bytes on the GPU,
+the validated IQ2_XXS/Q2_K expert path, CPU mHC/rope/attention):
+
+```
+engine:   argmax 201  top5 [201, 271, 20, 12403, 539]   37.5 s (incl. first load/JIT)
+oracle:   argmax 201  top5 [201, 20, 271, 19, 12403]    181.1 s (kindi/deepseek4_ref.py)
+```
+
+Same argmax, 4/5 of the top-5, and the two swapped positions are the q8 activation noise
+already quantified above (1.0e-2 on the expert half). The engine is correct end to end at
+the first-token level; the next work is speed (it is a per-token prototype, not the 15-20
+tok/s path) and the compressor/indexer for positions >= 4 / 128.
+
+## Reference loader smoke test (real weights)
+
+`kindi/deepseek4_ref.py` loads the K160 GGUF lazily. A real layer-0 pass (token 100,
+hash routing, dense attention with the sink, six routed experts, shared expert) gives
+attention |x| 127.0, FFN |x| 16.9, layer-0 |h| 16.1, no NaNs, in 6.6 s on the CPU. The
+router/hash table returns `[136, 152, 73, 151, 55, 112]` for that token. The adapted
+hc_pre/hc_post/route/compress functions are bit-identical to the upstream
+`deepseek-v4-in-c/tools/dsv4_ref.py` on synthetic tensors (0.0 max diff). The full
+43-layer top-5 oracle run is the next step when the K2 64K run frees RAM.
+
+The K2 run itself is on the HIP **compute** engine (`eng_3_compute`), not the 3D engine:
+the process-level counter showed pid 700 at 132.5% compute utilization, while the 3D
+engine samples belong to the desktop/UI. The card was at 72 C and 7.2/12 GB, so the 64K
+prefill is not overwhelming it; Task Manager's engine graphs are misleading on Windows.
+
+## Porting plan
+
+1. **CPU oracle** `kindi/deepseek4_ref.py`: mmap the GGUF, decode IQ2_XXS/Q2_K experts with
+   the existing `moe_iq`/`qwen4exp_quant` decoders, implement HC + attention + hash routing
+   for a short prompt. A 2-token prompt exercises everything except the compressors (raw
+   window only); 128/129 tokens exercise HCA and the CSA/indexer.
+2. **Oracle logits** from llama.cpp `c81901a57` CPU (`--n-gpu-layers 0 -c 256 -n 1`, default
+   mmap = demand paging, no `--no-mmap`, no `--mlock`) on the same token ids; it already has
+   `deepseek4` and the local HIP build confirms the file is loadable. The oracle is only for
+   top-5 validation, not the engine design.
+3. **HIP kernels**: reuse `moe_block_acc` (types 8, 10, 16 already decode), the q8
+   activation path, `gemm_k32` for the 6-expert pairs, and add the small dense ops (HC,
+   compressor, indexer top-k, sinks) as CUDA/HIP kernels.
+4. **Caches**: raw ring 128; per-layer CSA/HCA compressed rows and indexer keys; then 64K
+   and beyond.
+5. **MTP/DSpark** after the trunk matches.
+
+The absolute floor on the 12 GB card is the expert streaming: 6 of 256 experts per layer,
+43 layers, IQ2_XXS/Q2_K, about 2.2 GB of expert bytes per token. At 2.4 GB/s that is
+~0.9 s/token if no byte is reused; the engine's job is to overlap the read of layer L+1
+with the compute of layer L, as the V4 report's fused MoE kernel does, and to keep the
+dense trunk and the current slot set resident. At no point is the 57.5 GB file resident in
+RAM or VRAM.
+
+## Validation notes
+
+- The 57.5 GB file's tensors are types `0,1,8,10,16,26`; `moe_block_acc` already has
+  Q2_K (10) and IQ2_XXS (16) branches, and the 122B/REAP work exercised them.
+- `dsv41` must not be used for this file (engram/PLE keys + MXFP4 assumption).
+- The GGUF metadata keys above were read from this exact file, not from the 552B model.

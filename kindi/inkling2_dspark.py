@@ -2,6 +2,7 @@
 import ctypes
 import hashlib
 import os
+import shutil
 import subprocess
 
 import numpy as np
@@ -51,6 +52,17 @@ class _DsModelSpec(ctypes.Structure):
         ("vocab_pad", ctypes.c_int),
         ("max_ctx", ctypes.c_int),
         ("layers", _DsLayerSpec * DS_NL),
+        # new-layout (markov_ctx) fields, appended to keep the old ABI
+        ("layout", ctypes.c_int),
+        ("token_norm", ctypes.c_void_p),
+        ("markov_ctx_mix", ctypes.c_void_p),
+        ("markov_ctx_norm", ctypes.c_void_p),
+        ("markov_w2", ctypes.c_void_p),
+        ("markov_w2_b", ctypes.c_void_p),
+        ("mask_rows", ctypes.c_int),
+        ("ctx_mix", ctypes.c_void_p * DS_NL),
+        ("ctx_norm", ctypes.c_void_p * DS_NL),
+        ("mask_ty", ctypes.c_int),
     ]
 
 
@@ -77,6 +89,10 @@ def _compile_dspark():
         if p.returncode != 0:
             raise RuntimeError("dspark gcc failed:\n%s" % p.stderr.decode("utf-8", "replace"))
         os.replace(tmp, so)
+    if os.name == "nt":   # MinGW's libgomp/libgcc live next to gcc, not on the default DLL path
+        gcc_dir = os.path.dirname(shutil.which("gcc") or "")
+        if gcc_dir:
+            os.add_dll_directory(gcc_dir)
     lib = ctypes.CDLL(so)
     lib.ds_init.argtypes = [ctypes.POINTER(_DsModelSpec), ctypes.c_int]
     lib.ds_init.restype = ctypes.c_void_p
@@ -156,15 +172,45 @@ class DSparkDrafter(object):
             return int(arr.ctypes.data)
 
         spec = _DsModelSpec()
-        spec.fuse = ptr_f32("dspark_fuse.weight")
-        spec.dspark_norm = ptr_f32("dspark_norm.weight")
-        spec.mask_embd = ptr_f32("mask_embd.weight")
-        spec.output_norm = ptr_f32("output_norm.weight")
-        spec.hidden_out_w = ptr_u16("dspark_hidden_out.weight")
-        spec.hidden_out_b = ptr_f32("dspark_hidden_out.bias")
-        spec.joint_proj_w = ptr_u16("joint_proj.weight")
-        spec.joint_proj_b = ptr_f32("joint_proj.bias")
-        spec.markov_w1 = ptr_u16("markov_w1.weight")
+        is_new = ("markov_ctx_norm.weight" in self.tmap) and ("dspark_fuse.weight" not in self.tmap)
+        self.layout = 1 if is_new else 0
+        if is_new and cpu:
+            raise RuntimeError("the markov_ctx layout is implemented by DFlashEngine (Engine.load_drafter), "
+                               "not by the legacy DSparkDrafter")
+        if is_new:
+            spec.fuse = 0
+            spec.dspark_norm = ptr_f32("markov_ctx_norm.weight")
+            spec.mask_ty = int(self.tmap["mask_embd.weight"][1])   # 0 F32, 30 BF16 (both exports exist)
+            spec.mask_embd = ptr_u16("mask_embd.weight") if spec.mask_ty == 30 else ptr_f32("mask_embd.weight")
+            spec.output_norm = ptr_f32("output_norm.weight")
+            spec.hidden_out_w = 0
+            spec.hidden_out_b = 0
+            spec.joint_proj_w = ptr_u16("joint_proj.weight")
+            spec.joint_proj_b = ptr_f32("joint_proj.bias")
+            spec.markov_w1 = ptr_u16("markov_w1.weight")
+            spec.markov_w2 = ptr_u16("markov_w2.weight")
+            spec.markov_w2_b = ptr_f32("markov_w2.bias")
+            spec.layout = 1
+            spec.token_norm = ptr_f32("token_embd_norm.weight")
+            spec.markov_ctx_mix = ptr_f32("markov_ctx_mix.weight")
+            spec.markov_ctx_norm = ptr_f32("markov_ctx_norm.weight")
+            spec.mask_rows = 7
+            for l in range(DS_NL):
+                spec.ctx_mix[l] = ptr_f32("blk.%d.ctx_mix.weight" % l)
+                spec.ctx_norm[l] = ptr_f32("blk.%d.ctx_norm.weight" % l)
+        else:
+            spec.fuse = ptr_f32("dspark_fuse.weight")
+            spec.dspark_norm = ptr_f32("dspark_norm.weight")
+            spec.mask_embd = ptr_f32("mask_embd.weight")
+            spec.output_norm = ptr_f32("output_norm.weight")
+            spec.hidden_out_w = ptr_u16("dspark_hidden_out.weight")
+            spec.hidden_out_b = ptr_f32("dspark_hidden_out.bias")
+            spec.joint_proj_w = ptr_u16("joint_proj.weight")
+            spec.joint_proj_b = ptr_f32("joint_proj.bias")
+            spec.markov_w1 = ptr_u16("markov_w1.weight")
+            spec.layout = 0
+            spec.mask_rows = 1
+            spec.mask_ty = 0
         spec.vocab_pad = self.vocab_pad
         spec.max_ctx = self.max_ctx
 
@@ -174,7 +220,7 @@ class DSparkDrafter(object):
             ls.attn_k_ctx = ptr_q8(p + "attn_k_ctx.weight")
             ls.attn_v_ctx = ptr_q8(p + "attn_v_ctx.weight")
             ls.attn_k_ctx_norm = ptr_f32(p + "attn_k_ctx_norm.weight")
-            ls.dflare_norm = ptr_f32(p + "dflare_norm.weight")
+            ls.dflare_norm = ptr_f32(p + ("ctx_norm.weight" if is_new else "dflare_norm.weight"))
             ls.attn_norm = ptr_f32(p + "attn_norm.weight")
             ls.attn_q = ptr_q8(p + "attn_q.weight")
             ls.attn_k = ptr_q8(p + "attn_k.weight")

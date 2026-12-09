@@ -1,4 +1,4 @@
-"""Tensor-core decode and speculative decoding for the one-card plan engine (sm_80+, KINDI_TC=1; on Pascal sm_61
+﻿"""Tensor-core decode and speculative decoding for the one-card plan engine (sm_80+, KINDI_TC=1; on Pascal sm_61
 the same plans run the dp4a kernels of tcp.cu, bit-identical products).
 
 One plan per token count T = 1 .. 8: T tokens at positions pos .. pos + T - 1 in one pass, every matrix product an
@@ -180,6 +180,11 @@ class SpecKernels(object):
         tcs = "#define TC_INC %d" % (inc == "1" or (inc != "0" and known)) + chr(10) + tcs   # tc.cu tc_dig (bit-identical)
         pas = not hip and _tc.pascal()
         names = _tc.NAMES_PASCAL if pas else _tc.NAMES + (() if hip else _tc.NAMES_B2)
+        if hip and not pas:                      # the biased udot4 family (tc_hip.cu: exact, 1.52x the dot pipe)
+            names = names + ("k_tc_pack13", "k_td_lut81", "k_tc_q8_i4n",
+                             "k_tc_mv_i4_2", "k_tc_mv_i4_4", "k_tc_mv_i4_8",
+                             "k_td_seti4", "k_tc_q8_i4", "k_tc_mv16", "k_tc_mv16p", "k_tc_mv16up", "k_tc_mv2u", "k_tc_mv4u", "k_tc_mv8u",
+                             "k_tc_mv3_2u", "k_tc_mv3_4u", "k_tc_mv3_8u")
         if pas:
             # Pascal (sm_61): tcp.cu, the same products with dp4a on the pl layout; tca.cu (k_att_tc_T) is mma.sync
             # only. Compiled for the card itself (no PTX patch).
@@ -218,6 +223,13 @@ class SpecKernels(object):
             setattr(self, k, w)
         self.mv = {2: self.k_tc_mv2, 4: self.k_tc_mv4, 8: self.k_tc_mv8}
         self.mv3 = {2: self.k_tc_mv3_2, 4: self.k_tc_mv3_4, 8: self.k_tc_mv3_8}
+        if hip and not pas:
+            self.mv16 = self.k_tc_mv16
+            self.q8_i4 = self.k_tc_q8_i4
+            self.mvp = {16: self.k_tc_mv16p}
+            self.mvup = {16: self.k_tc_mv16up}
+            self.mvu = {2: self.k_tc_mv2u, 4: self.k_tc_mv4u, 8: self.k_tc_mv8u}
+            self.mv3u = {2: self.k_tc_mv3_2u, 4: self.k_tc_mv3_4u, 8: self.k_tc_mv3_8u}
         if not (hip or pas):
             self.mvb = {2: self.k_tc_mv2b, 4: self.k_tc_mv4b, 8: self.k_tc_mv8b}
             self.mv3b = {2: self.k_tc_mv3b_2, 4: self.k_tc_mv3b_4, 8: self.k_tc_mv3b_8}
@@ -432,6 +444,13 @@ def tune(s, R, C, rowpar=None):
         else:
             cfg = (2, 1) if not rowpar else (8 if NU > 8 else 4, min(NU, 6))
             nw = tc_nw(s)
+            if not rowpar and R // 16 >= 4096:
+                # a very tall product (the output head: 248320 rows) is not a small-R matvec: measured on the
+                # 6700 XT, nw=8 runs the head at 240 GB/s against nw=2's 182, and the head is read in every
+                # token and every draft. Only the warps per block change, so the tiles and the bits do not.
+                # (Giving every other non-row-parallel shape nw=4 was timed too: no change on the 27B and
+                # -1% on the 2B, so it is not done here.)
+                nw = nw or 8
             if nw:                               # warps per block only: the same tiles and splits, the same bits
                 cfg = (nw, cfg[1])
         cache[(R, C)] = cfg
@@ -606,13 +625,16 @@ def _reserve_card(eng, s):
             tune3(s, [int(s.w[n][2]) for n in names], int(s.w[names[0]][3]))
 
 
-def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None):
+def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None, norm=False):
     """aout: where the argmaxes go (default the AOUT buffer); tokp: T = 1 only, the token id is read from this device
     int (a draft step chained to the step before) instead of a plan argument. slots (decode slots, kindi/slots.py): a
     list of T state sets {M, conv, Kq, Kd, Vq, Vd}; row k is one token of slot k at its own position (plan variables
     p<k>, q<k> = the positions its attention reads, w<k> = the GDN write-back flag), and the per-token parts are the
     T = 1 decode launches on that slot's state"""
     tp, K, SK, b = s.tp, s.k, s.sk, s.tcb
+    if os.environ.get("KINDI_TC_I4", "0") == "1" and not getattr(s, "_i4", False):
+        SK.k_td_seti4((1,), (1,), (i32(1),))          # 15-level activations, for the quality measurement
+        s._i4 = True
     D, HB, HK, HD = s.D, s.HB, s.HK, s.HD
     NK, NV, NH, NHKV, NFF, CC = s.NK, s.NV, s.NH, s.NHKV, s.NFF, s.CONV_CH
     work = b["work"]
@@ -671,12 +693,18 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None):
             return 1
         nw, sp = tune(s, R, C)
         if quant:
-            P.add(SK.k_tc_q8, (NG, T), (128,), (X, i32(ldx), XQ, XS, XA, i32(NG), TT) +
+            q8 = SK.q8_i4 if (os.environ.get("KINDI_TC_I4", "0") == "1" and getattr(SK, "q8_i4", None) is not None) else SK.k_tc_q8
+            P.add(q8, (NG, T), (128,), (X, i32(ldx), XQ, XS, XA, i32(NG), TT) +
                   (() if cp.cuda.runtime.is_hip or _tc.pascal(s.card) else (hp,)))   # (tcp.cu / tc_hip.cu: no hp)
         gx = (R // 16 + nw - 1) // nw
         mv = SK.mv
         if getattr(s, "w2", None):                 # the b2 layout: the same products, bit for bit
             Wt, mv = s.w2[name], SK.mvb
+        elif (T >= 2 and os.environ.get("KINDI_TC_UDOT4", "0") == "1"
+              and getattr(SK, "mvu", None) is not None):
+            # opt-in only: measured a net loss as the default - the digit-sum extraction and the XOR staging
+            # cost ~5 ms per pass while the dots it speeds up are worth less (K=2 51.1 sdot4 vs 42.2 udot4)
+            mv = SK.mvu
         if sp == 1:
             P.add(mv[nw], (gx, 1), (32 * nw,), (Wt, Yo, i32(R), i32(nug(C) | HPB), XQ, XS, XA, TQ))
             return 1
@@ -699,6 +727,9 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None):
         mv3 = SK.mv3
         if getattr(s, "w2", None):
             ws, mv3 = [s.w2[n] for n in names], SK.mv3b
+        elif (T >= 2 and os.environ.get("KINDI_TC_UDOT4", "0") == "1"
+              and getattr(SK, "mv3u", None) is not None):
+            mv3 = SK.mv3u
         P.add(mv3[nw], (sum(R // 16 for R in Rs) // nw + 1,), (32 * nw,), mv3_args(ws, outs, Rs, nug(C) | HPB, XQ, XS, XA,
                                                                                   2 * T if HP else T))
 
@@ -958,8 +989,10 @@ def build_plan(s, T, head, wb, aout=None, tokp=None, slots=None):
             tadd(_Fn(_dsp.feat_kernel()), (D + 255) // 256, (256,),
                  (st["h"], PART if add > 1 else Y, b["FEAT"], i32(D), i32(add), i32(_dsp.LAYERS.index(il)), i32(_dsp.NSLOT)),
                  (D, max(add, 1) * D))
-    if head:
+    if head or norm:
+        # head: the logits; norm: only the final h_nextn rows in XN (the MTP head's prompt catch-up)
         mixin("output_norm.weight")
+    if head:
         gemm(s.head_name, XP, work, b["YH"], False)
         tadd(SK.k_argmax_T, 1, (1024,), (b["YH"], i32(s.R_head), b["AOUT"] if aout is None else aout), (s.R_head, 1))
     return P
@@ -1012,10 +1045,11 @@ def build(eng, log):
     for s in eng.cards:
         with cp.cuda.Device(s.card):
             s.tc_plans = {}
+            want = _mtp_prompt_rows()
             for T in range(1, TMAX + 1):
                 for head in (True, False):
                     wb = 0 if (head and T > 1) else 1
-                    s.tc_plans[(T, head)] = Graph(build_plan(s, T, head, wb))
+                    s.tc_plans[(T, head)] = Graph(build_plan(s, T, head, wb, norm=(want and not head)))
             s.tc_commit = Graph(build_commit(s))
     s = eng.cards[0]
     eng.tc = True
@@ -1077,6 +1111,16 @@ def _known(self, toks):
         i += 1
     if i < len(toks) or len(h) > len(toks):
         _hist_set(self, i, list(toks[i:]))
+    mt = getattr(self, "mtp", None)
+    if mt is not None:
+        mt.clear_stage()                     # the restored state is not the prompt the stage was read from
+
+
+def _mtp_prompt_rows():
+    """the MTP head is requested (it is attached after the plans are built): its prompt catch-up needs the
+    final h_nextn rows of the prompt, so the T <= 8 feed plans compute the output norm too"""
+    return (os.environ.get("KINDI_SPEC", "0") in ("mtp", "auto") and bool(os.environ.get("KINDI_MTP_HEAD"))
+            and os.environ.get("KINDI_MTP_CATCHUP", "1") != "0")
 
 
 def _spec_flush(self):
@@ -1276,6 +1320,11 @@ def tc_step(self, tok, pos):
     run(self, [tok], pos, True)
     best = argmaxes(self, 1)[0]
     if mt is not None:
+        if mt.catchup and mt.cap_n:
+            # the prompt's last row finishes the staged window: decode it as the head's history (the staged
+            # rows pair h_p with x_{p+1}, so the token just read completes the last pair)
+            mt.stage_rows(pos, [tok], self.cards[0].tcb["XN"], 1)
+            mt.catchup_prefill()
         mt.seen(pos, 1, [best])
     if G is not None:
         G.note(False, 1, G.span(t0))
@@ -1288,9 +1337,12 @@ def tc_step(self, tok, pos):
 def tc_feed(self, tok, pos):
     _spec_flush(self)
     _hist_set(self, pos, [tok])
-    if getattr(self, "mtp", None) is not None:
-        self.mtp.gap()
+    mt = getattr(self, "mtp", None)
+    if mt is not None:
+        mt.gap()
     run(self, [tok], pos, _mtp.DUMP is not None)
+    if mt is not None and mt.catchup:
+        mt.stage_rows(pos, [tok], self.cards[0].tcb["XN"], 1)
 
 
 def tc_feed_batch(self, toks, pos):
@@ -1309,10 +1361,13 @@ def tc_feed_batch(self, toks, pos):
                     self.dspine.ingest(self.cards[0].tcb["FEAT"], pos + i, n)
             i += n
         return
+    mt = getattr(self, "mtp", None)
     i = _chunk.feed(self, toks, pos)             # whole chunks first (tensor-core GEMMs), the rest T <= 8 at a time
     while i < len(toks):
         n = min(TMAX, len(toks) - i)
         run(self, toks[i:i + n], pos + i, False)
+        if mt is not None and mt.catchup:
+            mt.stage_rows(pos + i, toks[i:i + n], self.cards[0].tcb["XN"], n)
         i += n
 
 
@@ -1789,6 +1844,10 @@ def install(log=print):
         if not (ok and load_stream(self)):
             o_load(self)
         if ok:
+            # the tied head's name: load_stream reads the lane file's keys (output.weight for a tied model, as the
+            # file was made before this patch renamed it), o_load reads the renamed tern (token_embd.weight)
+            self.head_name = "token_embd.weight" if "token_embd.weight" in self.w else "output.weight"
+        if ok:
             self.sk = SpecKernels(turing=turing)
             if turing:
                 self.log("card %d: tensor-core kernels built for Turing (sm_75 m8n8k16, KINDI_TC_TURING=%s)"
@@ -1887,3 +1946,4 @@ def install(log=print):
     _tp.TPEngine.spec_end = lambda self: spec_end(self) if getattr(self, "tc", False) else None
     _tp.TPEngine.spec_known = lambda self, toks: _known(self, toks) if getattr(self, "tc", False) else None
     _tp.TPEngine.ylog = property(ylog, lambda self, v: None)
+

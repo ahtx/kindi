@@ -80,4 +80,12 @@ def render(model_path, messages, tools=None, enable_thinking=True, reasoning_eff
     try:
         return _template(model_path).render(**values)
     except Exception as e:  # noqa: BLE001
+        # some finetunes (e.g. DavidAU's Inkling templates) take named efforts only: "off" instead of 0
+        if values.get("reasoning_effort") == 0:
+            retry = dict(values)
+            retry["reasoning_effort"] = "off"
+            try:
+                return _template(model_path).render(**retry)
+            except Exception:
+                pass
         raise ValueError("kindi: the Inkling-2 chat template failed: %s" % e)

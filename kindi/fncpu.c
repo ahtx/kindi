@@ -21,6 +21,11 @@
    Threads: the pool of moe_cpu.c (moe_pool_run; one thread per physical core, split by NUMA node). Each thread owns a
    fixed slice of every matrix's rows (pairs for K4), writes that slice at load (so its pages are on the thread's
    node by first touch) and computes it in every product. */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include "windows_port.h"
+#include <immintrin.h>
+#include <x86intrin.h>
+#else
 #define _GNU_SOURCE
 #include <immintrin.h>
 #include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
@@ -40,6 +45,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
+#endif
 
 #define __device__ static      /* (the grids local to this file: qx_cpu.c has its own copy) */
 #include "nbq_grids.h"

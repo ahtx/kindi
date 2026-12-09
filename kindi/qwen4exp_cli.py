@@ -46,7 +46,7 @@ def is_qwen4exp(g):
     if arch == "qwen35":
         # qwen35 is also the architecture of the ternary Bonsai files (PTQ1_0, GGUF type 143), which stay on the
         # ternary engine (kindi/convert.py); only a K-quant qwen35 file (Qwen3.8-27B dense) comes here
-        return not any(ty == 143 for _, _, ty, _ in g.tensors)
+        return not any(ty in (142, 143) for _, _, ty, _ in g.tensors)
     return arch in MODEL_IDS
 
 

@@ -21,7 +21,8 @@ __device__ __forceinline__ void tcq_chunk(const float* __restrict__ xrow, int c0
     __syncthreads();
     const int wb = w & ~3;
     const float amax = fmaxf(fmaxf(qm[wb], qm[wb + 1]), fmaxf(qm[wb + 2], qm[wb + 3]));
-    const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+    const float K = TD_I4 ? 7.0f : 127.0f;
+    const float id = amax != 0.0f ? K / amax : 0.0f;
     const int qi = __float2int_rn(v * id);
     int sum = qi;
     for(int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -35,7 +36,7 @@ __device__ __forceinline__ void tcq_chunk(const float* __restrict__ xrow, int c0
     }
     __syncthreads();
     if(on && (w & 3) == 0 && lane == 0){
-      XS[(long long)n * NG + g] = amax / 127.0f;
+      XS[(long long)n * NG + g] = amax / (TD_I4 ? 7.0f : 127.0f);
       XA[(long long)n * NG + g] = qs[wb] + qs[wb + 1] + qs[wb + 2] + qs[wb + 3];
     }
     __syncthreads();
@@ -116,7 +117,8 @@ __device__ __forceinline__ void ff_q8_row(const float* v, int c0, int n, unsigne
 #pragma unroll
   for(int k = 0; k < E; ++k){
     const float amax = fmaxf(fmaxf(qm[k * 16 + wb], qm[k * 16 + wb + 1]), fmaxf(qm[k * 16 + wb + 2], qm[k * 16 + wb + 3]));
-    const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+    const float K = TD_I4 ? 7.0f : 127.0f;
+    const float id = amax != 0.0f ? K / amax : 0.0f;
     const int qi = __float2int_rn(v[k] * id);
     qo[k] = qi;
     ao[k] = amax;
@@ -138,7 +140,7 @@ __device__ __forceinline__ void ff_q8_row(const float* v, int c0, int n, unsigne
     for(int k = 0; k < E; ++k){
       const int g = ((c0 + 512 * k) >> 7) + (w >> 2);
       const float amax = fmaxf(fmaxf(qm[k * 16 + wb], qm[k * 16 + wb + 1]), fmaxf(qm[k * 16 + wb + 2], qm[k * 16 + wb + 3]));
-      XS[(long long)n * NG + g] = amax / 127.0f;
+      XS[(long long)n * NG + g] = amax / (TD_I4 ? 7.0f : 127.0f);
       XA[(long long)n * NG + g] = qs[k * 16 + wb] + qs[k * 16 + wb + 1] + qs[k * 16 + wb + 2] + qs[k * 16 + wb + 3];
     }
   }
@@ -204,12 +206,13 @@ __device__ __forceinline__ void ff_q8(const float* v, int c0, int n, unsigned in
 template <int E, int NM, int HBE = E, bool RAW = false>
 __device__ __forceinline__ void ff_rmsfold(const float* __restrict__ x, const float* __restrict__ r, float* __restrict__ xw,
     const float* __restrict__ w, const float* __restrict__ sg, float* __restrict__ xn, float* __restrict__ xo, int C,
-    int add, int n, unsigned int* __restrict__ XQ, float* __restrict__ XS, int* __restrict__ XA, int hp){
+    int add, int n, unsigned int* __restrict__ XQ, float* __restrict__ XS, int* __restrict__ XA, int hp, int c0,
+    int rq){
   /* C = 512 NM; the residual parts (add <= FF_PMAX) are summed in part order as rsum does */
   __shared__ float sm[FF_SB(E) * 512];
   __shared__ double red[16];
   __shared__ float bscale;
-  const int j = threadIdx.x, lane = j & 31, wp = j >> 5, c0 = blockIdx.x * 512 * E, b0 = c0 >> 9;
+  const int j = threadIdx.x, lane = j & 31, wp = j >> 5, b0 = c0 >> 9;
   float xv[NM];
 #pragma unroll
   for(int m = 0; m < NM; ++m) xv[m] = x[j + 512 * m];
@@ -265,6 +268,8 @@ __device__ __forceinline__ void ff_rmsfold(const float* __restrict__ x, const fl
     return;
   }
   ff_scale_store<E, HBE>(v, xo, c0, j);
+  if(rq) return;                                 /* the fused epilogue quantises with tcq_chunk (the 5-column order
+                                                    this path's consumer uses), not with ff_q8_row */
   ff_q8<E>(v, c0, n, XQ, XS, XA, C >> 7, hp);
 }
 
@@ -326,7 +331,7 @@ extern "C" __global__ void __launch_bounds__(512) k_rmsfold_qa(const float* __re
   if((int)blockIdx.y >= T_) return;
   const long long t_ = blockIdx.y;
   ff_rmsfold<1, 8, 1, true>(x + t_ * s_x, r + t_ * s_r, xw + t_ * s_xw, w, sg, xn + t_ * s_xn, xo + t_ * s_xo, 4096, add,
-                            (int)t_, 0, 0, 0, 0);
+                            (int)t_, 0, 0, 0, 0, blockIdx.x * 512, 0);
 }
 extern "C" __global__ void __launch_bounds__(512) k_smfold_qa(const float* __restrict__ a, const float* __restrict__ b,
     const float* __restrict__ sg, float* __restrict__ xo, int perm_hd, int perm_nk, int perm_rep, int T_, int s_a, int s_b,
@@ -377,10 +382,10 @@ extern "C" __global__ void k_rmsfold_qT(const float* __restrict__ x, const float
   const int key = HB * 64 + (C >> 9);
   if(FF && add <= FF_PMAX && (key == 512 * 64 + 4 || key == 512 * 64 + 5 || key == 4096 * 64 + 8 || key == 1024 * 64 + 10)){
     x += t_ * s_x; r += t_ * s_r; xw += t_ * s_xw; xn += t_ * s_xn; xo += t_ * s_xo;
-    if(key == 512 * 64 + 4) ff_rmsfold<1, 4>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp);
-    else if(key == 512 * 64 + 5) ff_rmsfold<1, 5>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp);
-    else if(key == 4096 * 64 + 8) ff_rmsfold<8, 8>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp);
-    else ff_rmsfold<2, 10>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp);
+    if(key == 512 * 64 + 4) ff_rmsfold<1, 4>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp, blockIdx.x * 512 * 1, 0);
+    else if(key == 512 * 64 + 5) ff_rmsfold<1, 5>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp, blockIdx.x * 512 * 1, 0);
+    else if(key == 4096 * 64 + 8) ff_rmsfold<8, 8>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp, blockIdx.x * 512 * 8, 0);
+    else ff_rmsfold<2, 10>(x, r, xw, w, sg, xn, xo, C, add, (int)t_, XQ, XS, XA, hp, blockIdx.x * 512 * 2, 0);
     return;
   }
   d_k_rmsfold(x + t_ * s_x, r + t_ * s_r, xw + t_ * s_xw, w, sg, xn + t_ * s_xn, xo + t_ * s_xo, C, add, HB);

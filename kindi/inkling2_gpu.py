@@ -91,7 +91,167 @@ def _compile_ptx_for_cc(src_bytes, src_hash, tbl_bytes, cc, cache_dir):
     return ptx_bytes
 
 
-def _compile_gpu(ccs):
+def _compile_gpu_hip(ccs):
+    """Build the full-GPU engine for HIP: native HSACO device code + the C11 host linked to amdhip64."""
+    import shutil
+    from .inkling2 import _cc
+    src_path = os.path.join(HERE, "inkling2_gpu.cu")
+    pre_path = os.path.join(HERE, "inkling2_gpu_hip.h")
+    src = open(src_path, "rb").read()
+    pre = open(pre_path, "rb").read()
+    cc = _cc()
+    h = hashlib.sha256(src + pre + b"inkling2-hip-host-v1").hexdigest()[:16]
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "kindi")
+    os.makedirs(cache_dir, exist_ok=True)
+    win = os.name == "nt"
+    so_path = os.path.join(cache_dir, "inkling2_gpu_hip_host_%s%s" % (h, ".dll" if win else ".so"))
+
+    from kindi_hip.rocm import get_runtime
+    rt = get_runtime()
+    inc_dir = str(rt.paths.include_dir)
+
+    if not os.path.exists(so_path):
+        text = src.decode("utf-8").replace("\r\n", "\n")
+        a = text.index("#else\n\n#include <cuda.h>")
+        b = text.rindex("\n#endif")
+        body = text[a + len("#else\n"):b]
+        old_inc = """#include <cuda.h>
+#include <cuda_runtime_api.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <float.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+"""
+        if old_inc not in body:
+            raise RuntimeError("inkling2_gpu: host include block not found")
+        body = body.replace(old_inc, pre.decode("utf-8"), 1)
+        old_loader = """static int load_cuda_driver_api(void) {
+    if (fn_cuLaunchKernel) return 0;
+    g_libcuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_GLOBAL);
+    if (!g_libcuda) g_libcuda = dlopen("libcuda.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (!g_libcuda) { fprintf(stderr, "inkling2_gpu: dlopen libcuda.so.1 failed\\n"); return -1; }
+    fn_cuModuleLoadData    = (pfn_cuModuleLoadData)dlsym(g_libcuda, "cuModuleLoadData");
+    fn_cuModuleUnload      = (pfn_cuModuleUnload)dlsym(g_libcuda, "cuModuleUnload");
+    fn_cuModuleGetFunction = (pfn_cuModuleGetFunction)dlsym(g_libcuda, "cuModuleGetFunction");
+    fn_cuLaunchKernel      = (pfn_cuLaunchKernel)dlsym(g_libcuda, "cuLaunchKernel");
+    if (!fn_cuModuleLoadData || !fn_cuModuleGetFunction || !fn_cuLaunchKernel) {
+        fprintf(stderr, "inkling2_gpu: dlsym CUDA driver symbols failed\\n");
+        return -1;
+    }
+    return 0;
+}"""
+        new_loader = """static int load_cuda_driver_api(void) {
+    if (fn_cuLaunchKernel) return 0;
+    fn_cuModuleLoadData    = (pfn_cuModuleLoadData)hipModuleLoadData;
+    fn_cuModuleUnload      = (pfn_cuModuleUnload)hipModuleUnload;
+    fn_cuModuleGetFunction = (pfn_cuModuleGetFunction)hipModuleGetFunction;
+    fn_cuLaunchKernel      = (pfn_cuLaunchKernel)hipModuleLaunchKernel;
+    return (fn_cuModuleLoadData && fn_cuModuleGetFunction && fn_cuLaunchKernel) ? 0 : -1;
+}"""
+        if old_loader not in body:
+            raise RuntimeError("inkling2_gpu: host driver loader not found")
+        body = body.replace(old_loader, new_loader, 1)
+        cpath = so_path + ".c"
+        with open(cpath, "w", encoding="utf-8") as f:
+            f.write(body)
+        tmp = so_path + ".tmp.%d" % os.getpid()
+        cmd = [cc, "-O2", "-std=gnu11", "-D__HIP_PLATFORM_AMD__",
+               "-I" + HERE, "-I" + inc_dir, "-shared", cpath, "-o", tmp,
+               "-L" + os.path.dirname(str(rt.paths.hip_lib)), "-lamdhip64", "-lm"]
+        subprocess.check_call(cmd)
+        os.replace(tmp, so_path)
+
+    from kindi_hip.transpiler import compile_cached
+    root = os.path.dirname(HERE)
+    dev_src = "#define __CUDACC__ 1\n" + src.decode("utf-8")
+    hsaco, _hit, _rep = compile_cached(
+        rt, dev_src, arch=rt.query_device(0).gcn_arch, name="inkling2_gpu.hip",
+        options=("-std=c++17", "-O3", "-I" + root, "-I" + HERE),
+        include_dir=os.path.join(root, "kindi_hip"))
+    ptx_map = {int(c): hsaco for c in ccs}
+
+    if win:
+        for d in (os.path.dirname(shutil.which(cc) or ""), os.path.dirname(str(rt.paths.hip_lib))):
+            if d:
+                try:
+                    os.add_dll_directory(d)
+                except (AttributeError, OSError):
+                    pass
+    lib = ctypes.CDLL(so_path)
+    lib.ik_gpu_init.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(_IkGpuHooks),
+    ]
+    lib.ik_gpu_init.restype = ctypes.c_void_p
+    lib.ik_gpu_free.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_free.restype = None
+    lib.ik_gpu_set_dspark_targets.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
+    ]
+    lib.ik_gpu_set_dspark_targets.restype = None
+    lib.ik_gpu_head_argmax.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.ik_gpu_head_argmax.restype = ctypes.c_int
+    lib.ik_gpu_head_argmax_val.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.ik_gpu_head_argmax_val.restype = ctypes.c_int
+    lib.ik_gpu_ds_init.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_ds_init.restype = ctypes.c_int
+    lib.ik_gpu_ds_free.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_ds_free.restype = None
+    lib.ik_gpu_ds_tap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_ds_tap.restype = None
+    lib.ik_gpu_ds_inject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_ds_inject.restype = ctypes.c_int
+    lib.ik_gpu_ds_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                    ctypes.c_void_p]
+    lib.ik_gpu_ds_draft.restype = ctypes.c_int
+    lib.ik_gpu_set_graphs.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_set_graphs.restype = None
+    lib.ik_gpu_graph_reset.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_graph_reset.restype = None
+    lib.ik_gpu_launch_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_launch_stats.restype = None
+    lib.ik_gpu_set_npass.argtypes = [ctypes.c_int]
+    lib.ik_gpu_set_npass.restype = None
+    lib.ik_gpu_enable_conv_trace.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_enable_conv_trace.restype = None
+    lib.ik_gpu_rollback_conv.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_rollback_conv.restype = None
+    lib.ik_gpu_save_state.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_save_state.restype = ctypes.c_int
+    lib.ik_gpu_load_state.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_load_state.restype = ctypes.c_int
+    lib.ik_gpu_park_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_park_bytes.restype = ctypes.c_size_t
+    lib.ik_gpu_park.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_park.restype = ctypes.c_int
+    lib.ik_gpu_unpark.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_unpark.restype = ctypes.c_int
+    lib.ik_gpu_forward_greedy_batch.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.ik_gpu_forward_greedy_batch.restype = ctypes.c_int
+    return lib, ptx_map
+
+
+def _compile_gpu_cuda(ccs):
     src_path = os.path.join(HERE, "inkling2_gpu.cu")
     tbl_path = os.path.join(HERE, "inkling2_iq2_tables.h")
     src = open(src_path, "rb").read()
@@ -191,6 +351,19 @@ def _compile_gpu(ccs):
     ]
     lib.ik_gpu_forward_greedy_batch.restype = ctypes.c_int
     return lib, ptx_map
+
+
+def _compile_gpu(ccs):
+    """HIP on Windows/ROCm by default; the CUDA/NVRTC path stays available via KINDI_INKLING2_HIP=0."""
+    use_hip = os.environ.get("KINDI_INKLING2_HIP")
+    if use_hip is None:
+        use_hip = "1" if os.name == "nt" else "0"
+    if str(use_hip).strip().lower() not in ("0", "false", "no", "off"):
+        return _compile_gpu_hip(ccs)
+    return _compile_gpu_cuda(ccs)
+
+
+
 
 
 class _GpuHandle(object):

@@ -259,8 +259,29 @@ class Kernels(object):
                 vals.append(ctypes.c_float(float(v)))
         params = (ctypes.c_void_p * len(vals))(*[ctypes.cast(ctypes.pointer(v), ctypes.c_void_p) for v in vals])
         g = tuple(grid) + (1,) * (3 - len(grid))
+        # Clear a stale HIP error once (optional symbol probes can leave hipErrorNotFound=500, which
+        # poisons torch). After the first clear this is a no-op flag check (no HIP call in hot path).
+        if not getattr(self, '_hip_err_cleared', False):
+            try:
+                _e_stale = self.cu.rt.hip.hipGetLastError()
+            except Exception:
+                _e_stale = 0
+            self._hip_err_cleared = True
+            if _e_stale != 0 and os.environ.get("KINDI_HIP_DEBUG_LAUNCH"):
+                print(f"[hipdbg] cleared stale hip err {_e_stale} before {name}", flush=True)
         r = self.cu.cuLaunchKernel(fns[name], g[0], g[1], g[2], block, 1, 1, 0, ctypes.c_void_p(stream), params, None)
-        self._chk(r, "launch " + name)
+        if r != 0:
+            self._chk(r, "launch " + name)
+        if os.environ.get("KINDI_HIP_DEBUG_LAUNCH"):
+            # Do not synchronize during graph capture (hipDeviceSynchronize is illegal then).
+            try:
+                from kindi_hip.rocm import get_runtime
+                e_launch = get_runtime().hip.hipGetLastError()
+            except Exception:
+                e_launch = -1
+            if e_launch != 0:
+                kinds = [k for k,_ in args]
+                raise RuntimeError(f"hip launch dbg name={name} rc={r} e_launch={e_launch} grid={g} block={block} nargs={len(args)} kinds={kinds[:12]}")
 
     # ------------------------------------------------------------ the kernels (dev: card number; st: CUstream)
     def quant(self, dev, st, x, n, q, d):

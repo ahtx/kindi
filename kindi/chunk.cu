@@ -835,23 +835,46 @@ struct MQShared {
 
 __device__ __forceinline__ unsigned int tq(unsigned int dg){ return (dg + 255u) & 255u; }   /* trit digit -> int8 */
 
-template <int NBYTE, int P0>
-__device__ __forceinline__ void mq_unpack_row(MQShared& S, int r, int k40){
-  /* bytes P0 .. P0 + NBYTE - 1 of row r (5 columns each below byte 24, 4 from byte 24) -> words k40 .. */
+template <int NBYTE, int P0, class SH>
+__device__ __forceinline__ void mq_unpack_row(SH& S, int r, int k40){
+  /* bytes P0 .. P0 + NBYTE - 1 of row r (5 columns each below byte 24, 4 from byte 24) -> words k40 ..
+     The bytes are all read into registers first: reading them inside the digit loop made every byte load wait on
+     the previous store to B (s_waitcnt lgkmcnt(0) per byte, the decode's real cost), because the compiler cannot
+     prove that S.B and S.raw do not alias. */
   const unsigned char* rb = (const unsigned char*)S.raw;
+  unsigned int c[NBYTE];
+#pragma unroll
+  for(int i = 0; i < NBYTE; ++i) c[i] = rb[((r >> 4) * 28 + P0 + i) * 16 + (r & 15)];
   unsigned int word = 0u;
   int nd = 0, k4 = k40;
 #pragma unroll
-  for(int p = P0; p < P0 + NBYTE; ++p){
-    unsigned int c = rb[((r >> 4) * 28 + p) * 16 + (r & 15)];
+  for(int i = 0; i < NBYTE; ++i){
+    unsigned int cc = c[i];
 #pragma unroll
-    for(int q = 0; q < (p < 24 ? 5 : 4); ++q){
-      const unsigned int c3 = (c * 171u) >> 9;
-      word |= tq(c - 3u * c3) << (8 * (nd & 3));
-      c = c3;
+    for(int q = 0; q < (P0 + i < 24 ? 5 : 4); ++q){
+      const unsigned int c3 = (cc * 171u) >> 9;
+      word |= tq(cc - 3u * c3) << (8 * (nd & 3));
+      cc = c3;
       if((nd & 3) == 3){ S.B[k4][r] = word; word = 0u; ++k4; }
       ++nd;
     }
+  }
+}
+
+/* the block's decode stage: 256 threads unpack the 128 rows of the group (threads 0 .. 127 the first 60 columns,
+   128 .. 255 the last 68) and threads 0 .. 127 take the row scales. Shared by every tile, so the layouts cannot
+   drift apart.
+   A 2 KB byte->5-trit table was measured here and rejected: it replaces the division chain but makes
+   each byte a dependent LDS->LDS lookup, and the tile got slower (T=2 46.0 -> 54.3 ms, T=8 72.6 -> 78.6 ms). */
+template <class SH>
+__device__ __forceinline__ void mq_decode(SH& S, int t){
+  if(t < MM_BR){
+    const unsigned char* rb = (const unsigned char*)S.raw;
+    const unsigned int lo = rb[((t >> 4) * 28 + 26) * 16 + (t & 15)], hi = rb[((t >> 4) * 28 + 27) * 16 + (t & 15)];
+    S.d[t] = h2f((unsigned short)(lo | (hi << 8)));
+    mq_unpack_row<12, 0>(S, t, 0);                 /* columns 0 .. 59 */
+  } else {
+    mq_unpack_row<14, 12>(S, t - MM_BR, 15);       /* columns 60 .. 127 */
   }
 }
 
@@ -878,14 +901,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_mm_g5q(const uint4* __res
     }
     if(t < MM_BT) S.xs[t] = KLDG(XS + (long long)g * ldt + t0 + t);
     __syncthreads();
-    if(t < MM_BR){
-      const unsigned char* rb = (const unsigned char*)S.raw;
-      const unsigned int lo = rb[((t >> 4) * 28 + 26) * 16 + (t & 15)], hi = rb[((t >> 4) * 28 + 27) * 16 + (t & 15)];
-      S.d[t] = h2f((unsigned short)(lo | (hi << 8)));
-      mq_unpack_row<12, 0>(S, t, 0);                 /* columns 0 .. 59 */
-    } else {
-      mq_unpack_row<14, 12>(S, t - MM_BR, 15);       /* columns 60 .. 127 */
-    }
+    mq_decode(S, t);
     __syncthreads();
     int is[8][8];
 #pragma unroll
@@ -915,4 +931,153 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_mm_g5q(const uint4* __res
     }
   }
   mm_store(Y, ldy, T, t0, r0, tx, ty, acc, 0);
+}
+
+/* T-token tile: 128 rows x BT tokens per block, BT a compile-time 2, 4 or 8. Same 5-trit unpack and the same
+   integer group sums as k_mm_g5q, so every output is bit-identical; the difference is the shape. k_mm_g5q always
+   computes an MM_BT (128) token tile whatever the token count is, which is 16x the products at 8 tokens and 32x when
+   the chunk is built for 256.
+   Two things follow from the tile being narrow: the shared memory is ~21 KB instead of 38 KB, so two blocks share a
+   CU (16 warps instead of 8, and the pass was latency-bound at one block), and the next group's raw tile is loaded
+   into registers before this group's products, so a DRAM round trip overlaps the decode and the matmul.
+   BT is what makes the tile cost what the pass actually needs: the dot loop is unrolled over BT and the compiler
+   drops the tokens a pass does not have, so a 2-token verify does not pay for 8 (measured flat 72.7 -> 75.9 ms for
+   T=1..8 before the split). The kernels share the body so the arithmetic cannot drift between them. */
+template <int BT>
+struct MQSharedT {
+  unsigned int A[32][BT];          /* A[k4][t]: the BT tokens' int8 words, token-minor */
+  unsigned int B[32][128];         /* B[k4][r]: 4 int8 trits (-1, 0, 1) of row r */
+  uint4 raw[8 * 28];               /* the group's raw bytes for the block's 8 row tiles */
+  float d[128];                    /* the group's row scales */
+  float xs[BT];
+  int red[BT][4][32];              /* the k-half partial sums: red[token][row group][row] */
+};
+
+template <int BT>
+__device__ __forceinline__ void mq_dots(const MQSharedT<BT>& S, int kh, int row, int (&is)[BT]){
+  /* lane = row, so one B word feeds all BT tokens: B moves 4 bytes per BT dots rather than 16 bytes per 4 dots.
+     The reads are sized to BT so a narrow tile also reads less. */
+  const int k0 = kh * 16;
+#pragma unroll 4
+  for(int k4 = k0; k4 < k0 + 16; ++k4){
+    const int b = (int)S.B[k4][row];
+    if(BT <= 2){
+      const uint2 a = *(const uint2*)&S.A[k4][0];
+      is[0] = kdp4a((int)a.x, b, is[0]);
+      if(BT > 1) is[1] = kdp4a((int)a.y, b, is[1]);
+    } else {
+      const uint4 a0 = *(const uint4*)&S.A[k4][0];
+      is[0] = kdp4a((int)a0.x, b, is[0]);
+      is[1] = kdp4a((int)a0.y, b, is[1]);
+      is[2] = kdp4a((int)a0.z, b, is[2]);
+      is[3] = kdp4a((int)a0.w, b, is[3]);
+      if(BT > 4){
+        const uint4 a1 = *(const uint4*)&S.A[k4][4];
+        is[4] = kdp4a((int)a1.x, b, is[4]);
+        is[5] = kdp4a((int)a1.y, b, is[5]);
+        is[6] = kdp4a((int)a1.z, b, is[6]);
+        is[7] = kdp4a((int)a1.w, b, is[7]);
+      }
+    }
+  }
+}
+
+/* the per-group loop state, so the body can stay a readable inline function */
+struct MQRun {
+  const uint4* W;
+  const unsigned int* XQ;
+  const float* XS;
+  long long wbase;                 /* byte-tile offset of group 0 within its first row tile */
+  long long wstep;
+  int ldt, T, t0, t, kh, rgrp, lane, row, ld, NG, m0, tile, p;
+};
+
+template <int BT>
+__device__ __forceinline__ void mq_body(MQSharedT<BT>& S, const MQRun& Q, int g, uint4& cur, float (&acc)[BT]){
+  if(Q.ld) S.raw[Q.t] = cur;
+  /* three groups of loads in flight per block: measured on a cold 400 MB stream with this exact addressing,
+     one group in flight runs at 171 GB/s, two at 237, three at 338, four at 337, eight at 311. The load is
+     issued here, right after this group's tile is committed, and consumed three groups later. */
+  if(Q.ld && g + 3 < Q.NG) cur = KLDG(Q.W + Q.wbase + (long long)(g + 3) * Q.wstep);
+  if(Q.t < 32 * BT){
+    const int k4 = Q.t / BT, tt = Q.t % BT;
+    S.A[k4][tt] = Q.t0 + tt < Q.T ? KLDG(Q.XQ + ((long long)g * 32 + k4) * Q.ldt + Q.t0 + tt) : 0u;
+  }
+  if(Q.t < BT) S.xs[Q.t] = Q.t0 + Q.t < Q.T ? KLDG(Q.XS + (long long)g * Q.ldt + Q.t0 + Q.t) : 0.f;
+  __syncthreads();
+  mq_decode(S, Q.t);
+  __syncthreads();
+  int is[BT];
+#pragma unroll
+  for(int j = 0; j < BT; ++j) is[j] = 0;
+  mq_dots<BT>(S, Q.kh, Q.row, is);
+  if(Q.kh){
+#pragma unroll
+    for(int j = 0; j < BT; ++j) S.red[j][Q.rgrp][Q.lane] = is[j];
+  }
+  __syncthreads();
+  if(Q.kh == 0){
+    const float d = S.d[Q.row];
+#pragma unroll
+    for(int j = 0; j < BT; ++j){
+      const int sum = is[j] + S.red[j][Q.rgrp][Q.lane];
+      const float f = __int_as_float(sum + 0x4B400000) - 12582912.0f;   /* exact: |is| < 2^22 */
+      acc[j] += f * (S.xs[j] * d);
+    }
+  }
+}
+
+template <int BT>
+__device__ __forceinline__ void mq_g5q_tile(const uint4* __restrict__ W, int R, int NG,
+    const unsigned int* __restrict__ XQ, const float* __restrict__ XS, int ldt, float* __restrict__ Y, int ldy, int T){
+  __shared__ MQSharedT<BT> S;
+  const int t = threadIdx.x, lane = t & 31, w = t >> 5, rgrp = w & 3, kh = w >> 2;
+  const int r0 = blockIdx.x * MM_BR, t0 = blockIdx.y * BT, NT16 = R >> 4, m0 = r0 >> 4, row = rgrp * 32 + lane;
+  const int ld = t < 8 * 28;
+  const int tile = ld ? t / 28 : 0, p = ld ? t - tile * 28 : 0;
+  MQRun Q;
+  Q.W = W; Q.XQ = XQ; Q.XS = XS;
+  Q.wstep = (long long)NT16 * 28;
+  Q.wbase = (long long)(m0 + tile) * 28 + p;
+  Q.ldt = ldt; Q.T = T; Q.t0 = t0; Q.t = t; Q.kh = kh; Q.rgrp = rgrp; Q.lane = lane; Q.row = row;
+  Q.ld = ld; Q.NG = NG; Q.m0 = m0; Q.tile = tile; Q.p = p;
+  float acc[BT];
+#pragma unroll
+  for(int j = 0; j < BT; ++j) acc[j] = 0.f;
+  const long long wbase = Q.wbase;
+  uint4 va0 = make_uint4(0, 0, 0, 0), va1 = va0, va2 = va0;
+  if(ld) va0 = KLDG(W + wbase);
+  if(ld && NG > 1) va1 = KLDG(W + wbase + Q.wstep);
+  if(ld && NG > 2) va2 = KLDG(W + wbase + 2 * Q.wstep);
+  int g = 0;
+  for(; g + 3 <= NG; g += 3){
+    mq_body<BT>(S, Q, g, va0, acc);
+    mq_body<BT>(S, Q, g + 1, va1, acc);
+    mq_body<BT>(S, Q, g + 2, va2, acc);
+  }
+  if(g < NG) mq_body<BT>(S, Q, g++, va0, acc);
+  if(g < NG) mq_body<BT>(S, Q, g++, va1, acc);
+  if(g < NG) mq_body<BT>(S, Q, g++, va2, acc);
+  if(kh == 0){
+    if(t0 + BT <= T)
+#pragma unroll
+      for(int j = 0; j < BT; ++j) Y[(long long)(t0 + j) * ldy + r0 + row] = acc[j];
+    else
+#pragma unroll
+      for(int j = 0; j < BT; ++j)
+        if(t0 + j < T) Y[(long long)(t0 + j) * ldy + r0 + row] = acc[j];
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_mm_g5q8(const uint4* __restrict__ W, int R, int NG,
+    const unsigned int* __restrict__ XQ, const float* __restrict__ XS, int ldt, float* __restrict__ Y, int ldy, int T){
+  mq_g5q_tile<8>(W, R, NG, XQ, XS, ldt, Y, ldy, T);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) k_mm_g5q4(const uint4* __restrict__ W, int R, int NG,
+    const unsigned int* __restrict__ XQ, const float* __restrict__ XS, int ldt, float* __restrict__ Y, int ldy, int T){
+  mq_g5q_tile<4>(W, R, NG, XQ, XS, ldt, Y, ldy, T);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) k_mm_g5q2(const uint4* __restrict__ W, int R, int NG,
+    const unsigned int* __restrict__ XQ, const float* __restrict__ XS, int ldt, float* __restrict__ Y, int ldy, int T){
+  mq_g5q_tile<2>(W, R, NG, XQ, XS, ldt, Y, ldy, T);
 }

@@ -228,6 +228,11 @@ class Model(object):
         global H
         H = self.H = g("embedding_length")
         self.L = g("block_count")
+        # Some converters count the MTP head as one of the blocks (Qwen4-35B-A3B: 41 blocks, blk.40 the nextn
+        # head; the main stack is 40). The head is the block that carries nextn.eh_proj, and mtp_logits reads
+        # blk.%d of that index, so the stack must end before it.
+        if W.has("blk.%d.nextn.eh_proj.weight" % (self.L - 1)):
+            self.L -= 1
         self.interval = g("full_attention_interval")
         self.nh, self.nkv, self.hd = g("attention.head_count"), g("attention.head_count_kv"), g("attention.key_length")
         self.rope_dim, self.rope_base = g("rope.dimension_count"), g("rope.freq_base")

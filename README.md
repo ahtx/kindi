@@ -31,6 +31,36 @@ Every comparison uses the same hardware, the same model file and the same contex
 second, one request at a time. Kindi numbers use the defaults of the version named in each table. The method and every run:
 [docs/SPEED.md](docs/SPEED.md) (0.8 and 0.9) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (all cards).
 
+### kindi-AMDx on AMD: RX 6700 XT (12 GB), Ryzen 5 5600X, 48 GB, Windows
+
+Native HIP port (`kindi-hip` + `hip_moe`), ROCm 10.1, gfx1031. Prefill for qwen35moe is the exact
+layer-major pass (every routed expert computed); decode is greedy. Full method, conditions and the
+recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
+
+| model | quant / size | prefill | decode | max context | mode |
+|---|---|---:|---:|---:|---|
+| Ornith-1.5-122B | IQ2_XXS, 42.0 GB | **25.0 tok/s** (512, batched exact); **16.1 tok/s** (real 64K prompt, rot4) | **8–10 tok/s** (generation; 14–16 unbatched prompt path) | **256K** (rot4, native max; real 64K prompt) | 7.4 GB card + 9.9 GB pinned host, 0 disk bytes |
+| Ornith-1.5-122B | Q4_K_M, 79.4 GB | 15.9 tok/s | 20–25 tok/s | 4K (fp32) | plan + device routing, calibrated prompt |
+| Ornith-1.5-35B | Q4_K/Q5_K, 22.4 GB | 176.9 tok/s | 58.7 tok/s | 128K (rot4) | plan + graph |
+| Qwen3.5-35B | MXFP4, 19.7 GB | 106.7 tok/s | 68.5 tok/s | 128K (rot4) | plan + graph |
+| Tiel-Coder-35B | Q5_K, 26.6 GB | 152.0 tok/s | 57.9 tok/s | 128K (rot4) | plan + graph |
+| Qwen4-35B-A3B | Q4_K_M, 38.6 GB | **258.6 tok/s** (real 64K prompt, 4K slabs; 32-token factored MoE) | **13.0 tok/s** (2.1K, QSA rows, rot4 KV); 52.6 ≤2K graph | **64K** (real 65,536-token prompt) | slab prefill + GPU QSA |
+| Qwen3.8-Flash-Next REAP-320 | Q4_K/Q6_K mixed, 67.0 GB | **58.5 tok/s** (real 64K prompt, 2K slabs) | not measured | **64K** (real 65,536-token prompt) | slab + GPU QSA |
+| Qwen3.8-Flash-Next REAP-288 | Q4_K/Q6_K/Q8_0/Q5_0, 83.8 GB | **60.7 tok/s** (real 64K prompt, 2K slabs) | not measured | **64K** (real 65,536-token prompt) | slab + GPU QSA |
+| K2-Horizon-MoVA-36B-A4B | Q4_K_M, 22.4 GB | **18.2 tok/s** (real 64K prompt, 2K slabs; 48 full-attention layers) | not measured | **64K** (real 65,536-token prompt) | slab, MoVA, softplus beta=ln2 |
+| Qwen3-Coder-53B | Q4_K_M, 32.1 GB | token-by-token | 9.8–11.8 tok/s | ~12K (rot4) | plan + device routing |
+| Inkling-2-Mini | IQ2_M, 8.0 GB | **125.7 tok/s** | **27.5 tok/s** | **64K** | full-GPU HIP (`test_ik_full_gpu.py`) |
+
+Ternary Bonsai (separate ternary engine; not the HIP MoE port): Bonsai 2B **56.1 read / 71.9 write tok/s** on a GTX 1080 with a 2,048-token prompt; Bonsai 27B **43.1 tok/s decode** on this RX 6700 XT (recorded), 489 tok/s read on an RTX 3090, and 135–167 tok/s with the two-token MTP head. The HIP port does not run PTQ1/ternary formats.
+
+Every family also runs on the CPU; Inkling-2-Mini measures 8.0 tok/s prefill and 5.7 tok/s decode on
+the CPU path. The 122B IQ2 prefill is disk-bound (35.6 GB of experts per 512-token pass at 1.74 GB/s).
+The Qwen4 row now runs a real 65,536-token prompt end-to-end through the slab prefill (one launch per matrix per 4K-token slab, GPU QSA selection): **408.7 s = 160.4 tok/s**, and 89.4 tok/s at 2.1K. The 52.6 tok/s figure is the ≤2K graph path; decode is the separate token engine. The 122B decode row uses a **rot4** (3-bit rotated) KV cache: 448 B/position/layer versus 4 KB for fp32,
+so a 32K cache is 176 MB instead of 1.6 GB, with no speed penalty at the depths tested
+(0.28 s/token at pos 511 for both fp32 and rot4). Rot4 is a 3-bit-class quality trade (KL 8.8e-4 to
+1.8e-2); `KINDI_ROT4=0` selects fp32. Generation is 8–10 tok/s because generated routing drifts
+outside the calibrated card set.
+
 **Kindi 0.9: Qwen3.6-35B-A3B.** Same Q4_K_M file and a context of 20,480 tokens for both engines. Write: 8 chats of 200
 tokens, greedy. Reads ran without the MTP head. llama.cpp (ec92815) used its fastest setting that fits (`--n-cpu-moe 21`, 40 threads).
 
@@ -109,6 +139,52 @@ Two more results:
 - **DeepSeek-V4.1-Flash (552B).** On one RTX 3060 12 GB, a Quadro M4000 for the most used experts and two Xeon
   E5-2673 v4 CPUs with the model in RAM, Kindi writes 18.7 tokens/s with its built-in DSpark drafter
   ([docs/DEEPSEEK.md](docs/DEEPSEEK.md)).
+
+### AMD Radeon RX 6700 XT (RDNA2)
+
+Kindi runs the same 5-trit packs on gfx1031 on ROCm 10 for Windows, and produces the same hashes as the
+CUDA path. Greedy, one request, context 1024:
+
+| Model | Measure | RX 6700 XT 12 GB |
+|---|---|---:|
+| Ternary Bonsai 2B | Read | 5,242 tok/s |
+| | Write, plain | **326.7** tok/s |
+| | Write, MTP head, 1 drafted token | 268.6 |
+| | `kindi verify` against llama.cpp | token-exact, 277.6 tok/s |
+| Ternary Bonsai 27B | Read | 489 |
+| | Write, plain | 43.1 |
+| | Write, MTP head, 1 drafted token | 48.7 |
+| | **Write, MTP head, 2 drafted tokens** | **51.6** |
+| | Write, row path (`KINDI_TC=0`) | ~35 |
+
+The hashes match the CUDA path exactly (2B `6c9d6ed0cffe9370`, 27B `60ebf830c5839e57`) and the MTP output is
+token-identical to plain decoding. On the 27B, two drafted tokens are worth **+20%** over plain; on the 2B the
+draft costs more than it returns (279 against 323), so plain is the faster default there.
+
+What is specific to RDNA2, all measured on the card:
+
+- **The 243-entry 5-trit table lives in L1, not in shared memory.** Its 12 lookups per group were 45% of the
+  decode (removing them took 27B plain from 31.6 to 45.8 tok/s). Moving it to a module constant, deleting the
+  shared copy and its barrier, took the real 27B from 32.3 to 33.2 and MTP K=2 from 38.0 to 39.1.
+- **`udot4` (`v_dot4_u32_u8`) runs every T>=2 product.** On RDNA2 it is a different and faster instruction
+  than the signed `v_dot4c_i32_i8`: 2974 against 1947 G inst/s, 11.9 T MAC/s. It stays exact: the activations
+  are XORed with `0x80` and the row's digit sum, carried in the table's spare byte, replaces the bias, so the
+  integer result is identical.
+- **The output head runs 8 warps per block.** It is the tallest product in the model (248,320 rows) and the
+  tuner gave it the small-matvec width: 182 to 240 GB/s, 2B plain 271 to 283 tok/s.
+- **The MTP head layer is one HIP graph.** On Windows a launch costs about 49 us of host time, so the layer
+  (27 launches around 70 us of work) was submission-bound: the draft fell from 2.24 to 1.21 ms and k=7 from
+  16.04 to 8.51 ms.
+- **The prompt GEMM uses 128 x BT tiles** (`k_mm_g5q8/4/2`) with a three-deep prefetch: T=8 223.2 to 72.5 ms,
+  T=2 211.3 to 46.5 ms, bit-exact over 72 arrays.
+
+Measured limits on this card: DRAM 373-376 GB/s (a 28-byte-row stream reaches 371), exact int8 dot
+11.9 T MAC/s. There is no WMMA or MFMA on gfx1031 (the compiler rejects `wmma_*` with "needs target feature
+wmma-256b-insts"), so `dot8` is the only wider multiply and it needs int4 operands on both sides; the exact
+split costs two `dot8` per eight weights, the same two instructions as today's `udot4`, so it cannot win
+without changing the activation precision. [docs/MTP.md](docs/MTP.md) keeps the engineering log, including the
+rejected experiments (2-bit repack at +21% bytes, the table left in shared memory, and a lane-tile bandwidth
+probe that turned out to under-read its buffer).
 
 ### Supported cards and models
 
