@@ -443,6 +443,47 @@ Making `mv` point directly into the model mapping (zero copy, no `W.raw` bytes) 
 first token from 8.3-8.9 s to 3.3 s; the steady state is 2.9 s (0.34 tok/s) with the
 scalar int8 dot.
 
+## The MTP drafter: the `deepseek4-dspark` 1.3 GB file
+
+The main K160 GGUF has **no** `blk.43`/nextn/dspark tensors; the drafter is the separate
+`E:\DeepSeek-V4-Flash-0731-K160-REAP-MTP-IQ2XXS-w2Q2K-AttnQ8-SExpQ8-ROCm.gguf`:
+
+```
+arch deepseek4-dspark, 32 tensors, 1.3 GB
+dspark.block_size 5, markov_rank 256, noise_token_id 128799,
+dspark.target_layer_ids [40, 41, 42], stage_count 1, n_layers 1
+```
+
+Tensors: a full MTP decoder layer (`mtp.0.attn_q_a/q_b/kv`, `attn_output_a/b`, `attn_sinks`,
+q/kv norms, `hc_attn_*`, `hc_ffn_*`, `ffn_{gate,up,down}_exps` 160 experts IQ2/Q2K,
+`ffn_{gate,up,down}_shexp`, `ffn_gate_inp`, `exp_probs_b`, norms) plus the MTP glue
+`e_proj` [4096,4096], `h_proj` [4096,4096], `enorm`/`hnorm` [4096], `norm` [4096],
+`hc_head_fn/base/scale`. The `e_proj`/`h_proj` are the split of the main MTP's `eh_proj`
+(concat of the token-embedding norm and the hidden norm).
+
+Forward (llama.cpp `graph_mtp` + the split):
+
+```
+x = e_proj(rms(emb[token], enorm)) + h_proj(rms(h_state, hnorm))
+x = HC attn pre/norm -> attention (raw SWA + target-layer 40-42 context) -> HC post
+x = HC ffn pre/norm  -> 160-expert MoE + shared (SwiGLU clamp 10) -> HC post
+x = hc_head -> norm -> the main output head -> draft logits
+```
+
+The DSpark block is 5 tokens; the target verifies the drafts in one `dg_forward_split`
+style pass (the dsv41 pipeline). The `target_layer_ids` [40,41,42] are the target's
+attention inputs used to condition the draft.
+
+## CPU TPP with the MTP batch
+
+The verify pass of K+1 tokens through the target reads the 8.77 GB dense matrix **once**
+and applies it to K+1 activations; the batch MV (`dsv4_mv_batch`: one weight row, K
+activations) amortises the dense read. A 5-token pass at ~3 accepted tokens costs
+~0.2 s dense read + (K+1) x compute instead of (K+1) x the serial 2.9 s. At the current
+scalar int8 (~0.3 s/token compute) the pass is ~2 s vs ~17 s serial, and the AVX2/batch
+makes the compute ~0.1 s/token. The MTP layer itself is one extra decoder layer per
+draft (the 1.3 GB `mtp.0` weights, IQ2/Q2K) and is computed on the same batch path.
+
 ## MTP / batch: the dense read is the CPU wall, the verify pass amortises it
 
 The 8.77 GB dense is read per token; at 2.9 s/token the CPU engine is compute-bound on
