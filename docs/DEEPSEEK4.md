@@ -415,6 +415,37 @@ engine does, both kernels agree to 2e-7. The DeepSeek SwiGLU clamp is implemente
 as before) and in a new `k_moe_silu_mul_clamp` for the slab path; the scaled test above
 has gate/up above 10 and still matches at 2.9e-7.
 
+## The K160 metadata bug and the mature-engine baselines
+
+The file says `deepseek4.expert_count = 256` while every expert tensor is 160
+(`ffn_gate_inp` [4096,160], gate/up/down [..,160]). llama.cpp refuses it:
+
+```
+check_tensor_dims: tensor 'blk.0.ffn_gate_inp.weight' has wrong shape;
+expected 4096, 256, got 4096, 160
+```
+
+`tools/fix_dsv4_expert_count.py` patches the uint32 (offset 1723) from 256 to the tensor
+shape (160) after backing up the whole 5,334,719-byte metadata prefix; `--restore` puts it
+back. With the fix, llama.cpp `c81901a57` loads and runs the K160 file. Measured on this
+box, 8 generated tokens, greedy:
+
+| path | prompt | generation |
+|---|---:|---:|
+| llama.cpp CPU (`-ngl 0`) | 1.3 tok/s | **1.7 tok/s** |
+| dense on GPU + experts on CPU (`-ngl 99 --cpu-moe`) | 0.9 | 1.5 |
+| 41 CPU MoE layers, 2 GPU (`-ngl 99 --n-cpu-moe 41`) | 0.9 | 1.5 |
+
+The generic loader has no per-expert hot plan: `--cpu-moe`/`--n-cpu-moe` are per layer, so
+the 12 GB card cannot keep the 48.7 GB expert set and the CPU experts dominate. Our
+per-expert engine is the only path to the 60/2000 contract:
+1.83 GB of active expert bytes per token; the hot plan must put 26-31 experts/layer
+(~6-7.5 GB) in VRAM, with the dense on the card too. If the Q8 attention (6.6 GB) is
+re-quantised to Q6/Q4, 6-8 GB is freed for experts; that plus a 70-80% hot hit rate is
+what makes >60 tok/s possible. 2000 tok/s prefill needs the 850 TFLOP of MoE at ~26
+TFLOP/s int8 and the 48.7 GB expert set read once per prompt, which is the shared-memory
+tiled GEMM + layer-major slab. The generic 1.5 tok/s results do not test either.
+
 ## First full-token engine vs the CPU oracle
 
 `hip_moe/test_deepseek4.py` ran all 43 layers of token 100 (dense Q8/F16 bytes on the GPU,
