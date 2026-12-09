@@ -56,11 +56,11 @@ Qwen4/Whittle now run a real 64K prompt end-to-end. The slab prefill
 launch per matrix per slab, one GDN launch, and the QSA selection on the GPU (raw indexer keys ->
 block keys -> scores -> top512 via torch.topk -> per-token rows), then
 `k_moe_attn_rows_rot4T` over the rot4 cache. Measured on Qwen4-35B with 65,536 tokens from
-`docs/A3B.md`: **408.7 s = 160.4 tok/s** (mixer 166.4 s, MoE 242.1 s, expert streaming wait
-0.2 s; 8.8 GB of the 12 GB card used, 3.1 GB free). Probe argmax: pos 2099 **279** (the same
+`docs/A3B.md`: **350.6 s = 186.9 tok/s** (mixer 169.8 s, MoE 180.6 s with the 8-token merged
+MoE, expert streaming wait 0.2 s; 8.8 GB of the 12 GB card used, 3.1 GB free). Probe argmax: pos 2099 **279** (the same
 token the verified token engine gives), pos 4095 **6481**, pos 65535 **321**. At 2,100 tokens
-the same slab engine is **89.4 tok/s** (mixer 11.5 s, MoE 7.7 s); the chunk T=32 path is
-66.1 tok/s. The MoE's per-pair expert reads are now the largest cost; a merged-expert GEMM that
+the same slab engine is 77.8 tok/s on a warm GPU (mixer 16.8 s, MoE 5.8 s vs 8.4 per-pair);
+the chunk T=32 path is 66.1 tok/s. The MoE's per-pair expert reads are now the largest cost; a merged-expert GEMM that
 reads each expert once per layer is the next step. The Qwen4 decode row is the separate token
 engine (13.0 tok/s at 2.1K; 52.6 tok/s is its ≤2K graph path).
 

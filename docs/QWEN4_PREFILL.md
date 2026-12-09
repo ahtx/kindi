@@ -76,14 +76,14 @@ oracle.
 | chunk T=32 | 7.5 tok/s (stream-bound) | 58.6 tok/s | stopped at layer 6 (~50 s/layer, CPU QSA) |
 | chunk T=64 | - | 59.7 tok/s | - |
 | chunk T=64, downT fix | - | 66.6 tok/s | - |
-| slab 4096, GPU QSA, fixed | - | **89.4 tok/s** (mixer 11.5 s, moe 7.7 s) | **160.4 tok/s in 408.7 s** (mixer 166.4 s, moe 242.1 s, wait 0.2 s) |
+| slab 4096, GPU QSA, 8-token MoE | - | **77.8 tok/s** (mixer 16.8 s, moe 5.8 s; warm GPU) | **186.9 tok/s in 350.6 s** (mixer 169.8 s, moe 180.6 s, wait 0.2 s) |
 
 The 64K run (65,536 ids from `docs/A3B.md`, 4,096-token slabs) uses 8.8 GB of the 12 GB card
 (3.1 GB free): H_all 2.15 GB, slab buffers ~1.6 GB, dense weights ~1.4 GB, the two expert
-buffers 1.18 GB, indexer keys 335 MB, rot4 KV 294 MB. Probes: pos 2099 argmax **279** (the
-2,100 run and the token engine agree), pos 4095 argmax **6481** top5 `[6481, 369, 5533, 7174,
-682]`, pos 65535 argmax **321** top5 `[321, 67940, 1179, 8211, 279]`. The MoE is 242 s of the
-409 s; the merged-expert GEMM is the next target.
+buffers 1.18 GB, indexer keys 335 MB, rot4 KV 294 MB. With the 8-token merged MoE it is
+**350.6 s = 186.9 tok/s** (mixer 169.8 s, MoE 180.6 s; MoE 242 s before), probes pos 2099
+**279**, pos 4095 **6481**, pos 65535 **321**. The MoE is still half the time; a shared-memory
+32x32 tile (weight x activation in LDS, K sliced) is the next target.
 
 At 2,100 tokens the slab mixer is 11.5 s and the MoE 7.7 s. The remaining prefill cost is
 (a) the per-pair expert kernels (about 48 TB of expert-tile reads for 64K because every pair

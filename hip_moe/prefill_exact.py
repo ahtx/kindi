@@ -48,6 +48,8 @@ STAGE = int(float(os.environ.get("KINDI_STAGE_MB", "64")) * 1e6)
 DIRECT = int(os.environ.get("KINDI_DIRECT_IO", "1"))
 ROT4 = int(os.environ.get("KINDI_PREFILL_ROT4", "0"))
 PROBE = [int(x) for x in os.environ.get("KINDI_PROBE", "").split(",") if x.strip()]
+MERGE8 = int(os.environ.get("KINDI_PREFILL_MERGE8", "1"))
+MULTI_TY = (8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23)
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 
 rt = get_runtime()
@@ -308,6 +310,8 @@ def main():
                parts=cp.zeros(T * nused * H, cp.float32), yexp=cp.zeros((T, H), cp.float32),
                pslot=cp.zeros(T * nused, cp.int32), ptok=cp.zeros(T * nused, cp.int32),
                pwt=cp.zeros(T * nused, cp.float32),
+               tile_e=cp.zeros(T * nused // 8 + n_exp, cp.int32),
+               tile_t0=cp.zeros(T * nused // 8 + n_exp, cp.int32), ntiles=cp.zeros(1, cp.int32),
                sstart=cp.zeros(n_exp + 1, cp.int32), slen=cp.zeros(n_exp, cp.int32),
                posd=cp.zeros(1, cp.int32), rows=cp.zeros((T, 4), cp.int32), nr=cp.zeros(T, cp.int32),
                shg=cp.zeros((T, fd), cp.float32), shu=cp.zeros((T, fd), cp.float32),
@@ -403,14 +407,28 @@ def main():
                 print("  route pslot=%s ptok=%s pwt=%s" % (
                     cp.asnumpy(buf["pslot"][:np_]).tolist(), cp.asnumpy(buf["ptok"][:np_]).tolist(),
                     np.round(cp.asnumpy(buf["pwt"][:np_]), 5).tolist()), flush=True)
-            K.gate_upT(d["ty_g"], wg, wu, fd, H, buf["xq"], buf["xs"], buf["xa"],
-                       buf["pslot"], buf["ptok"], np_, buf["he"])
+            if MERGE8 and int(d["ty_g"]) in MULTI_TY and int(d["ty_d"]) in MULTI_TY:
+                tmax = np_ // 8 + n_exp
+                K.build_tiles(buf["sstart"], buf["slen"], n_exp, 8, tmax, buf["tile_e"],
+                              buf["tile_t0"], buf["ntiles"])
+                K.gate_up_multi8(d["ty_g"], wg, wu, fd, H, buf["xq"], buf["xs"], buf["xa"],
+                                 buf["ptok"], buf["sstart"], buf["slen"], buf["tile_e"],
+                                 buf["tile_t0"], tmax, buf["he"], ntiles_dev=buf["ntiles"])
+            else:
+                K.gate_upT(d["ty_g"], wg, wu, fd, H, buf["xq"], buf["xs"], buf["xa"],
+                           buf["pslot"], buf["ptok"], np_, buf["he"])
             if DEBUG and l == 0:
                 cp.cuda.runtime.deviceSynchronize()
                 print("  |he|=%.5f |wg|=%.5f" % (float(cp.linalg.norm(buf["he"][:np_ * fd])),
                                                   float(cp.linalg.norm(wg))), flush=True)
             K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
-            K.downT(d["ty_d"], wd, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["pslot"], np_, buf["parts"])
+            if MERGE8 and int(d["ty_g"]) in MULTI_TY and int(d["ty_d"]) in MULTI_TY:
+                K.down_multi8(d["ty_d"], wd, H, fd, buf["hq"], buf["hs"], buf["ha"],
+                              buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"],
+                              np_ // 8 + n_exp, buf["parts"], ntiles_dev=buf["ntiles"])
+            else:
+                K.downT(d["ty_d"], wd, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["pslot"], np_,
+                        buf["parts"])
             if DEBUG and l == 0:
                 cp.cuda.runtime.deviceSynchronize()
                 print("  |parts|=%.5f" % float(cp.linalg.norm(buf["parts"][:np_ * H])), flush=True)

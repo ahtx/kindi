@@ -273,16 +273,25 @@ class Kernels(object):
         self.fn("k_moe_route")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
                                               pslot, ptok, pwt, np.int32(ns), sstart, slen))
 
+    def build_tiles(self, sstart, slen, n_exp, step, tmax, tile_e, tile_t0, ntiles):
+        self.fn("k_moe_build_tiles")((1,), (1,), (sstart, slen, np.int32(n_exp), np.int32(step),
+            np.int32(tmax), tile_e, tile_t0, ntiles))
+
     def gate_up_multi8(self, ty, wg, wu, fd, k, xq, xs, xa, ptok, sstart, slen,
-                       tile_e, tile_t0, ntiles, h):
+                       tile_e, tile_t0, ntiles, h, ntiles_dev=None):
+        if ntiles_dev is None:
+            ntiles_dev = self.cp.asarray(np.int32(ntiles))
         self.fn("k_moe_gate_up_multi8")(((int(fd) + 7) // 8, int(ntiles)), (256,),
             (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa, ptok, sstart, slen,
-             tile_e, tile_t0, np.int32(ntiles), np.int32(0), h))
+             tile_e, tile_t0, ntiles_dev, np.int32(0), h))
 
-    def down_multi8(self, ty, wd, k, fd, hq, hs, ha, sstart, slen, tile_e, tile_t0, ntiles, parts):
+    def down_multi8(self, ty, wd, k, fd, hq, hs, ha, sstart, slen, tile_e, tile_t0, ntiles, parts,
+                    ntiles_dev=None):
+        if ntiles_dev is None:
+            ntiles_dev = self.cp.asarray(np.int32(ntiles))
         self.fn("k_moe_down_multi8")(((int(k) + 7) // 8, int(ntiles)), (256,),
             (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha, sstart, slen,
-             tile_e, tile_t0, np.int32(ntiles), np.int32(0), parts))
+             tile_e, tile_t0, ntiles_dev, np.int32(0), parts))
 
     def route_list(self, idx, slot, wt, nk, T, pslot, ptok, pwt, ns, sstart, slen, tlist):
         self.fn("k_moe_route_list")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),

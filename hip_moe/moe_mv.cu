@@ -1812,6 +1812,20 @@ extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
     }
 }
 
+/* Build the 8-pair tile list on the device: (expert, pair offset) for every expert with pairs.
+ * One thread; n_exp <= 1024 and the tiles are a few thousand, so this is microseconds. */
+extern "C" __global__ void k_moe_build_tiles(const int* SSTART, const int* SLEN, int n_exp,
+        int step, int tmax, int* TILE_E, int* TILE_T0, int* NTILES) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    int k = 0;
+    for (int e = 0; e < n_exp && k < tmax; e++) {
+        for (int t0 = 0; t0 < SLEN[e] && k < tmax; t0 += step) {
+            TILE_E[k] = e; TILE_T0[k] = t0; k++;
+        }
+    }
+    NTILES[0] = k;
+}
+
 /* Merged-expert pass, 8-token granularity: one warp per (row, 8-token tile). The pair list
  * is slot-sorted; a tile is (expert, pair offset). Eight independent gate and up accumulators
  * give the sdot4 chains ILP without the register spills of the 32-token form. The per-token
@@ -1819,10 +1833,10 @@ extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
 extern "C" __global__ void k_moe_gate_up_multi8(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
         const signed char* XQ, const float* XS, const int* XA, const int* PTOK,
         const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
-        int ntiles, int STRIDE, float* H) {
+        const int* NTILES, int STRIDE, float* H) {
     const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int tile = blockIdx.y, lane = threadIdx.x & 31;
-    if (r >= Fd || tile >= ntiles) return;
+    if (r >= Fd || tile >= *NTILES) return;
     const int e = TILE_E[tile], t0 = TILE_T0[tile];
     const int p0 = SSTART[e] + t0;
     const int nt = min(8, SLEN[e] - t0);
@@ -1853,10 +1867,10 @@ extern "C" __global__ void k_moe_gate_up_multi8(int ty, const u8* Wg, const u8* 
 extern "C" __global__ void k_moe_down_multi8(int ty, const u8* Wd, int K, int Fd,
         const signed char* HQ, const float* HS, const int* HA,
         const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
-        int ntiles, int STRIDE, float* PARTS) {
+        const int* NTILES, int STRIDE, float* PARTS) {
     const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int tile = blockIdx.y, lane = threadIdx.x & 31;
-    if (r >= K || tile >= ntiles) return;
+    if (r >= K || tile >= *NTILES) return;
     const int e = TILE_E[tile], t0 = TILE_T0[tile];
     const int p0 = SSTART[e] + t0;
     const int nt = min(8, SLEN[e] - t0);
