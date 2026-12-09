@@ -53,7 +53,7 @@ Qwen4/Whittle now pass the 2048 boundary: the QSA indexer runs on the host per a
 (q/k projections on the GPU, block score and top-512 selection in numpy), and
 `k_moe_attn_rows` attends over the selected positions with an online softmax. Measured on
 Qwen4-35B with a 2,100-token prompt at a 4K cache: 0.079 s/token at pos 2047, 0.10 s/token from
-pos 2048, argmax 279 at pos 2099 and generation 279, 198. The host indexer costs about 25% at 4K;
+pos 2048, argmax 279 at pos 2099 and generation 279, 198. In standard units that is **~12.5 tok/s prefill (token-by-token; not batched) and ~9.6 tok/s decode at 2,100 tokens**; the 52.6 tok/s figure is the ≤2K graph path. The host indexer costs about 25% at 4K;
 a GPU indexer and rot4 rows are the next step for 32K.
 
 ## Inventory and remaining engine gaps
