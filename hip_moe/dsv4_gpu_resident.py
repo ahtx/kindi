@@ -54,6 +54,10 @@ class ResidentEngine(BaseEngine):
         from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE
         self.rt = get_runtime()
         self.memcpy_h2d = HIP_MEMCPY_HOST_TO_DEVICE
+        sp = ctypes.c_void_p()
+        # non-blocking: the H2D must overlap the kernels queued on the legacy null stream
+        self.rt.check(self.rt.hip.hipStreamCreateWithFlags(ctypes.byref(sp), 1), "hipStreamCreate")
+        self.cp_stream = sp
         self.m._attrs = self._attrs   # the GPU engine only needs the small per-layer tensors
         R.sparse_attn = CpuModel.sparse_attn_fast   # numpy BLAS head loop (same math)
         if verbose:
@@ -146,16 +150,33 @@ class ResidentEngine(BaseEngine):
         rg = Q.nbytes(tyg, cols) * rows
         rd = Q.nbytes(tyd, dcols) * drows
         t0 = time.perf_counter()
+        t_cp = t_h2d = t_sy = 0.0
+        tot_g = rg * nt
+        tot_d = rd * nt
+        ptr, cap = self.K._pin(2 * tot_g + tot_d)
+        off = 0
         for m, (slab, nb) in enumerate(((wg, rg), (wu, rg), (wd, rd))):
             total = nb * nt
-            ptr, cap = self.K._pin(total)
             for k in range(nt):
-                self.plib.dsv4_pcopy(ctypes.c_void_p(ptr + k * nb),
+                self.plib.dsv4_pcopy(ctypes.c_void_p(ptr + off + k * nb),
                                      ctypes.c_void_p(ptrs[3 * k + m]), nb)
-            self.rt.hip.hipMemcpyAsync(ctypes.c_void_p(int(slab.data.ptr)), ctypes.c_void_p(ptr),
-                                       ctypes.c_size_t(total), self.memcpy_h2d, ctypes.c_void_p(0))
-            self.rt.hip.hipStreamSynchronize(ctypes.c_void_p(0))
-        self.t_up += time.perf_counter() - t0
+            t1 = time.perf_counter()
+            # copy stream: the H2D runs under the layer's attention already queued on stream 0
+            self.rt.hip.hipMemcpyAsync(ctypes.c_void_p(int(slab.data.ptr)),
+                                       ctypes.c_void_p(ptr + off),
+                                       ctypes.c_size_t(total), self.memcpy_h2d, self.cp_stream)
+            t2 = time.perf_counter()
+            t_cp += t1 - t0
+            t_h2d += t2 - t1
+            off += total
+            t0 = t2
+        self.rt.check(self.rt.hip.hipStreamSynchronize(self.cp_stream), "hipStreamSynchronize")
+        t3 = time.perf_counter()
+        t_sy += t3 - t0
+        self.t_up += t_cp + t_h2d + t_sy
+        self.t_cp = getattr(self, "t_cp", 0.0) + t_cp
+        self.t_h2d = getattr(self, "t_h2d", 0.0) + t_h2d
+        self.t_sy = getattr(self, "t_sy", 0.0) + t_sy
         self.xs.release(l)
         return wg, wu, wd, tyg, tyd, miss
 

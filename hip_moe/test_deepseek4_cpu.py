@@ -115,16 +115,26 @@ class XStore:
         print("xstore: %d experts resident budget (%.0f GB)" % (n, budget_gb), flush=True)
         self.ids = (ctypes.c_int * 6)()
         self.ptrs = (ctypes.c_void_p * 18)()
+        self._ncap = 6
+
+    def _reserve(self, n):
+        if n > self._ncap:
+            self.ids = (ctypes.c_int * n)()
+            self.ptrs = (ctypes.c_void_p * (3 * n))()
+            self._ncap = n
 
     def acquire(self, l, ids):
+        n = len(ids)
+        self._n = n
+        self._reserve(n)
         for i, e in enumerate(ids):
             self.ids[i] = int(e)
-        miss = self.lib.xs_acquire(l, 6, self.ids,
+        miss = self.lib.xs_acquire(l, n, self.ids,
                                    ctypes.cast(self.ptrs, ctypes.POINTER(ctypes.c_void_p)))
-        return [int(self.ptrs[i]) for i in range(18)], miss
+        return [int(self.ptrs[i]) for i in range(3 * n)], miss
 
     def release(self, l):
-        self.lib.xs_release(l, 6, self.ids)
+        self.lib.xs_release(l, self._n, self.ids)
 
     def stats(self):
         st = (ctypes.c_longlong * 16)(); sec = (ctypes.c_double * 2)()

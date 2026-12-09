@@ -71,8 +71,18 @@ class DevEngine(ResidentEngine):
         self.Dkv = D(HD)
         self.Do = D(NH * HD)
         self.Doa = D(8192)
-        self.NCOMP = int(os.environ.get("KINDI_DSV4_NCOMP", str(maxpos // 4 + 16)))
-        self.Dcache = D(self.c["n_layer"] * (128 + self.NCOMP) * HD)
+        self.NCOMP = int(os.environ.get("KINDI_DSV4_NCOMP", "0"))
+        ratios = self.c["ratios"]
+        if self.NCOMP:
+            self.cap = [self.NCOMP if r else 0 for r in ratios]
+        else:
+            self.cap = [(maxpos // r + 16) if r else 0 for r in ratios]
+        self.row0 = []
+        nrows = 0
+        for l in range(self.c["n_layer"]):
+            self.row0.append(nrows)
+            nrows += 128 + self.cap[l]
+        self.Dcache = D(nrows * HD)
         self._cs = {}
         self._ncomp = [0] * self.c["n_layer"]
         self.Dck = D(1024)
@@ -189,7 +199,7 @@ class DevEngine(ResidentEngine):
             L.fn("k160_rope")((1,), (32,), A(self.Dkv, 1, HD, RD, a["fc"], pos, 0))
             if dbg and l == DBGL:
                 self._dbg["kv"] = cp.asnumpy(self.Dkv).copy()
-            Dc = self.Dcache[l * (128 + self.NCOMP) * HD:]
+            Dc = self.Dcache[self.row0[l] * HD:]
             L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, self.Dkv, 128, pos, HD))
             if a["ratio"]:
                 r, w, n, ov = a["ratio"], a["cw"], a["cn"], a["cov"]
@@ -221,6 +231,7 @@ class DevEngine(ResidentEngine):
                     L.fn("k160_row_write")(((HD + 255) // 256,), (256,), A(
                         Dc, self.Dcpool, 128 + self._ncomp[l], HD))
                     self._ncomp[l] += 1
+                    assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
             L.fn("k160_attn")((NH,), (128,), A(self.Dqvec, Dc, a["sink"], self.Do,
                                                NH, HD, 128, pos, HD ** -0.5, self._ncomp[l]))
             if dbg and l == DBGL:
@@ -309,6 +320,250 @@ class DevEngine(ResidentEngine):
         K.gemmT8B(wo, c["vocab"], H, self.Dq, self.Ds, self.Dlogits, 1, c["vocab"])
         return torch.from_numpy(cp.asnumpy(self.Dlogits))
 
+    def _vbufs(self, T):
+        """T-sized work buffers for verify(), allocated once per T."""
+        v = getattr(self, "_vt", None)
+        if v is not None and v["T"] == T:
+            return v
+        D = lambda *s, t=cp.float32: cp.zeros(s, t)  # noqa: E731
+        v = {"T": T}
+        v["h"] = D(T * HC * H)
+        v["h2"] = D(T * HC * H)
+        v["x"] = D(T * H)
+        v["xn"] = D(T * H)
+        v["post"] = D(T * HC)
+        v["comb"] = D(T * HC * HC)
+        v["qx"] = D(T * H, t=cp.int8)
+        v["sx"] = D(T * H // 32)
+        v["ax"] = D(T * H // 32, t=cp.int32)
+        v["qr"] = D(T * 1024)
+        v["qr2"] = D(T * 1024)
+        v["q1024"] = D(T * 1024, t=cp.int8)
+        v["s1024"] = D(T * 32)
+        v["a1024"] = D(T * 32, t=cp.int32)
+        v["qv"] = D(T * NH * HD)
+        v["kv"] = D(T * HD)
+        v["o"] = D(T * NH * HD)
+        v["qo"] = D(T * NH * HD, t=cp.int8)
+        v["so"] = D(T * NH * HD // 32)
+        v["ao"] = D(T * NH * HD // 32, t=cp.int32)
+        v["oa"] = D(T * 8192)
+        v["qoa"] = D(T * 8192, t=cp.int8)
+        v["soa"] = D(T * 8192 // 32)
+        v["aoa"] = D(T * 8192 // 32, t=cp.int32)
+        v["y"] = D(T * H)
+        v["moe"] = D(T * H)
+        v["sh"] = D(T * H)
+        v["router"] = D(T * NE)
+        v["he"] = D(T * 6 * FD)
+        v["hq"] = D(T * 6 * FD, t=cp.int8)
+        v["hs"] = D(T * 6 * FD // 32)
+        v["ha"] = D(T * 6 * FD // 32, t=cp.int32)
+        v["parts"] = D(T * 6 * H)
+        v["pslot"] = D(T * 6, t=cp.int32)
+        v["ptok"] = D(T * 6, t=cp.int32)
+        v["pwt"] = D(T * 6)
+        v["sg"] = D(T * FD)
+        v["su"] = D(T * FD)
+        v["qsh"] = D(T * FD, t=cp.int8)
+        v["ssh"] = D(T * FD // 32)
+        v["ash"] = D(T * FD // 32, t=cp.int32)
+        v["ck"] = D(T * 1024)
+        v["cg"] = D(T * 1024)
+        v["pool"] = D(T * HD)
+        v["qfin"] = D(T * H, t=cp.int8)
+        v["sfin"] = D(T * H // 32)
+        v["afin"] = D(T * H // 32, t=cp.int32)
+        v["logits"] = D(T * self.c["vocab"])
+        self._vt = v
+        return v
+
+    def verify(self, toks):
+        """T tokens through all layers in one pass: per-token attention/cache (the only
+        cross-token dependency), one router round trip and one expert upload for the chunk,
+        batched dense GEMMs (gemmT8B/gemmF16B over T rows) and the grouped MoE pair list."""
+        c = self.c
+        K, L = self.K, self.L
+        A = self._a
+        T = len(toks)
+        v = self._vbufs(T)
+        eps, hc_eps, sink = c["rms_eps"], c["hc_eps"], c["sinkhorn"]
+        pos0 = self.pos
+        for t, tok in enumerate(toks):
+            e = self.W.embed(int(tok)).numpy().astype(np.float32)
+            v["h"][t * HC * H:(t + 1) * HC * H] = cp.asarray(np.tile(e, HC))
+        Dh, Dh2 = v["h"], v["h2"]
+        self._vlay = [] if os.environ.get("KINDI_VDBG") else None
+        self.t_attn = self.t_moe = self.t_ffnrest = 0.0
+        for l in range(c["n_layer"]):
+            a = self.attrs_d(l)
+            p = "blk.%d." % l
+            wq_a, ne, ty = self.dev(p + "attn_q_a.weight")
+            wq_b, ne, ty = self.dev(p + "attn_q_b.weight")
+            wkv, ne, ty = self.dev(p + "attn_kv.weight")
+            wo_a, ne, ty = self.dev(p + "attn_output_a.weight")
+            rb = Q.nbytes(ty, 4096)
+            wo_b, ne, ty = self.dev(p + "attn_output_b.weight")
+            Dc = self.Dcache[self.row0[l] * HD:]
+            if a["ratio"]:
+                r, w, n, ov = a["ratio"], a["cw"], a["cn"], a["cov"]
+                st = self._cs.get(l)
+                if st is None:
+                    st = self._cs[l] = dict(kv=cp.zeros(n * w, cp.float32),
+                                           score=cp.full(n * w, -np.inf, np.float32))
+            # ---- attention: per token (the KV cache orders the chunk)
+            ta = time.perf_counter()
+            for t in range(T):
+                pos = pos0 + t
+                hr = Dh[t * HC * H:]
+                L.fn("k160_hc_pre")((1,), (256,), A(
+                    hr, a["hc_attn_fn"], a["hc_attn_scale"], a["hc_attn_base"],
+                    v["x"][t * H:], v["post"][t * HC:], v["comb"][t * HC * HC:],
+                    H, HC, sink, eps, hc_eps))
+                L.fn("k160_rmsq8")((1,), (256,), A(
+                    v["x"][t * H:], a["norm"], v["xn"][t * H:], v["qx"][t * H:],
+                    v["sx"][t * H // 32:], v["ax"][t * H // 32:], H, eps, 1))
+                K.gemmT8B(wq_a, 1024, 4096, v["qx"][t * H:], v["sx"][t * H // 32:],
+                          v["qr"][t * 1024:], 1, 1024)
+                L.fn("k160_rmsq8")((1,), (256,), A(
+                    v["qr"][t * 1024:], a["q_norm"], v["qr2"][t * 1024:],
+                    v["q1024"][t * 1024:], v["s1024"][t * 32:], v["a1024"][t * 32:],
+                    1024, eps, 1))
+                K.gemmT8B(wq_b, NH * HD, 1024, v["q1024"][t * 1024:], v["s1024"][t * 32:],
+                          v["qv"][t * NH * HD:], 1, NH * HD)
+                L.fn("k160_head_rms")((NH,), (256,), A(v["qv"][t * NH * HD:], NH, HD, eps))
+                L.fn("k160_rope")((NH,), (32,), A(v["qv"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 0))
+                K.gemmT8B(wkv, HD, 4096, v["qx"][t * H:], v["sx"][t * H // 32:],
+                          v["kv"][t * HD:], 1, HD)
+                L.fn("k160_rmsq8")((1,), (256,), A(
+                    v["kv"][t * HD:], a["kv_norm"], v["kv"][t * HD:], v["qx"][t * H:],
+                    v["sx"][t * H // 32:], v["ax"][t * H // 32:], HD, eps, 0))
+                L.fn("k160_rope")((1,), (32,), A(v["kv"][t * HD:], 1, HD, RD, a["fc"], pos, 0))
+                if a["ratio"]:
+                    phase = pos % r
+                    slot = (r + phase) if ov else phase
+                    K.gemmF16B(a["ckv"], w, H, v["xn"][t * H:], v["ck"][t * w:], 1, w)
+                    K.gemmF16B(a["cgate"], w, H, v["xn"][t * H:], v["cg"][t * w:], 1, w)
+                    L.fn("k160_comp_write")(((w + 255) // 256,), (256,), A(
+                        st["kv"], st["score"], v["ck"][t * w:], v["cg"][t * w:], a["ape"][phase], slot, w))
+                    if (pos + 1) % r == 0:
+                        po = v["pool"][t * HD:]
+                        L.fn("k160_comp_pool")(((HD + 255) // 256,), (256,), A(
+                            st["kv"], st["score"], po, HD, w, n, ov))
+                        if ov:
+                            L.fn("k160_comp_shift")(((r * w + 255) // 256,), (256,), A(
+                                st["kv"], st["score"], r * w))
+                        L.fn("k160_rmsq8")((1,), (256,), A(
+                            po, a["cnorm"], po, v["qx"][t * H:], v["sx"][t * H // 32:],
+                            v["ax"][t * H // 32:], HD, eps, 0))
+                        L.fn("k160_rope")((1,), (32,), A(po, 1, HD, RD, a["fc"], pos + 1 - r, 0))
+                        L.fn("k160_row_write")(((HD + 255) // 256,), (256,), A(
+                            Dc, po, 128 + self._ncomp[l], HD))
+                        self._ncomp[l] += 1
+                        assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
+                L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, v["kv"][t * HD:], 128, pos, HD))
+                L.fn("k160_attn")((NH,), (128,), A(
+                    v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
+                    NH, HD, 128, pos, HD ** -0.5, self._ncomp[l]))
+                L.fn("k160_rope")((NH,), (32,), A(v["o"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 1))
+                K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
+                          v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
+                for gi in range(8):
+                    K.gemmT8B(wo_a[gi * 1024 * rb:], 1024, 4096,
+                              v["qo"][t * NH * HD + gi * 4096:],
+                              v["so"][t * NH * HD // 32 + gi * 128:],
+                              v["oa"][t * 8192 + gi * 1024:], 1, 1024)
+                K.q8_into(v["oa"][t * 8192:], 8192, v["qoa"][t * 8192:],
+                          v["soa"][t * 256:], v["aoa"][t * 256:])
+                K.gemmT8B(wo_b, 4096, 8192, v["qoa"][t * 8192:], v["soa"][t * 256:],
+                          v["y"][t * H:], 1, 4096)
+                L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
+                    v["y"][t * H:], hr, v["post"][t * HC:], v["comb"][t * HC * HC:],
+                    Dh2[t * HC * H:], H, HC))
+            # ---- FFN: batched across the chunk
+            for t in range(T):
+                hrow = Dh2[t * HC * H:]
+                L.fn("k160_hc_pre")((1,), (256,), A(
+                    hrow, a["hc_ffn_fn"], a["hc_ffn_scale"], a["hc_ffn_base"],
+                    v["x"][t * H:], v["post"][t * HC:], v["comb"][t * HC * HC:],
+                    H, HC, sink, eps, hc_eps))
+                L.fn("k160_rmsq8")((1,), (256,), A(
+                    v["x"][t * H:], a["ffn_norm"], v["xn"][t * H:], v["qx"][t * H:],
+                    v["sx"][t * H // 32:], v["ax"][t * H // 32:], H, eps, 1))
+            wgi, ne, ty = self.dev(p + "ffn_gate_inp.weight")
+            self.t_attn += time.perf_counter() - ta
+            tm = time.perf_counter()
+            K.gemmF16B(wgi, NE, H, v["xn"], v["router"], T, NE)
+            lg = cp.asnumpy(v["router"]).reshape(T, NE)
+            pairs = []
+            for t in range(T):
+                wt, idx = R.route(torch.from_numpy(np.ascontiguousarray(lg[t:t + 1])),
+                                  a["gate_bias"], a["tid2eid"], torch.tensor([toks[t]]),
+                                  c["topk"], c["route_scale"])
+                ids_t = [int(e) for e in idx[0]]
+                for k in range(c["topk"]):
+                    pairs.append((ids_t[k], t, float(wt[0, k])))
+            union = sorted(set(e for e, _, _ in pairs))
+            rank = {e: i for i, e in enumerate(union)}
+            pairs.sort(key=lambda q: rank[q[0]])
+            npair = len(pairs)
+            v["pslot"][:npair] = cp.asarray(np.array([rank[e] for e, _, _ in pairs], np.int32))
+            v["ptok"][:npair] = cp.asarray(np.array([t for _, t, _ in pairs], np.int32))
+            v["pwt"][:npair] = cp.asarray(np.array([wt for _, _, wt in pairs], np.float32))
+            wg, wu, wd, tyg, tyd, miss = self._upload_experts(l, union)
+            K.gate_upT(tyg, wg, wu, FD, H, v["qx"], v["sx"], v["ax"], v["pslot"], v["ptok"],
+                       npair, v["he"], limit=c["swiglu"])
+            K.q8_into(v["he"], npair * FD, v["hq"], v["hs"], v["ha"])
+            K.downT(tyd, wd, H, FD, v["hq"], v["hs"], v["ha"], v["pslot"], npair, v["parts"])
+            K.combineT(v["parts"], v["pwt"], v["ptok"], npair, H, T, v["moe"])
+            self.t_moe += time.perf_counter() - tm
+            tf = time.perf_counter()
+            wsg, ne, ty = self.dev(p + "ffn_gate_shexp.weight")
+            wsu, ne, ty = self.dev(p + "ffn_up_shexp.weight")
+            wsd, ne, ty = self.dev(p + "ffn_down_shexp.weight")
+            K.gemmT8B(wsg, FD, H, v["qx"], v["sx"], v["sg"], T, FD)
+            K.gemmT8B(wsu, FD, H, v["qx"], v["sx"], v["su"], T, FD)
+            for t in range(T):
+                K.silu_mul_clamp(v["sg"][t * FD:], v["su"][t * FD:], v["sg"][t * FD:],
+                                 FD, c["swiglu"])
+            K.q8_into(v["sg"], T * FD, v["qsh"], v["ssh"], v["ash"])
+            K.gemmT8B(wsd, H, FD, v["qsh"], v["ssh"], v["sh"], T, H)
+            L.fn("k160_add")(((T * H + 255) // 256,), (256,), A(v["moe"], v["sh"], T * H))
+            if os.environ.get("KINDI_VDBG") and l == int(os.environ.get("KINDI_VDBG_LAYER", "0")):
+                np.savez(os.path.join(os.environ.get("TEMP", "."), "opencode", "vdbg.npz"),
+                         yattn=cp.asnumpy(v["y"]).copy(), h_attn=cp.asnumpy(Dh2).copy(),
+                         moe=cp.asnumpy(v["moe"]).copy(), sh=cp.asnumpy(v["sh"]).copy(),
+                         router=cp.asnumpy(v["router"]).copy(),
+                         pslot=cp.asnumpy(v["pslot"]).copy(), pwt=cp.asnumpy(v["pwt"]).copy(),
+                         x=cp.asnumpy(v["x"]).copy(), xn=cp.asnumpy(v["xn"]).copy(),
+                         post=cp.asnumpy(v["post"]).copy(), comb=cp.asnumpy(v["comb"]).copy())
+            for t in range(T):
+                L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
+                    v["moe"][t * H:], Dh2[t * HC * H:], v["post"][t * HC:],
+                    v["comb"][t * HC * HC:], Dh[t * HC * H:], H, HC))
+            if self._vlay is not None:
+                self._vlay.append(cp.asnumpy(Dh[:HC * H]).copy())
+            self.t_ffnrest += time.perf_counter() - tf
+        hfn = self._raw("output_hc_fn.weight")
+        hfs = self._vec_dev("output_hc_scale.weight")
+        hfb = self._vec_dev("output_hc_base.weight")
+        onorm = self._vec_dev("output_norm.weight")
+        for t in range(T):
+            L.fn("k160_hc_head")((1,), (256,), A(Dh[t * HC * H:], hfn, hfs, hfb,
+                                                v["x"][t * H:], H, HC, eps, hc_eps))
+            L.fn("k160_rmsq8")((1,), (256,), A(
+                v["x"][t * H:], onorm, v["xn"][t * H:], v["qfin"][t * H:],
+                v["sfin"][t * H // 32:], v["afin"][t * H // 32:], H, eps, 1))
+        wo, ne, ty = self.dev("output.weight")
+        K.gemmT8B(wo, c["vocab"], H, v["qfin"], v["sfin"], v["logits"], T, c["vocab"])
+        if os.environ.get("KINDI_VDBG"):
+            np.savez(os.path.join(os.environ.get("TEMP", "."), "opencode", "vfinal.npz"),
+                     h=cp.asnumpy(Dh).copy(), hc=cp.asnumpy(v["x"]).copy(),
+                     normed=cp.asnumpy(v["xn"]).copy(),
+                     logits=cp.asnumpy(v["logits"][:c["vocab"]]).copy(),
+                     layers=np.stack(self._vlay))
+        return torch.from_numpy(cp.asnumpy(v["logits"]).reshape(T, c["vocab"]))
+
     def _vec_dev(self, name):
         if not hasattr(self, "_vd"):
             self._vd = {}
@@ -331,19 +586,46 @@ def main():
     ap.add_argument("--ids", default="100")
     ap.add_argument("--max", type=int, default=2)
     ap.add_argument("--xs", type=float, default=28.0)
+    ap.add_argument("--maxpos", type=int, default=4096)
+    ap.add_argument("--chunk", type=int, default=0)
     a = ap.parse_args()
     ids = [int(v) for v in a.ids.split(",") if v.strip()]
-    e = DevEngine(a.model, xstore_gb=a.xs)
+    e = DevEngine(a.model, xstore_gb=a.xs, maxpos=a.maxpos)
     t0 = time.time()
+    if a.chunk >= 1:
+        for s in range(0, len(ids[:a.max]), a.chunk):
+            chunk = ids[s:s + a.chunk]
+            e.pos = s
+            e.t_up = e.t_cp = e.t_h2d = e.t_sy = 0.0
+            t1 = time.time()
+            lgs = e.verify(chunk)
+            dt = time.time() - t1
+            for j in range(len(chunk)):
+                top = torch.topk(lgs[j], 5)
+                print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f attn %.2f moe %.2f rest %.2f)"
+                      % (s + j, chunk[j], int(top.indices[0]), top.indices.tolist(), dt / len(chunk),
+                         e.t_up, e.t_attn, e.t_moe, e.t_ffnrest), flush=True)
+        if e.xs is not None:
+            st, sec = e.xs.stats()
+            print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
+                  % (st[3], st[11] / 1e6, st[15], st[5], st[10], sec[0], sec[1]), flush=True)
+        e.close()
+        return
     for step, tok in enumerate(ids[:a.max]):
         e.pos = step
         e.t_up = e.t_exp = 0.0
+        e.t_cp = e.t_h2d = e.t_sy = 0.0
         t1 = time.time()
         lg = e.forward(tok)
         dt = time.time() - t1
         top = torch.topk(lg, 5)
-        print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f)"
-              % (step, tok, int(top.indices[0]), top.indices.tolist(), dt, e.t_up), flush=True)
+        print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f = cp %.2f h2d %.2f sync %.2f)"
+              % (step, tok, int(top.indices[0]), top.indices.tolist(), dt, e.t_up,
+                 e.t_cp, e.t_h2d, e.t_sy), flush=True)
+    if e.xs is not None:
+        st, sec = e.xs.stats()
+        print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
+              % (st[3], st[11] / 1e6, st[15], st[5], st[10], sec[0], sec[1]), flush=True)
     e.close()
 
 
