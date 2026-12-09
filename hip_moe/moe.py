@@ -120,6 +120,14 @@ class Kernels(object):
                                     np.int32(nkv), np.int32(hd), np.int32(rdim), np.int32(lay),
                                     np.float32(eps), np.float32(scale)))
 
+    def attn_rows(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, nrows, o,
+                  nh, nkv, hd, rdim, eps, scale):
+        """one token's attention over the positions in ROWS (QSA), online softmax"""
+        self.fn("k_moe_attn_rows")((int(nh),), (int(hd),),
+                                   (qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, np.int32(nrows),
+                                    o, np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
+                                    np.float32(eps), np.float32(scale)))
+
     def attn(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
         """one token's full attention (grid = nh, block = hd); pos is a device int32 scalar."""
         fence.need(qg, 0, 4 * 2 * nh * hd, "attn qg"); fence.need(kx, 0, 4 * nkv * hd, "attn kx")

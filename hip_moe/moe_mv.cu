@@ -700,6 +700,58 @@ extern "C" __global__ void k_moe_attn_rot4(const float* QG, const float* KX, con
     O[h * hd + j] = sq[j] / (1.f + __expf(-gate));
 }
 
+
+/* Full attention over an explicit row list (QSA selection) with an online softmax. Same q/k/v
+ * norm/RoPE/cache write as k_moe_attn; only the keys in ROWS (< pos) are scored. The diagonal is
+ * taken from this block's own k/v. */
+extern "C" __global__ void k_moe_attn_rows(const float* QG, const float* KX, const float* VX,
+        const float* QN, const float* KN, const float* INVF, const int* POS,
+        float* KC, float* VC, const int* ROWS, int nrows, float* O, int nh, int nkv, int hd,
+        int rdim, float eps, float scale) {
+    const int h = blockIdx.x, j = threadIdx.x;
+    const int pos = *POS, rep = nh / nkv, kv = h / rep;
+    __shared__ float sq[256], skv[256], s8[8];
+    const float gate = QG[(long long)h * 2 * hd + hd + j];
+    float q = QG[(long long)h * 2 * hd + j];
+    float k = KX[kv * hd + j], v = VX[kv * hd + j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, blockDim.x >> 5) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
+    sq[j] = q; skv[j] = k;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), s = __sinf(ang);
+        if (j < half) { nq = sq[j] * c - sq[j + half] * s; nk = skv[j] * c - skv[j + half] * s; }
+        else          { nq = sq[j] * c + sq[j - half] * s; nk = skv[j] * c + skv[j - half] * s; }
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    const long long base = (long long)pos * nkv * hd + (long long)kv * hd;
+    if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
+    float m = -1e30f, l = 0.f, acc = 0.f;
+    for (int r = 0; r < nrows; r++) {
+        const int t = ROWS[r];
+        if (t < 0 || t >= pos) continue;
+        const float* kt = KC + (long long)t * nkv * hd + (long long)kv * hd;
+        const float* vt = VC + (long long)t * nkv * hd + (long long)kv * hd;
+        const float s = block_sum_w(sq[j] * kt[j], s8, j, blockDim.x >> 5) * scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        acc = __fmaf_rn(acc, eo, en * vt[j]);
+        m = mn;
+    }
+    {
+        const float s = block_sum_w(sq[j] * skv[j], s8, j, blockDim.x >> 5) * scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        acc = __fmaf_rn(acc, eo, en * v);
+    }
+    O[h * hd + j] = (acc / l) / (1.f + __expf(-gate));
+}
+
 extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
                                      const float* CW, float* PREV, int kw, const float* SSMA,
                                      const float* DTB, const float* NORM, float* S, float* O,

@@ -61,9 +61,10 @@ BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "9.0")) * 1e9)
 TRACE = None
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "512"))
-assert CTX <= 2048, "the QSA indexer is skipped: keep the context within its 2048-token budget"
+QSA = CTX > 2048
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
+invf_np = m.inv_freq.float().numpy().astype(np.float32)
 posd = cp.zeros(1, cp.int32)
 attn_layers = set(l for l in range(L) if (l + 1) % m.interval == 0)
 ple_layers = set(m.ple_layers)
@@ -102,6 +103,13 @@ for l in range(L):
         d["v"] = tens(p + "attn_v.weight"); d["o"] = tens(p + "attn_output.weight")
         d["qn"] = vec(p + "attn_q_norm.weight"); d["kn"] = vec(p + "attn_k_norm.weight")
         d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32); d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
+        d["iqp"] = tens(p + "indexer.q_proj.weight"); d["ikp"] = tens(p + "indexer.k_proj.weight")
+        d["iqn"] = vec(p + "indexer.q_norm.weight"); d["ikn"] = vec(p + "indexer.k_norm.weight")
+        d["iqn_np"] = W.get(p + "indexer.q_norm.weight").float().numpy()
+        d["ikn_np"] = W.get(p + "indexer.k_norm.weight").float().numpy()
+        d["idx_d"] = d["ikp"][2]
+        d["ni"] = d["iqp"][2] // d["idx_d"]
+        d["ik"] = np.zeros((CTX, d["idx_d"]), np.float32)
     else:
         d["qkv"] = tens(p + "attn_qkv.weight"); d["ag"] = tens(p + "attn_gate.weight")
         d["be"] = tens(p + "ssm_beta.weight"); d["al"] = tens(p + "ssm_alpha.weight")
@@ -172,6 +180,10 @@ def gmv(w, ty, rows, cols, xq_, xs_, xa_, xf, out, ldy):
         K.gemmT8(w, rows, cols, xq_, xs_, out, 1, ldy); return
     if ty == 0:
         K.f32mvT(w, rows, cols, xf, out, 1, ldy); return
+    if ty == 1:
+        K.f16mv(w, rows, cols, xf, out); return
+    if ty == 30:
+        K.bf16mv(w, rows, cols, xf, out); return
     K.mv4k(ty, w, rows, cols, xq_, xs_, xa_, out)
 
 
@@ -266,6 +278,48 @@ def ple(l, d):
 
 
 D = {"ids": None, "pos": 0}
+qi_b = cp.zeros(4 * 128, cp.float32)
+kr_b = cp.zeros(128, cp.float32)
+rows_b = cp.zeros(2048 + 16, cp.int32)
+
+
+def rope_np(x, pos):
+    half = rdim // 2
+    ang = np.asarray(pos, np.float32).reshape(-1, 1) * invf_np[:half].reshape(1, -1)
+    c, s = np.cos(ang), np.sin(ang)
+    y = x.copy()
+    y[:, :half] = x[:, :half] * c - x[:, half:rdim] * s
+    y[:, half:rdim] = x[:, half:rdim] * c + x[:, :half] * s
+    return y
+
+
+def qsa_rows(l, d, x, pos):
+    """indexer key for this token; above 2048 visible tokens, the selected key positions"""
+    dk = d["idx_d"]
+    gmv(d["ikp"][0], d["ikp"][1], dk, H, hq8, hs8, ha8, x, kr_b, dk)
+    d["ik"][pos] = cp.asnumpy(kr_b[:dk])
+    if pos + 1 <= 2048:
+        return None
+    ni = d["ni"]
+    gmv(d["iqp"][0], d["iqp"][1], ni * dk, H, hq8, hs8, ha8, x, qi_b, ni * dk)
+    qi = cp.asnumpy(qi_b[:ni * dk]).reshape(ni, dk)
+    qi = qi * (1.0 / np.sqrt((qi * qi).mean(1, keepdims=True) + eps)) * d["iqn_np"]
+    qi = rope_np(qi, np.array([pos]))
+    nb = (pos + 1) // 4
+    bk = d["ik"][:nb * 4].reshape(nb, 4, dk).mean(1)
+    bk = bk * (1.0 / np.sqrt((bk * bk).mean(1, keepdims=True) + eps)) * d["ikn_np"]
+    bk = rope_np(bk, np.arange(nb) * 4)
+    sc = np.maximum(qi @ bk.T, 0.0).sum(0) / np.sqrt(dk)
+    nvis = (pos + 1) // 4
+    sc[nvis:] = -np.inf
+    k = min(512, nb)
+    top = np.argpartition(-sc, k - 1)[:k]
+    posn = (top[:, None] * 4 + np.arange(4)[None, :]).reshape(-1)
+    rows = posn[posn < pos]
+    tail = np.arange(nvis * 4, pos)
+    return np.unique(np.concatenate((rows, tail))).astype(np.int32)
+
+
 
 
 def body():
@@ -287,8 +341,14 @@ def body():
             gmv(d["q"][0], d["q"][1], 2 * nh * hd, H, hq8, hs8, ha8, x, qg, 2 * nh * hd)
             gmv(d["k"][0], d["k"][1], nkv * hd, H, hq8, hs8, ha8, x, kk, nkv * hd)
             gmv(d["v"][0], d["v"][1], nkv * hd, H, hq8, hs8, ha8, x, vv, nkv * hd)
-            K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
-                   nh, nkv, hd, rdim, eps, scale)
+            rr = qsa_rows(l, d, x, D["pos"])
+            if rr is None:
+                K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
+                       nh, nkv, hd, rdim, eps, scale)
+            else:
+                rows_b[:len(rr)] = cp.asarray(rr)
+                K.attn_rows(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"],
+                            rows_b, len(rr), oa2, nh, nkv, hd, rdim, eps, scale)
             K.q8_into(oa2, nh * hd, aq, as_, aa)
             gmv(d["o"][0], d["o"][1], H, nh * hd, aq, as_, aa, oa2, y, H)
         else:
@@ -444,6 +504,8 @@ if __name__ == "__main__":
     if os.environ.get("KINDI_GRAPH"):
         if MODE != "plan":
             raise SystemExit("KINDI_GRAPH needs KINDI_MODE=plan (the ring path syncs per layer)")
+        if QSA:
+            raise SystemExit("KINDI_GRAPH needs KINDI_CTX <= 2048 (the QSA selection runs on the host)")
         if DEBUG or TAP is not None:
             raise SystemExit("KINDI_GRAPH cannot run with the per-layer instrumentation")
         t0 = time.perf_counter()

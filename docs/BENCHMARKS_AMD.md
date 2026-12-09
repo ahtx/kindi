@@ -35,7 +35,7 @@ gone; the cache size is the limit again.
 |---|---:|---:|---:|---:|---:|
 | Ornith-122B | 49.2 KB | 5.4 KB | 176 MB | 32K at the 7.4 GB expert tier; 128K at ~6.5 GB | 512 tokens |
 | Ornith/Qwen 35B | 40.0 KB | 4.5 KB | 143 MB | 128K (native 256K) | not depth-tested |
-| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 143 MB | **2048** (QSA indexer path not implemented above 2K) | 2K |
+| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 143 MB | **4K tested** (QSA rows; 32K needs rot4 rows) | 2100 |
 | Qwen3-Coder-53B | 336 KB | 37.6 KB | 1.2 GB | ~12K | not depth-tested |
 | Inkling-2-Mini | - | - | - | **64K tested** (native engine) | 64K |
 | Bonsai-2-27B | 128 KB | 14.3 KB | 459 MB | ~32K | not depth-tested |
@@ -48,6 +48,29 @@ is the host staging of the card misses (151/token at pos 511), not attention. Bo
 rot4 is a quality trade: the codec's measured KL is 8.8e-4 to 1.8e-2 on the KV, the 3-bit class. The
 exact prefill (`prefill_exact.py`) stays fp32; the decode path uses rot4 by default
 (`KINDI_ROT4=1`; `KINDI_ROT4=0` selects fp32).
+
+Qwen4/Whittle now pass the 2048 boundary: the QSA indexer runs on the host per attention layer
+(q/k projections on the GPU, block score and top-512 selection in numpy), and
+`k_moe_attn_rows` attends over the selected positions with an online softmax. Measured on
+Qwen4-35B with a 2,100-token prompt at a 4K cache: 0.079 s/token at pos 2047, 0.10 s/token from
+pos 2048, argmax 279 at pos 2099 and generation 279, 198. The host indexer costs about 25% at 4K;
+a GPU indexer and rot4 rows are the next step for 32K.
+
+## Inventory and remaining engine gaps
+
+Files on `E:` and `C:\models`, measured from their GGUF headers:
+
+| file | arch | size | types | status |
+|---|---|---:|---|---|
+| `qwen3.8-flash-next-reap-288-Q4_K_M.gguf` | qwen4exp | 83.8 GB | 12/8/14/6/0/1/30 | engine family supported (48 layers, 288 experts, gate/up Q4_K, down Q8_0); needs a streamed plan and the QSA path above |
+| `Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf` | qwen4exp | 67.0 GB | 13/14/20/17/18/10/8/7/1/0 | **blocked**: IQ4_NL (20) and Q2_K (10) GPU decoders are missing |
+| `K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf` | k2-horizon | 22.4 GB | 0/12/14 | **new engine**: 4-of-64 attention value experts (MoVA), 100 FFN experts top-8; no reference in the repo |
+| `DeepSeek-V4-Flash-...-IQ2XXS...imatrix.gguf` | deepseek4 | 57.5 GB | 0/1/8/10/16/26 | **new engine**: 43 layers, indexer 64x128, 3 hash layers, 256 experts top-6; 57.5 GB > 48 GB RAM, needs the dsv41 store/stream |
+| `DeepSeek-V4-Flash-...-REAP-MTP-...-ROCm.gguf` | deepseek4-dspark | 1.3 GB | - | the drafter head for the row above; needs the dspark loop |
+
+The three families with engines today are qwen35moe, qwen4exp and qwen3moe plus Inkling and the
+ternary/dense engines. REAP-288 is the closest win: the expert types are all supported, so it needs
+the 48-layer streamed plan (84 GB, zero disk only if the active union fits) and the QSA rows path.
 
 ## Supported and measured
 
