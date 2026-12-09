@@ -303,6 +303,34 @@ x = HC(attn/ffn as a normal layer)                    # ratio from compress_rati
 y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or output)
 ```
 
+## Roofline with the real bus (192-bit, 384 GB/s; PCIe 4.0 x16 = 256 Gbit/s = 32 GB/s)
+
+The RX 6700 XT has a **192-bit** GDDR6 bus at 16 Gbps = **384 GB/s**, not 256-bit. The
+PCIe 4.0 x16 link is 256 Gbit/s total, ~32 GB/s in each direction. With 1.83 GB of expert
+bytes per token:
+
+| hot-plan hit fraction f (bytes from VRAM) | time/token | decode |
+|---:|---:|---:|
+| 0.25 | 44.1 ms | 22.7 tok/s |
+| 0.50 | 31.0 ms | 32.3 tok/s |
+| 0.70 | 20.5 ms | 48.8 tok/s |
+| 0.80 | 15.3 ms | 65.6 tok/s |
+
+`t = 1.83 GB * (f / 384 + (1-f) / 32)`. The dense attention + output head (~7.7 GB) must
+stay in VRAM for speed, leaving ~4.3 GB = **~14 experts/layer** on the card; the other 146
+experts/layer live in the 48 GB of RAM. 14/160 is 8.75% if routing is uniform, so 60 tok/s
+requires a **prompt-calibrated hot plan covering 70-80% of the routed bytes**, or
+speculative decoding (DSpark) to amortise the miss cost over accepted tokens. A 25-35 tok/s
+base plus 2x DSpark acceptance is the realistic path to 50-60 tok/s; the plain 60 tok/s
+claim needs the hot plan to be exceptionally concentrated.
+
+Prefill is different: layer-major slabs read the 48.7 GB expert set **once per prompt**
+(18.4 s at 2.65 GB/s) and the MoE compute is ~850 TFLOP for 64K. At the measured 2 TMAC/s
+(4 TFLOP/s) that is ~212 s -> ~300 tok/s; at 10 TMAC/s it is ~85 s -> ~770 tok/s; 2000
+tok/s needs ~26 TFLOP/s (near the int8 peak) or the shared-memory tiled GEMM. The 400
+tok/s CPU bar is the first target; 2000 tok/s is the stretch that depends on the tiled
+kernel. These numbers are the contract the engine must be measured against, not promises.
+
 ## Streaming store verified on Windows
 
 `tools/test_xstore_dsv4.py` registers all 43 expert layers (160 experts each) of the K160

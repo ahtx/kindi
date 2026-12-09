@@ -24,6 +24,17 @@ applies unchanged.
 | `hip_moe/test_k2horizon.py` | token engine on the HIP kernels (fp32 KV, short context) |
 | `hip_moe/moe_mv.cu` | `k_moe_attn_plain` (no QK norm), `k_moe_softplus_mul` (`log2(1+2^x)`) |
 
+## Attention roofline at 64K
+
+QK + AV over 64K is ~1.7 PFLOP for the 48 layers (32 q heads x 128 dims x N^2/2 x 2 x 48).
+At the card's ~13 TFLOP/s fp32 the floor is ~130 s; the current rows kernel runs ~0.5
+TFLOP/s (70 s/layer, ~56 min) because it processes one token per block and dequantises the
+rot4 K/V for every block. The 192-bit/384 GB/s bus is not the limit; the kernel is. A
+flash-style tiled kernel (16-32 queries per block, shared K/V rot4 tiles, online softmax)
+at 3-5 TFLOP/s would put 64K at 6-12 min, a 5-10x improvement. 512K is 64x the 64K
+attention work (~109 PFLOP) and the KV is 22.4 GB; it is a 24 GB+ card or host-KV project,
+not a 12 GB target.
+
 ## Canonical source and model card
 
 The GGUF on disk (`E:\K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf`) is from
