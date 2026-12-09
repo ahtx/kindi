@@ -1,0 +1,224 @@
+# DeepSeek-V4-Flash (`deepseek4`) port
+
+Model on disk: `E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf`
+(57.5 GB, 1,328 tensors). Reference implementation: llama.cpp `c81901a57`,
+`src/models/deepseek4.cpp` (1,501 lines) and `src/llama-graph.cpp:2060` (`build_moe_ffn`).
+The drafter file is `E:\DeepSeek-V4-Flash-0731-K160-REAP-MTP-...-ROCm.gguf`
+(`general.architecture: deepseek4-dspark`, 32 tensors, 1.3 GB).
+
+## Why the dsv41 engine is not this model
+
+`kindi/dsv41.py` / `dsv41_cpu.c` implement **DeepSeek-V4.1-Flash (552B)** with engram/PLE
+tables and MXFP4 (type 39) experts. This file is the smaller **DeepSeek-V4-Flash**:
+
+- GGUF type 16 (IQ2_XXS) expert tensors and type 26 in places, not MXFP4. The dsv41 loader
+  rejects it (`docs/MOE_AMD_FINDINGS.md:2614`).
+- Different tensors: `hc_*` hyper-connections, `attn_compressor_*`, `indexer*`,
+  `ffn_gate_tid2eid`, `exp_probs_b`, no engram/PLE.
+- `dsv41` reads `deepseek41.*` metadata keys; this file is `deepseek4.*`.
+
+It needs its own engine. The llama.cpp graph above is the semantic reference.
+
+## Dimensions (from the GGUF metadata)
+
+| field | value |
+|---|---|
+| blocks | 43 (plus 1 MTP block, `blk.43.nextn.*`) |
+| hidden | 4096 |
+| heads | 64, KV heads 1, head dim 512 (rope 64 + nope 448) |
+| q LoRA | `wq_a` 4096→1024, `attn_q_a_norm` 1024, `wq_b` 1024→64×512 |
+| KV | `wkv` 4096→512, `attn_kv_norm` 512 |
+| output LoRA | 8 groups, `wo_a` per group 4096→1024, `wo_b` 8192→4096 |
+| experts | 256, top-6, shared 1, FFN 2048, SwiGLU clamp 10 |
+| gating | `sqrtsoftplus` (type 4), `expert_weights_norm`, scale 1.5 |
+| hash layers | 0, 1, 2 (`ffn_gate_tid2eid` [6, vocab]) |
+| compress ratios | `[0, 0, 4, 128, 4, 128, ...]` (layer 0/1 raw, even ≥2 CSA, odd ≥3 HCA) |
+| SWA | 128 for every layer |
+| indexer | 64 heads × 128, top-512 compressed rows |
+| hyper-connections | 4, Sinkhorn 20 iterations, eps 1e-6 |
+| rope | yarn, base 10000, factor 16, orig ctx 65536, beta fast 32 / slow 1; compressed paths base 160000 |
+| vocab | 129280 |
+| max ctx | 1,048,576 |
+
+## Tensor names (trunk)
+
+```
+token_embd.weight, output_norm.weight, output.weight,
+output_hc_base.weight (4), output_hc_fn.weight (16384,4), output_hc_scale.weight (1)
+blk.N.attn_norm.weight
+blk.N.attn_sinks.weight (64)
+blk.N.attn_q_a.weight (4096,1024), blk.N.attn_q_a_norm.weight (1024)
+blk.N.attn_q_b.weight (1024,32768), blk.N.attn_kv.weight (4096,512), blk.N.attn_kv_a_norm.weight (512)
+blk.N.attn_output_a.weight (4096,1024,8), blk.N.attn_output_b.weight (8192,4096)
+blk.N.hc_attn_{fn (16384,24), base (24), scale (3)}
+blk.N.hc_ffn_{fn,base,scale}
+blk.N.ffn_norm.weight
+blk.N.ffn_gate_inp.weight (4096,256)
+blk.N.exp_probs_b.bias (256)            # layers >= hash_layer_count
+blk.N.ffn_gate_tid2eid.weight (6,vocab) # layers <  hash_layer_count
+blk.N.ffn_{gate,up,down}_exps.weight (256 experts, IQ2_XXS/Q2_K)
+blk.N.ffn_{gate,up,down}_shexp.weight (shared expert)
+# ratio 4 layers only
+blk.N.indexer.proj.weight (4096,64)
+blk.N.indexer.attn_q_b.weight (1024,8192)
+blk.N.indexer_compressor_{kv,gate}.weight (4096,256)
+blk.N.indexer_compressor_ape.weight (256,4), blk.N.indexer_compressor_norm.weight (128)
+# ratio 4 and 128 layers
+blk.N.attn_compressor_{kv,gate}.weight (4096,1024 / 512)
+blk.N.attn_compressor_ape.weight (1024,4 / 512,128), blk.N.attn_compressor_norm.weight (512)
+# MTP
+blk.43.nextn.{eh_proj (8192,4096), enorm (4096), hnorm (4096),
+             embed_tokens, shared_head_head, shared_head_norm}
+```
+
+## Hyper-connections (HC)
+
+The residual stream is `x` of shape `[4096, hc=4, n_tokens]`, initialised by repeating the
+embedding 4 times. Each attention/FFN sublayer wraps in `hc_pre` / `hc_post`
+(`deepseek4.cpp:353` and `:411`):
+
+```
+flat      = x.reshape(16384, nt)
+flat_norm = rms_norm(flat, eps)                  # one norm over the 4 streams
+mixes     = hc_fn @ flat_norm                    # [24, nt]
+scale = hc_scale (3 values), base = hc_base (24 values)
+pre  = sigmoid(mixes[0:4]  * scale[0] + base[0:4])  + eps
+post = 2 * sigmoid(mixes[4:8] * scale[1] + base[4:8])
+comb = mixes[8:24] * scale[2] + base[8:24]       # [4,4] per token
+comb = sinkhorn(comb, eps, 20)
+cur  = sum_h pre[h] * x[:, h]                    # [4096, nt]
+```
+
+`hc_post` writes the next residual stream:
+
+```
+out[dst] = cur * post[dst] + sum_src residual[src] * comb[dst, src]
+```
+
+Sinkhorn (`deepseek4.cpp:316`): `comb = softmax(comb, axis=dst) + eps`; then column
+normalise (`/ (sum over dst + eps)`), then 19 times row-normalise and column-normalise.
+Column normalisation is over the destination axis; row normalisation over the source axis
+(the code permutes ne0/ne1, so mirror it with a test).
+
+Output head (`deepseek4.cpp:448`): `mixes = hc_head_fn @ rms_norm(flat)` (4 values),
+`pre = sigmoid(mixes * hc_head_scale + hc_head_base) + eps`,
+`cur = sum_h pre[h] * x[:, h]`; then `output_norm` (RMS) and `output` matmul.
+
+## Attention
+
+`deepseek4.cpp:878`. Scale is `1/sqrt(512)`; all layers use the 128-token sliding window,
+and layers with a non-zero compress ratio add compressed rows.
+
+```
+qr = wq_a @ x                       # 1024
+qr = rms_norm(qr, attn_q_a_norm)
+q  = wq_b @ qr                      # [512, 64]
+q  = rms_norm(q, eps)               # per head, no weight
+q  = rope(q, pos, 64 of 512, base 10000 or 160000 for compressed layers, offset 448)
+kv = wkv @ x                        # 512
+kv = rms_norm(kv, attn_kv_norm)
+kv = rope(kv, pos, ...)             # one KV head
+# attention over raw cache (last <=128 tokens) and compressed rows
+out = attn(q, k_all, v_all, mask, sinks) * ...
+out = derope(out, ...)              # inverse rope, same parameters
+out = reshape(out, [4096, 8 groups])
+oa  = wo_a[group] @ out[group]      # 4096 -> 1024 per group
+out = wo_b @ concat(oa)             # 8192 -> 4096
+```
+
+`attn_sinks` is one learned logit per head added to the softmax denominator (a virtual
+always-visible key). The Hadamard `k_rot` (`llama_mul_mat_hadamard`) is applied to q and k
+before the dot and inverted on the output; it is orthogonal, so an fp32 reference can omit
+it (verify against llama.cpp before relying on that).
+
+## Compression state
+
+Every layer has a raw 128-token KV ring. Layers with ratio `r != 0` also keep compressed
+rows:
+
+- **HCA, r=128** (`build_hca_compressed_kv_from_state`, `:470`): per token
+  `state_kv = attn_compressor_kv @ x` (512), `state_score = attn_compressor_gate @ x +
+  attn_compressor_ape[:, pos % 128]` (512). Every 128 tokens:
+  `w = softmax(state_score over the 128 rows)`, `comp = sum_r w[r] * state_kv[r]`,
+  `comp = rms_norm(comp, attn_compressor_norm)`,
+  `comp = rope(comp, block_pos, 64, base 160000, offset 448)`.
+- **CSA, r=4, overlap** (`build_overlap_compressed_kv_from_state`, `:517`): the state is
+  2×512 = 1024 (`coff=2`), APE is [1024,4]. A compressed row is produced from 8 consecutive
+  state rows: the previous 4 (`kv_prev`, `score_prev`) and the current 4 (`kv_cur`,
+  `score_cur`), concatenated to 8, softmax over the 8 scores, weighted sum of the 8 kv
+  halves -> 512, RMS norm, rope with base 160000 at the block position. The next block's
+  "previous" is this block's "current", hence the overlap.
+- **Indexer compressor, r=4** (same overlap code, `:1054`): `indexer_compressor_{kv,gate}`
+  4096→256 (2×128), APE [256,4], norm 128; produces a 128-d compressed key per 4 tokens.
+- **LID/indexer top-k** (`build_lid_top_k`, `:590`):
+  `indexer_q = indexer_attn_q_b @ qr` (64×128), rope 64 (base 160000, offset 64),
+  Hadamard; `indexer_weights = indexer_proj @ cur` (64) / sqrt(8192);
+  `score = sum_h ReLU(indexer_q[h] · indexer_k[h]) * indexer_weights[h]`;
+  top-512 compressed rows; the CSA attention mask allows the raw window plus only those
+  top-512 compressed rows.
+- Layers with ratio 0 (0 and 1) use the raw SWA cache only.
+
+At 64K the state is small: raw ring 128×512×43, CSA rows 16,384×512×21, HCA rows 512×512×21,
+indexer rows 16,384×128×21 (~0.3 GB fp32, less quantised). The per-token attention is over
+~640 keys, not 64K.
+
+## FFN
+
+`deepseek4.cpp:1279` and `llama-graph.cpp:2060`:
+
+```
+cur = rms_norm(hc_cur, ffn_norm)
+if layer < 3:  selected = tid2eid[token]                 # [6], no router, no bias
+else:
+    logits   = ffn_gate_inp @ cur                        # 256
+    scores   = sqrt(softplus(logits))
+    selection= scores + exp_probs_b                      # bias only for selection
+    selected = top-6(selection)
+    weights  = scores[selected]; normalise (clamp sum 6.1e-5); *= 1.5
+moe = sum_e weights[e] * down_e( silu(min(gate_e,10)) * clamp(up_e,-10,10) )
+shexp = down_s( silu(min(gate_s,10)) * clamp(up_s,-10,10) )
+ffn = moe + shexp
+```
+
+The shared expert is added unweighted. `exp_probs_b` is only a selection bias; the weights
+come from the unbiased scores. The SwiGLU clamp is `min(gate, 10)` and
+`clamp(up, -10, 10)` (`ggml-cpu/ops.cpp:3613`).
+
+## MTP block (DSpark candidate)
+
+`deepseek4.cpp:1361`. Block 43 is a full decoder layer with `nextn` glue:
+
+```
+e = rms_norm(token_embd[token], nextn.enorm)          # [4096], repeated 4x
+h = rms_norm(h_state, nextn.hnorm)                    # [16384]
+x = nextn.eh_proj @ concat(e, h)                      # 16384 -> 16384
+x = HC(attn/ffn as a normal layer)                    # ratio from compress_ratios[43]
+y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or output)
+```
+
+## Porting plan
+
+1. **CPU oracle** `kindi/deepseek4_ref.py`: mmap the GGUF, decode IQ2_XXS/Q2_K experts with
+   the existing `moe_iq`/`qwen4exp_quant` decoders, implement HC + attention + hash routing
+   for a short prompt. A 2-token prompt exercises everything except the compressors (raw
+   window only); 128/129 tokens exercise HCA and the CSA/indexer.
+2. **Oracle logits** from llama.cpp `c81901a57` CPU (`--n-gpu-layers 0 -c 256 -n 1`) on the
+   same token ids; it already has `deepseek4` and the local HIP build confirms the file is
+   loadable.
+3. **HIP kernels**: reuse `moe_block_acc` (types 8, 10, 16 already decode), the q8
+   activation path, `gemm_k32` for the 6-expert pairs, and add the small dense ops (HC,
+   compressor, indexer top-k, sinks) as CUDA/HIP kernels.
+4. **Caches**: raw ring 128; per-layer CSA/HCA compressed rows and indexer keys; then 64K
+   and beyond.
+5. **MTP/DSpark** after the trunk matches.
+
+The absolute floor on the 12 GB card is the expert streaming: 6 of 256 experts per layer,
+43 layers, IQ2_XXS/Q2_K, about 2.2 GB of expert bytes per token; with the 48 GB page cache
+and the NVMe at ~2.4 GB/s the model can decode, but it does not fit resident.
+
+## Validation notes
+
+- The 57.5 GB file's tensors are types `0,1,8,10,16,26`; `moe_block_acc` already has
+  Q2_K (10) and IQ2_XXS (16) branches, and the 122B/REAP work exercised them.
+- `dsv41` must not be used for this file (engram/PLE keys + MXFP4 assumption).
+- The GGUF metadata keys above were read from this exact file, not from the 552B model.
