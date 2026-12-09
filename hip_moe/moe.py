@@ -227,6 +227,16 @@ class Kernels(object):
         self.fn("k_moe_gemm8c")(((int(rows) + 7) // 8,), (32,),
                                 (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))
 
+    def gemmT8B(self, w, rows, cols, xq, xs, y, T, ldy):
+        """one-launch Q8_0 GEMM for a whole slab: grid (rows, ceil(T/32)), bit-equal to gemmT8."""
+        self.fn("k_moe_gemmT8B")((int(rows), (int(T) + 31) // 32), (32,),
+                                 (w, np.int32(rows), np.int32(cols), xq, xs, y, np.int32(T), np.int32(ldy)))
+
+    def gemmT32B(self, w, rows, cols, x, y, T, ldy):
+        """one-launch F32 GEMM for a whole slab: grid (rows, ceil(T/32)), bit-equal to f32mvT."""
+        self.fn("k_moe_gemmT32B")((int(rows), (int(T) + 31) // 32), (32,),
+                                  (w, np.int32(rows), np.int32(cols), x, y, np.int32(T), np.int32(ldy)))
+
     def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h, stride=0):
         """gate/up for the chunk's (token, slot) pairs: one warp per (pair, row), lane per block."""
         self.fn("k_moe_gate_upT")((int(np_) * ((int(fd) + 7) // 8),), (256,),
@@ -235,7 +245,7 @@ class Kernels(object):
 
     def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts, stride=0):
         """down for the chunk's pairs: 512-wide rows put two pairs in one warp (two 16-lane halves)."""
-        if int(fd) == 512 and not stride:
+        if int(fd) == 512 and not stride and int(np_) <= 32:
             self.fn("k_moe_downT16")(((int(np_) + 1) // 2 * int(k),), (32,),
                                      (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha,
                                       pslot, np.int32(np_), np.int32(0), parts))
@@ -258,6 +268,14 @@ class Kernels(object):
         self.fn("k_moe_route")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
                                               pslot, ptok, pwt, np.int32(ns), sstart, slen))
 
+    def route_list(self, idx, slot, wt, nk, T, pslot, ptok, pwt, ns, sstart, slen, tlist):
+        self.fn("k_moe_route_list")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
+            pslot, ptok, pwt, np.int32(ns), sstart, slen, tlist))
+
+    def combineT_list(self, parts, wt, tlist, pslot, nk, K, T, y):
+        self.fn("k_moe_combineT_list")((int(T),), (256,),
+            (parts, wt, tlist, pslot, np.int32(nk), np.int32(K), np.int32(T), y))
+
     def gdnT(self, qkv, z, b, a, cw, prev, kw, ssma, dtb, norm, s, o, nk, nv, dk, dv, c, eps, T, gsig=0):
         """T Gated DeltaNet tokens in one launch (state and conv history advance across the chunk).
         gsig=1: the qwen4exp output gate sigmoid(z) instead of qwen35moe's SiLU z*sigmoid(z)."""
@@ -265,6 +283,62 @@ class Kernels(object):
                               (qkv, z, b, a, cw, prev, np.int32(kw), ssma, dtb, norm, s, o,
                                np.int32(nk), np.int32(nv), np.int32(dk), np.int32(dv), np.int32(c),
                                np.float32(eps), np.int32(T), np.int32(gsig)))
+
+    # ---- batched qwen4exp glue (prefill chunks) ----
+    def rmsq8gT(self, x, w, y, H, hc, eps, xq, xs, xa, T, do_q8=1):
+        """grouped RMS norm of T rows of hc streams; optional q8 of the result (per group)."""
+        self.fn("k_moe_rmsq8gT")((int(T) * int(hc),), (256,),
+                                 (x, w, y, np.int32(H), np.int32(hc), np.float32(eps),
+                                  xq, xs, xa, np.int32(T), np.int32(do_q8)))
+
+    def silu_q8T(self, v, n, s, xq, xs, xa, T):
+        """silu(v*s) then per-32 q8, one block per row."""
+        self.fn("k_moe_silu_q8T")((int(T),), (256,),
+                                  (v, np.int32(n), np.float32(s), xq, xs, xa, np.int32(T)))
+
+    def hc_mixT(self, g, hn, x, hc, H, T):
+        n = int(T) * int(H)
+        self.fn("k_moe_hc_mixT")(((n + 255) // 256,), (256,),
+                                 (g, hn, x, np.int32(hc), np.int32(H), np.int32(T)))
+
+    def hc_wrT(self, inj, wr, hc, s, T):
+        self.fn("k_moe_hc_wrT")((int(T),), (32,), (inj, wr, np.int32(hc), np.float32(s), np.int32(T)))
+
+    def hc_writeT(self, hin, y, wr, hc, H, T):
+        n = int(T) * int(hc) * int(H)
+        self.fn("k_moe_hc_writeT")(((n + 255) // 256,), (256,),
+                                   (hin, y, wr, np.int32(hc), np.int32(H), np.int32(T)))
+
+    def ple_gateT(self, key, qry, gate, hc, H, T):
+        self.fn("k_moe_ple_gateT")((int(T) * int(hc),), (256,),
+                                   (key, qry, gate, np.int32(hc), np.int32(H), np.int32(T)))
+
+    def sig_bcastT(self, sig, val, gv, hc, H, T):
+        n = int(T) * int(hc) * int(H)
+        self.fn("k_moe_sig_bcastT")(((n + 255) // 256,), (256,),
+                                    (sig, val, gv, np.int32(hc), np.int32(H), np.int32(T)))
+
+    def ple_convT(self, prev, cur, cw, y, C, kw, dil, T):
+        self.fn("k_moe_ple_convT")(((int(C) + 255) // 256, int(T)), (256,),
+                                   (prev, cur, cw, y, np.int32(C), np.int32(kw), np.int32(dil), np.int32(T)))
+
+    def ple_pushT(self, prev, cur, dst, R, C, T):
+        n = int(R) * int(C)
+        self.fn("k_moe_ple_pushT")(((n + 255) // 256,), (256,),
+                                   (prev, cur, dst, np.int32(R), np.int32(C), np.int32(T)))
+
+    def attnKV_rot4(self, kx, vx, kn, invf, pos, kc, vc, nkv, hd, rdim, lay, eps, T, cap):
+        self.fn("k_moe_attnKV_rot4")((int(nkv), int(T)), (int(hd),),
+                                     (kx, vx, kn, invf, pos, kc, vc, np.int32(nkv), np.int32(hd),
+                                      np.int32(rdim), np.int32(lay), np.float32(eps), np.int32(T),
+                                      np.int32(cap)))
+
+    def attn_rows_rot4T(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, nr, o, nh, nkv, hd,
+                        rdim, lay, T, rmax, eps, scale):
+        self.fn("k_moe_attn_rows_rot4T")((int(nkv), int(T)), (256,),
+            (qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, nr, o, np.int32(nh), np.int32(nkv),
+             np.int32(hd), np.int32(rdim), np.int32(lay), np.int32(T), np.int32(rmax),
+             np.float32(eps), np.float32(scale)))
 
     # ---- qwen4exp glue (hyper-connection mixers, PLE, sigmoid-gated GDN output) ----
     def hc_mix(self, g, hn, x, hc, H):

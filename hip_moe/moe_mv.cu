@@ -974,6 +974,329 @@ extern "C" __global__ void k_moe_attn_rows_rot4(const float* QG, const float* KX
     O[h * hd + j] = sq[j] / (1.f + __expf(-gate));
 }
 
+
+/* ---- batched (T-token) qwen4exp glue: grouped RMS+q8, hyper-connection mixers, PLE ---- */
+
+/* grouped RMS norm of T rows of hc streams, with optional per-32 q8 of the result.
+ * One block per (token, stream); the arithmetic is k_moe_rmsq8g's, so Y is bit-equal per row. */
+extern "C" __global__ void k_moe_rmsq8gT(const float* X, const float* W, float* Y, int H, int hc, float eps,
+                                         signed char* XQ, float* XS, int* XA, int T, int do_q8) {
+    __shared__ float s8[8];
+    const int i = blockIdx.x;
+    if (i >= T * hc) return;
+    const int t = i / hc, g = i - t * hc;
+    const int j = threadIdx.x, warps = blockDim.x >> 5, lane = j & 31;
+    const float* x = X + (long long)t * hc * H + (long long)g * H;
+    float* y = Y + (long long)t * hc * H + (long long)g * H;
+    float v[8]; float s = 0.f;
+    for (int k = 0; k < 8; k++) {
+        const int c = j * 8 + k;
+        v[k] = (c < H) ? x[c] : 0.f;
+        s = __fmaf_rn(v[k], v[k], s);
+    }
+    for (int c = 2048 + j; c < H; c += blockDim.x) { const float u = x[c]; s = __fmaf_rn(u, u, s); }
+    const float r = rsqrtf(block_sum_w(s, s8, j, warps) / (float)H + eps);
+    for (int k = 0; k < 8; k++) { const int c = j * 8 + k; if (c < H) y[c] = v[k] * r * W[(long long)g * H + c]; }
+    for (int c = 2048 + j; c < H; c += blockDim.x) y[c] = x[c] * r * W[(long long)g * H + c];
+    if (!do_q8) return;
+    __syncthreads();
+    const int nb = H >> 5;
+    signed char* xq = XQ + (long long)i * H;
+    float* xs = XS + (long long)i * nb;
+    int* xa = XA + (long long)i * nb;
+    for (int b = j >> 5; b < nb; b += warps) {
+        const float vv = y[(long long)b * 32 + lane];
+        float amax = fabsf(vv);
+        for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        const float dx = amax / 127.0f;
+        const int q = (dx > 0.f) ? (int)rintf(vv / dx) : 0;
+        xq[(long long)b * 32 + lane] = (signed char)q;
+        int tt = q;
+        for (int o = 16; o; o >>= 1) tt += __shfl_xor(tt, o);
+        if (lane == 0) { xs[b] = dx; xa[b] = tt; }
+    }
+}
+
+/* V[i] = silu(V[i] * s) then per-32 q8, one block per row (the mixer's low-rank output). */
+extern "C" __global__ void k_moe_silu_q8T(float* V, int n, float s, signed char* XQ, float* XS, int* XA, int T) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int j = threadIdx.x, warps = blockDim.x >> 5, lane = j & 31;
+    float* v = V + (long long)t * n;
+    for (int i = j; i < n; i += blockDim.x) { const float x = v[i] * s; v[i] = x / (1.f + __expf(-x)); }
+    __syncthreads();
+    const int nb = n >> 5;
+    signed char* xq = XQ + (long long)t * n;
+    float* xs = XS + (long long)t * nb;
+    int* xa = XA + (long long)t * nb;
+    for (int b = j >> 5; b < nb; b += warps) {
+        const float vv = v[(long long)b * 32 + lane];
+        float amax = fabsf(vv);
+        for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        const float dx = amax / 127.0f;
+        const int q = (dx > 0.f) ? (int)rintf(vv / dx) : 0;
+        xq[(long long)b * 32 + lane] = (signed char)q;
+        int tt = q;
+        for (int o = 16; o; o >>= 1) tt += __shfl_xor(tt, o);
+        if (lane == 0) { xs[b] = dx; xa[b] = tt; }
+    }
+}
+
+/* X[t][h] = (1/hc) sum_g sigmoid(G[t][g*H+h]) * HN[t][g*H+h] */
+extern "C" __global__ void k_moe_hc_mixT(const float* G, const float* HN, float* X, int hc, int H, int T) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)T * H) return;
+    const long long t = i / H;
+    const int h = (int)(i - t * H);
+    const float* g = G + t * hc * H + h;
+    const float* hn = HN + t * hc * H + h;
+    float s = 0.f;
+    for (int k = 0; k < hc; k++)
+        s = __fmaf_rn(1.f / (1.f + __expf(-g[(long long)k * H])), hn[(long long)k * H], s);
+    X[i] = s / (float)hc;
+}
+
+/* WR[t][g] = 2 sigmoid(INJ[t][g] * s) */
+extern "C" __global__ void k_moe_hc_wrT(const float* INJ, float* WR, int hc, float s, int T) {
+    const int t = blockIdx.x, g = threadIdx.x;
+    if (t >= T || g >= hc) return;
+    WR[(long long)t * hc + g] = 2.f / (1.f + __expf(-INJ[(long long)t * hc + g] * s));
+}
+
+/* HIN[t][g*H+h] += Y[t][h] * WR[t][g] */
+extern "C" __global__ void k_moe_hc_writeT(float* HIN, const float* Y, const float* WR, int hc, int H, int T) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)T * hc * H) return;
+    const long long t = i / ((long long)hc * H);
+    const int r = (int)(i - t * hc * H), g = r / H, h = r - g * H;
+    HIN[i] = __fmaf_rn(Y[t * H + h], WR[t * hc + g], HIN[i]);
+}
+
+/* the PLE branch's gate for T tokens: one block per (token, stream) */
+extern "C" __global__ void k_moe_ple_gateT(const float* KEY, const float* QRY, float* GATE, int hc, int H, int T) {
+    const int i = blockIdx.x;
+    if (i >= T * hc) return;
+    const int t = i / hc, g = i - t * hc;
+    __shared__ float s8[8];
+    const float* k = KEY + ((long long)t * hc + g) * H;
+    const float* q = QRY + ((long long)t * hc + g) * H;
+    float s = 0.f;
+    for (int c = threadIdx.x; c < H; c += blockDim.x) s = __fmaf_rn(k[c], q[c], s);
+    s = block_sum_w(s, s8, threadIdx.x, blockDim.x >> 5);
+    if (threadIdx.x == 0) {
+        const float d = s / sqrtf((float)H);
+        const float sg = (d > 0.f) ? 1.f : ((d < 0.f) ? -1.f : 0.f);
+        GATE[(long long)t * hc + g] = sqrtf(fmaxf(fabsf(d), 1e-6f)) * sg;
+    }
+}
+
+/* GV[t][g*H+h] = sigmoid(SIG[t][g]) * VAL[t][h] */
+extern "C" __global__ void k_moe_sig_bcastT(const float* SIG, const float* VAL, float* GV, int hc, int H, int T) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)T * hc * H) return;
+    const long long t = i / ((long long)hc * H);
+    const int r = (int)(i - t * hc * H), g = r / H, h = r - g * H;
+    GV[i] = (1.f / (1.f + __expf(-SIG[t * hc + g]))) * VAL[t * H + h];
+}
+
+/* T-token dilated causal conv of the PLE branch: the taps are the virtual rows of cat(PREV, CUR). */
+extern "C" __global__ void k_moe_ple_convT(const float* PREV, const float* CUR, const float* CW, float* Y,
+                                           int C, int kw, int dil, int T) {
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C || t >= T) return;
+    const int pad = (kw - 1) * dil;
+    float s = 0.f;
+    for (int j = 0; j < kw; j++) {
+        const int vi = pad + t - (kw - 1 - j) * dil;
+        const float xv = (vi < pad) ? PREV[(long long)vi * C + c] : CUR[(long long)(vi - pad) * C + c];
+        s = __fmaf_rn(xv, CW[c * kw + j], s);
+    }
+    Y[(long long)t * C + c] = s / (1.f + __expf(-s));
+}
+
+/* DST = the last R virtual rows of cat(PREV, CUR) */
+extern "C" __global__ void k_moe_ple_pushT(const float* PREV, const float* CUR, float* DST, int R, int C, int T) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)R * C) return;
+    const int r = (int)(i / C), c = (int)(i - (long long)r * C);
+    const int vi = T + r;
+    DST[i] = (vi < R) ? PREV[(long long)vi * C + c] : CUR[(long long)(vi - R) * C + c];
+}
+
+/* ---------------- batched rot4 QSA prefill attention ---------------- */
+/* the inverse rotation within one warp: Hadamard, 1/sqrt(d), seeded signs (r4_unrot's order) */
+static __device__ __forceinline__ void r4_unrot_warp(float* v, int d, unsigned seed, int lane) {
+    for (int h = 1; h < d; h <<= 1) {
+        for (int i = lane; i < (d >> 1); i += 32) {
+            const int idx = (i / h) * (h << 1) + (i % h);
+            const float a = v[idx], b = v[idx + h];
+            v[idx] = a + b; v[idx + h] = a - b;
+        }
+        __syncwarp();
+    }
+    const float inv = 1.f / sqrtf((float)d);
+    for (int k = 0; k < 8; k++) v[lane * 8 + k] *= inv;
+    __syncwarp();
+    unsigned long long base = r4_mix((unsigned long long)seed);
+    for (int k = 0; k < 8; k++) {
+        const int j = lane * 8 + k;
+        unsigned long long s = base;
+        for (int q = 0; q < (j >> 6); q++) s = r4_mix(s);
+        v[j] *= ((s >> (j & 63)) & 1ull) ? -1.f : 1.f;
+    }
+    __syncwarp();
+}
+
+/* Write the chunk's own k/v rows (norm + RoPE + rotation + 3-bit quantisation) to the cache. */
+extern "C" __global__ void k_moe_attnKV_rot4(const float* KX, const float* VX, const float* KN,
+        const float* INVF, const int* POS0, unsigned char* KC, unsigned char* VC,
+        int nkv, int hd, int rdim, int lay, float eps, int T, int cap) {
+    const int kv = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    const int pos = *POS0 + t;
+    if (t >= T || pos >= cap || j >= hd) return;
+    __shared__ float sk[256], sv[256], s8[8];
+    const int rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    float k = KX[((long long)t * nkv + kv) * hd + j];
+    const float v = VX[((long long)t * nkv + kv) * hd + j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
+    sk[j] = k; sv[j] = v;
+    __syncthreads();
+    float nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+        nk = (j < half) ? sk[j] * c - sk[j + half] * s : sk[j] * c + sk[j - half] * s;
+    }
+    __syncthreads();
+    if (j < rdim) sk[j] = nk;
+    __syncthreads();
+    r4_rot(sk, hd, seed, j, blockDim.x);
+    r4_rot(sv, hd, seed, j, blockDim.x);
+    r4_quant(sk, hd, KC + (long long)pos * nkv * rb + (long long)kv * rb, j, blockDim.x);
+    r4_quant(sv, hd, VC + (long long)pos * nkv * rb + (long long)kv * rb, j, blockDim.x);
+}
+
+/* T-token QSA rows attention over the rot4 cache. One block per (token, kv head); the block's
+ * rep=nh/nkv warps each own one q head. ROWS/NR select the keys < pos (NR=0: every position < pos);
+ * the self token is added from the block's full-precision rotated k/v, exactly as the token kernel
+ * does. K/V rows are dequantised once per 8-row tile into shared, so the q heads share the reads. */
+#define MOE_ATTN_RT 8
+extern "C" __global__ void k_moe_attn_rows_rot4T(const float* QG, const float* KX, const float* VX,
+        const float* QN, const float* KN, const float* INVF, const int* POS0,
+        const unsigned char* KC, const unsigned char* VC,
+        const int* ROWS, const int* NR, float* O, int nh, int nkv, int hd, int rdim,
+        int lay, int T, int rmax, float eps, float scale) {
+    const int kv = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    if (t >= T) return;
+    const int rep = nh / nkv, lane = j & 31, w = j >> 5;
+    if (rep > 8 || hd != 256) return;
+    const int pos = *POS0 + t, h = kv * rep + w, j0 = lane * 8;
+    const int rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    __shared__ float sq[8][256], skc[256], svc[256], sk[MOE_ATTN_RT][256], sv[MOE_ATTN_RT][256], s8[8];
+    __shared__ int svalid[MOE_ATTN_RT];
+    /* the self token's exact k/v: norm, RoPE, rotation (the diagonal is not taken from the 3-bit cache) */
+    float k = KX[((long long)t * nkv + kv) * hd + j];
+    const float v = VX[((long long)t * nkv + kv) * hd + j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
+    skc[j] = k; svc[j] = v;
+    __syncthreads();
+    float nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+        nk = (j < half) ? skc[j] * c - skc[j + half] * s : skc[j] * c + skc[j - half] * s;
+    }
+    __syncthreads();
+    if (j < rdim) skc[j] = nk;
+    __syncthreads();
+    r4_rot(skc, hd, seed, j, blockDim.x);
+    r4_rot(svc, hd, seed, j, blockDim.x);
+    /* q: read, RMS, RoPE, rotation (warp-local: hd=256 is 32 lanes x 8 values) */
+    const int active = (w < rep);
+    float q[8], gate[8];
+    if (active) {
+        for (int i = 0; i < 8; i++) {
+            q[i] = QG[((long long)t * nh + h) * 2 * hd + j0 + i];
+            gate[i] = QG[((long long)t * nh + h) * 2 * hd + hd + j0 + i];
+        }
+        float qs = 0.f;
+        for (int i = 0; i < 8; i++) qs = __fmaf_rn(q[i], q[i], qs);
+        for (int o = 16; o; o >>= 1) qs += __shfl_xor(qs, o);
+        const float qn = rsqrtf(qs / (float)hd + eps);
+        const int half = rdim >> 1, lane_pair = half >> 3;
+        for (int i = 0; i < 8; i++) q[i] *= qn * QN[j0 + i];
+        for (int i = 0; i < 8; i++) {
+            const int jj = j0 + i;
+            if (jj < rdim) {
+                const int pj = (jj < half) ? jj : jj - half;
+                const float ang = (float)pos * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+                const float qp = __shfl_xor_sync(0xffffffffu, q[i], lane_pair);
+                q[i] = (jj < half) ? q[i] * c - qp * s : q[i] * c + qp * s;
+            }
+            sq[w][jj] = q[i];
+        }
+        __syncwarp();
+        r4_rot_warp(sq[w], hd, seed, lane);
+        __syncwarp();
+        for (int i = 0; i < 8; i++) q[i] = sq[w][j0 + i];
+    }
+    const int nrows = NR[t];
+    float m = -1e30f, l = 0.f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (nrows > 0 || pos > 0) {
+        for (int base = 0; ; base += MOE_ATTN_RT) {
+            const int r = threadIdx.x >> 5, rr = base + r;
+            int src = -1;
+            if (nrows > 0) { if (rr < nrows) src = ROWS[(long long)t * rmax + rr]; }
+            else if (rr < pos) src = rr;
+            float kd[8], vd[8];
+            if (src >= pos) src = -1;                 /* the self token is the exact diagonal */
+            svalid[r] = (src >= 0) ? 1 : 0;
+            if (src >= 0) {
+                r4_deq8(KC + (long long)src * nkv * rb + (long long)kv * rb, j0, kd);
+                r4_deq8(VC + (long long)src * nkv * rb + (long long)kv * rb, j0, vd);
+            } else {
+                for (int i = 0; i < 8; i++) { kd[i] = 0.f; vd[i] = 0.f; }
+            }
+            for (int i = 0; i < 8; i++) { sk[r][j0 + i] = kd[i]; sv[r][j0 + i] = vd[i]; }
+            __syncthreads();
+            if (active) {
+                for (int r2 = 0; r2 < MOE_ATTN_RT; r2++) {
+                    const int valid = svalid[r2];
+                    float s = 0.f;
+                    for (int i = 0; i < 8; i++) s = __fmaf_rn(q[i], sk[r2][j0 + i], s);
+                    for (int o = 16; o; o >>= 1) s += __shfl_xor(s, o);
+                    s = valid ? s * scale : -1e30f;
+                    const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+                    l = l * eo + en;
+                    for (int i = 0; i < 8; i++) acc[i] = __fmaf_rn(acc[i], eo, en * sv[r2][j0 + i]);
+                    m = mn;
+                }
+            }
+            __syncthreads();
+            const int done = (nrows > 0) ? (base + MOE_ATTN_RT >= nrows) : (base + MOE_ATTN_RT >= pos);
+            if (done) break;
+        }
+    }
+    if (active) {                              /* the diagonal from the exact rotated k/v */
+        float s = 0.f;
+        for (int i = 0; i < 8; i++) s = __fmaf_rn(q[i], skc[j0 + i], s);
+        for (int o = 16; o; o >>= 1) s += __shfl_xor(s, o);
+        s *= scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        for (int i = 0; i < 8; i++) acc[i] = __fmaf_rn(acc[i], eo, en * svc[j0 + i]);
+        for (int i = 0; i < 8; i++) sq[w][j0 + i] = acc[i] / l;
+        __syncwarp();
+        r4_unrot_warp(sq[w], hd, seed, lane);
+        for (int i = 0; i < 8; i++)
+            O[((long long)t * nh + h) * hd + j0 + i] = sq[w][j0 + i] / (1.f + __expf(-gate[i]));
+    }
+}
+
 extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
                                      const float* CW, float* PREV, int kw, const float* SSMA,
                                      const float* DTB, const float* NORM, float* S, float* O,
@@ -1355,6 +1678,76 @@ extern "C" __global__ void k_moe_ple_push(const float* PREV, const float* CUR, f
 
 /* routed expert id -> its slot in the layer's resident set (-1: not resident). A miss gets slot 0
  * (a harmless read) and weight 0, so its contribution vanishes without a branch in the hot kernels. */
+/* route + the position of every (token, pick) in the slot-sorted pair list: the slab MoE's
+ * combine then walks only a token's own nk pairs instead of scanning all np. */
+extern "C" __global__ void k_moe_route_list(const int* IDX, const int* SLOT, const float* WT, int nk, int T,
+                                            int* PSLOT, int* PTOK, float* PWT, int ns,
+                                            int* SSTART, int* SLEN, int* TLIST) {
+    __shared__ int cnt[1024], cur[1024];
+    const int tid = threadIdx.x, bd = blockDim.x;
+    const int np = nk * T;
+    if (ns < 1) ns = 1;
+    if (ns > 1024) ns = 1024;
+    for (int i = tid; i < ns; i += bd) cnt[i] = 0;
+    __syncthreads();
+    for (int q = tid; q < np; q += bd) {
+        int s = SLOT[IDX[q]];
+        s = (s >= 0 && s < ns) ? s : 0;
+        atomicAdd(&cnt[s], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int i = 0; i < ns; i++) {
+            const int c = cnt[i];
+            cur[i] = acc; SSTART[i] = acc; SLEN[i] = c;
+            acc += c;
+        }
+        SSTART[ns] = acc;
+    }
+    __syncthreads();
+    for (int q = tid; q < np; q += bd) {
+        int s = SLOT[IDX[q]];
+        const int ok = (s >= 0 && s < ns);
+        if (!ok) s = 0;
+        const int pos = atomicAdd(&cur[s], 1);
+        PSLOT[pos] = s;
+        PTOK[pos] = q / nk;
+        PWT[pos] = ok ? WT[q] : 0.f;
+        TLIST[q] = pos;
+    }
+}
+
+/* y[t][r] = sum_j WT[TLIST[t*nk+j]] * PARTS[TLIST[t*nk+j]*K + r]; one block per token.
+ * The token's nk picks are summed in ascending slot (= expert id) order, the same order the
+ * chunk combine uses, so the slab path is bit-equal to the chunk path. */
+extern "C" __global__ void k_moe_combineT_list(const float* PARTS, const float* WT, const int* TLIST,
+                                               const int* PSLOT, int nk, int K, int T, float* Y) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    int pp[16], used[16];
+    for (int j = 0; j < nk; j++) { pp[j] = TLIST[t * nk + j]; used[j] = 0; }
+    const int n = (K + (int)blockDim.x - 1) / (int)blockDim.x;
+    for (int i = 0; i < n; i++) {
+        const int r = threadIdx.x + i * (int)blockDim.x;
+        if (r >= K) break;
+        float a = 0.f;
+        for (int j = 0; j < nk; j++) used[j] = 0;
+        for (int j = 0; j < nk; j++) {
+            int bj = -1, bs = 0x7fffffff;
+            for (int u = 0; u < nk; u++) {
+                if (used[u]) continue;
+                const int s = PSLOT[pp[u]];
+                if (s < bs) { bs = s; bj = u; }
+            }
+            used[bj] = 1;
+            const int p = pp[bj];
+            a = __fmaf_rn(WT[p], PARTS[(long long)p * K + r], a);
+        }
+        Y[(long long)t * K + r] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_lookup(const int* IDX, const int* SLOT, int n, int* OUT,
                                         const float* W, float* WOUT) {
     const int i = threadIdx.x;
@@ -2010,6 +2403,57 @@ extern "C" __global__ void k_moe_gemmT32(const float* W, int rows, int cols, con
 }
 
 /* softmax + top-k for T rows in one launch: one 256-thread block per token (same selection as topk). */
+/* Big-T Q8_0 GEMM: one launch for the whole slab. Grid (rows, ceil(T/32)); each block is one
+ * weight row for 32 tokens, so the row's blocks are read once per 32 tokens (gemmT8's reuse). */
+extern "C" __global__ void k_moe_gemmT8B(const u8* W, int rows, int cols, const signed char* XQ,
+                                         const float* XS, float* Y, int T, int ldy) {
+    const int row = blockIdx.x, t0 = blockIdx.y * 32, lane = threadIdx.x;
+    if (row >= rows || t0 >= T) return;
+    const int nt = min(32, T - t0);
+    const int nb = cols >> 5;
+    const u8* r = W + (long long)row * nb * 34;
+    float acc[32];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        const u8* blk = r + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        for (int i = 0; i < nt; i++) {
+            const int t = t0 + i;
+            const int* xq = (const int*)(XQ + (long long)t * cols + ((long long)b << 5));
+            int s2 = 0;
+            for (int j = 0; j < 8; j++) s2 = sdot4(q[j], xq[j], s2);
+            acc[i] = __fmaf_rn(d * XS[(long long)t * nb + b], (float)s2, acc[i]);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)(t0 + i) * ldy + row] = a;
+    }
+}
+
+/* Big-T F32 GEMM, the same shape: one weight row read once per 32 tokens. */
+extern "C" __global__ void k_moe_gemmT32B(const float* W, int rows, int cols, const float* X,
+                                          float* Y, int T, int ldy) {
+    const int row = blockIdx.x, t0 = blockIdx.y * 32, lane = threadIdx.x;
+    if (row >= rows || t0 >= T) return;
+    const int nt = min(32, T - t0);
+    const float* r = W + (long long)row * cols;
+    float acc[32];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int c = lane; c < cols; c += 32) {
+        const float wv = r[c];
+        for (int i = 0; i < nt; i++)
+            acc[i] = __fmaf_rn(wv, X[(long long)(t0 + i) * cols + c], acc[i]);
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)(t0 + i) * ldy + row] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_topkT(const float* L, int n, int K, int* IDX, float* WT, int T) {
     __shared__ float s[256];
     const int t = blockIdx.x, j = threadIdx.x;

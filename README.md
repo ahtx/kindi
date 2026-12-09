@@ -44,7 +44,7 @@ recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
 | Ornith-1.5-35B | Q4_K/Q5_K, 22.4 GB | 176.9 tok/s | 58.7 tok/s | 128K (rot4) | plan + graph |
 | Qwen3.5-35B | MXFP4, 19.7 GB | 106.7 tok/s | 68.5 tok/s | 128K (rot4) | plan + graph |
 | Tiel-Coder-35B | Q5_K, 26.6 GB | 152.0 tok/s | 57.9 tok/s | 128K (rot4) | plan + graph |
-| Qwen4-35B-A3B | Q4_K_M, 38.6 GB | **15.2 tok/s** (2.1K, token-by-token) | **13.0 tok/s** (2.1K, QSA rows, rot4 KV); 52.6 ≤2K graph | **64K** (rot4 rows; 2100 depth tested) | plan + QSA |
+| Qwen4-35B-A3B | Q4_K_M, 38.6 GB | **160.4 tok/s** (real 64K prompt, 4K slabs; 89.4 at 2.1K) | **13.0 tok/s** (2.1K, QSA rows, rot4 KV); 52.6 ≤2K graph | **64K** (real 65,536-token prompt) | slab prefill + GPU QSA |
 | Qwen3-Coder-53B | Q4_K_M, 32.1 GB | token-by-token | 9.8–11.8 tok/s | ~12K (rot4) | plan + device routing |
 | Inkling-2-Mini | IQ2_M, 8.0 GB | **125.7 tok/s** | **27.5 tok/s** | **64K** | full-GPU HIP (`test_ik_full_gpu.py`) |
 
@@ -52,7 +52,7 @@ Ternary Bonsai (separate ternary engine; not the HIP MoE port): Bonsai 2B **56.1
 
 Every family also runs on the CPU; Inkling-2-Mini measures 8.0 tok/s prefill and 5.7 tok/s decode on
 the CPU path. The 122B IQ2 prefill is disk-bound (35.6 GB of experts per 512-token pass at 1.74 GB/s).
-The Qwen4 row is the 2.1K result with a 64K allocation; the 52.6 tok/s figure is the ≤2K graph path, and the 64K *prompt* still needs batched prefill (the engine is token-by-token). The 122B decode row uses a **rot4** (3-bit rotated) KV cache: 448 B/position/layer versus 4 KB for fp32,
+The Qwen4 row now runs a real 65,536-token prompt end-to-end through the slab prefill (one launch per matrix per 4K-token slab, GPU QSA selection): **408.7 s = 160.4 tok/s**, and 89.4 tok/s at 2.1K. The 52.6 tok/s figure is the ≤2K graph path; decode is the separate token engine. The 122B decode row uses a **rot4** (3-bit rotated) KV cache: 448 B/position/layer versus 4 KB for fp32,
 so a 32K cache is 176 MB instead of 1.6 GB, with no speed penalty at the depths tested
 (0.28 s/token at pos 511 for both fp32 and rot4). Rot4 is a 3-bit-class quality trade (KL 8.8e-4 to
 1.8e-2); `KINDI_ROT4=0` selects fp32. Generation is 8–10 tok/s because generated routing drifts

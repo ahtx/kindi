@@ -414,6 +414,8 @@ def body():
             gmv(d["sh_g"][0], d["sh_g"][1], 1, H, hq8, hs8, ha8, x, sg, 1)
             K.addgatedT(yexp, ysh, sg, y, H, 1)
         K.hc_write(h, y, WR, hc, H)
+        if TAPGPU is not None and D["pos"] == len(PROMPT) - 1:
+            TAPS.append(cp.asnumpy(h).copy())
         if (DEBUG or TAP is not None) and not GRAPHING:
             torch.cuda.synchronize()
             hh = cp.asnumpy(h)
@@ -487,6 +489,8 @@ def make_graphs():
 TAP = None
 REFLOG = None
 GRAPHING = False
+TAPGPU = os.environ.get("KINDI_TAP_SAVE")
+TAPS = []
 NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))     # probe: skip the routed experts
 NOSH = int(os.environ.get("KINDI_NOSH", "0"))      # probe: skip the shared expert
 NOMOE = int(os.environ.get("KINDI_NOMOE", "0"))    # probe: skip the whole MoE
@@ -557,6 +561,12 @@ if __name__ == "__main__":
             print("pos %d tok %d -> argmax %d  %.3f s/token, %d uploads" % (
                 pos, tk, int(np.argmax(lg)), dt, uploads[0]), flush=True)
         print("card top5 %s" % np.argsort(-lg)[:5].tolist(), flush=True)
+        if TAPGPU is not None:
+            np.savez(TAPGPU, **{"l%d" % i: TAPS[i] for i in range(len(TAPS))})
+            print("saved %d layer taps to %s" % (len(TAPS), TAPGPU), flush=True)
+        if os.environ.get("KINDI_SAVE_LOGITS"):
+            np.savez(os.environ["KINDI_SAVE_LOGITS"], logits=lg, pos=D["pos"] - 1)
+            print("saved logits at pos %d" % (D["pos"] - 1), flush=True)
         toks = []
         for i in range(int(os.environ.get("KINDI_GEN", "2"))):
             tk = int(np.argmax(lg)); toks.append(tk)

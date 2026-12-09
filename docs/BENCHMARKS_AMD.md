@@ -35,7 +35,7 @@ gone; the cache size is the limit again.
 |---|---:|---:|---:|---:|---:|
 | Ornith-122B | 49.2 KB | 5.4 KB | 176 MB (32K) | **256K tested** (native max; plan 6.85 GB, 82.9% picks, KV 1.41 GB) | 512 tokens + synthetic 64K/128K/256K |
 | Ornith/Qwen 35B | 40.0 KB | 4.5 KB | 143 MB | 128K (native 256K) | not depth-tested |
-| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 287 MB (64K) | **64K allocation; 2100 depth tested** (QSA + rot4 rows) | 2100 |
+| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 287 MB (64K) | **64K real prompt** (QSA + rot4 rows) | 65,536 |
 | Qwen3-Coder-53B | 336 KB | 37.6 KB | 1.2 GB | ~12K | not depth-tested |
 | Inkling-2-Mini | - | - | - | **64K tested** (native engine) | 64K |
 | Bonsai-2-27B | 128 KB | 14.3 KB | 459 MB | ~32K | not depth-tested |
@@ -51,12 +51,18 @@ rot4 is a quality trade: the codec's measured KL is 8.8e-4 to 1.8e-2 on the KV, 
 exact prefill (`prefill_exact.py`) stays fp32; the decode path uses rot4 by default
 (`KINDI_ROT4=1`; `KINDI_ROT4=0` selects fp32).
 
-Qwen4/Whittle now pass the 2048 boundary: the QSA indexer runs on the host per attention layer
-(q/k projections on the GPU, block score and top-512 selection in numpy), and
-`k_moe_attn_rows` attends over the selected positions with an online softmax. Measured on
-Qwen4-35B with a 2,100-token prompt at a 4K cache: 0.079 s/token at pos 2047, 0.10 s/token from
-pos 2048, argmax 279 at pos 2099 and generation 279, 198. In standard units that is **~12.5 tok/s prefill (token-by-token; not batched) and ~9.6 tok/s decode at 2,100 tokens**; the 52.6 tok/s figure is the ≤2K graph path. The host indexer costs about 25% at 4K;
-a GPU indexer and rot4 rows are the next step for 32K.
+Qwen4/Whittle now run a real 64K prompt end-to-end. The slab prefill
+(`hip_moe/prefill_qwen4_slab.py`) processes 4,096-token slabs layer-major, with one big-T GEMM
+launch per matrix per slab, one GDN launch, and the QSA selection on the GPU (raw indexer keys ->
+block keys -> scores -> top512 via torch.topk -> per-token rows), then
+`k_moe_attn_rows_rot4T` over the rot4 cache. Measured on Qwen4-35B with 65,536 tokens from
+`docs/A3B.md`: **408.7 s = 160.4 tok/s** (mixer 166.4 s, MoE 242.1 s, expert streaming wait
+0.2 s; 8.8 GB of the 12 GB card used, 3.1 GB free). Probe argmax: pos 2099 **279** (the same
+token the verified token engine gives), pos 4095 **6481**, pos 65535 **321**. At 2,100 tokens
+the same slab engine is **89.4 tok/s** (mixer 11.5 s, MoE 7.7 s); the chunk T=32 path is
+66.1 tok/s. The MoE's per-pair expert reads are now the largest cost; a merged-expert GEMM that
+reads each expert once per layer is the next step. The Qwen4 decode row is the separate token
+engine (13.0 tok/s at 2.1K; 52.6 tok/s is its ≤2K graph path).
 
 ## Inventory and remaining engine gaps
 
