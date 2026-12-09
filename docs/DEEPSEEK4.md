@@ -862,3 +862,34 @@ and the staging path is linear in bytes. The cold-chunk floor is the disk:
 
 Practical consequence: chunk 8 (or larger) for prefill, with the prefetcher
 warming the next chunk; single-token decode is unaffected.
+
+## Long-context runs (beyond the window, validated)
+
+Ran the chunked verify path (chunk 8, `--maxpos 65536`) over 512 and 1024
+tokens, i.e. 4x and 8x the 128-token window, with the CSA/HCA compressor
+active in both ratio-4 and ratio-128 layers.
+
+Throughput, from the per-chunk timers (8 tokens per chunk):
+
+| tokens | s/token (range) | attention s per chunk | notes |
+|--------|-----------------|----------------------|-------|
+| 512 | 0.20-0.24 | 0.27-0.31 | flat from pos 8 to 511 |
+| 1024 | 0.22-0.25 | 0.27-0.31 | flat from pos 255 to 1023 |
+
+No degradation as the compressed caches grow, and the window ring wraps
+correctly at 128/256/384/512/768/1024.
+
+**Tail parity vs the CPU oracle at 512 tokens** (positions 504-511): top-1
+matches at 6/8 (505, 506, 507, 509, 510, 511 exactly); the two misses are
+near-ties where the oracle's top-1 is the GPU's rank 2 (504: 79 vs 74;
+508: 234 vs 232), and every oracle top-1 is inside the GPU top-5. The CPU
+oracle needs 414 s for those 512 tokens (0.81 s/token), so the device path is
+3.6x faster end-to-end.
+
+**64K feasibility.** At the measured rate a literal 64K prompt is ~4 h. The
+compressor gives 64K/4 = 16384 slots on ratio-4 layers, and `k160_attn`
+walks every one sequentially (one `__syncthreads` per slot), so attention
+scales linearly with the prompt on those layers. That is exactly what the
+model's indexer exists to bound (`indexer.top_k`, `candidate.topk_blocks`).
+A real 64K run therefore wants the indexer's top-k selection implemented
+first; a run without it is possible but slow and unrepresentative.
