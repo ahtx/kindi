@@ -841,3 +841,24 @@ faster than the token count, while the expert upload grows linearly. Next
 step is to instrument attention, shared-expert GEMM and head separately at
 T=8 (VRAM pressure is the leading hypothesis: the dense trunk is 7.7 GB of
 the 12 GB card and the chunk buffers/slab grow with T).
+
+## The "T=8 regression" is cold-cache I/O, not compute (fixed conclusion)
+
+Same 16-token workload, same ids, both chunk sizes, identical outputs
+(argmax 415 at pos 7, 201 at pos 15 in both runs):
+
+| chunk | chunk 1 (cold) | chunk 2 (warm) |
+|-------|----------------|----------------|
+| 4 | 0.27 s/token (upload 0.40) | 0.24 s/token (upload 0.37) |
+| 8 | 0.88-1.11 s/token (upload 0.83-3.16) | **0.19 s/token (upload 0.55)** |
+
+The earlier 0.91 s/token figure was a single cold 8-token chunk: 8 x 43 x 6 =
+2064 expert acquisitions with almost no reuse, ~12 GB of reads. Once the
+xstore is warm, **chunk 8 is the fastest configuration** (0.19 vs 0.24 at
+chunk 4), because the router round trip and the upload are amortised over
+more tokens. The grouped kernels were never the problem (3.4 ms measured),
+and the staging path is linear in bytes. The cold-chunk floor is the disk:
+~1.5 GB of expert bytes per token at 2.65 GB/s.
+
+Practical consequence: chunk 8 (or larger) for prefill, with the prefetcher
+warming the next chunk; single-token decode is unaffected.
