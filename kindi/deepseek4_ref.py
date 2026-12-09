@@ -348,8 +348,8 @@ class Model:
         win = c["window"]
         cache[pos % win] = kv
         if a["ratio"]:
-            ck = x @ a["c_wkv"].T
-            csc = x @ a["c_wgate"].T
+            ck = x @ a["c_wkv"].float().T
+            csc = x @ a["c_wgate"].float().T
             pooled = compress_step(cs, ck, csc, a["c_ape"], pos)
             if pooled is not None:
                 pooled = rmsnorm(pooled, a["c_norm"], eps)

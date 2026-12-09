@@ -50,6 +50,21 @@ tables and MXFP4 (type 39) experts. This file is the smaller **DeepSeek-V4-Flash
 
 It needs its own engine. The llama.cpp graph above is the semantic reference.
 
+## External code assessment (2026-12)
+
+| repo | what it is | useful here? |
+|---|---|---|
+| `IST-DASLab/MoESQ` (Apache-2.0) | joint paired-4:8 sparsity + NVFP4 W4A4, compressed-tensors checkpoints + patched vLLM, SM100/SM120 sparse tensor cores; supports Qwen3.8-Flash-Next | **not runnable on the 6700 XT** (no Blackwell sparse tensor cores, no CUDA, no GGUF); useful as a compression reference only. It does not wrap K2-Horizon or DeepSeek-V4. |
+| `IST-DASLab/influence_distillation` | influence-function data selection for training | no (training data curation) |
+| `IST-DASLab/ScalableMNN` | linear-time mechanistic neural network ODE solver | no (scientific ML, not LLM inference) |
+| `IST-DASLab/DarwinLM` | evolutionary structured pruning + post-training | no (training/compression; our checkpoints are already pruned/quantized) |
+| `IST-DASLab/MicroAdam` | memory-efficient adaptive optimizer | no (training) |
+| `oldnordic/ROCmForge` (GPL-3.0) | Rust HIP inference engine: RDNA2 DP4A, flash attention, KV cache, GPU decode graph, MoE VRAM paging, Q4_0/Q4_K/Q6_K/Q8_0, Qwen/Gemma | **yes as a reference** for the K2 tiled attention and the DeepSeek decode graph. No Q5_0, no DeepSeek/K2, and GPL-3.0 means study/port ideas, not copy wholesale. |
+| `HiImSunny/ROCmForge` | agentic multi-agent CUDA-to-HIP porting swarm (Python, no license, 0 stars) | not a runtime; an optional porting assistant, not on the critical path |
+
+The only directly useful inference reference is `oldnordic/ROCmForge`; the DeepSeek/K2
+kernels still have to be ours (types, layouts and the streaming store are model-specific).
+
 ## Council verdict on the 60 tok/s / 2,000 tok/s contract
 
 Three independent voices (Skeptic, Pragmatist, Critic) plus the architect, with the real
