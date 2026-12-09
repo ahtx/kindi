@@ -237,6 +237,11 @@ class Kernels(object):
         self.fn("k_moe_gemmT32B")((int(rows), (int(T) + 31) // 32), (32,),
                                   (w, np.int32(rows), np.int32(cols), x, y, np.int32(T), np.int32(ldy)))
 
+    def gemmKB(self, ty, w, rows, cols, xq, xs, xa, y, T, ldy):
+        """one-launch big-T GEMM for every type moe_block_acc decodes (Q4_K/IQ/...), bit-equal to mv4k"""
+        self.fn("k_moe_gemmKB")(((int(rows) + 7) // 8, (int(T) + 7) // 8), (256,),
+            (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, y, np.int32(T), np.int32(ldy)))
+
     def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h, stride=0):
         """gate/up for the chunk's (token, slot) pairs: one warp per (pair, row), lane per block."""
         self.fn("k_moe_gate_upT")((int(np_) * ((int(fd) + 7) // 8),), (256,),

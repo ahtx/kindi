@@ -1783,6 +1783,35 @@ extern "C" __global__ void k_moe_route_list(const int* IDX, const int* SLOT, con
 /* y[t][r] = sum_j WT[TLIST[t*nk+j]] * PARTS[TLIST[t*nk+j]*K + r]; one block per token.
  * The token's nk picks are summed in ascending slot (= expert id) order, the same order the
  * chunk combine uses, so the slab path is bit-equal to the chunk path. */
+/* Big-T GEMM for every type moe_block_acc decodes: one warp per (row, 8-token tile), so the
+ * weight row is read once for 8 tokens and eight outputs are reduced per warp. Grid is
+ * (ceil(rows/8), ceil(T/8)); the per-token sum order and reduction are mv4k's, so it is
+ * bit-equal to the per-token path. */
+extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
+        const signed char* XQ, const float* XS, const int* XA, float* Y, int T, int ldy) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t0 = blockIdx.y * 8, lane = threadIdx.x & 31;
+    if (r >= rows || t0 >= T) return;
+    const int nt = min(8, T - t0);
+    const long long rb = moe_rb(ty, cols);
+    const u8* row = W + (long long)r * rb;
+    const int nb = cols >> 5;
+    float acc[8];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        for (int i = 0; i < nt; i++) {
+            const int t = t0 + i;
+            acc[i] = moe_block_acc(ty, row, b, XQ + (long long)t * cols,
+                                   XS + (long long)t * nb, XA + (long long)t * nb, acc[i], rb);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)(t0 + i) * ldy + r] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_combineT_list(const float* PARTS, const float* WT, const int* TLIST,
                                                const int* PSLOT, int nk, int K, int T, float* Y) {
     const int t = blockIdx.x;

@@ -9,9 +9,16 @@ FILE_FLAG_NO_BUFFERING) and enqueues async H2D on its own stream while the previ
 
 For a short prompt the same path reads all 256 experts per layer: a superset of the used set, still exact.
 
+The attention is fp32 attnT2 by default (capped at 4,096 positions). With KINDI_PREFILL_ROT4=1 it
+uses the 3-bit rotated cache and the batched rows kernel instead: the whole prompt's K/V is
+29 MB per attention layer at 64K, so a real 64K prompt fits in 12 GB (the fp32 cache cannot).
+The dense matrices of the IQ2/IQ3 conversions are Q4_K/IQ4_XS etc.; `gemmKB` runs them one
+launch per matrix per chunk (8 tokens per weight row) instead of one launch per token.
+
 Run: python hip_moe/prefill_exact.py
 Env: KINDI_MOE_MODEL, KINDI_PREFILL_T (32), KINDI_PREFILL_N (512), KINDI_CTX (4096),
-     KINDI_PREFILL_IDS (short exactness prompt), KINDI_STAGE_MB (64)
+     KINDI_PREFILL_IDS (short exactness prompt), KINDI_STAGE_MB (64),
+     KINDI_PREFILL_ROT4 (0 fp32 / 1 rot4), KINDI_PROBE (comma-separated rows for the head)
 """
 import ctypes
 import os
@@ -39,6 +46,8 @@ TMAX = int(os.environ.get("KINDI_PREFILL_T", "32"))
 CTX = int(os.environ.get("KINDI_CTX", "4096"))
 STAGE = int(float(os.environ.get("KINDI_STAGE_MB", "64")) * 1e6)
 DIRECT = int(os.environ.get("KINDI_DIRECT_IO", "1"))
+ROT4 = int(os.environ.get("KINDI_PREFILL_ROT4", "0"))
+PROBE = [int(x) for x in os.environ.get("KINDI_PROBE", "").split(",") if x.strip()]
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 
 rt = get_runtime()
@@ -202,8 +211,13 @@ def main():
             for k in ("q", "k", "v", "o"):
                 d[k], d["ty_" + k], _, _ = up(pre + "attn_%s.weight" % ("output" if k == "o" else k))
             d["qn"], d["kn"] = f32(pre + "attn_q_norm.weight"), f32(pre + "attn_k_norm.weight")
-            d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32)
-            d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
+            rb = (hd // 32) * 14
+            if ROT4:
+                d["kc"] = cp.zeros((CTX, nkv, rb), cp.uint8)
+                d["vc"] = cp.zeros((CTX, nkv, rb), cp.uint8)
+            else:
+                d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32)
+                d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
         else:
             for k in ("qkv", "agate", "ssm_out", "beta", "alpha"):
                 d[k], d["ty_" + k], _, _ = up(pre + {"qkv": "attn_qkv.weight", "agate": "attn_gate.weight",
@@ -242,6 +256,8 @@ def main():
     paths = {id(mm): fh.name for fh, mm in m.w.files}
     streamer = LayerStreamer(w, max_ebg, max_ebd, n_exp, paths)
     print("two %d-expert sets resident, free %.1f GB" % (2 * n_exp, cp.cuda.runtime.memGetInfo()[0] / 1e9), flush=True)
+    if cp.cuda.runtime.memGetInfo()[0] < 400e6:
+        raise SystemExit("VRAM check: less than 400 MB free before the layer loop")
 
     ids_chk = [int(x) for x in os.environ.get("KINDI_PREFILL_IDS", "").split(",") if x.strip()]
     if ids_chk:
@@ -259,7 +275,15 @@ def main():
     N = len(ids)
     assert N <= CTX
 
-    H_all = cp.asarray(m.w.rows("token_embd.weight", list(ids)).float().numpy())
+    _emb = {}
+    _rows = np.empty((N, H), np.float32)
+    for i, tk in enumerate(ids):
+        v = _emb.get(int(tk))
+        if v is None:
+            v = m.w.rows("token_embd.weight", [int(tk)]).float().numpy()[0]
+            _emb[int(tk)] = v
+        _rows[i] = v
+    H_all = cp.asarray(_rows)
     if DEBUG:
         cp.cuda.runtime.deviceSynchronize()
         print("input embeddings |h[N-1]|=%.5f" % float(cp.linalg.norm(H_all[N - 1])), flush=True)
@@ -285,7 +309,7 @@ def main():
                pslot=cp.zeros(T * nused, cp.int32), ptok=cp.zeros(T * nused, cp.int32),
                pwt=cp.zeros(T * nused, cp.float32),
                sstart=cp.zeros(n_exp + 1, cp.int32), slen=cp.zeros(n_exp, cp.int32),
-               posd=cp.zeros(1, cp.int32),
+               posd=cp.zeros(1, cp.int32), rows=cp.zeros((T, 4), cp.int32), nr=cp.zeros(T, cp.int32),
                shg=cp.zeros((T, fd), cp.float32), shu=cp.zeros((T, fd), cp.float32),
                shh=cp.zeros((T, fd), cp.float32),
                shq=cp.zeros(T * fd, cp.int8), shs=cp.zeros(T * fd // 32, cp.float32),
@@ -303,16 +327,15 @@ def main():
         if ty == 0:
             K.f32mvT(wt_, rows, cols, xf, y, n, ldy)
             return
-        for t in range(n):
-            yr = y[t] if getattr(y, "ndim", 2) == 2 else y[t * ldy:t * ldy + rows]
-            if ty == 1:
-                K.f16mv(wt_, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
-            elif ty == 30:
-                K.bf16mv(wt_, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
-            else:
-                K.mv4k(ty, wt_, rows, cols, cp.ascontiguousarray(xq[t * cols:(t + 1) * cols]),
-                       cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]),
-                       cp.ascontiguousarray(xa[t * nb:(t + 1) * nb]), yr)
+        if ty in (1, 30):
+            for t in range(n):
+                yr = y[t] if getattr(y, "ndim", 2) == 2 else y[t * ldy:t * ldy + rows]
+                if ty == 1:
+                    K.f16mv(wt_, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
+                else:
+                    K.bf16mv(wt_, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
+            return
+        K.gemmKB(ty, wt_, rows, cols, xq, xs, xa, y, n, ldy)
 
     def mixer(l):
         d = w[l]
@@ -326,8 +349,15 @@ def main():
                 gmv(d["k"], d["ty_k"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["kk"], n, nkv * hd)
                 gmv(d["v"], d["ty_v"], nkv * hd, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["vv"], n, nkv * hd)
                 buf["posd"][...] = t0
-                K.attnT2(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, CTX - n, buf["posd"],
-                         d["kc"], d["vc"], buf["o"], nh, nkv, hd, rdim, eps, scale, n, CTX)
+                if ROT4:
+                    K.attnKV_rot4(buf["kk"], buf["vv"], d["kn"], invf, buf["posd"], d["kc"], d["vc"],
+                                  nkv, hd, rdim, l, eps, n, CTX)
+                    K.attn_rows_rot4T(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf,
+                                      buf["posd"], d["kc"], d["vc"], buf["rows"], buf["nr"], buf["o"],
+                                      nh, nkv, hd, rdim, l, n, 4, eps, scale)
+                else:
+                    K.attnT2(buf["qg"], buf["kk"], buf["vv"], d["qn"], d["kn"], invf, CTX - n, buf["posd"],
+                             d["kc"], d["vc"], buf["o"], nh, nkv, hd, rdim, eps, scale, n, CTX)
                 K.q8_into(buf["o"], n * nh * hd, buf["oq"], buf["os"], buf["oa"])
                 gmv(d["o"], d["ty_o"], H, nh * hd, buf["oq"], buf["os"], buf["oa"], buf["o"], buf["y"], n, H)
             else:
@@ -435,16 +465,20 @@ def main():
     cp.cuda.runtime.deviceSynchronize()
     dt = time.perf_counter() - t0
 
-    K.rmsT(H_all[N - 1:N], out_norm, buf["x"][:1], H, 1, eps)
-    K.q8_into(buf["x"][:H], H, buf["xq"], buf["xs"], buf["xa"])
-    gmv(out_w, out_ty, out_rows, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["logits"], 1, out_rows)
-    cp.cuda.runtime.deviceSynchronize()
-    lg = cp.asnumpy(buf["logits"])
     print("stage: %.1f s worker, copy %.1f s, wait %.1f s, main wait %.1f s" % (
         streamer.stage_s, streamer.t_copy, streamer.t_wait, main_wait), flush=True)
     print("exact layer-major: %d tokens in %.2f s = %.1f tok/s (%.1f GB staged, %.2f GB/s)" % (
         N, dt, N / dt, streamer.bytes / 1e9, streamer.bytes / 1e9 / dt), flush=True)
-    print("last argmax %d top5 %s" % (int(np.argmax(lg)), np.argsort(-lg)[:5].tolist()), flush=True)
+    prows = sorted(set([int(x) for x in PROBE if 0 <= int(x) < N] + [N - 1]))
+    for r in prows:
+        K.rmsT(H_all[r:r + 1], out_norm, buf["x"][:1], H, 1, eps)
+        K.q8_into(buf["x"][:H], H, buf["xq"], buf["xs"], buf["xa"])
+        gmv(out_w, out_ty, out_rows, H, buf["xq"], buf["xs"], buf["xa"], buf["x"], buf["logits"],
+            1, out_rows)
+        cp.cuda.runtime.deviceSynchronize()
+        lg = cp.asnumpy(buf["logits"])
+        print("row %d argmax %d top5 %s" % (r, int(np.argmax(lg)), np.argsort(-lg)[:5].tolist()),
+              flush=True)
 
 
 if __name__ == "__main__":

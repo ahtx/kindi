@@ -33,7 +33,7 @@ gone; the cache size is the limit again.
 
 | model | fp32 KV / pos | rot4 KV / pos | 32K rot4 cache | max context (memory) | depth tested |
 |---|---:|---:|---:|---:|---:|
-| Ornith-122B | 49.2 KB | 5.4 KB | 176 MB (32K) | **256K tested** (native max; plan 6.85 GB, 82.9% picks, KV 1.41 GB) | 512 tokens + synthetic 64K/128K/256K |
+| Ornith-122B | 49.2 KB | 5.4 KB | 352 MB (64K, rot4) | **256K allocation** (native max; plan 6.85 GB, 82.9% picks, KV 1.41 GB); **real 64K prompt** in `prefill_exact.py` with `KINDI_PREFILL_ROT4=1` (512-token chain exact: pos 63 1203, pos 511 198) | 512 tokens + 64K prompt |
 | Ornith/Qwen 35B | 40.0 KB | 4.5 KB | 143 MB | 128K (native 256K) | not depth-tested |
 | Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 287 MB (64K) | **64K real prompt** (QSA + rot4 rows) | 65,536 |
 | Qwen3-Coder-53B | 336 KB | 37.6 KB | 1.2 GB | ~12K | not depth-tested |
