@@ -242,6 +242,11 @@ class Kernels(object):
         self.fn("k_moe_gemmF16B")(((int(rows) + 7) // 8, (int(T) + 7) // 8), (256,),
             (w, np.int32(rows), np.int32(cols), x, y, np.int32(T), np.int32(ldy)))
 
+    def gemmBF16B(self, w, rows, cols, x, y, T, ldy):
+        """one-launch big-T BF16 GEMM, bit-equal to bf16mv per token"""
+        self.fn("k_moe_gemmBF16B")(((int(rows) + 7) // 8, (int(T) + 7) // 8), (256,),
+            (w, np.int32(rows), np.int32(cols), x, y, np.int32(T), np.int32(ldy)))
+
     def gemmKB(self, ty, w, rows, cols, xq, xs, xa, y, T, ldy):
         """one-launch big-T GEMM for every type moe_block_acc decodes (Q4_K/IQ/...), bit-equal to mv4k"""
         self.fn("k_moe_gemmKB")(((int(rows) + 7) // 8, (int(T) + 7) // 8), (256,),

@@ -126,6 +126,13 @@ move by ~1e-1. The kernel-level tests use fixed inputs and are bit-exact.
 - `k_moe_attn_rows_rot4T` must use the full-precision self K/V, not the quantised cache row.
 - The shared F32 expert gate must be computed where x2 is live (see above).
 - `downT16` is a decode-only shape; using it for prefill pairs cost 5x on the down projection.
+- The slab QSA hardcoded `gemmT8B` for the indexer q/k projections, but Qwen4's indexer is
+  **BF16 (30)**, so the selection above 2,048 was reading the wrong bytes. Fixed with
+  `k_moe_gemmBF16B` (bit-equal to `bf16mv`) and routing the indexer through `gmv`; the fixed
+  slab at 2,100 matches the chunk engine's top5 (`279,430,1782,198,1040`, cos 0.9959).
+- The shared expert is now computed in the MoE pass from the q8 x2 (the F32 `sh_g` gate is
+  stored in the mixer), so the full-prompt `YSH` buffer is gone; that is the 655 MB that lets
+  REAP-320 (H=2560, hc=4) fit at 64K.
 - QSA `rows` exclude the self token; the tail ends at `pos-1` and the kernel adds the diagonal.
   A selected block can contain the query itself (when `pos+1` is divisible by 4); the rows
   kernel now skips any row `>= pos`, so the exact diagonal is added once, not twice.

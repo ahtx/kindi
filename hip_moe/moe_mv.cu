@@ -1810,6 +1810,28 @@ extern "C" __global__ void k_moe_gemmF16B(const u8* W, int rows, int cols, const
     }
 }
 
+/* Big-T BF16 GEMM, the same 8-token warp shape as gemmF16B; bit-equal to k_moe_bf16mv. */
+extern "C" __global__ void k_moe_gemmBF16B(const u8* W, int rows, int cols, const float* X,
+                                           float* Y, int T, int ldy) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t0 = blockIdx.y * 8, lane = threadIdx.x & 31;
+    if (r >= rows || t0 >= T) return;
+    const int nt = min(8, T - t0);
+    const unsigned short* row = (const unsigned short*)(W + (long long)r * cols * 2);
+    float acc[8];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int c = lane; c < cols; c += 32) {
+        const float wv = __int_as_float((int)((unsigned int)row[c] << 16));
+        for (int i = 0; i < nt; i++)
+            acc[i] = __fmaf_rn(wv, X[(long long)(t0 + i) * cols + c], acc[i]);
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)(t0 + i) * ldy + r] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
         const signed char* XQ, const float* XS, const int* XA, float* Y, int T, int ldy) {
     const int r = blockIdx.x * 8 + (threadIdx.x >> 5);

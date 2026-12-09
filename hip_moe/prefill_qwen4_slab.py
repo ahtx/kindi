@@ -165,7 +165,6 @@ HNS = cp.zeros(N * H // 32, cp.float32)
 HNA = cp.zeros(N * H // 32, cp.int32)
 WR2 = cp.zeros((N, hc), cp.float32)
 SG_all = cp.zeros((N, 1), cp.float32)
-YSH = cp.zeros((N, H), cp.float32)
 IDX = cp.zeros((N, nused), cp.int32)
 WT = cp.zeros((N, nused), cp.float32)
 slot_id = cp.arange(n_exp, dtype=cp.int32)
@@ -226,9 +225,7 @@ def gmv(wt, ty, rows, cols, xq, xs, xa, xf, y, n, ldy):
         K.gemmF16B(wt, rows, cols, xf, y, n, ldy)
         return
     if ty == 30:
-        for t in range(n):
-            yr = y[t] if getattr(y, "ndim", 2) == 2 else y[t * ldy:t * ldy + rows]
-            K.bf16mv(wt, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
+        K.gemmBF16B(wt, rows, cols, xf, y, n, ldy)
         return
     K.gemmKB(ty, wt, rows, cols, xq, xs, xa, y, n, ldy)
 
@@ -289,8 +286,10 @@ def ple_slab(l, t0c, n):
 def qsa_slab(l, d, t0c, n):
     """GPU QSA: raw keys -> block keys -> scores -> top512 -> rows (selected 2048 + tail)."""
     dk_ = d["idx_d"]
-    K.gemmT8B(d["ikp"][0], dk_, H, buf["xq"], buf["xs"], buf["kr"], n, buf["kr"].shape[1])
-    K.gemmT8B(d["iqp"][0], d["ni"] * dk_, H, buf["xq"], buf["xs"], buf["qi"], n, buf["qi"].shape[1])
+    gmv(d["ikp"][0], d["ikp"][1], dk_, H, buf["xq"], buf["xs"], buf["xa"], buf["x"],
+        buf["kr"], n, buf["kr"].shape[1])
+    gmv(d["iqp"][0], d["iqp"][1], d["ni"] * dk_, H, buf["xq"], buf["xs"], buf["xa"], buf["x"],
+        buf["qi"], n, buf["qi"].shape[1])
     cp.cuda.Stream.null.synchronize()
     IK = d["ik"]
     IK[t0c:t0c + n] = buf["kr"][:n, :dk_]
@@ -401,14 +400,6 @@ def mixer_slab(l, t0c, n):
     gmv(d["sh_g"][0], d["sh_g"][1], 1, H, xq, xs, xa, buf["x"], SG_all[t0c:t0c + n], n, 1)
     gmv(d["router"][0], d["router"][1], n_exp, H, xq, xs, xa, buf["x"], buf["r"], n, n_exp)
     K.topkT(buf["r"], n_exp, nused, IDX[t0c:t0c + n], WT[t0c:t0c + n], n)
-    # the shared expert for this slab (its gate is stored above; it is added after the experts)
-    gmv(d["shg"][0], d["shg"][1], fd, H, xq, xs, xa, buf["x"], buf["shg"], n, fd)
-    gmv(d["shu"][0], d["shu"][1], fd, H, xq, xs, xa, buf["x"], buf["shu"], n, fd)
-    K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)
-    K.q8_into(buf["shh"], n * fd, buf["shq"], buf["shs"], buf["sha"])
-    gmv(d["shd"][0], d["shd"][1], H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"],
-        buf["ysh"], n, H)
-    YSH[t0c:t0c + n] = buf["ysh"][:n]
 
 
 def head_rows(rows):
@@ -512,7 +503,13 @@ def moe_slab(l, t0c, n):
                     buf["hs"][p0 * fd // 32:], buf["ha"][p0 * fd // 32:],
                     buf["pslot"][p0:p1], npb, buf["parts"][p0 * H:])
     K.combineT_list(buf["parts"], buf["pwt"], buf["tlist"], buf["pslot"], nused, H, n, buf["yexp"])
-    K.addgatedT(buf["yexp"], YSH[t0c:t0c + n], SG_all[t0c:t0c + n], buf["y"], H, n)
+    gmv(d["shg"][0], d["shg"][1], fd, H, xq, xs, xa, buf["x"], buf["shg"], n, fd)
+    gmv(d["shu"][0], d["shu"][1], fd, H, xq, xs, xa, buf["x"], buf["shu"], n, fd)
+    K.silu_mul(buf["shg"], buf["shu"], buf["shh"], n * fd)
+    K.q8_into(buf["shh"], n * fd, buf["shq"], buf["shs"], buf["sha"])
+    gmv(d["shd"][0], d["shd"][1], H, fd, buf["shq"], buf["shs"], buf["sha"], buf["shh"],
+        buf["ysh"], n, H)
+    K.addgatedT(buf["yexp"], buf["ysh"], SG_all[t0c:t0c + n], buf["y"], H, n)
     K.hc_writeT(H_all[t0c:t0c + n], buf["y"], WR2[t0c:t0c + n], hc, H, n)
 
 
