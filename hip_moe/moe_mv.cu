@@ -914,6 +914,66 @@ extern "C" __global__ void k_moe_attn_rot4_combine(const float* QG, const float*
     O[h * hd + j] = so[j] / (1.f + __expf(-gate));
 }
 
+
+/* QSA rows attention over a rot4 cache: same selection as k_moe_attn_rows, 3-bit rotated rows. */
+extern "C" __global__ void k_moe_attn_rows_rot4(const float* QG, const float* KX, const float* VX,
+        const float* QN, const float* KN, const float* INVF, const int* POS,
+        unsigned char* KC, unsigned char* VC, const int* ROWS, int nrows, float* O,
+        int nh, int nkv, int hd, int rdim, int lay, float eps, float scale) {
+    const int h = blockIdx.x, j = threadIdx.x, nthr = blockDim.x;
+    const int pos = *POS, rep = nh / nkv, kv = h / rep, rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    __shared__ float sq[256], skv[256], svv[256], s8[8];
+    const float gate = QG[(long long)h * 2 * hd + hd + j];
+    float q = QG[(long long)h * 2 * hd + j];
+    float k = KX[kv * hd + j], v = VX[kv * hd + j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, nthr >> 5) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, nthr >> 5) / (float)hd + eps) * KN[j];
+    sq[j] = q; skv[j] = k; svv[j] = v;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), s = __sinf(ang);
+        if (j < half) { nq = sq[j] * c - sq[j + half] * s; nk = skv[j] * c - skv[j + half] * s; }
+        else          { nq = sq[j] * c + sq[j - half] * s; nk = skv[j] * c + skv[j - half] * s; }
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    r4_rot(sq, hd, seed, j, nthr);
+    r4_rot(skv, hd, seed, j, nthr);
+    r4_rot(svv, hd, seed, j, nthr);
+    if (h % rep == 0) {
+        r4_quant(skv, hd, KC + (long long)pos * nkv * rb + (long long)kv * rb, j, nthr);
+        r4_quant(svv, hd, VC + (long long)pos * nkv * rb + (long long)kv * rb, j, nthr);
+    }
+    float m = -1e30f, l = 0.f, acc = 0.f;
+    for (int r = 0; r < nrows; r++) {
+        const int t = ROWS[r];
+        if (t < 0 || t >= pos) continue;
+        const unsigned char* kr = KC + (long long)t * nkv * rb + (long long)kv * rb;
+        const unsigned char* vr = VC + (long long)t * nkv * rb + (long long)kv * rb;
+        const float s = block_sum_w(sq[j] * r4_deq(kr, j), s8, j, nthr >> 5) * scale;
+        const float vj = r4_deq(vr, j);
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        acc = __fmaf_rn(acc, eo, en * vj);
+        m = mn;
+    }
+    {
+        const float s = block_sum_w(sq[j] * skv[j], s8, j, nthr >> 5) * scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        acc = __fmaf_rn(acc, eo, en * svv[j]);
+    }
+    sq[j] = acc / l;
+    __syncthreads();
+    r4_unrot(sq, hd, seed, j, nthr);
+    O[h * hd + j] = sq[j] / (1.f + __expf(-gate));
+}
+
 extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
                                      const float* CW, float* PREV, int kw, const float* SSMA,
                                      const float* DTB, const float* NORM, float* S, float* O,

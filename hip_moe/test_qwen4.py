@@ -62,6 +62,7 @@ TRACE = None
 DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "512"))
 QSA = CTX > 2048
+KROT4 = int(os.environ.get("KINDI_KV_ROT4", "1"))
 scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 invf_np = m.inv_freq.float().numpy().astype(np.float32)
@@ -102,7 +103,11 @@ for l in range(L):
         d["q"] = tens(p + "attn_q.weight"); d["k"] = tens(p + "attn_k.weight")
         d["v"] = tens(p + "attn_v.weight"); d["o"] = tens(p + "attn_output.weight")
         d["qn"] = vec(p + "attn_q_norm.weight"); d["kn"] = vec(p + "attn_k_norm.weight")
-        d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32); d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
+        if KROT4:
+            rb = (hd // 32) * 14
+            d["kc"] = cp.zeros((CTX, nkv, rb), cp.uint8); d["vc"] = cp.zeros((CTX, nkv, rb), cp.uint8)
+        else:
+            d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32); d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
         d["iqp"] = tens(p + "indexer.q_proj.weight"); d["ikp"] = tens(p + "indexer.k_proj.weight")
         d["iqn"] = vec(p + "indexer.q_norm.weight"); d["ikn"] = vec(p + "indexer.k_norm.weight")
         d["iqn_np"] = W.get(p + "indexer.q_norm.weight").float().numpy()
@@ -342,7 +347,15 @@ def body():
             gmv(d["k"][0], d["k"][1], nkv * hd, H, hq8, hs8, ha8, x, kk, nkv * hd)
             gmv(d["v"][0], d["v"][1], nkv * hd, H, hq8, hs8, ha8, x, vv, nkv * hd)
             rr = qsa_rows(l, d, x, D["pos"])
-            if rr is None:
+            if KROT4:
+                if rr is None:
+                    K.attn_rot4(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
+                                nh, nkv, hd, rdim, l, eps, scale)
+                else:
+                    rows_b[:len(rr)] = cp.asarray(rr)
+                    K.attn_rows_rot4(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"],
+                                     rows_b, len(rr), oa2, nh, nkv, hd, rdim, l, eps, scale)
+            elif rr is None:
                 K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
                        nh, nkv, hd, rdim, eps, scale)
             else:

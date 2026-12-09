@@ -35,7 +35,7 @@ gone; the cache size is the limit again.
 |---|---:|---:|---:|---:|---:|
 | Ornith-122B | 49.2 KB | 5.4 KB | 176 MB (32K) | **256K tested** (native max; plan 6.85 GB, 82.9% picks, KV 1.41 GB) | 512 tokens + synthetic 64K/128K/256K |
 | Ornith/Qwen 35B | 40.0 KB | 4.5 KB | 143 MB | 128K (native 256K) | not depth-tested |
-| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 143 MB | **4K tested** (QSA rows; 32K needs rot4 rows) | 2100 |
+| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 287 MB (64K) | **64K allocation; 2100 depth tested** (QSA + rot4 rows) | 2100 |
 | Qwen3-Coder-53B | 336 KB | 37.6 KB | 1.2 GB | ~12K | not depth-tested |
 | Inkling-2-Mini | - | - | - | **64K tested** (native engine) | 64K |
 | Bonsai-2-27B | 128 KB | 14.3 KB | 459 MB | ~32K | not depth-tested |

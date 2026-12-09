@@ -140,6 +140,14 @@ class Kernels(object):
             (qg, pm, pl, part, o, np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(splits),
              np.int32(lay)))
 
+    def attn_rows_rot4(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, nrows, o,
+                       nh, nkv, hd, rdim, lay, eps, scale):
+        """QSA rows attention over a rot4 cache"""
+        self.fn("k_moe_attn_rows_rot4")((int(nh),), (int(hd),),
+            (qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, np.int32(nrows), o, np.int32(nh),
+             np.int32(nkv), np.int32(hd), np.int32(rdim), np.int32(lay), np.float32(eps),
+             np.float32(scale)))
+
     def attn(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
         """one token's full attention (grid = nh, block = hd); pos is a device int32 scalar."""
         fence.need(qg, 0, 4 * 2 * nh * hd, "attn qg"); fence.need(kx, 0, 4 * nkv * hd, "attn kx")
