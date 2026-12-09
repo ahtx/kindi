@@ -211,6 +211,10 @@ class Weights:
             beta_fast=float(h("rope.scaling.yarn_beta_fast")),
             beta_slow=float(h("rope.scaling.yarn_beta_slow")),
         )
+        if "deepseek4.attention.indexer.top_k" in kv:
+            self.cfg["indexer_top_k"] = int(h("attention.indexer.top_k"))
+            self.cfg["indexer_head"] = int(h("attention.indexer.head_count"))
+            self.cfg["indexer_dim"] = int(h("attention.indexer.key_length"))
         self.cfg["ratios"] = list(h("attention.compress_ratios"))
         self.cfg["swiglu"] = float(h("swiglu_clamp_exp")[0])
         self.cfg["vocab"] = int(h("vocab_size"))

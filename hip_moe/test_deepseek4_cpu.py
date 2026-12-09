@@ -164,6 +164,7 @@ class CpuModel(R.Model):
                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         self._small = {}
         self._qb = {}
+        self.lid = {}
         self.xs = XStore(self.W, xstore_gb) if use_xstore else None
 
     def q8c(self, x):
@@ -200,6 +201,9 @@ class CpuModel(R.Model):
         if a["ratio"]:
             a["c_ape"] = W.dense(p + "attn_compressor_ape.weight", f32)
             a["c_norm"] = W.dense(p + "attn_compressor_norm.weight", f32)
+        if a["ratio"] == 4 and self.c.get("indexer_top_k"):
+            a["lid_ape"] = W.dense(p + "indexer_compressor_ape.weight", f32)
+            a["lid_norm"] = W.dense(p + "indexer_compressor_norm.weight", f32)
         self._small[l] = a
         return a
 
@@ -267,7 +271,32 @@ class CpuModel(R.Model):
                 n_comp[0] += 1
         n = min(pos + 1, win)
         idxs = [(pos - k) % win for k in range(n)] + [-1] * (win - n)
-        idxs += [win + i for i in range(n_comp[0])]
+        if a["ratio"] == 4 and c.get("indexer_top_k"):
+            # lightning indexer (CPU reference): its own ratio-4 compressor at 128 dims,
+            # then sum_h relu(q_h . k) * w_h and top-k over the compressed slots.
+            lid = self.lid.get(l)
+            if lid is None:
+                lid = self.lid[l] = dict(cs=R.CompressorState(4, 128), keys=[])
+            lkv = self.mv(p + "indexer_compressor_kv.weight", x)
+            lsc = self.mv(p + "indexer_compressor_gate.weight", x)
+            lp = R.compress_step(lid["cs"], lkv, lsc, a["lid_ape"], pos)
+            if lp is not None:
+                lp = R.rmsnorm(lp, a["lid_norm"], eps)
+                lp = torch.cat([lp[:64], R.apply_rope(lp[64:], fc[pos + 1 - 4])], dim=-1)
+                lid["keys"].append(lp)
+            nk = len(lid["keys"])
+            if nk > c["indexer_top_k"]:
+                Kk = torch.stack(lid["keys"])                       # [nk, 128]
+                ql = self.mv(p + "indexer.attn_q_b.weight", qr).reshape(c["indexer_head"], 128)
+                ql = torch.cat([ql[:, :64], R.apply_rope(ql[:, 64:], fc[pos])], dim=-1)
+                wl = self.mv(p + "indexer.proj.weight", x) / (128.0 * c["indexer_head"]) ** 0.5
+                sc = torch.relu(ql @ Kk.T).mul(wl[:, None]).sum(0)  # [nk]
+                sel = torch.topk(sc, c["indexer_top_k"]).indices.sort().values
+                idxs += [win + int(j) for j in sel]
+            else:
+                idxs += [win + i for i in range(nk)]
+        else:
+            idxs += [win + i for i in range(n_comp[0])]
         o = self.sparse_attn_fast(q, cache, a["sink"], torch.tensor(idxs, dtype=torch.long), hd ** -0.5)
         o = torch.cat([o[:, :hd - rd], R.apply_rope(o[:, hd - rd:], fc[pos], inverse=True)], dim=-1)
         g, gr = c["o_groups"], c["o_lora"]
