@@ -61,19 +61,29 @@ The community streaming engines are the floor, not the target:
 | existing CPU methods | 12+ tok/s | 400+ tok/s | the bar on the CPU side |
 | **this engine on the 6700 XT** | **>= 60 tok/s (5x the CPU bar)** | **>= 2,000 tok/s (5x)** | dense + hot plan in VRAM, warm in 48 GB RAM, cold on NVMe; layer-major slab + 32-token HIP MoE |
 
-The arithmetic on this machine: the routed experts are 6 of **160** per layer, 43 layers.
-Gate/up are IQ2_XXS (2.16 MB per expert each), down is Q2_K (2.75 MB), so one token's route
-is 6 x 7.08 MB x 43 = **~1.83 GB of expert bytes**. The full expert set is
-43 x 160 x 7.08 MB = **48.7 GB**, and the dense trunk is ~6 GB: the 57.5 GB file fits across
-the 48 GB of RAM + 12 GB of VRAM, with the dense trunk and the hottest experts on the card
-and the rest in RAM. 12 tok/s is ~22 GB/s; the 5x target (60 tok/s) is ~110 GB/s, which the
-card's ~384 GB/s HBM plus PCIe 4.0 x16 (~32 GB/s) can serve only if most of the active bytes
-come from VRAM. The hot-expert plan is the whole game: calibrate the routing on the prompt
-and pin the top experts per layer (about 20 experts/layer fit in the ~6 GB left by the
-dense trunk), keep the remainder in RAM, and stream only the cold tail with xstore. 2,000
-tok/s prefill is 64K in 33 s; layer-major slabs read each expert once per layer and apply it
-to every routed pair, so the 48.7 GB of experts is read about once per prompt instead of
-once per token. The measured hit rate and tok/s are the acceptance test.
+The exact split measured from the GGUF (not guessed):
+
+| part | bytes | detail |
+|---|---:|---|
+| dense trunk | **8.77 GB** | Q8_0 attention 6.60 GB, F16 token_embd 2.16 GB, F32/I32 11 MB |
+| experts | **48.70 GB** | gate+up IQ2_XXS 29.76 GB, down Q2_K 18.94 GB |
+| total | **57.46 GB** | 1,328 tensors; `tid2eid` values are 0..159 |
+
+The routed experts are 6 of **160** per layer, 43 layers. Gate/up are IQ2_XXS (2.16 MB per
+expert each), down is Q2_K (2.75 MB), so one token's route is 6 x 7.08 MB x 43 = **~1.83 GB
+of expert bytes**. The full expert set is 43 x 160 x 7.08 MB = **48.70 GB**. RAM 48 GB +
+VRAM 12 GB = 60 GB, so the file fits with ~2.5 GB headroom: 8.77 GB of dense in RAM leaves
+~39 GB of RAM for experts, and the card holds the remaining ~9.5 GB of experts (about **31
+experts per layer**) as the hot plan, plus workspace and the KV state. The alternative split
+(dense on the card, 11 experts/layer hot) is worse for the MoE; measure both.
+
+12 tok/s is ~22 GB/s; the 5x target (60 tok/s) is ~110 GB/s. The card's ~384 GB/s HBM plus
+PCIe 4.0 x16 (~32 GB/s) can serve that only if most active bytes come from VRAM, so the
+hot-expert plan is the whole game: calibrate the routing on the prompt, pin the top ~31
+experts per layer on the card, keep the rest in RAM, and let only the cold tail hit the
+NVMe. 2,000 tok/s prefill is 64K in 33 s; layer-major slabs read each expert once per layer
+and apply it to every routed pair, so the 48.7 GB of experts is read about once per prompt
+instead of once per token. The measured hit rate and tok/s are the acceptance test.
 
 How the numbers are reached:
 
