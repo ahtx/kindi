@@ -424,6 +424,30 @@ file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (Creat
 still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
 64-bit file position. Linux keeps the existing `O_DIRECT` path.
 
+## CPU int8 kernels validated (no weight dequantisation)
+
+`kindi/dsv4_cpu.c` does the integer dot **directly on the stored GGUF blocks** for
+Q8_0 (34 B/32), Q2_K (84 B/256) and IQ2_XXS (66 B/256); only the native F16/F32 dense
+values are read as floats. On real matrices (`tools/test_dsv4_cpu.py`, 6-core CPU):
+
+```
+gate expert 136  IQ2_XXS 2048x4096  C 0.0020 s  python 0.097 s  rel 4.5e-07  cos 1.000000
+down expert 136  Q2_K    4096x2048  C 0.0013 s  python 0.139 s  rel 3.2e-07  cos 1.000000
+dense q_a        Q8_0    1024x4096  C 0.0006 s  python 0.012 s  rel 4.5e-07  cos 1.000000
+```
+
+The C is 25-100x the Python dequant+matmul because it never materialises the float
+matrix. This is the CPU-first engine's kernel: a token is 258 expert matrices + ~43
+layers of dense Q8; the 2 ms/1.3 ms per expert gives ~0.9 s/token single-threaded
+before AVX2/threads, with the hot 36 GB cache feeding the slots. The remaining CPU
+wall is the 8.77 GB dense read at DDR4 (~5 tok/s); the GPU dense/hot path is the next
+tier.
+
+`lyogavin/airllm` is a useful reference for the layer-wise loading + prefetch/overlap
+(load a layer, compute, free, prefetch the next); its whole-layer granularity re-reads
+the 57.5 GB per token, so our expert-level hot plan is the finer version. The prefetch
+pattern maps to the xstore `xs_prefetch`/copier design already in the repo.
+
 ## GPU expert path validated
 
 `hip_moe/test_dsv4_moe.py` runs layer 0's real six routed experts (IQ2_XXS gate/up,
