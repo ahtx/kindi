@@ -61,18 +61,19 @@ The community streaming engines are the floor, not the target:
 | existing CPU methods | 12+ tok/s | 400+ tok/s | the bar on the CPU side |
 | **this engine on the 6700 XT** | **>= 60 tok/s (5x the CPU bar)** | **>= 2,000 tok/s (5x)** | dense + hot plan in VRAM, warm in 48 GB RAM, cold on NVMe; layer-major slab + 32-token HIP MoE |
 
-The arithmetic on this machine: the routed experts are 6 of 256 per layer, 43 layers, at
-IQ2_XXS (~0.26 B/weight) ~1.7 GB of expert bytes per token (the 13B activated figure also
-includes the dense/shared path). 12 tok/s CPU is ~20 GB/s; the 6700 XT's 5x target is
-~100 GB/s effective, which is available from the card's ~384 GB/s HBM plus PCIe 4.0 x16
-(~32 GB/s) only if most active bytes come from VRAM. The hot-expert plan is therefore the
-whole game: calibrate the routing on the prompt, keep the top experts of every layer in the
-card (the 122B engine holds 6.4 GB of experts + 5.1 GB dense at 20-25 tok/s; this model's
-dense is ~6 GB, leaving ~6 GB of expert slots), keep the next tier in the 48 GB of RAM, and
-let only the cold tail hit the NVMe. 2,000 tok/s prefill is 64K in 33 s; layer-major slabs
-read each expert once per layer and apply it to every routed pair, so the 55 GB of expert
-weights is read about once per prompt instead of once per token. The measured hit rate and
-the achieved tok/s are the acceptance test, not the plan's promise.
+The arithmetic on this machine: the routed experts are 6 of **160** per layer, 43 layers.
+Gate/up are IQ2_XXS (2.16 MB per expert each), down is Q2_K (2.75 MB), so one token's route
+is 6 x 7.08 MB x 43 = **~1.83 GB of expert bytes**. The full expert set is
+43 x 160 x 7.08 MB = **48.7 GB**, and the dense trunk is ~6 GB: the 57.5 GB file fits across
+the 48 GB of RAM + 12 GB of VRAM, with the dense trunk and the hottest experts on the card
+and the rest in RAM. 12 tok/s is ~22 GB/s; the 5x target (60 tok/s) is ~110 GB/s, which the
+card's ~384 GB/s HBM plus PCIe 4.0 x16 (~32 GB/s) can serve only if most of the active bytes
+come from VRAM. The hot-expert plan is the whole game: calibrate the routing on the prompt
+and pin the top experts per layer (about 20 experts/layer fit in the ~6 GB left by the
+dense trunk), keep the remainder in RAM, and stream only the cold tail with xstore. 2,000
+tok/s prefill is 64K in 33 s; layer-major slabs read each expert once per layer and apply it
+to every routed pair, so the 48.7 GB of experts is read about once per prompt instead of
+once per token. The measured hit rate and tok/s are the acceptance test.
 
 How the numbers are reached:
 
@@ -125,7 +126,7 @@ Use them only where a formula is explicitly shared.
 | q LoRA | `wq_a` 4096→1024, `attn_q_a_norm` 1024, `wq_b` 1024→64×512 |
 | KV | `wkv` 4096→512, `attn_kv_norm` 512 |
 | output LoRA | 8 groups, `wo_a` per group 4096→1024, `wo_b` 8192→4096 |
-| experts | 256, top-6, shared 1, FFN 2048, SwiGLU clamp 10 |
+| experts | **160 in this file** (K160; metadata says 256, the tensors are 160), top-6, shared 1, FFN 2048, SwiGLU clamp 10 |
 | gating | `sqrtsoftplus` (type 4), `expert_weights_norm`, scale 1.5 |
 | hash layers | 0, 1, 2 (`ffn_gate_tid2eid` [6, vocab]) |
 | compress ratios | `[0, 0, 4, 128, 4, 128, ...]` (layer 0/1 raw, even ≥2 CSA, odd ≥3 HCA) |
@@ -149,10 +150,10 @@ blk.N.attn_output_a.weight (4096,1024,8), blk.N.attn_output_b.weight (8192,4096)
 blk.N.hc_attn_{fn (16384,24), base (24), scale (3)}
 blk.N.hc_ffn_{fn,base,scale}
 blk.N.ffn_norm.weight
-blk.N.ffn_gate_inp.weight (4096,256)
-blk.N.exp_probs_b.bias (256)            # layers >= hash_layer_count
-blk.N.ffn_gate_tid2eid.weight (6,vocab) # layers <  hash_layer_count
-blk.N.ffn_{gate,up,down}_exps.weight (256 experts, IQ2_XXS/Q2_K)
+blk.N.ffn_gate_inp.weight (4096,160)
+blk.N.exp_probs_b.bias (160)            # layers >= hash_layer_count
+blk.N.ffn_gate_tid2eid.weight (6,vocab, I32) # layers <  hash_layer_count
+blk.N.ffn_{gate,up,down}_exps.weight (160 experts; gate/up IQ2_XXS=16, down Q2_K=10)
 blk.N.ffn_{gate,up,down}_shexp.weight (shared expert)
 # ratio 4 layers only
 blk.N.indexer.proj.weight (4096,64)
@@ -266,7 +267,7 @@ indexer rows 16,384×128×21 (~0.3 GB fp32, less quantised). The per-token atten
 cur = rms_norm(hc_cur, ffn_norm)
 if layer < 3:  selected = tid2eid[token]                 # [6], no router, no bias
 else:
-    logits   = ffn_gate_inp @ cur                        # 256
+    logits   = ffn_gate_inp @ cur                        # 160
     scores   = sqrt(softplus(logits))
     selection= scores + exp_probs_b                      # bias only for selection
     selected = top-6(selection)
