@@ -438,6 +438,14 @@ expert layer (6 experts, 42 MB): 0.40 ms -> x43 = 17 ms/token compute
 1000 launches: 9.6 ms (9.6 us/launch)
 ```
 
+Measured steady-state split of the existing engine (token 2): total **4.53 s** =
+FFN **3.91 s** + attention 0.51 s + head 0.28 s. The FFN is not the kernels: the
+routed experts are staged per layer through pageable `bytes` + `cp.asarray`
+(~42 MB/layer at ~2 GB/s) instead of pinned async copies; a sync is only 0.08 ms and
+a launch 9.6 us, so the 5.5 s is expert staging + per-call cupy buffers. Fixes, in
+order: pinned `upload_pinned` staging (or a VRAM expert hot cache), reusable device
+buffers per shape, then the device small math.
+
 The existing `hip_moe/test_deepseek4.py` is 5.5 s/token because every `gmv` does a
 `cp.asnumpy` D2H (about 1300 syncs/token), not because of the model: the same kernels
 run the whole dense in 57 ms device-side. The GPU plan, in order:
