@@ -91,6 +91,25 @@ re-reads its expert tile; a merged-expert GEMM that reads each expert once per l
 next big win) and (b) the rot4 rows kernel re-reading the same 2K rows once per token
 (a multi-token K/V tile would share the dequantisation across tokens).
 
+## REAP-288 64K
+
+`qwen3.8-flash-next-reap-288-Q4_K_M.gguf` (83.8 GB) is the same `qwen4exp` engine with
+48 layers, H2560, 24 heads / 2 KV, hd256, **288 experts top-10**, fd640, and 262K
+context. Its types are Q4_K (568), Q6_K (49), Q8_0 (48), Q5_0 (146) and F32/BF16;
+`gemmKB`/`moe_block_acc` already decode Q5_0 (6), and the 32-token `k_moe_gemm_k32` /
+`r2` path covers the expert types 8/12/14. The slab run is:
+
+```
+KINDI_MOE_MODEL=C:\models\qwen3.8-flash-next-reap-288-Q4_K_M.gguf
+KINDI_PREFILL_N=65536 KINDI_SLAB=2048 KINDI_MOE_K32=1 KINDI_MOE_RT=2
+KINDI_PROBE=63,511,2099,4095,65535
+```
+
+It is expected to land on the same probe chain (1203/198/279/6481/321) as the other
+engines. The per-expert bytes are 0.92 MB gate + 0.92 MB up + 1.74 MB down = 3.58 MB;
+288 experts/layer is 1.03 GB, so the two resident expert buffers fit like the REAP-320
+ones (1.18 GB).
+
 ## Flash-Next / REAP-320 coverage
 
 The slab engine also runs the 48-layer, 320-expert top-10 Flash-Next REAP file: the attention
