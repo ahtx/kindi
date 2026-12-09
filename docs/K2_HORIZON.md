@@ -24,6 +24,29 @@ applies unchanged.
 | `hip_moe/test_k2horizon.py` | token engine on the HIP kernels (fp32 KV, short context) |
 | `hip_moe/moe_mv.cu` | `k_moe_attn_plain` (no QK norm), `k_moe_softplus_mul` (`log2(1+2^x)`) |
 
+## Canonical source and model card
+
+The GGUF on disk (`E:\K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf`) is from
+`NANI-Nithin/K2-Horizon-MoVA-36B-A4B-GGUF`, quantized from the IFM BF16 GGUF. Its
+metadata matches the model card exactly: `k2-horizon`, 48 layers, H2560, 32 heads / 8 KV,
+head 128, 100 routed experts top-8 + 1 shared, 64 value experts top-4, 3 leading dense
+layers, 512K context, rope base 1e7, group RMSNorm 2, softplus beta=ln2 gate, untied
+embeddings (`output.weight` present). The card confirms the architecture and notes the
+MBZUAI-IFM llama.cpp fork (`model/K2Horizon`) as the loader; the semantics in this repo
+were taken from that fork's `k2-horizon.cpp`.
+
+Quant choice on the 12 GB card: Q4_K_M is 22.4 GB and must stream/split; the repo's
+**IQ2_M (~11 GB) and Q2_K (~10 GB) fit entirely in 12 GB VRAM**, which is the fast decode
+option (all experts resident). The 64K correctness chain is quant-independent at the
+top-5 level; the Q4_K_M run is the faithful one. The chat template is in the GGUF
+(`tokenizer.chat_template`); generation uses temperature 1.0, top_p 0.95 and high reasoning.
+
+The native context is **524,288**. At 64K the rot4 KV is 2.8 GB; at 512K it is ~22.4 GB
+(48 layers x 8 KV x 128 dims x 56 B / 32 values x 2), which does not fit next to the
+weights in 12 GB. A 512K path therefore keeps the raw ring/host KV in the 48 GB of RAM and
+lets the rows kernel read host tiles, or uses a smaller quant and a 24 GB+ card. 64K is the
+current verified target; 512K is the next memory-engineering step, not a kernel change.
+
 ## Validation
 
 Token `[4]` through the token engine vs the CPU oracle:
