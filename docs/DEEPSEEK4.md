@@ -303,6 +303,21 @@ x = HC(attn/ffn as a normal layer)                    # ratio from compress_rati
 y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or output)
 ```
 
+## Reference loader smoke test (real weights)
+
+`kindi/deepseek4_ref.py` loads the K160 GGUF lazily. A real layer-0 pass (token 100,
+hash routing, dense attention with the sink, six routed experts, shared expert) gives
+attention |x| 127.0, FFN |x| 16.9, layer-0 |h| 16.1, no NaNs, in 6.6 s on the CPU. The
+router/hash table returns `[136, 152, 73, 151, 55, 112]` for that token. The adapted
+hc_pre/hc_post/route/compress functions are bit-identical to the upstream
+`deepseek-v4-in-c/tools/dsv4_ref.py` on synthetic tensors (0.0 max diff). The full
+43-layer top-5 oracle run is the next step when the K2 64K run frees RAM.
+
+The K2 run itself is on the HIP **compute** engine (`eng_3_compute`), not the 3D engine:
+the process-level counter showed pid 700 at 132.5% compute utilization, while the 3D
+engine samples belong to the desktop/UI. The card was at 72 C and 7.2/12 GB, so the 64K
+prefill is not overwhelming it; Task Manager's engine graphs are misleading on Windows.
+
 ## Porting plan
 
 1. **CPU oracle** `kindi/deepseek4_ref.py`: mmap the GGUF, decode IQ2_XXS/Q2_K experts with
