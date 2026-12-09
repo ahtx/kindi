@@ -311,6 +311,10 @@ class Kernels(object):
             (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, ptok, sstart, slen,
              tile_e, tile_t0, ntiles_dev, np.int32(per_pair), y, np.int32(ldy)))
 
+    def combineT_list_silu(self, parts, wt, tlist, nk, K, T, y):
+        self.fn("k_moe_combineT_list_silu")((int(T),), (256,),
+            (parts, wt, tlist, np.int32(nk), np.int32(K), np.int32(T), y))
+
     def route_list(self, idx, slot, wt, nk, T, pslot, ptok, pwt, ns, sstart, slen, tlist):
         self.fn("k_moe_route_list")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
             pslot, ptok, pwt, np.int32(ns), sstart, slen, tlist))
@@ -451,6 +455,19 @@ class Kernels(object):
         self.fn("k_moe_attn_plain")((int(nh),), (int(hd),),
             (qg, kx, vx, invf, pos, kc, vc, o, np.int32(nh), np.int32(nkv), np.int32(hd),
              np.int32(rdim), np.float32(scale)))
+
+    def attnKV_rot4_plain(self, kx, vx, invf, pos, kc, vc, nkv, hd, rdim, lay, T, cap):
+        """K2 hd=128 KV writer: no k RMS, rope, rotate, 3-bit quantise"""
+        self.fn("k_moe_attnKV_rot4_plain")((int(nkv), int(T)), (int(hd),),
+            (kx, vx, invf, pos, kc, vc, np.int32(nkv), np.int32(hd), np.int32(rdim),
+             np.int32(lay), np.int32(T), np.int32(cap)))
+
+    def attn_rows_rot4_plain(self, qg, kx, vx, invf, pos, kc, vc, o, nh, nkv, hd, rdim,
+                             lay, T, scale):
+        """K2 hd=128 dense causal rows attention over the rot4 cache (no QK norm)"""
+        self.fn("k_moe_attn_rows_rot4_plain")((int(nkv), int(T)), (128,),
+            (qg, kx, vx, invf, pos, kc, vc, o, np.int32(nh), np.int32(nkv), np.int32(hd),
+             np.int32(rdim), np.int32(lay), np.int32(T), np.float32(scale)))
 
     def softplus_mul(self, a, g, y, n):
         self.fn("k_moe_softplus_mul")(((int(n) + 255) // 256,), (256,), (a, g, y, np.int32(n)))

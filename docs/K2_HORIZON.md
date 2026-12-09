@@ -39,6 +39,18 @@ comparison used plain `log(1+e^x)`; the reference code (`gate = log2(1+2^x)`) ex
 gate was missing the beta=ln2 scaling, which flips the output (at x=0 the gate is 1.0, not
 0.693). Both the oracle and the kernel now use the beta=ln2 form.
 
+## Slab prefill and validation
+
+`hip_moe/prefill_k2.py` is the layer-major slab prefill: the MoVA value experts and the 100 FFN
+experts are loaded once per layer and the routed pairs are batched through the same 32-token
+`gemm_k32`/`combineT_list` path Qwen4 uses (`combineT_list_silu` for the value experts). The
+`hd=128` plain rot4 writer/rows pair (`attnKV_rot4_plain`, `attn_rows_rot4_plain`) has a
+4-values-per-lane warp rotation and a 4-row shared K/V tile; its accuracy on random input is
+rel 0.122 vs the fp32 attention, the same order as the established hd=256 rot4 codec (0.161).
+
+On token [4] the slab gives **top5 `[13, 15, 27, 19, 17]` ? exactly the CPU oracle** (the token
+engine's fifth was 200; the slab's batching is closer to the fp32 reference).
+
 ## 64K path
 
 - The 36B has **48 full-attention layers** (no GDN/MoE hybrid), so a 64K prefill is

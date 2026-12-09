@@ -2043,6 +2043,25 @@ extern "C" __global__ void k_moe_down_multi8(int ty, const u8* Wd, int K, int Fd
     }
 }
 
+/* MoVA value combine: y[t][r] = sum_j WT[TLIST[t*nk+j]] * silu(PARTS[TLIST[...]*K+r]) */
+extern "C" __global__ void k_moe_combineT_list_silu(const float* PARTS, const float* WT,
+                                                    const int* TLIST, int nk, int K, int T, float* Y) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int n = (K + (int)blockDim.x - 1) / (int)blockDim.x;
+    for (int i = 0; i < n; i++) {
+        const int r = threadIdx.x + i * (int)blockDim.x;
+        if (r >= K) break;
+        float a = 0.f;
+        for (int j = 0; j < nk; j++) {
+            const int p = TLIST[t * nk + j];
+            const float v = PARTS[(long long)p * K + r];
+            a = __fmaf_rn(WT[p], v / (1.f + __expf(-v)), a);
+        }
+        Y[(long long)t * K + r] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_combineT_list(const float* PARTS, const float* WT, const int* TLIST,
                                                const int* PSLOT, int nk, int K, int T, float* Y) {
     const int t = blockIdx.x;
@@ -2458,6 +2477,188 @@ static __device__ __forceinline__ float block_max8(float v, float* red, int j) {
  * to k_moe_attn, so a qwen3moe layer runs on the same code with this kernel in place. */
 /* K2-Horizon attention: the qwen3moe layout (q = nh*hd, no gate) and no QK RMS norm
  * (the model has no attn_q_norm/attn_k_norm), only NeoX RoPE. fp32 cache, causal. */
+/* ---- K2-Horizon rot4 path: hd=128, 4 q heads per kv head, no QK norm ---- */
+static __device__ __forceinline__ void r4_rot_warp128(float* v, unsigned seed, int lane) {
+    unsigned long long base = r4_mix((unsigned long long)seed);
+    for (int k = 0; k < 4; k++) {
+        const int j = lane * 4 + k;
+        unsigned long long s = base;
+        for (int q = 0; q < (j >> 6); q++) s = r4_mix(s);
+        v[j] *= ((s >> (j & 63)) & 1ull) ? -1.f : 1.f;
+    }
+    __syncwarp();
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int i = lane; i < 64; i += 32) {
+            const int idx = (i / h) * (h << 1) + (i % h);
+            const float a = v[idx], b = v[idx + h];
+            v[idx] = a + b; v[idx + h] = a - b;
+        }
+        __syncwarp();
+    }
+    const float inv = 1.f / sqrtf(128.f);
+    for (int k = 0; k < 4; k++) v[lane * 4 + k] *= inv;
+    __syncwarp();
+}
+static __device__ __forceinline__ void r4_unrot_warp128(float* v, unsigned seed, int lane) {
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int i = lane; i < 64; i += 32) {
+            const int idx = (i / h) * (h << 1) + (i % h);
+            const float a = v[idx], b = v[idx + h];
+            v[idx] = a + b; v[idx + h] = a - b;
+        }
+        __syncwarp();
+    }
+    const float inv = 1.f / sqrtf(128.f);
+    for (int k = 0; k < 4; k++) v[lane * 4 + k] *= inv;
+    __syncwarp();
+    unsigned long long base = r4_mix((unsigned long long)seed);
+    for (int k = 0; k < 4; k++) {
+        const int j = lane * 4 + k;
+        unsigned long long s = base;
+        for (int q = 0; q < (j >> 6); q++) s = r4_mix(s);
+        v[j] *= ((s >> (j & 63)) & 1ull) ? -1.f : 1.f;
+    }
+    __syncwarp();
+}
+/* four consecutive values (j0 a multiple of 4) of a rotated 56-byte row */
+static __device__ __forceinline__ void r4_deq4(const unsigned char* row, int j0, float* out) {
+    const unsigned char* p = row + (j0 >> 5) * 14;
+    const float s = h2f_bits((unsigned short)(p[0] | (p[1] << 8)));
+    const int g = (j0 >> 3) & 3, b0 = j0 & 7;
+    const unsigned a = (unsigned)p[2 + 3 * g] | ((unsigned)p[3 + 3 * g] << 8) |
+                       ((unsigned)p[4 + 3 * g] << 16);
+    for (int k = 0; k < 4; k++) out[k] = s * R4_CENT[(a >> (3 * (b0 + k))) & 7u];
+}
+
+extern "C" __global__ void k_moe_attnKV_rot4_plain(const float* KX, const float* VX,
+        const float* INVF, const int* POS0, unsigned char* KC, unsigned char* VC,
+        int nkv, int hd, int rdim, int lay, int T, int cap) {
+    const int kv = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    const int pos = *POS0 + t;
+    if (t >= T || pos >= cap || j >= hd) return;
+    __shared__ float sk[128], sv[128];
+    const int rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    const float k = KX[((long long)t * nkv + kv) * hd + j];
+    const float v = VX[((long long)t * nkv + kv) * hd + j];
+    sk[j] = k; sv[j] = v;
+    __syncthreads();
+    float nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+        nk = (j < half) ? sk[j] * c - sk[j + half] * s : sk[j] * c + sk[j - half] * s;
+    }
+    __syncthreads();
+    if (j < rdim) sk[j] = nk;
+    __syncthreads();
+    r4_rot(sk, hd, seed, j, blockDim.x);
+    r4_rot(sv, hd, seed, j, blockDim.x);
+    r4_quant(sk, hd, KC + (long long)pos * nkv * rb + (long long)kv * rb, j, blockDim.x);
+    r4_quant(sv, hd, VC + (long long)pos * nkv * rb + (long long)kv * rb, j, blockDim.x);
+}
+
+#define K2_RT 4
+/* Dense causal attention for hd=128 (K2, no QK norm): one block per (kv, token), 4 warps,
+ * 4 q heads, 4 values per lane; K/V rows dequantised in shared tiles of 4. The self K/V is
+ * full precision (the diagonal is not from the 3-bit cache). */
+extern "C" __global__ void k_moe_attn_rows_rot4_plain(const float* QG, const float* KX, const float* VX,
+        const float* INVF, const int* POS0, const unsigned char* KC, const unsigned char* VC,
+        float* O, int nh, int nkv, int hd, int rdim, int lay, int T, float scale) {
+    const int kv = blockIdx.x, t = blockIdx.y;
+    if (t >= T) return;
+    const int rep = nh / nkv, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (rep > 4 || hd != 128) return;
+    const int pos = *POS0 + t, h = kv * rep + w, j0 = lane * 4;
+    const int rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    __shared__ float sq[4][128], skc[128], svc[128], sk[K2_RT][128], sv[K2_RT][128];
+    __shared__ int svalid[K2_RT];
+    const int tid = threadIdx.x;
+    float k = (tid < hd) ? KX[((long long)t * nkv + kv) * hd + tid] : 0.f;
+    float v = (tid < hd) ? VX[((long long)t * nkv + kv) * hd + tid] : 0.f;
+    skc[tid] = k; svc[tid] = v;
+    __syncthreads();
+    float nk = k;
+    if (tid < rdim) {
+        const int half = rdim >> 1, pj = (tid < half) ? tid : tid - half;
+        const float ang = (float)pos * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+        nk = (tid < half) ? skc[tid] * c - skc[tid + half] * s : skc[tid] * c + skc[tid - half] * s;
+    }
+    __syncthreads();
+    if (tid < rdim) skc[tid] = nk;
+    __syncthreads();
+    r4_rot(skc, hd, seed, tid, blockDim.x);
+    r4_rot(svc, hd, seed, tid, blockDim.x);
+    const int active = (w < rep);
+    float q[4];
+    if (active) {
+        for (int i = 0; i < 4; i++) q[i] = QG[((long long)t * nh + h) * hd + j0 + i];
+        const int half = rdim >> 1, lane_pair = half >> 2;
+        for (int i = 0; i < 4; i++) {
+            const int j = j0 + i;
+            if (j < rdim) {
+                const int pj = (j < half) ? j : j - half;
+                const float ang = (float)pos * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+                const float qp = __shfl_xor_sync(0xffffffffu, q[i], lane_pair);
+                q[i] = (j < half) ? q[i] * c - qp * s : q[i] * c + qp * s;
+            }
+            sq[w][j] = q[i];
+        }
+        __syncwarp();
+        r4_rot_warp128(sq[w], seed, lane);
+        __syncwarp();
+        for (int i = 0; i < 4; i++) q[i] = sq[w][j0 + i];
+    }
+    float m = -1e30f, l = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
+    if (pos > 0) {
+        for (int base = 0; ; base += K2_RT) {
+            const int r = tid >> 5, rr = base + r;
+            if (r < K2_RT) {
+                int src = (rr < pos) ? rr : -1;
+                float kd[4], vd[4];
+                svalid[r] = (src >= 0) ? 1 : 0;
+                if (src >= 0) {
+                    r4_deq4(KC + (long long)src * nkv * rb + (long long)kv * rb, j0, kd);
+                    r4_deq4(VC + (long long)src * nkv * rb + (long long)kv * rb, j0, vd);
+                } else {
+                    for (int i = 0; i < 4; i++) { kd[i] = 0.f; vd[i] = 0.f; }
+                }
+                for (int i = 0; i < 4; i++) { sk[r][j0 + i] = kd[i]; sv[r][j0 + i] = vd[i]; }
+            }
+            __syncthreads();
+            if (active) {
+                for (int r2 = 0; r2 < K2_RT; r2++) {
+                    float s = 0.f;
+                    for (int i = 0; i < 4; i++) s = __fmaf_rn(q[i], sk[r2][j0 + i], s);
+                    for (int o = 16; o; o >>= 1) s += __shfl_xor(s, o);
+                    s = svalid[r2] ? s * scale : -1e30f;
+                    const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+                    l = l * eo + en;
+                    for (int i = 0; i < 4; i++) acc[i] = __fmaf_rn(acc[i], eo, en * sv[r2][j0 + i]);
+                    m = mn;
+                }
+            }
+            __syncthreads();
+            if (base + K2_RT >= pos) break;
+        }
+    }
+    if (active) {
+        float s = 0.f;
+        for (int i = 0; i < 4; i++) s = __fmaf_rn(q[i], skc[j0 + i], s);
+        for (int o = 16; o; o >>= 1) s += __shfl_xor(s, o);
+        s *= scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        for (int i = 0; i < 4; i++) acc[i] = __fmaf_rn(acc[i], eo, en * svc[j0 + i]);
+        for (int i = 0; i < 4; i++) sq[w][j0 + i] = acc[i] / l;
+        __syncwarp();
+        r4_unrot_warp128(sq[w], seed, lane);
+        for (int i = 0; i < 4; i++)
+            O[((long long)t * nh + h) * hd + j0 + i] = sq[w][j0 + i];
+    }
+}
+
 extern "C" __global__ void k_moe_attn_plain(const float* QG, const float* KX, const float* VX,
         const float* INVF, const int* POS, float* KC, float* VC, float* O,
         int nh, int nkv, int hd, int rdim, float scale) {
