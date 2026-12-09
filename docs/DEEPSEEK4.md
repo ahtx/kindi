@@ -424,6 +424,38 @@ file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (Creat
 still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
 64-bit file position. Linux keeps the existing `O_DIRECT` path.
 
+## GPU resident-engine cost model (measured, RX 6700 XT 12 GB)
+
+`tools/bench_gpu_dense.py` uploads the dense (attention q_a/q_b/kv/o_a/o_b, shared
+experts + the 129,280-row head = **7.70 GB in 5.5 s**) as the GGUF's own bytes and
+times a full 43-layer dense pass device-side with one sync:
+
+```
+T=1   dense 0.057 s  (135 GB/s effective weight read)  -> 17.5 tok/s dense-only
+T=6   dense 0.120 s                                     -> 50.2 tok/s dense-only
+T=32  dense 0.234 s                                     -> 136.6 tok/s dense-only
+expert layer (6 experts, 42 MB): 0.40 ms -> x43 = 17 ms/token compute
+1000 launches: 9.6 ms (9.6 us/launch)
+```
+
+The existing `hip_moe/test_deepseek4.py` is 5.5 s/token because every `gmv` does a
+`cp.asnumpy` D2H (about 1300 syncs/token), not because of the model: the same kernels
+run the whole dense in 57 ms device-side. The GPU plan, in order:
+
+1. **Resident dense** (7.7 GB VRAM) + one D2H per token (logits only).
+2. **Expert hot cache in VRAM** (~4 GB after the dense) + the 36 GB xstore as the
+   host backing; a 6-token verify pass needs the union (890 experts, 6.3 GB) which
+   does not fit, so hits are pinned by routing frequency and misses stream at
+   PCIe 32 GB/s (1.8 GB/token = 56 ms if nothing is resident).
+3. **GPU small math** (mHC/rope/rmsnorm/attention/compressor; the kernels already
+   exist in `moe_mv.cu` / `dsv41_gpu_fwd.cuh`) to remove the ~0.1 s/token CPU math.
+4. **MTP verify pass** at T=6: 120 ms dense + ~60 ms expert union (resident) + ~15 ms
+   launches = ~0.2 s/pass -> 30 tok/s raw, 7-13 tok/s at the measured acceptance.
+5. The 60 tok/s decode target needs the expert stream and/or dense below their
+   current bytes (4:8-sparse/low-bit experts, dense Q8->Q6/Q4) plus better MTP
+   acceptance; 2000 tok/s prefill is above this GPU's FLOPs for the 5.7 GMAC/token
+   dense alone and is not an achievable contract here.
+
 ## CPU AVX2 kernels + MTP speculative decode (measured)
 
 ### Kernels (`kindi/dsv4_cpu.c`)
