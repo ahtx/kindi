@@ -766,3 +766,26 @@ RAM or VRAM.
   Q2_K (10) and IQ2_XXS (16) branches, and the 122B/REAP work exercised them.
 - `dsv41` must not be used for this file (engram/PLE keys + MXFP4 assumption).
 - The GGUF metadata keys above were read from this exact file, not from the 552B model.
+
+## Device engine: T-batched verify path (measured)
+
+`hip_moe/dsv4_gpu_device.py` `verify(T)` runs a chunk layer-major: per-token
+attention/cache writes (the KV cache is the only cross-token dependency), then one
+router round trip, one expert upload and the grouped MoE pair list (`PSLOT`/`PTOK`)
+for the whole chunk, with `gemmT8B`/`gemmF16B` batched over T rows and a batched
+output head. Validated on ids 100..231 against the CPU oracle: top-5 exact at pos
+0-2, top-1 8/8 at pos 124-131 (the sequential path missed pos 129).
+
+| chunk | s/token (8 tokens) | 132 tokens |
+|-------|--------------------|------------|
+| 1 (sequential) | 0.51 | 0.45-0.48 |
+| 2 | 0.40 | |
+| 4 | 0.34 | 0.27-0.28 |
+| 8 | 0.91 | |
+
+Expert staging split (per token, 4-token run): host copy 0.13 s, H2D ~0, stream
+sync 0.08 s. Copying on a non-blocking side stream changed nothing: the expert
+kernels are queued behind attention on stream 0, so the host round trip - not the
+copy - is the critical path. That is what the chunk path amortises. T=8 regresses
+because the expert slab grows to ~40 experts (~283 MB) and the grouped kernels
+become memory-bound; the fix is the shared-memory tiled expert GEMM.
