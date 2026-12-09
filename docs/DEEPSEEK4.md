@@ -50,6 +50,29 @@ tables and MXFP4 (type 39) experts. This file is the smaller **DeepSeek-V4-Flash
 
 It needs its own engine. The llama.cpp graph above is the semantic reference.
 
+## Council verdict on the 60 tok/s / 2,000 tok/s contract
+
+Three independent voices (Skeptic, Pragmatist, Critic) plus the architect, with the real
+RDNA2 data (no matrix units; wave32; 64 KB LDS/block, 128 KB/WGP; 16 KB L0/CU, 128 KB L1,
+3 MB L2, 96 MB Infinity Cache; 192-bit/384 GB/s; PCIe 4.0 x16 = 256 Gbit/s = 32 GB/s;
+FP32 13.21 TFLOP/s, FP16 26.43): the **60 tok/s single-stream decode target is not
+physical** on a 12 GB card with this dense trunk.
+
+- All-VRAM floor is 4.8 ms/token (208 tok/s), but the dense attention + output head (~7.7 GB)
+  must stay on the card; ~4.3 GB of experts fit (~14 of 160 per layer), so 70-80% of the
+  1.83 GB/token must cross PCIe/RAM.
+- 100% PCIe at 32 GB/s is 57 ms/token (17.5 tok/s); at a realistic 30-50% hot residency it
+  is 31-44 ms (23-32 tok/s) with zero compute and zero misses. The voices put the honest
+  base at **15-20 tok/s**, 25-35 only with a perfect hot plan, and 30-50 only as
+  **DSpark-amortised** throughput.
+- The 2,000 tok/s prefill target needs ~26 TFLOP/s int8 for the 850 TFLOP of MoE; the
+  measured 2 TMAC/s gives ~300 tok/s. 400-800 tok/s is the realistic slab target; 2,000 is
+  the stretch that requires the shared-memory 32x32 tiled GEMM near the int8 dot peak
+  (measured 16.6 TMAC/s on this card).
+- The 60/2,000 figures stay as **stretch/upper-bound**, not acceptance numbers. Acceptance:
+  base decode >=15 tok/s at 64K, >=30 tok/s with DSpark, prefill >=400 tok/s, all
+  top-5-validated; then measure the hot-plan hit rate and scale.
+
 ## Performance contract (beat the starters)
 
 The community streaming engines are the floor, not the target:

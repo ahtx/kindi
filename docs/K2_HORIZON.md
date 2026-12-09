@@ -24,6 +24,24 @@ applies unchanged.
 | `hip_moe/test_k2horizon.py` | token engine on the HIP kernels (fp32 KV, short context) |
 | `hip_moe/moe_mv.cu` | `k_moe_attn_plain` (no QK norm), `k_moe_softplus_mul` (`log2(1+2^x)`) |
 
+## Tiled attention plan (RDNA2, no matrix units)
+
+The rows kernel is bandwidth- and latency-bound because one token per block re-reads the
+prefix K/V: ~1.9 TB (K+V) per layer at 64K, ~10 s just at 384 GB/s, plus ~3.4 s of FP32
+compute at 13.21 TFLOP/s, against 70 s measured. The fix is a flash-style tile, not a
+wider bus:
+
+- 16-32 queries per block, K/V tiles of 64-128 positions in **LDS** (64 KB/block; a 128 x
+  128 fp32 K/V tile is 128 KB, so use 64-position tiles or fp16), rot4-dequantised once
+  and shared by the block's query heads; online softmax in registers.
+- HIP wave32 only (gfx10 does not support 64-thread HIP waves); `sdot4` for the int8 path,
+  `V_FMA_F32` (or packed FP16 at 26.43 TFLOP/s) for the dot products.
+- Global->LDS via the RDNA2 buffer-load builtins to avoid VGPR round-trips; 96 MB Infinity
+  Cache holds the 2.8 GB 64K KV only as a stream, but a 2K-token slab's K/V (1.8 MB) fits
+  L2, so slab-local tiles are cache-resident.
+- Target: 3-5 TFLOP/s effective -> 64K in 6-12 min (vs 56 min), a 5-10x improvement; this
+  is the prerequisite for any 512K attempt, not a quant change.
+
 ## Attention roofline at 64K
 
 QK + AV over 64K is ~1.7 PFLOP for the 48 layers (32 q heads x 128 dims x N^2/2 x 2 x 48).
