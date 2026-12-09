@@ -251,15 +251,16 @@ static inline int kindi_open_overlapped(const char *path) {
 /* ---- pread ---- */
 static inline long long pread(int fd, void *buf, size_t count, long long offset) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
     OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
     ov.Offset = (DWORD)((unsigned long long)offset & 0xffffffffULL);
     ov.OffsetHigh = (DWORD)((unsigned long long)offset >> 32);
     DWORD nread = 0;
+    errno = 0;
     if (!ReadFile(h, buf, (DWORD)count, &nread, &ov)) {
         DWORD err = GetLastError();
-        if (err != ERROR_IO_PENDING) return -1;
-        if (!GetOverlappedResult(h, &ov, &nread, TRUE)) return -1;
+        if (err != ERROR_IO_PENDING) { errno = (int)err; return -1; }
+        if (!GetOverlappedResult(h, &ov, &nread, TRUE)) { errno = (int)GetLastError(); return -1; }
     }
     return (long long)nread;
 }

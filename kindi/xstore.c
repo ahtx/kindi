@@ -247,6 +247,20 @@ static void* xs_worker(void* a) {
         double dt = xs_now() - t0;
         pthread_mutex_lock(&XS.mu);
         xs_qd(-1);
+        if (bad) {
+            static int dumped = 0;
+            const int lim = getenv("KINDI_XS_FAILDUMP") ? atoi(getenv("KINDI_XS_FAILDUMP")) : 0;
+            if (dumped < lim) {
+                dumped++;
+                fprintf(stderr, "xstore: read FAILED key=%d mat=%d off=%lld len=%zu got=%zu errno=%d",
+                        q.key, q.mat, (long long)q.off, q.len, got, errno);
+#if defined(_WIN32) || defined(__CYGWIN__)
+                fprintf(stderr, " winerr=%lu", (unsigned long)GetLastError());
+#endif
+                fprintf(stderr, "\n");
+                fflush(stderr);
+            }
+        }
         XS.hist[xs_bucket(q.len)]++; XS.busy_bytes += (long long)got;
         XS.dbytes[dv] += (long long)got; XS.dchunks[dv]++;
         XS.read_s += dt; XS.chunks++; XS.bytes += (long long)got;

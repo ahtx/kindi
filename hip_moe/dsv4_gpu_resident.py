@@ -155,26 +155,52 @@ class ResidentEngine(BaseEngine):
         t_cp = t_h2d = t_sy = 0.0
         tot_g = rg * nt
         tot_d = rd * nt
-        ptr, cap = self.K._pin(2 * tot_g + tot_d)
-        off = 0
-        for m, (slab, nb) in enumerate(((wg, rg), (wu, rg), (wd, rd))):
-            total = nb * nt
-            for k in range(nt):
-                self.plib.dsv4_pcopy(ctypes.c_void_p(ptr + off + k * nb),
-                                     ctypes.c_void_p(ptrs[3 * k + m]), nb)
+        if os.environ.get("KINDI_STAGE", "pinned") == "pageable":
+            # gather into a plain (pageable) host buffer, then let the driver's
+            # bounce-buffer path do the H2D: measured 9-12 GB/s, where writing
+            # our own pinned surface under GPU load runs at ~0.3 GB/s.
+            total = 2 * tot_g + tot_d
+            hb = getattr(self, "_hbuf", None)
+            if hb is None or hb.nbytes < total:
+                hb = self._hbuf = np.empty(total, np.uint8)
+            hp = hb.ctypes.data
+            off = 0
+            for m, nb in enumerate((rg, rg, rd)):
+                for k in range(nt):
+                    self.plib.dsv4_pcopy(ctypes.c_void_p(hp + off + k * nb),
+                                         ctypes.c_void_p(ptrs[3 * k + m]), nb)
+                off += nb * nt
             t1 = time.perf_counter()
-            # copy stream: the H2D runs under the layer's attention already queued on stream 0
-            self.rt.hip.hipMemcpyAsync(ctypes.c_void_p(int(slab.data.ptr)),
-                                       ctypes.c_void_p(ptr + off),
-                                       ctypes.c_size_t(total), self.memcpy_h2d, self.cp_stream)
+            v = np.frombuffer(hb, np.uint8)
+            o = 0
+            for slab, tot in ((wg, tot_g), (wu, tot_g), (wd, tot_d)):
+                slab[:tot].set(v[o:o + tot])
+                o += tot
             t2 = time.perf_counter()
             t_cp += t1 - t0
             t_h2d += t2 - t1
-            off += total
             t0 = t2
-        self.rt.check(self.rt.hip.hipStreamSynchronize(self.cp_stream), "hipStreamSynchronize")
-        t3 = time.perf_counter()
-        t_sy += t3 - t0
+        else:
+            ptr, cap = self.K._pin(2 * tot_g + tot_d)
+            off = 0
+            for m, (slab, nb) in enumerate(((wg, rg), (wu, rg), (wd, rd))):
+                total = nb * nt
+                for k in range(nt):
+                    self.plib.dsv4_pcopy(ctypes.c_void_p(ptr + off + k * nb),
+                                         ctypes.c_void_p(ptrs[3 * k + m]), nb)
+                t1 = time.perf_counter()
+                # copy stream: the H2D runs under the layer's attention already queued on stream 0
+                self.rt.hip.hipMemcpyAsync(ctypes.c_void_p(int(slab.data.ptr)),
+                                           ctypes.c_void_p(ptr + off),
+                                           ctypes.c_size_t(total), self.memcpy_h2d, self.cp_stream)
+                t2 = time.perf_counter()
+                t_cp += t1 - t0
+                t_h2d += t2 - t1
+                off += total
+                t0 = t2
+            self.rt.check(self.rt.hip.hipStreamSynchronize(self.cp_stream), "hipStreamSynchronize")
+            t3 = time.perf_counter()
+            t_sy += t3 - t0
         self.t_up += t_cp + t_h2d + t_sy
         self.t_cp = getattr(self, "t_cp", 0.0) + t_cp
         self.t_h2d = getattr(self, "t_h2d", 0.0) + t_h2d

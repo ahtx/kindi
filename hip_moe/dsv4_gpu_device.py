@@ -396,6 +396,9 @@ class DevEngine(ResidentEngine):
         self._vlay = [] if os.environ.get("KINDI_VDBG") else None
         self.t_attn = self.t_moe = self.t_ffnrest = 0.0
         sync = os.environ.get("KINDI_SYNC")
+        pf_on = os.environ.get("KINDI_PF", "1") != "0" and self.xs is not None
+        prev_route = getattr(self, "_prev_route", None)
+        routes = {}
         for l in range(c["n_layer"]):
             a = self.attrs_d(l)
             p = "blk.%d." % l
@@ -414,6 +417,8 @@ class DevEngine(ResidentEngine):
                                            score=cp.full(n * w, -np.inf, np.float32))
             # ---- attention: per token (the KV cache orders the chunk)
             ta = time.perf_counter()
+            if pf_on and prev_route and l in prev_route:
+                self.xs.prefetch(l, prev_route[l])
             for t in range(T):
                 pos = pos0 + t
                 hr = Dh[t * HC * H:]
@@ -499,14 +504,22 @@ class DevEngine(ResidentEngine):
             K.gemmF16B(wgi, NE, H, v["xn"], v["router"], T, NE)
             lg = cp.asnumpy(v["router"]).reshape(T, NE)
             pairs = []
-            for t in range(T):
-                wt, idx = R.route(torch.from_numpy(np.ascontiguousarray(lg[t:t + 1])),
-                                  a["gate_bias"], a["tid2eid"], torch.tensor([toks[t]]),
-                                  c["topk"], c["route_scale"])
-                ids_t = [int(e) for e in idx[0]]
-                for k in range(c["topk"]):
-                    pairs.append((ids_t[k], t, float(wt[0, k])))
+            if a["tid2eid"] is None:
+                bias_np = a["gate_bias"].numpy()
+                wnp, ixn = self._route_np(lg, bias_np, c["topk"], c["route_scale"])
+                for t in range(T):
+                    for k in range(c["topk"]):
+                        pairs.append((int(ixn[t, k]), t, float(wnp[t, k])))
+            else:
+                for t in range(T):
+                    wt, idx = R.route(torch.from_numpy(np.ascontiguousarray(lg[t:t + 1])),
+                                      a["gate_bias"], a["tid2eid"], torch.tensor([toks[t]]),
+                                      c["topk"], c["route_scale"])
+                    ids_t = [int(e) for e in idx[0]]
+                    for k in range(c["topk"]):
+                        pairs.append((ids_t[k], t, float(wt[0, k])))
             union = sorted(set(e for e, _, _ in pairs))
+            routes[l] = union
             rank = {e: i for i, e in enumerate(union)}
             pairs.sort(key=lambda q: rank[q[0]])
             npair = len(pairs)
@@ -552,6 +565,8 @@ class DevEngine(ResidentEngine):
                 cp.cuda.Stream.null.synchronize()
             self.t_ffnrest += time.perf_counter() - tf
         th = time.perf_counter()
+        if pf_on:
+            self._prev_route = routes
         hfn = self._raw("output_hc_fn.weight")
         hfs = self._vec_dev("output_hc_scale.weight")
         hfb = self._vec_dev("output_hc_base.weight")
@@ -574,6 +589,23 @@ class DevEngine(ResidentEngine):
                      logits=cp.asnumpy(v["logits"][:c["vocab"]]).copy(),
                      layers=np.stack(self._vlay))
         return torch.from_numpy(cp.asnumpy(v["logits"]).reshape(T, c["vocab"]))
+
+    @staticmethod
+    def _route_np(lg, bias, topk, route_scale):
+        """R.route over T rows at once in numpy (softplus -> sqrt -> +bias -> top-k ->
+        normalise the pre-bias scores). Bit-compatible with the torch path for the
+        hash-free layers; the caller keeps R.route for hash layers (tid2eid)."""
+        x = lg.astype(np.float32)
+        sc = np.sqrt(np.logaddexp(0.0, x))          # softplus
+        if bias is not None:
+            sc = sc + bias
+        idx = np.argpartition(-sc, topk - 1, axis=1)[:, :topk]
+        # exact order: sort the selected scores descending to match topk's return order
+        order = np.argsort(-np.take_along_axis(sc, idx, 1), axis=1, kind="stable")
+        idx = np.take_along_axis(idx, order, 1)
+        orig = np.sqrt(np.logaddexp(0.0, np.take_along_axis(x, idx, 1)))
+        w = orig / orig.sum(1, keepdims=True) * route_scale
+        return w, idx
 
     def _vec_dev(self, name):
         if not hasattr(self, "_vd"):

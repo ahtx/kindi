@@ -78,6 +78,8 @@ class XStore:
         L.xs_acquire.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
                                  ctypes.POINTER(ctypes.c_void_p)]
         L.xs_release.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        L.xs_prefetch.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        L.xs_prefetch.restype = ctypes.c_int
         L.xs_stats.argtypes = [ctypes.POINTER(ctypes.c_longlong), ctypes.POINTER(ctypes.c_double)]
         self.W = W
         self.size = os.path.getsize(W.path)
@@ -135,6 +137,13 @@ class XStore:
 
     def release(self, l):
         self.lib.xs_release(l, self._n, self.ids)
+
+    def prefetch(self, l, ids):
+        """start background reads for a predicted route (previous token's ids for this layer)"""
+        n = len(ids)
+        self._reserve(n)
+        buf = (ctypes.c_int * n)(*[int(e) for e in ids])
+        return self.lib.xs_prefetch(l, n, buf)
 
     def stats(self):
         st = (ctypes.c_longlong * 16)(); sec = (ctypes.c_double * 2)()

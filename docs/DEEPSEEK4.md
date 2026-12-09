@@ -811,3 +811,33 @@ staging 40+ experts per layer through the pinned buffer at only ~320 MB/s
 (the same copy runs at 8-9 GB/s when the GPU is idle), plus cold-cache
 acquire waits. Next lever is the staging path (copies under GPU load and
 prefetch distance), not the compute.
+
+## Staging-path experiments (measured, negative results included)
+
+Goal: shrink the 0.96 s expert upload / 0.86 s acquire wait at chunk 8.
+
+1. **Pageable-H2D staging** (`KINDI_STAGE=pageable`): gather to a plain host
+   buffer then `slab.set()`. Slower in-engine - upload 1.19 s vs 0.94 s pinned.
+   The driver bounce path serialises against the queued kernels even though it
+   measures 9-12 GB/s on an idle device. Default reverted to pinned.
+2. **Cross-chunk prefetch** (`xs_prefetch`, previous chunk's routing): works
+   and cuts cold misses (4109 -> 3021) and acquire wait (2.8 -> 2.3 s) over
+   132 tokens, but wall time is unchanged (0.26 s/token both ways) because at
+   chunk 4 the acquire wait is already 0.04 s.
+3. **Batched numpy router** (`_route_np`, T rows at once instead of T torch
+   `route()` calls): correctness unchanged (top-1 identical at pos 124-131),
+   no wall-time change - the torch calls were not on the critical path.
+4. **xstore read failures**: `pread` returns a spurious 0 bytes on valid
+   mid-file offsets under load (~5-10k per 132-token run), so those experts
+   fall back to the 57 GB mapping. The Windows port now sets errno on every
+   failure path and `KINDI_XS_FAILDUMP=N` prints the first N with offset,
+   length and error. A 4x retry made it far worse (acquire 2.7 -> 17.7 s) and
+   was reverted.
+
+**The T=8 chunk regression is not fixed and not explained by staging.** At
+chunk 8 the phase split is attn 0.69 s, rest 0.75 s, head 0.34 s for 8 tokens,
+against 0.14 / 0.01 / 0.00 at chunk 4 - i.e. those three phases grow 5-75x
+faster than the token count, while the expert upload grows linearly. Next
+step is to instrument attention, shared-expert GEMM and head separately at
+T=8 (VRAM pressure is the leading hypothesis: the dense trunk is 7.7 GB of
+the 12 GB card and the chunk buffers/slab grow with T).
