@@ -186,6 +186,11 @@ class Kernels(object):
     def silu_mul(self, g, u, y, n):
         self.fn("k_moe_silu_mul")(((int(n) + 255) // 256,), (256,), (g, u, y, np.int32(n)))
 
+    def silu_mul_clamp(self, g, u, y, n, limit):
+        """DeepSeek SwiGLU clamp (gate<=limit, up in [-limit,limit]); limit<=0 is silu_mul."""
+        self.fn("k_moe_silu_mul_clamp")(((int(n) + 255) // 256,), (256,),
+                                        (g, u, y, np.int32(n), np.float32(limit)))
+
     def f32mv(self, w, rows, cols, x, y):
         fence.need(w, 0, 4 * rows * cols, "f32mv W"); fence.need(x, 0, 4 * cols, "f32mv x")
         fence.need(y, 0, 4 * rows, "f32mv y")
@@ -252,11 +257,12 @@ class Kernels(object):
         self.fn("k_moe_gemmKB")(((int(rows) + 7) // 8, (int(T) + 7) // 8), (256,),
             (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, y, np.int32(T), np.int32(ldy)))
 
-    def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h, stride=0):
-        """gate/up for the chunk's (token, slot) pairs: one warp per (pair, row), lane per block."""
+    def gate_upT(self, ty, wg, wu, fd, k, xq, xs, xa, pslot, ptok, np_, h, stride=0, limit=0.0):
+        """gate/up for the chunk's (token, slot) pairs; limit is the DeepSeek SwiGLU clamp."""
         self.fn("k_moe_gate_upT")((int(np_) * ((int(fd) + 7) // 8),), (256,),
                                   (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa,
-                                   pslot, ptok, np.int32(np_), np.int32(stride), h))
+                                   pslot, ptok, np.int32(np_), np.int32(stride), h,
+                                   np.float32(limit)))
 
     def downT(self, ty, wd, k, fd, hq, hs, ha, pslot, np_, parts, stride=0):
         """down for the chunk's pairs: 512-wide rows put two pairs in one warp (two 16-lane halves)."""
@@ -288,12 +294,12 @@ class Kernels(object):
             np.int32(tmax), tile_e, tile_t0, ntiles))
 
     def gate_up_multi8(self, ty, wg, wu, fd, k, xq, xs, xa, ptok, sstart, slen,
-                       tile_e, tile_t0, ntiles, h, ntiles_dev=None):
+                       tile_e, tile_t0, ntiles, h, ntiles_dev=None, limit=0.0):
         if ntiles_dev is None:
             ntiles_dev = self.cp.asarray(np.int32(ntiles))
         self.fn("k_moe_gate_up_multi8")(((int(fd) + 7) // 8, int(ntiles)), (256,),
             (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa, ptok, sstart, slen,
-             tile_e, tile_t0, ntiles_dev, np.int32(0), h))
+             tile_e, tile_t0, ntiles_dev, np.int32(0), h, np.float32(limit)))
 
     def down_multi8(self, ty, wd, k, fd, hq, hs, ha, sstart, slen, tile_e, tile_t0, ntiles, parts,
                     ntiles_dev=None):

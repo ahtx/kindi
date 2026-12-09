@@ -381,6 +381,25 @@ file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (Creat
 still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
 64-bit file position. Linux keeps the existing `O_DIRECT` path.
 
+## GPU expert path validated
+
+`hip_moe/test_dsv4_moe.py` runs layer 0's real six routed experts (IQ2_XXS gate/up,
+Q2_K down) through the per-token GPU kernels and compares against the CPU reference:
+
+```
+gate/up vs ref:            rel 2.9016e-07  cos 1.000000
+down vs GPU-he ref:        rel 2.2228e-07  cos 1.000000
+gate/up clamp(10) vs ref:  rel 2.9476e-07  cos 1.000001  (gate_max 16.65, up_max 15.92)
+GPU vs float32 ref:        rel 1.0202e-02  cos 0.999948
+```
+
+The 0.009 of the end-to-end float32 comparison is the q8 activation (the engine's
+chosen path), not the kernels: with the intermediate `he` quantised exactly as the
+engine does, both kernels agree to 2e-7. The DeepSeek SwiGLU clamp is implemented in
+`k_moe_gate_upT` / `k_moe_gate_up_multi8` (default `limit=0` keeps Qwen4/122B exactly
+as before) and in a new `k_moe_silu_mul_clamp` for the slab path; the scaled test above
+has gate/up above 10 and still matches at 2.9e-7.
+
 ## Reference loader smoke test (real weights)
 
 `kindi/deepseek4_ref.py` loads the K160 GGUF lazily. A real layer-0 pass (token 100,

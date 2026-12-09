@@ -1482,6 +1482,16 @@ extern "C" __global__ void k_moe_silu_mul(const float* G, const float* U, float*
     if (k < n) { const float g = G[k]; Y[k] = g / (1.f + __expf(-g)) * U[k]; }
 }
 
+/* DeepSeek SwiGLU clamp: gate <= limit, up in [-limit, limit]; limit <= 0 is the plain form. */
+extern "C" __global__ void k_moe_silu_mul_clamp(const float* G, const float* U, float* Y, int n,
+                                                float limit) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    float g = G[k], u = U[k];
+    if (limit > 0.f) { g = fminf(g, limit); u = fmaxf(fminf(u, limit), -limit); }
+    Y[k] = g / (1.f + __expf(-g)) * u;
+}
+
 extern "C" __global__ void k_moe_f32mv(const float* W, int rows, int cols, const float* X, float* Y) {
     const int row = blockIdx.x, lane = threadIdx.x;
     if (row >= rows) return;
@@ -2074,7 +2084,7 @@ extern "C" __global__ void k_moe_build_tiles(const int* SSTART, const int* SLEN,
 extern "C" __global__ void k_moe_gate_up_multi8(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
         const signed char* XQ, const float* XS, const int* XA, const int* PTOK,
         const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
-        const int* NTILES, int STRIDE, float* H) {
+        const int* NTILES, int STRIDE, float* H, float LIMIT) {
     const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int tile = blockIdx.y, lane = threadIdx.x & 31;
     if (r >= Fd || tile >= *NTILES) return;
@@ -2101,6 +2111,7 @@ extern "C" __global__ void k_moe_gate_up_multi8(int ty, const u8* Wg, const u8* 
     for (int i = 0; i < nt; i++) {
         float g = ag[i], u = au[i];
         for (int off = 16; off; off >>= 1) { g += __shfl_down(g, off, 32); u += __shfl_down(u, off, 32); }
+        if (LIMIT > 0.f) { g = fminf(g, LIMIT); u = fmaxf(fminf(u, LIMIT), -LIMIT); }
         if (lane == 0) H[(long long)(p0 + i) * Fd + r] = g / (1.f + __expf(-g)) * u;
     }
 }
@@ -2359,7 +2370,7 @@ extern "C" __global__ void k_moe_gemm8c(const u8* W, int rows, int cols, const s
  * Weights of a slot are read back-to-back for all its pairs, so a heavily used expert is read once. */
 extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
         const signed char* XQ, const float* XS, const int* XA, const int* PSLOT, const int* PTOK,
-        int np, int STRIDE, float* H) {
+        int np, int STRIDE, float* H, float LIMIT) {
     const int nr = (Fd + 7) >> 3;
     const int p = (int)(blockIdx.x / nr), r = (int)(blockIdx.x % nr) * 8 + (int)(threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -2370,8 +2381,9 @@ extern "C" __global__ void k_moe_gate_upT(int ty, const u8* Wg, const u8* Wu, in
     const signed char* xq = XQ + (long long)t * K;
     const float* xs = XS + (long long)t * nb;
     const int* xa = XA + (long long)t * nb;
-    const float g = moe_row_dot(ty, Wg + base, nb, xq, xs, xa, lane);
-    const float u = moe_row_dot(ty, Wu + base, nb, xq, xs, xa, lane);
+    float g = moe_row_dot(ty, Wg + base, nb, xq, xs, xa, lane);
+    float u = moe_row_dot(ty, Wu + base, nb, xq, xs, xa, lane);
+    if (LIMIT > 0.f) { g = fminf(g, LIMIT); u = fmaxf(fminf(u, LIMIT), -LIMIT); }
     if (lane == 0) H[(long long)p * Fd + r] = g / (1.f + __expf(-g)) * u;
 }
 
