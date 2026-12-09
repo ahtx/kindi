@@ -12,12 +12,12 @@ import numpy as np
 
 F32, F16, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0, MXFP4 = (
     0, 1, 6, 7, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42, 39)
-Q3_K, IQ2_XXS, IQ2_XS, IQ1_S = 11, 16, 17, 19
+Q3_K, IQ2_XXS, IQ2_XS, IQ1_S, Q2_K = 11, 16, 17, 19, 10
 
 # type -> (values per block, bytes per block)
 BLOCK = {
     F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q5_0: (32, 22), Q5_1: (32, 24),
-    Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18),
+    Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18), Q2_K: (256, 84),
     Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), Q3_K: (256, 110),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
     IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ1_S: (256, 50),
@@ -26,7 +26,8 @@ BLOCK = {
 }
 NAMES = {F32: "F32", F16: "F16", Q5_0: "Q5_0", Q5_1: "Q5_1", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
          IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0",
-         Q3_K: "Q3_K", IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ1_S: "IQ1_S", MXFP4: "MXFP4"}
+         Q3_K: "Q3_K", IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ1_S: "IQ1_S", MXFP4: "MXFP4",
+         Q2_K: "Q2_K"}
 
 # the 16 levels of IQ4_NL / IQ4_XS (a non-uniform 4-bit code)
 IQ4_LEVELS = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
@@ -198,6 +199,30 @@ def _q2_0(b):
     return _f16(b, 0)[:, None] * (q - 1.0)
 
 
+def _q2k(b):
+    # Q2_K, 84 B / 256: 16 scale bytes, 64 two-bit bytes, fp16 d and dmin. A 16-value run at
+    # n*128 + g*32 + r*16 uses scale byte n*8 + g*2 + r: value = d*(c&15)*q - dmin*(c>>4)*1.
+    d = _f16(b, 80)[:, None]
+    dm = _f16(b, 82)[:, None]
+    scales = b[:, 0:16].astype(np.int32)
+    qs = b[:, 16:80]
+    out = np.empty((b.shape[0], 256), np.float32)
+    for n in range(2):
+        for g in range(4):
+            for r in range(2):
+                c = scales[:, n * 8 + g * 2 + r]
+                sc = d * (c & 15)[:, None]
+                mn = dm * (c >> 4)[:, None]
+                word = qs[:, n * 32 + r * 16:n * 32 + r * 16 + 16].astype(np.uint32)
+                for k in range(4):
+                    wv = (word[:, 4 * k] | (word[:, 4 * k + 1] << 8) |
+                          (word[:, 4 * k + 2] << 16) | (word[:, 4 * k + 3] << 24))
+                    q = np.stack([(wv >> (2 * g + 8 * bb)) & 3 for bb in range(4)], axis=1)
+                    col = n * 128 + g * 32 + r * 16 + 4 * k
+                    out[:, col:col + 4] = sc * q - mn
+    return out
+
+
 def _iq3xxs(b):
     g3, _, _ = _grids()
     d = _f16(b, 0)
@@ -330,6 +355,7 @@ def _iq1s(b):
 
 _DEC = {Q5_0: _q5_0, Q5_1: _q5_1, Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs,
         Q2_0: _q2_0, IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, MXFP4: _mxfp4,
+        Q2_K: _q2k,
         Q3_K: _q3k, IQ2_XXS: _iq2xxs, IQ2_XS: _iq2xs, IQ1_S: _iq1s}
 
 

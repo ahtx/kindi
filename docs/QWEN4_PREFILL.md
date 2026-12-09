@@ -91,6 +91,25 @@ re-reads its expert tile; a merged-expert GEMM that reads each expert once per l
 next big win) and (b) the rot4 rows kernel re-reading the same 2K rows once per token
 (a multi-token K/V tile would share the dequantisation across tokens).
 
+## Flash-Next / REAP-320 coverage
+
+The slab engine also runs the 48-layer, 320-expert top-10 Flash-Next REAP file: the attention
+kernel now supports `rep=16` (32 q heads, 2 KV heads) with a 512-thread block and a 16-warp
+reduction, and `moe_block_acc` has IQ4_NL (20) and Q2_K (10) decoders. `qwen4exp_quant` gained
+the Python Q2_K decoder for the Q2_K token embedding. Both decoders are 1.9e-7 against their
+references (IQ4_NL vs the repo decoder, Q2_K vs the `gemma4.cu` layout); the rep=16 attention
+is 1.4e-7 against the token kernel. A 64-token REAP-320 prefill gives argmax 1203.
+
+## Negative result: the 32-token/warp merged expert pass
+
+A `k_moe_gate_up_multi`/`k_moe_down_multi` that kept 32 token accumulators per lane (one warp
+per weight row, 32 tokens) was measured on the 2,100-token prompt: MoE **7.7 -> 9.0 s** and the
+logits moved by rel 6e-2 (not bit-equal). 64 live floats per lane spill, and the existing
+per-pair kernel already shares one activation vector across its 8 warps (8 rows, one token).
+A real merged pass needs a shared-memory 32x32 Q5_K/Q6_K tile (weight tile and activation tile
+in LDS, K sliced), not a wider warp. The slab engine therefore keeps the expert-batched
+per-pair kernels (32 experts per launch).
+
 ## Bugs found and fixed
 
 - Split-K rot4 combine must unrotate V once (was NaN/garbage for 512-token chains).

@@ -63,7 +63,7 @@ scale = 1.0 / hd ** 0.5
 invf = cp.asarray(m.inv_freq.float().numpy())
 posd = cp.zeros(1, cp.int32)
 RMAX = 2048 + 4
-assert hd == 256 and nh // nkv <= 8
+assert hd == 256 and nh // nkv <= 16
 dev = torch.device("cuda")
 invf_np = m.inv_freq.float().numpy().astype(np.float32)
 invf_t = torch.as_tensor(invf_np, device=dev)
@@ -190,6 +190,8 @@ buf = dict(
     parts=cp.zeros(S * nused * H, cp.float32), yexp=cp.zeros((S, H), cp.float32),
     pslot=cp.zeros(S * nused, cp.int32), ptok=cp.zeros(S * nused, cp.int32),
     pwt=cp.zeros(S * nused, cp.float32), tlist=cp.zeros(S * nused, cp.int32),
+    tile_e=cp.zeros(S * nused // 8 + n_exp, cp.int32),
+    tile_t0=cp.zeros(S * nused // 8 + n_exp, cp.int32),
     sstart=cp.zeros(n_exp + 1, cp.int32),
     slen=cp.zeros(n_exp, cp.int32), r=cp.zeros((S, n_exp), cp.float32),
     idx=cp.zeros((S, nused), cp.int32), wt=cp.zeros((S, nused), cp.float32),

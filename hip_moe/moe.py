@@ -335,7 +335,8 @@ class Kernels(object):
 
     def attn_rows_rot4T(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, nr, o, nh, nkv, hd,
                         rdim, lay, T, rmax, eps, scale):
-        self.fn("k_moe_attn_rows_rot4T")((int(nkv), int(T)), (256,),
+        rep = max(1, int(nh) // int(nkv))
+        self.fn("k_moe_attn_rows_rot4T")((int(nkv), int(T)), (max(256, rep * 32),),
             (qg, kx, vx, qn, kn, invf, pos, kc, vc, rows, nr, o, np.int32(nh), np.int32(nkv),
              np.int32(hd), np.int32(rdim), np.int32(lay), np.int32(T), np.int32(rmax),
              np.float32(eps), np.float32(scale)))

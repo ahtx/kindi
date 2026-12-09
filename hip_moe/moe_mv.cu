@@ -88,6 +88,8 @@ static __device__ __forceinline__ long long moe_rb(int ty, int cols) {
     if (ty == 1 || ty == 30) return (long long)cols * 2;      /* F16 / BF16: no blocks */
     if (ty == 8) return (long long)(cols >> 5) * 34;
     if (ty == 39) return (long long)(cols >> 5) * 17;
+    if (ty == 10) return (long long)(cols >> 8) * 84;         /* Q2_K */
+    if (ty == 20) return (long long)(cols >> 5) * 18;         /* IQ4_NL */
     if (ty == 6) return (long long)(cols >> 5) * 22;          /* Q5_0: d + qh[4] + qs[16] */
     if (ty == 7) return (long long)(cols >> 5) * 24;          /* Q5_1: d + m + qh[4] + qs[16] */
     if (ty == 11) return (long long)(cols >> 8) * 110;        /* Q3_K */
@@ -280,6 +282,17 @@ static __device__ __forceinline__ float moe_iq_dot32(int ty, const u8* r, int b,
 /* MXFP4 (type 39): 2 x the E2M1 code is an integer 0..12, exact in int8 for sdot4. */
 __device__ __constant__ signed char E2M1_2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
+/* IQ4_NL's 16 non-uniform levels (the same table as kindi/gemma4.cu and qwen4exp_quant). */
+__device__ __constant__ signed char MOE_IQ4_LEVELS[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                          1, 13, 25, 38, 53, 69, 89, 113};
+/* four 4-bit codes in four bytes -> four int8 levels */
+static __device__ __forceinline__ int moe_iq4_map4(unsigned v) {
+    return ((int)(unsigned char)MOE_IQ4_LEVELS[v & 15u]) |
+           ((int)(unsigned char)MOE_IQ4_LEVELS[(v >> 8) & 15u] << 8) |
+           ((int)(unsigned char)MOE_IQ4_LEVELS[(v >> 16) & 15u] << 16) |
+           ((int)(unsigned char)MOE_IQ4_LEVELS[(v >> 24) & 15u] << 24);
+}
+
 /* One 32-value block of one row accumulated into acc: every type branch ends in the same
  * acc = fma(xs[b], v, acc), so any caller that walks blocks in the same order reproduces the sum
  * exactly. wlim is the row's true byte length (the in-kernel fence). */
@@ -351,6 +364,47 @@ static __device__ __forceinline__ float moe_block_acc(int ty, const u8* r, int b
         if (ty == 6) return __fmaf_rn(d * xs[b], (float)S, acc);
         const float mm = h2f_bits((unsigned short)(qb[2] | (qb[3] << 8)));
         return __fmaf_rn(d * xs[b], (float)S, __fmaf_rn(mm * xs[b], (float)xa[b], acc));
+    }
+    if (ty == 20) {              /* IQ4_NL: fp16 scale + 16 bytes; low nibbles are values 0..15,
+                                    high nibbles 16..31 (qwen4exp_quant._iq4nl) */
+        if ((long long)b * 18 + 18 > wlim) return acc;
+        const u8* qb = r + (long long)b * 18;
+        const float d = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
+        const u8* qs = qb + 2;
+        int S = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned w = *(const unsigned*)(qs + 4 * i);
+            const int lo = moe_iq4_map4(w & 0x0F0F0F0Fu);
+            const int hi = moe_iq4_map4((w >> 4) & 0x0F0F0F0Fu);
+            S = sdot4(lo, xw[i], S);
+            S = sdot4(hi, xw[i + 4], S);
+        }
+        return __fmaf_rn(d * xs[b], (float)S, acc);
+    }
+    if (ty == 10) {              /* Q2_K: 84 B/256 = 16 scale bytes, 64 q2 bytes, fp16 d, fp16 dmin.
+                                    A 32-value q8 block is two 16-value runs with their own scale byte. */
+        const u8* sb = r + (long long)(b >> 3) * 84;
+        if ((long long)(b >> 3) * 84 + 84 > wlim) return acc;
+        const int j = b & 7, n = j >> 2, g = j & 3;
+        const u8* w0 = sb + 16 + n * 32;
+        const u8* w1 = w0 + 16;
+        int S0 = 0, S1 = 0, X0 = 0, X1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int q0 = (*(const int*)(w0 + 4 * k) >> (2 * g)) & 0x03030303;
+            const int q1 = (*(const int*)(w1 + 4 * k) >> (2 * g)) & 0x03030303;
+            S0 = sdot4(q0, xw[k], S0);
+            S1 = sdot4(q1, xw[k + 4], S1);
+            X0 = sdot4(xw[k], 0x01010101, X0);
+            X1 = sdot4(xw[k + 4], 0x01010101, X1);
+        }
+        const int c0 = sb[n * 8 + g * 2], c1 = sb[n * 8 + g * 2 + 1];
+        const float d = h2f_bits((unsigned short)(sb[80] | (sb[81] << 8)));
+        const float dm = h2f_bits((unsigned short)(sb[82] | (sb[83] << 8)));
+        const float v = (d * (float)(c0 & 15)) * (float)S0 - (dm * (float)(c0 >> 4)) * (float)X0
+                      + (d * (float)(c1 & 15)) * (float)S1 - (dm * (float)(c1 >> 4)) * (float)X1;
+        return __fmaf_rn(xs[b], v, acc);
     }
     if (ty == 11 || (ty >= 16 && ty <= 23)) {          /* Q3_K / IQ2 / IQ1 / IQ3 / IQ4_XS, inline decode */
         const int ib = moe_iq_bytes(ty);
@@ -1191,17 +1245,23 @@ extern "C" __global__ void k_moe_attn_rows_rot4T(const float* QG, const float* K
     const int kv = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
     if (t >= T) return;
     const int rep = nh / nkv, lane = j & 31, w = j >> 5;
-    if (rep > 8 || hd != 256) return;
+    if (rep > 16 || hd != 256) return;
     const int pos = *POS0 + t, h = kv * rep + w, j0 = lane * 8;
     const int rb = (hd >> 5) * 14;
     const unsigned seed = r4_seed(lay, kv);
-    __shared__ float sq[8][256], skc[256], svc[256], sk[MOE_ATTN_RT][256], sv[MOE_ATTN_RT][256], s8[8];
+    __shared__ float sq[16][256], skc[256], svc[256], sk[MOE_ATTN_RT][256], sv[MOE_ATTN_RT][256], s8[16];
     __shared__ int svalid[MOE_ATTN_RT];
     /* the self token's exact k/v: norm, RoPE, rotation (the diagonal is not taken from the 3-bit cache) */
-    float k = KX[((long long)t * nkv + kv) * hd + j];
-    const float v = VX[((long long)t * nkv + kv) * hd + j];
-    k *= rsqrtf(block_sum_w(k * k, s8, j, blockDim.x >> 5) / (float)hd + eps) * KN[j];
-    skc[j] = k; svc[j] = v;
+    float k = 0.f, v = 0.f;
+    if (j < hd) {
+        k = KX[((long long)t * nkv + kv) * hd + j];
+        v = VX[((long long)t * nkv + kv) * hd + j];
+    }
+    const float ss = block_sum_w(k * k, s8, j, blockDim.x >> 5);
+    if (j < hd) {
+        k *= rsqrtf(ss / (float)hd + eps) * KN[j];
+        skc[j] = k; svc[j] = v;
+    }
     __syncthreads();
     float nk = k;
     if (j < rdim) {
@@ -1249,19 +1309,21 @@ extern "C" __global__ void k_moe_attn_rows_rot4T(const float* QG, const float* K
     if (nrows > 0 || pos > 0) {
         for (int base = 0; ; base += MOE_ATTN_RT) {
             const int r = threadIdx.x >> 5, rr = base + r;
-            int src = -1;
-            if (nrows > 0) { if (rr < nrows) src = ROWS[(long long)t * rmax + rr]; }
-            else if (rr < pos) src = rr;
-            float kd[8], vd[8];
-            if (src >= pos) src = -1;                 /* the self token is the exact diagonal */
-            svalid[r] = (src >= 0) ? 1 : 0;
-            if (src >= 0) {
-                r4_deq8(KC + (long long)src * nkv * rb + (long long)kv * rb, j0, kd);
-                r4_deq8(VC + (long long)src * nkv * rb + (long long)kv * rb, j0, vd);
-            } else {
-                for (int i = 0; i < 8; i++) { kd[i] = 0.f; vd[i] = 0.f; }
+            if (r < MOE_ATTN_RT) {
+                int src = -1;
+                if (nrows > 0) { if (rr < nrows) src = ROWS[(long long)t * rmax + rr]; }
+                else if (rr < pos) src = rr;
+                float kd[8], vd[8];
+                if (src >= pos) src = -1;             /* the self token is the exact diagonal */
+                svalid[r] = (src >= 0) ? 1 : 0;
+                if (src >= 0) {
+                    r4_deq8(KC + (long long)src * nkv * rb + (long long)kv * rb, j0, kd);
+                    r4_deq8(VC + (long long)src * nkv * rb + (long long)kv * rb, j0, vd);
+                } else {
+                    for (int i = 0; i < 8; i++) { kd[i] = 0.f; vd[i] = 0.f; }
+                }
+                for (int i = 0; i < 8; i++) { sk[r][j0 + i] = kd[i]; sv[r][j0 + i] = vd[i]; }
             }
-            for (int i = 0; i < 8; i++) { sk[r][j0 + i] = kd[i]; sv[r][j0 + i] = vd[i]; }
             __syncthreads();
             if (active) {
                 for (int r2 = 0; r2 < MOE_ATTN_RT; r2++) {

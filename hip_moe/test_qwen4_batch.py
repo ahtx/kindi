@@ -146,6 +146,24 @@ check("attnKV_rot4 cache K", KC1[:T].astype(np.int32), KC2[:T].astype(np.int32))
 check("attnKV_rot4 cache V", VC1[:T].astype(np.int32), VC2[:T].astype(np.int32))
 check("attn_rows_rot4T dense", O1, O2, 2e-5)
 
+# ---- rep=16 (Flash-Next: 32 q heads, 2 kv heads) ----
+nh2 = 32
+qg2 = cp.asarray(rng.standard_normal((T, nh2, 2 * hd)).astype(np.float32) * 0.2)
+kk2 = cp.asarray(rng.standard_normal((T, nkv, hd)).astype(np.float32) * 0.2)
+vv2 = cp.asarray(rng.standard_normal((T, nkv, hd)).astype(np.float32) * 0.2)
+KC3 = cp.zeros((64, nkv, rb), cp.uint8); VC3 = cp.zeros_like(KC3)
+KC4 = cp.zeros_like(KC3); VC4 = cp.zeros_like(KC3)
+O3 = cp.zeros((T, nh2, hd), cp.float32); O4 = cp.zeros_like(O3)
+posd[...] = 0
+K.attnKV_rot4(kk2, vv2, kn, invf, posd, KC3, VC3, nkv, hd, rdim, lay, 1e-6, T, 64)
+K.attn_rows_rot4T(qg2, kk2, vv2, qn, kn, invf, posd, KC3, VC3, cp.zeros((T, 4), cp.int32),
+                  cp.zeros(T, cp.int32), O3, nh2, nkv, hd, rdim, lay, T, 4, 1e-6, scale)
+for t in range(T):
+    posd[...] = t
+    K.attn_rot4(qg2[t], kk2[t], vv2[t], qn, kn, invf, posd, KC4, VC4, O4[t], nh2, nkv, hd, rdim,
+                lay, 1e-6, scale)
+check("attn_rows_rot4T rep=16", O3, O4, 2e-5)
+
 # ---- rot4 attention, QSA rows path ----
 P = 260
 KC1 = cp.zeros((P + 8, nkv, rb), cp.uint8); VC1 = cp.zeros_like(KC1)
