@@ -50,6 +50,29 @@ tables and MXFP4 (type 39) experts. This file is the smaller **DeepSeek-V4-Flash
 
 It needs its own engine. The llama.cpp graph above is the semantic reference.
 
+## Reference implementations
+
+| source | what it gives us | can it run here? |
+|---|---|---|
+| llama.cpp `c81901a57` `src/models/deepseek4.cpp` | the exact V4-Flash graph, tensor names, HC/compressor/indexer math, MTP | yes (HIP/CPU build on this box); used as the top-5 oracle |
+| DeepSeek `DeepInfer` (github.com/deepseek-ai/DeepInfer, Apache-2.0, commit 68f0edb) | official production modules: `v4_modules/hc.py`, `mhc_ops.py` (pre/post/sinkhorn/head), `attn.py` (CSA/HCA/SWA), `compress.py`, `index_attn.py` (LID), `mlp.py` (MoE), `dflash.py`/`sampler` (DSpark), SWA replay, EPLB | **no**: SM100 CUDA 13.2 or Ascend 950 only, HF safetensors (not GGUF), V4.1-Flash modules; the custom kernels are CUDA/TileLang |
+| arXiv:2606.19348 (V4) | architecture, FP4 experts, mHC, CSA/HCA, efficiency | paper |
+
+DeepInfer is useful as a second, production-grade semantic reference for the parts that are
+shared with V4-Flash (mHC pre/post/sinkhorn, the compressor and indexer, DSpark scheduling,
+SWA-bounded replay) and confirms the llama.cpp formulas (the `mhc_pre_norm_fn` RMS group is
+the flattened `hc_mult*hidden`, `mhc_pre_split_mixes` produces 4 pre + 4 post + 16 comb,
+`mhc_post` is the same `x*post + residual@comb`). It is **not** a drop-in: it does not
+implement the V4.1-only engram/cross-layer/CED parts that this 0731 file does not have
+either, it cannot load a GGUF, and it cannot execute on gfx1031. Do not port its CUDA/TileLang
+kernels; port the formulas into `moe_mv.cu`-style HIP kernels and keep the streaming in
+`kindi/xstore.c` (the store is format-agnostic and the direct-I/O slot cache is exactly the
+"never resident" contract).
+
+The V4.1 report (arXiv:2609.19969) and DeepInfer's V4.1 modules are a **different model**:
+our file's metadata has no engram/PLE, no CED, per-layer indexer and ratio 4/128 CSA/HCA.
+Use them only where a formula is explicitly shared.
+
 ## Dimensions (from the GGUF metadata)
 
 | field | value |
