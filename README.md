@@ -44,7 +44,7 @@ recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
 | Ornith-1.5-35B | Q4_K/Q5_K, 22.4 GB | 176.9 tok/s | 58.7 tok/s | 128K (rot4) | plan + graph |
 | Qwen3.5-35B | MXFP4, 19.7 GB | 106.7 tok/s | 68.5 tok/s | 128K (rot4) | plan + graph |
 | Tiel-Coder-35B | Q5_K, 26.6 GB | 152.0 tok/s | 57.9 tok/s | 128K (rot4) | plan + graph |
-| Qwen4-35B-A3B | Q4_K_M, 38.6 GB | **262.0 tok/s** (real 64K prompt, 4K slabs; 32-token factored MoE) | **13.0 tok/s** (2.1K, QSA rows, rot4 KV); 52.6 ≤2K graph | **64K** (real 65,536-token prompt) | slab prefill + GPU QSA |
+| Qwen4-35B-A3B | Q4_K_M, 38.6 GB | **258.6 tok/s** (real 64K prompt, 4K slabs; 32-token factored MoE) | **13.0 tok/s** (2.1K, QSA rows, rot4 KV); 52.6 ≤2K graph | **64K** (real 65,536-token prompt) | slab prefill + GPU QSA |
 | Qwen3-Coder-53B | Q4_K_M, 32.1 GB | token-by-token | 9.8–11.8 tok/s | ~12K (rot4) | plan + device routing |
 | Inkling-2-Mini | IQ2_M, 8.0 GB | **125.7 tok/s** | **27.5 tok/s** | **64K** | full-GPU HIP (`test_ik_full_gpu.py`) |
 

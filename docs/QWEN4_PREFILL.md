@@ -76,12 +76,12 @@ oracle.
 | chunk T=32 | 7.5 tok/s (stream-bound) | 58.6 tok/s | stopped at layer 6 (~50 s/layer, CPU QSA) |
 | chunk T=64 | - | 59.7 tok/s | - |
 | chunk T=64, downT fix | - | 66.6 tok/s | - |
-| slab 4096, GPU QSA, 32-token MoE | - | **90.3 tok/s** (mixer 16.4 s, moe 2.5 s) | **262.0 tok/s in 250.2 s** (mixer 170.3 s, moe 77.4 s, wait 2.3 s) |
+| slab 4096, GPU QSA (BF16 fixed), 32-token MoE | - | **89.6 tok/s** (mixer 16.6 s, moe 2.6 s) | **258.6 tok/s in 253.4 s** (mixer 171.0 s, moe 80.0 s, wait 2.3 s) |
 
 The 64K run (65,536 ids from `docs/A3B.md`, 4,096-token slabs) uses 8.8 GB of the 12 GB card
 (3.1 GB free): H_all 2.15 GB, slab buffers ~1.6 GB, dense weights ~1.4 GB, the two expert
 buffers 1.18 GB, indexer keys 335 MB, rot4 KV 294 MB. With the 32-token factored MoE it is
-**250.2 s = 262.0 tok/s** (mixer 170.3 s, MoE 77.4 s; MoE 242 s per-pair, 180.6 s at 8 tokens),
+**253.4 s = 258.6 tok/s** (mixer 171.0 s, MoE 80.0 s; MoE 242 s per-pair, 180.6 s at 8 tokens),
 probes pos 2099 **279**, pos 4095 **6481**, pos 65535 **321**. The mixer (attention + dense) is
 now the larger half; the 32-token MoE decodes each weight block once for 32 pairs.
 
