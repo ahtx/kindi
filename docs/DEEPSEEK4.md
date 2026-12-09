@@ -424,6 +424,32 @@ file pointer. `kindi/windows_port.h` now provides `kindi_open_overlapped` (Creat
 still buffered (no `O_DIRECT` on Windows), but at 4 KB-aligned offsets and with the correct
 64-bit file position. Linux keeps the existing `O_DIRECT` path.
 
+## GPU resident engine: 4.53 s -> 0.85 s/token (validated)
+
+`hip_moe/dsv4_gpu_resident.py` keeps the dense in VRAM, takes the six routed experts
+from the 28 GB xstore (host RAM, no disk), stages them with a parallel host copy into
+pinned memory + an async H2D into a persistent device slab, and uses pooled device
+buffers and the numpy attention. Same top-5 as the CPU/GPU references:
+
+```
+pos 0 tok 100 -> argmax 201 top5 [201, 271, 20, 12403, 539]  (5.20 s cold)
+pos 1 tok 200 -> argmax 982 top5 [982, 200, 1778, 1718, 835]  (0.85 s; upload 0.24, experts 0.10)
+```
+
+The reference engine was 4.53 s/token; the FFN dropped from 3.91 s to 0.34 s
+(0.24 staging + 0.10 kernels). Remaining 0.85 s: expert staging 0.24 (1.8 GB at
+7.5 GB/s through host memcpy + PCIe), expert kernels 0.10, dense gmvs 0.28 (7.7 GB at
+135 GB/s, plus ~0.2 s of per-call overhead), mHC 0.07, torch/cupy glue ~0.16.
+
+The 1.8 GB/token expert stream is the structural wall on a 12 GB card: with the 4 GB
+left after the 7.7 GB dense, a VRAM cache holds ~2.2 tokens of experts, and a 6-token
+verify pass needs a 6.3 GB union. Pinned source or PCIe cannot fix 1.8 GB/token to
+60 tok/s (that needs 108 GB/s of expert traffic); the byte reductions in the plan
+(4:8-sparse/low-bit experts, dense Q6/Q4) are the route, not more plumbing. The
+measured GPU decode ceiling with the current bytes is ~2-5 tok/s single-token and
+similar with the MTP verify (the union's 3.5x expert bytes offset the dense read
+amortisation).
+
 ## GPU resident-engine cost model (measured, RX 6700 XT 12 GB)
 
 `tools/bench_gpu_dense.py` uploads the dense (attention q_a/q_b/kv/o_a/o_b, shared

@@ -431,6 +431,20 @@ void dsv4_mv(int ty, const uint8_t* W, int rows, int cols, const int8_t* xq, con
     dsv4_mv_batch(ty, W, rows, cols, xq, xs, xf, 1, y);
 }
 
+/* parallel host->host copy (pinned expert staging: 6 threads instead of one memcpy). */
+void dsv4_pcopy(void* dst, const void* src, size_t n) {
+    const size_t chunk = 1u << 20;
+    const size_t nch = (n + chunk - 1) / chunk;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (size_t i = 0; i < nch; i++) {
+        const size_t off = i * chunk;
+        const size_t len = (off + chunk <= n) ? chunk : n - off;
+        memcpy((char*)dst + off, (const char*)src + off, len);
+    }
+}
+
 /* q8 activation rows: per-32 amax/127, int8 q, fp32 scale (the engine's q8). */
 void dsv4_q8_rows(const float* x, int ntok, int cols, int8_t* q, float* s) {
     const int nb = cols / 32;
