@@ -2456,6 +2456,62 @@ static __device__ __forceinline__ float block_max8(float v, float* red, int j) {
 /* Full attention for one token, qwen3moe layout: q is nh*hd with no interleaved gate and the output is
  * not gated. Everything else (per-head q/k RMS norms, plain rotary over rdim, causal cache) is identical
  * to k_moe_attn, so a qwen3moe layer runs on the same code with this kernel in place. */
+/* K2-Horizon attention: the qwen3moe layout (q = nh*hd, no gate) and no QK RMS norm
+ * (the model has no attn_q_norm/attn_k_norm), only NeoX RoPE. fp32 cache, causal. */
+extern "C" __global__ void k_moe_attn_plain(const float* QG, const float* KX, const float* VX,
+        const float* INVF, const int* POS, float* KC, float* VC, float* O,
+        int nh, int nkv, int hd, int rdim, float scale) {
+    const int h = blockIdx.x, j = threadIdx.x;
+    const int pos = *POS, rep = nh / nkv, kv = h / rep;
+    __shared__ float sq[256], skv[256], sc[4096], s8[8];
+    float q = QG[(long long)h * hd + j];
+    float k = KX[kv * hd + j], v = VX[kv * hd + j];
+    sq[j] = q; skv[j] = k;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), sn = __sinf(ang);
+        nq = (j < half) ? sq[j] * c - sq[j + half] * sn : sq[j] * c + sq[j - half] * sn;
+        nk = (j < half) ? skv[j] * c - skv[j + half] * sn : skv[j] * c + skv[j - half] * sn;
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    const long long base = (long long)pos * nkv * hd + (long long)kv * hd;
+    if (h % rep == 0) { KC[base + j] = skv[j]; VC[base + j] = v; }
+    for (int t = 0; t <= pos; t++) {
+        const float* kt = KC + (long long)t * nkv * hd + (long long)kv * hd;
+        float s = block_sum_w(sq[j] * kt[j], s8, j, blockDim.x >> 5);
+        if (j == 0) sc[t] = s * scale;
+    }
+    __syncthreads();
+    if (j == 0) {
+        float mx = sc[0];
+        for (int t = 1; t <= pos; t++) mx = fmaxf(mx, sc[t]);
+        float sum = 0.f;
+        for (int t = 0; t <= pos; t++) { sc[t] = __expf(sc[t] - mx); sum += sc[t]; }
+        const float r = 1.f / sum;
+        for (int t = 0; t <= pos; t++) sc[t] *= r;
+    }
+    __syncthreads();
+    float acc = 0.f;
+    for (int t = 0; t <= pos; t++) {
+        const float* vt = VC + (long long)t * nkv * hd + (long long)kv * hd;
+        acc = __fmaf_rn(sc[t], vt[j], acc);
+    }
+    O[(long long)h * hd + j] = acc;
+}
+
+/* out[i] = a[i] * softplus(gate[i]) */
+extern "C" __global__ void k_moe_softplus_mul(const float* A, const float* G, float* Y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    /* K2's gate is softplus with beta=ln2: log2(1 + 2^x) */
+    Y[i] = A[i] * (G[i] > 20.f ? G[i] : log2f(1.f + exp2f(G[i])));
+}
+
 extern "C" __global__ void k_moe_attn_ng(const float* QG, const float* KX, const float* VX,
                                          const float* QN, const float* KN, const float* INVF, const int* POS,
                                          float* KC, float* VC, float* O, int nh, int nkv, int hd, int rdim,

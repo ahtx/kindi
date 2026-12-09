@@ -446,6 +446,15 @@ class Kernels(object):
         fence.need(prev, 0, 4 * n, "ple_push PREV"); fence.need(dst, 0, 4 * n, "ple_push DST")
         self.fn("k_moe_ple_push")(((n + 255) // 256,), (256,), (prev, cur, dst, np.int32(R), np.int32(C)))
 
+    def attn_plain(self, qg, kx, vx, invf, pos, kc, vc, o, nh, nkv, hd, rdim, scale):
+        """K2-Horizon attention: qwen3moe layout, no QK norm, NeoX RoPE, fp32 causal cache"""
+        self.fn("k_moe_attn_plain")((int(nh),), (int(hd),),
+            (qg, kx, vx, invf, pos, kc, vc, o, np.int32(nh), np.int32(nkv), np.int32(hd),
+             np.int32(rdim), np.float32(scale)))
+
+    def softplus_mul(self, a, g, y, n):
+        self.fn("k_moe_softplus_mul")(((int(n) + 255) // 256,), (256,), (a, g, y, np.int32(n)))
+
     def attn_ng(self, qg, kx, vx, qn, kn, invf, posd, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
         """one token, qwen3moe layout: q is nh*hd, no interleaved gate, ungated output."""
         self.fn("k_moe_attn_ng")((int(nh),), (int(hd),),
