@@ -76,14 +76,14 @@ oracle.
 | chunk T=32 | 7.5 tok/s (stream-bound) | 58.6 tok/s | stopped at layer 6 (~50 s/layer, CPU QSA) |
 | chunk T=64 | - | 59.7 tok/s | - |
 | chunk T=64, downT fix | - | 66.6 tok/s | - |
-| slab 4096, GPU QSA, 8-token MoE | - | **77.8 tok/s** (mixer 16.8 s, moe 5.8 s; warm GPU) | **186.9 tok/s in 350.6 s** (mixer 169.8 s, moe 180.6 s, wait 0.2 s) |
+| slab 4096, GPU QSA, 32-token MoE | - | **90.3 tok/s** (mixer 16.4 s, moe 2.5 s) | **262.0 tok/s in 250.2 s** (mixer 170.3 s, moe 77.4 s, wait 2.3 s) |
 
 The 64K run (65,536 ids from `docs/A3B.md`, 4,096-token slabs) uses 8.8 GB of the 12 GB card
 (3.1 GB free): H_all 2.15 GB, slab buffers ~1.6 GB, dense weights ~1.4 GB, the two expert
-buffers 1.18 GB, indexer keys 335 MB, rot4 KV 294 MB. With the 8-token merged MoE it is
-**350.6 s = 186.9 tok/s** (mixer 169.8 s, MoE 180.6 s; MoE 242 s before), probes pos 2099
-**279**, pos 4095 **6481**, pos 65535 **321**. The MoE is still half the time; a shared-memory
-32x32 tile (weight x activation in LDS, K sliced) is the next target.
+buffers 1.18 GB, indexer keys 335 MB, rot4 KV 294 MB. With the 32-token factored MoE it is
+**250.2 s = 262.0 tok/s** (mixer 170.3 s, MoE 77.4 s; MoE 242 s per-pair, 180.6 s at 8 tokens),
+probes pos 2099 **279**, pos 4095 **6481**, pos 65535 **321**. The mixer (attention + dense) is
+now the larger half; the 32-token MoE decodes each weight block once for 32 pairs.
 
 At 2,100 tokens the slab mixer is 11.5 s and the MoE 7.7 s. The remaining prefill cost is
 (a) the per-pair expert kernels (about 48 TB of expert-tile reads for 64K because every pair
@@ -102,8 +102,11 @@ is 1.4e-7 against the token kernel. A 64-token REAP-320 prefill gives argmax 120
 
 ## Merged-expert pass: 8 tokens per warp
 
-`k_moe_gate_up_multi8`/`k_moe_down_multi8` keep 8 tokens per warp (8 gate + 8 up accumulators,
-or 8 down accumulators). The pair list is slot-sorted, so a tile is (expert, pair offset); the
+The 32-token `k_moe_gemm_k32` decodes one 32-value block of a Q4_K/Q5_K/Q6_K/Q8_0 row **once**
+(`moe_kdecode32`) and applies it to 32 pairs with 32 independent accumulators. It is bit-equal to
+`moe_block_acc` per token (tests: gate/up/silu maxabs 0, down maxabs 0) and cut the 64K MoE to
+77.4 s. The 8-token `k_moe_gate_up_multi8`/`k_moe_down_multi8` remain the fallback for other
+types (IQ1/IQ2/IQ3/IQ4). The pair list is slot-sorted, so a tile is (expert, pair offset); the
 weight row is read once for up to 8 pairs and the 16 independent accumulator chains give the
 sdot4 chains ILP. On fixed inputs the kernels are **bit-equal** to `gate_upT`/`downT`
 (`gate_up maxabs 0`, `down maxabs 0`), and the MoE on the 2,100-token prompt drops

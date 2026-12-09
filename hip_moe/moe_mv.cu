@@ -1787,6 +1787,29 @@ extern "C" __global__ void k_moe_route_list(const int* IDX, const int* SLOT, con
  * weight row is read once for 8 tokens and eight outputs are reduced per warp. Grid is
  * (ceil(rows/8), ceil(T/8)); the per-token sum order and reduction are mv4k's, so it is
  * bit-equal to the per-token path. */
+/* Big-T F16 GEMM: one warp per (row, 8-token tile), same lane-strided fma and reduction as
+ * k_moe_f16mv, so it is bit-equal to the per-token path. */
+extern "C" __global__ void k_moe_gemmF16B(const u8* W, int rows, int cols, const float* X,
+                                          float* Y, int T, int ldy) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t0 = blockIdx.y * 8, lane = threadIdx.x & 31;
+    if (r >= rows || t0 >= T) return;
+    const int nt = min(8, T - t0);
+    const u8* row = W + (long long)r * cols * 2;
+    float acc[8];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int c = lane; c < cols; c += 32) {
+        const float wv = h2f_bits((unsigned short)(row[2 * c] | (row[2 * c + 1] << 8)));
+        for (int i = 0; i < nt; i++)
+            acc[i] = __fmaf_rn(wv, X[(long long)(t0 + i) * cols + c], acc[i]);
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)(t0 + i) * ldy + r] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
         const signed char* XQ, const float* XS, const int* XA, float* Y, int T, int ldy) {
     const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1809,6 +1832,110 @@ extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
         float a = acc[i];
         for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
         if (lane == 0) Y[(long long)(t0 + i) * ldy + r] = a;
+    }
+}
+
+/* Decode one 32-value q8 block of a Q4_K/Q5_K/Q6_K/Q8_0 row into eight int8 words plus the
+ * block's scales, once for the whole 32-token tile. kind 0: v = fa*S - corr*xa[b] (Q4_K/Q5_K);
+ * kind 1: v = fd*(fa*S0 + fb*S1) (Q6_K); kind 2: acc = fma(fa*xs, S, acc) (Q8_0). */
+static __device__ __forceinline__ void moe_kdecode32(int ty, const u8* r, int b, int* q4,
+                                                     float& fa, float& fb, float& fd, float& corr,
+                                                     int& kind) {
+    if (ty == 8) {
+        const u8* qb = r + (long long)b * 34;
+        fd = h2f_bits((unsigned short)(qb[0] | (qb[1] << 8)));
+        for (int i = 0; i < 8; i++) q4[i] = *(const int*)(qb + 2 + 4 * i);
+        fa = fd; fb = 0.f; corr = 0.f; kind = 2;
+        return;
+    }
+    if (ty == 14) {
+        const u8* sb = r + (long long)(b >> 3) * 210;
+        const int n = (b & 7) >> 2, p = b & 3;
+        const u8* ql = sb + 64 * n;
+        const u8* qh = sb + 128 + 32 * n;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int v4 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int v = 4 * i + k;
+                const int lo = (p & 1) ? ql[32 + v] : ql[v];
+                const int q = ((p & 2) ? (lo >> 4) : (lo & 15)) | (((qh[v] >> (2 * p)) & 3) << 4);
+                v4 |= ((q - 32) & 0xFF) << (8 * k);
+            }
+            q4[i] = v4;
+        }
+        fd = h2f_bits((unsigned short)(sb[208] | (sb[209] << 8)));
+        fa = (float)(int)(signed char)sb[192 + 8 * n + 2 * p];
+        fb = (float)(int)(signed char)sb[192 + 8 * n + 2 * p + 1];
+        corr = 0.f; kind = 1;
+        return;
+    }
+    const int j = b & 7;
+    const u8* sb = r + (long long)(b >> 3) * ((ty == 12) ? 144 : 176);
+    const int k = j & 3, u = j >> 2;
+    const int x = sb[4 + k], y = sb[4 + k + 4], z = sb[4 + k + 8];
+    const int sc = ((u ? z : x) & 15) | ((x >> (2 * u)) & 48);
+    const int mn = ((u ? (z >> 4) : y) & 15) | ((y >> (2 * u)) & 48);
+    const u8* qs = sb + ((ty == 12) ? 16 : 48) + 32 * (j >> 1);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int n4 = 4 * i;
+        const int wd = *(const int*)(qs + n4);
+        const int lo4 = (j & 1) ? ((wd >> 4) & 0x0F0F0F0F) : (wd & 0x0F0F0F0F);
+        int v4 = lo4;
+        if (ty != 12) {
+            const int hb = *(const int*)(sb + 16 + n4);
+            v4 |= ((hb >> j) & 0x01010101) << 4;
+        }
+        q4[i] = v4;
+    }
+    fd = h2f_bits((unsigned short)(sb[0] | (sb[1] << 8)));
+    fa = fd * (float)sc;
+    corr = h2f_bits((unsigned short)(sb[2] | (sb[3] << 8))) * (float)mn;
+    fb = 0.f; kind = 0;
+}
+
+/* One warp per (row, 32-pair tile); the block is decoded once and applied to 32 tokens. The
+ * per-token accumulation is moe_block_acc's, so the output is bit-equal to the per-pair path. */
+extern "C" __global__ void k_moe_gemm_k32(int ty, const u8* W, int rows, int cols,
+        const signed char* XQ, const float* XS, const int* XA, const int* PTOK,
+        const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
+        const int* NTILES, int per_pair, float* Y, int ldy) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int tile = blockIdx.y, lane = threadIdx.x & 31;
+    if (r >= rows || tile >= *NTILES) return;
+    const int e = TILE_E[tile], t0 = TILE_T0[tile];
+    const int p0 = SSTART[e] + t0;
+    const int nt = min(32, SLEN[e] - t0);
+    if (nt <= 0) return;
+    const long long rb = moe_rb(ty, cols);
+    const u8* row = W + (long long)e * rb * rows + (long long)r * rb;
+    const int nb = cols >> 5;
+    float acc[32];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        int q4[8]; float fa, fb, fd, corr; int kind;
+        moe_kdecode32(ty, row, b, q4, fa, fb, fd, corr, kind);
+        for (int i = 0; i < nt; i++) {
+            const int p = p0 + i;
+            const int t = per_pair ? p : PTOK[p];
+            const int* xw = (const int*)(XQ + (long long)t * cols + ((long long)b << 5));
+            int S0 = 0, S1 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) S0 = sdot4(q4[k], xw[k], S0);
+            #pragma unroll
+            for (int k = 4; k < 8; k++) S1 = sdot4(q4[k], xw[k], S1);
+            const float xs = XS[(long long)t * nb + b];
+            if (kind == 2) acc[i] = __fmaf_rn(fa * xs, (float)(S0 + S1), acc[i]);
+            else if (kind == 1) acc[i] = __fmaf_rn(xs, fd * (fa * (float)S0 + fb * (float)S1), acc[i]);
+            else acc[i] = __fmaf_rn(xs, fa * (float)(S0 + S1) - corr * (float)XA[(long long)t * nb + b], acc[i]);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) Y[(long long)(p0 + i) * ldy + r] = a;
     }
 }
 

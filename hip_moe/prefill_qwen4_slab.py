@@ -40,6 +40,8 @@ SAVE = os.environ.get("KINDI_SAVE_LOGITS", "")
 SAVE_TAP = os.environ.get("KINDI_SAVE_TAP", "")
 EB = int(os.environ.get("KINDI_MOE_BATCH", "32"))
 MERGE8 = int(os.environ.get("KINDI_MOE_MERGE8", "1"))
+MERGEK = int(os.environ.get("KINDI_MOE_K32", "1"))
+K32_TY = (8, 12, 13, 14)
 MULTI_TY = (8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23)
 
 m = Model(P)
@@ -187,12 +189,14 @@ buf = dict(
     kr=cp.zeros((S, 256), cp.float32), qi=cp.zeros((S, 2048), cp.float32),
     qkv=cp.zeros((S, C), cp.float32), z=cp.zeros((S, nv * dv), cp.float32),
     b=cp.zeros((S, nv), cp.float32), a=cp.zeros((S, nv), cp.float32),
-    he=cp.zeros(S * nused * fd, cp.float32), hq=cp.zeros(S * nused * fd, cp.int8),
+    he=cp.zeros(S * nused * fd, cp.float32), heu=cp.zeros(S * nused * fd, cp.float32),
+    hq=cp.zeros(S * nused * fd, cp.int8),
     hs=cp.zeros(S * nused * fd // 32, cp.float32), ha=cp.zeros(S * nused * fd // 32, cp.int32),
     parts=cp.zeros(S * nused * H, cp.float32), yexp=cp.zeros((S, H), cp.float32),
     pslot=cp.zeros(S * nused, cp.int32), ptok=cp.zeros(S * nused, cp.int32),
     pwt=cp.zeros(S * nused, cp.float32), tlist=cp.zeros(S * nused, cp.int32),
     tile_e=cp.zeros(S * nused + n_exp, cp.int32), tile_t0=cp.zeros(S * nused + n_exp, cp.int32),
+    ntiles=cp.zeros(1, cp.int32),
     sstart=cp.zeros(n_exp + 1, cp.int32),
     slen=cp.zeros(n_exp, cp.int32), r=cp.zeros((S, n_exp), cp.float32),
     idx=cp.zeros((S, nused), cp.int32), wt=cp.zeros((S, nused), cp.float32),
@@ -218,11 +222,15 @@ def gmv(wt, ty, rows, cols, xq, xs, xa, xf, y, n, ldy):
     if ty == 0:
         K.gemmT32B(wt, rows, cols, xf.reshape(-1), y, n, ldy)
         return
-    for t in range(n):
-        yr = y[t] if getattr(y, "ndim", 2) == 2 else y[t * ldy:t * ldy + rows]
-        K.mv4k(ty, wt, rows, cols, cp.ascontiguousarray(xq[t * cols:(t + 1) * cols]),
-               cp.ascontiguousarray(xs[t * nb:(t + 1) * nb]),
-               cp.ascontiguousarray(xa[t * nb:(t + 1) * nb]), yr)
+    if ty == 1:
+        K.gemmF16B(wt, rows, cols, xf, y, n, ldy)
+        return
+    if ty == 30:
+        for t in range(n):
+            yr = y[t] if getattr(y, "ndim", 2) == 2 else y[t * ldy:t * ldy + rows]
+            K.bf16mv(wt, rows, cols, cp.ascontiguousarray(xf[t * cols:(t + 1) * cols]), yr)
+        return
+    K.gemmKB(ty, wt, rows, cols, xq, xs, xa, y, n, ldy)
 
 
 def rope_t(x, pos):
@@ -451,7 +459,22 @@ def moe_slab(l, t0c, n):
     np_ = n * nused
     K.route_list(IDX[t0c:t0c + n], slot_id, WT[t0c:t0c + n], nused, n, buf["pslot"],
                  buf["ptok"], buf["pwt"], n_exp, buf["sstart"], buf["slen"], buf["tlist"])
-    if MERGE8 and int(d["ty_g"]) in MULTI_TY and int(d["ty_d"]) in MULTI_TY:
+    if MERGEK and int(d["ty_g"]) in K32_TY and int(d["ty_d"]) in K32_TY:
+        tmax = np_ // 32 + n_exp
+        K.build_tiles(buf["sstart"], buf["slen"], n_exp, 32, tmax, buf["tile_e"], buf["tile_t0"],
+                      buf["ntiles"])
+        K.gemm_k32(d["ty_g"], d["wg%d" % bsel], fd, H, xq, xs, xa, buf["ptok"],
+                   buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"], tmax, 0,
+                   buf["he"], fd, ntiles_dev=buf["ntiles"])
+        K.gemm_k32(d["ty_g"], d["wu%d" % bsel], fd, H, xq, xs, xa, buf["ptok"],
+                   buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"], tmax, 0,
+                   buf["heu"], fd, ntiles_dev=buf["ntiles"])
+        K.silu_mul(buf["he"], buf["heu"], buf["he"], np_ * fd)
+        K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
+        K.gemm_k32(d["ty_d"], d["wd%d" % bsel], H, fd, buf["hq"], buf["hs"], buf["ha"],
+                   buf["ptok"], buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"],
+                   tmax, 1, buf["parts"], H, ntiles_dev=buf["ntiles"])
+    elif MERGE8 and int(d["ty_g"]) in MULTI_TY and int(d["ty_d"]) in MULTI_TY:
         ss = cp.asnumpy(buf["sstart"][:n_exp + 1])
         te, tt = [], []
         for e in range(n_exp):
