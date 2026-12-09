@@ -6,6 +6,37 @@ Model on disk: `E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8
 The drafter file is `E:\DeepSeek-V4-Flash-0731-K160-REAP-MTP-...-ROCm.gguf`
 (`general.architecture: deepseek4-dspark`, 32 tensors, 1.3 GB).
 
+Published architecture: **DeepSeek-V4: Towards Highly Efficient Million-Token Context
+Intelligence**, arXiv:2606.19348 (V4-Flash: 284B total, 13B activated, 1M context, CSA+HCA,
+mHC, sqrtsoftplus, hash routing, FP4 routed experts, MTP). The V4.1 report
+(arXiv:2609.19969) is a different, newer architecture (CED/CSA2) and does not describe this
+file. The V4 report's MoE kernel "fully overlaps computation, communication, and memory
+access"; that is the streaming contract this engine has to implement.
+
+## Memory: stream, never resident
+
+The 57.5 GB file must **never** be loaded fully into RAM or VRAM on this machine. The engine
+keeps only:
+
+- the dense trunk resident: attention q/kv/output projections, HC matrices, norms,
+  embeddings and the output head (roughly 6-10 GB at the file's Q8/F16 mix), and
+- one layer's routed-expert slot set on the GPU (6 of 256 experts, ~2.2 GB per layer at
+  IQ2_XXS/Q2_K; the 12 GB card holds the dense part plus the current/next layer's slots),
+- a bounded host expert cache (a few GB) that is refilled by streaming.
+
+Every routed expert tensor is read once per (layer, token) from the NVMe at 2.4 GB/s
+(~2.2 GB/token, ~0.9 s/token floor) into a double-buffered slot while the GPU computes the
+previous layer. No `mmap` residency of the whole file, no page-cache dependence and no
+`--no-mmap` load: the loader must use explicit reads (direct I/O on Windows/Linux or the
+existing `kindi/xstore.c` store) into fixed slots, with eviction, so the resident set is
+bounded by design. This is the same contract as the 122B Kindi engine: layer-major slabs,
+hot/shared weights resident, only the routed experts streamed.
+
+At 64K the KV-side state is tiny (raw ring 128, one compressed row per 4 or 128 tokens), so
+the streaming experts, not the cache, are the memory problem. The `dsv41` engine's `stream`
+mode (`xstore.c`, direct I/O into a RAM cache) is the reusable piece; the `deepseek41`
+architecture in that engine is not.
+
 ## Why the dsv41 engine is not this model
 
 `kindi/dsv41.py` / `dsv41_cpu.c` implement **DeepSeek-V4.1-Flash (552B)** with engram/PLE
@@ -202,9 +233,10 @@ y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or outp
    the existing `moe_iq`/`qwen4exp_quant` decoders, implement HC + attention + hash routing
    for a short prompt. A 2-token prompt exercises everything except the compressors (raw
    window only); 128/129 tokens exercise HCA and the CSA/indexer.
-2. **Oracle logits** from llama.cpp `c81901a57` CPU (`--n-gpu-layers 0 -c 256 -n 1`) on the
-   same token ids; it already has `deepseek4` and the local HIP build confirms the file is
-   loadable.
+2. **Oracle logits** from llama.cpp `c81901a57` CPU (`--n-gpu-layers 0 -c 256 -n 1`, default
+   mmap = demand paging, no `--no-mmap`, no `--mlock`) on the same token ids; it already has
+   `deepseek4` and the local HIP build confirms the file is loadable. The oracle is only for
+   top-5 validation, not the engine design.
 3. **HIP kernels**: reuse `moe_block_acc` (types 8, 10, 16 already decode), the q8
    activation path, `gemm_k32` for the 6-expert pairs, and add the small dense ops (HC,
    compressor, indexer top-k, sinks) as CUDA/HIP kernels.
@@ -213,8 +245,11 @@ y = HC_head(x) -> shared_head_norm (or output_norm) -> shared_head_head (or outp
 5. **MTP/DSpark** after the trunk matches.
 
 The absolute floor on the 12 GB card is the expert streaming: 6 of 256 experts per layer,
-43 layers, IQ2_XXS/Q2_K, about 2.2 GB of expert bytes per token; with the 48 GB page cache
-and the NVMe at ~2.4 GB/s the model can decode, but it does not fit resident.
+43 layers, IQ2_XXS/Q2_K, about 2.2 GB of expert bytes per token. At 2.4 GB/s that is
+~0.9 s/token if no byte is reused; the engine's job is to overlap the read of layer L+1
+with the compute of layer L, as the V4 report's fused MoE kernel does, and to keep the
+dense trunk and the current slot set resident. At no point is the 57.5 GB file resident in
+RAM or VRAM.
 
 ## Validation notes
 
