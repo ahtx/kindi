@@ -74,8 +74,8 @@ Files on `E:` and `C:\models`, measured from their GGUF headers:
 |---|---|---:|---|---|
 | `qwen3.8-flash-next-reap-288-Q4_K_M.gguf` | qwen4exp | 83.8 GB | 12/8/14/6/0/1/30 | engine family supported (48 layers, 288 experts, gate/up Q4_K, down Q8_0); needs a streamed plan and the QSA path above |
 | `Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf` | qwen4exp | 67.0 GB | 13/14/20/17/18/10/8/7/1/0 | **runs; real 64K prompt 58.5 tok/s** (1,120 s; probes 1203/198/279/6481/321), 48 layers, 320 experts top-10, 32-head (rep=16) attention. IQ4_NL/Q2_K decoders 1.9e-7. |
-| `K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf` | k2-horizon | 22.4 GB | 0/12/14 | **new engine**: 4-of-64 attention value experts (MoVA), 100 FFN experts top-8; no reference in the repo |
-| `DeepSeek-V4-Flash-...-IQ2XXS...imatrix.gguf` | deepseek4 | 57.5 GB | 0/1/8/10/16/26 | **new engine**: 43 layers, indexer 64x128, 3 hash layers, 256 experts top-6; 57.5 GB > 48 GB RAM, needs the dsv41 store/stream |
+| `K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf` | k2-horizon | 22.4 GB | 0/12/14 | **runs; real 64K prompt 18.2 tok/s** (65,536 tokens in 3,600.07 s; mixer 3,346.4 s, FFN 244.3 s; probes 4327/93/1888/739/222), 48 full-attention layers, 100 experts top-8 + MoVA 4/64, softplus beta=ln2 |
+| `DeepSeek-V4-Flash-...-IQ2XXS...imatrix.gguf` | deepseek4 | 57.5 GB | 0/1/8/10/16/26 | **K160**: 160 experts top-6 (metadata says 256, tensors are 160), 43 layers, dense 8.77 GB + experts 48.70 GB, compressed CSA/HCA + indexer, mHC; CPU reference + xstore streaming verified (2.65 GB/s, byte-identical); engine in progress |
 | `DeepSeek-V4-Flash-...-REAP-MTP-...-ROCm.gguf` | deepseek4-dspark | 1.3 GB | - | the drafter head for the row above; needs the dspark loop |
 
 The three families with engines today are qwen35moe, qwen4exp and qwen3moe plus Inkling and the
@@ -129,8 +129,7 @@ does not run the ternary/PTQ1 formats (its kernels cover Q4_K/Q5_K/Q6_K/Q8_0 and
 
 | model | why |
 |---|---|
-| DeepSeek-V4-Flash-0731, 57.5 GB | needs the `dsv41` engine (its own kernels + MXFP4 store); the Windows int64 store path is fixed |
-| K2-Horizon-MoVA-36B-A4B | no engine or reference semantics for `k2-horizon` / MoVA in the repo |
+| DeepSeek-V4-Flash-0731, 57.5 GB | needs the new `deepseek4` engine; the CPU reference and the xstore streaming store are verified, the GPU token engine is in progress |
 | MiniCPM5-2B, Qwen2.5-Coder-32B | dense `kq` engine, not the HIP MoE path |
 | Ternary-Bonsai 4B / 9B, Bitnet 2B | ternary engine; not re-run here |
 | DFlash2 drafts (Ornith-122B) | draft forward not ported; at 30% acceptance / n-max 4 the GDN verify is a likely loss |

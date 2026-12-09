@@ -46,6 +46,7 @@ recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
 | Tiel-Coder-35B | Q5_K, 26.6 GB | 152.0 tok/s | 57.9 tok/s | 128K (rot4) | plan + graph |
 | Qwen4-35B-A3B | Q4_K_M, 38.6 GB | **258.6 tok/s** (real 64K prompt, 4K slabs; 32-token factored MoE) | **13.0 tok/s** (2.1K, QSA rows, rot4 KV); 52.6 ≤2K graph | **64K** (real 65,536-token prompt) | slab prefill + GPU QSA |
 | Qwen3.8-Flash-Next REAP-320 | Q4_K/Q6_K mixed, 67.0 GB | **58.5 tok/s** (real 64K prompt, 2K slabs) | not measured | **64K** (real 65,536-token prompt) | slab + GPU QSA |
+| K2-Horizon-MoVA-36B-A4B | Q4_K_M, 22.4 GB | **18.2 tok/s** (real 64K prompt, 2K slabs; 48 full-attention layers) | not measured | **64K** (real 65,536-token prompt) | slab, MoVA, softplus beta=ln2 |
 | Qwen3-Coder-53B | Q4_K_M, 32.1 GB | token-by-token | 9.8–11.8 tok/s | ~12K (rot4) | plan + device routing |
 | Inkling-2-Mini | IQ2_M, 8.0 GB | **125.7 tok/s** | **27.5 tok/s** | **64K** | full-GPU HIP (`test_ik_full_gpu.py`) |
 

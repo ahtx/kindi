@@ -42,6 +42,24 @@ wider bus:
 - Target: 3-5 TFLOP/s effective -> 64K in 6-12 min (vs 56 min), a 5-10x improvement; this
   is the prerequisite for any 512K attempt, not a quant change.
 
+## Measured real 64K prompt
+
+The first full run finished on the 12 GB card:
+
+```
+k2 slab: 65536 tokens in 3600.07 s = 18.2 tok/s (mixer 3346.4 s, ffn 244.3 s, 0.00 GB staged)
+row 63    4327  top5 [4327, 3778, 64, 51623, 46]
+row 511     93  top5 [93, 200, 645, 4, 293]
+row 2099  1888  top5 [1888, 2820, 2141, 84034, 795]
+row 4095   739  top5 [739, 384, 1085, 330, 525]
+row 65535  222  top5 [222, 19, 6553, 293, 1685]
+```
+
+The mixer is 93% of the time (48 full-attention layers; the FFN is 244 s), which is
+exactly the kernel-bound profile in the roofline: ~0.5 TFLOP/s against 13.21 TFLOP/s FP32.
+The 18.2 tok/s is the faithful Q4_K_M 64K prefill; the IQ2_M/Q2_K quants are for decode
+where the whole model fits, not for this 64K KV. The tiled attention is the next 5-10x.
+
 ## Attention roofline at 64K
 
 QK + AV over 64K is ~1.7 PFLOP for the 48 layers (32 q heads x 128 dims x N^2/2 x 2 x 48).
