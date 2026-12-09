@@ -41,6 +41,9 @@ SAVE_TAP = os.environ.get("KINDI_SAVE_TAP", "")
 EB = int(os.environ.get("KINDI_MOE_BATCH", "32"))
 MERGE8 = int(os.environ.get("KINDI_MOE_MERGE8", "1"))
 MERGEK = int(os.environ.get("KINDI_MOE_K32", "1"))
+RT = int(os.environ.get("KINDI_MOE_RT", "2"))
+RT = RT if RT in (0, 2, 4) else 0
+TSTEP = 16 if RT in (2, 4) else 32
 K32_TY = (8, 12, 13, 14)
 MULTI_TY = (8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23)
 
@@ -451,20 +454,20 @@ def moe_slab(l, t0c, n):
     K.route_list(IDX[t0c:t0c + n], slot_id, WT[t0c:t0c + n], nused, n, buf["pslot"],
                  buf["ptok"], buf["pwt"], n_exp, buf["sstart"], buf["slen"], buf["tlist"])
     if MERGEK and int(d["ty_g"]) in K32_TY and int(d["ty_d"]) in K32_TY:
-        tmax = np_ // 32 + n_exp
-        K.build_tiles(buf["sstart"], buf["slen"], n_exp, 32, tmax, buf["tile_e"], buf["tile_t0"],
-                      buf["ntiles"])
+        tmax = np_ // TSTEP + n_exp
+        K.build_tiles(buf["sstart"], buf["slen"], n_exp, TSTEP, tmax, buf["tile_e"],
+                      buf["tile_t0"], buf["ntiles"])
         K.gemm_k32(d["ty_g"], d["wg%d" % bsel], fd, H, xq, xs, xa, buf["ptok"],
                    buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"], tmax, 0,
-                   buf["he"], fd, ntiles_dev=buf["ntiles"])
+                   buf["he"], fd, ntiles_dev=buf["ntiles"], rt=RT)
         K.gemm_k32(d["ty_g"], d["wu%d" % bsel], fd, H, xq, xs, xa, buf["ptok"],
                    buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"], tmax, 0,
-                   buf["heu"], fd, ntiles_dev=buf["ntiles"])
+                   buf["heu"], fd, ntiles_dev=buf["ntiles"], rt=RT)
         K.silu_mul(buf["he"], buf["heu"], buf["he"], np_ * fd)
         K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
         K.gemm_k32(d["ty_d"], d["wd%d" % bsel], H, fd, buf["hq"], buf["hs"], buf["ha"],
                    buf["ptok"], buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"],
-                   tmax, 1, buf["parts"], H, ntiles_dev=buf["ntiles"])
+                   tmax, 1, buf["parts"], H, ntiles_dev=buf["ntiles"], rt=RT)
     elif MERGE8 and int(d["ty_g"]) in MULTI_TY and int(d["ty_d"]) in MULTI_TY:
         ss = cp.asnumpy(buf["sstart"][:n_exp + 1])
         te, tt = [], []

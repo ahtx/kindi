@@ -116,6 +116,28 @@ A 32-token version was tried first and was slower (7.7 -> 9.0 s): 64 live floats
 The 8-token form is the usable point without a shared-memory tile. A shared 32x32 weight x
 activation tile with K slicing remains the next step for the full weight-once-per-expert pass.
 
+## Row-tiled 16-token expert kernel (bit-equal, 1.3-1.8x)
+
+The 32-token form keeps one row per warp and reloads the activation block for every row, so
+each `sdot4` consumes one activation load. The raw `sdot4` ceiling measured on the 6700 XT is
+**16.6 TMAC/s**; the k32 kernel runs at ~1.1 TMAC/s, so the activation loads/issue dominate.
+`k_moe_gemm_k32r2` gives a warp **two rows x 16 tokens**: each lane decodes its block b for
+both rows once and applies it to the 16 tokens, so one activation word feeds two rows. The
+per-lane block order and the warp reduction are unchanged, so the output is **bit-equal** to
+the per-pair path (maxabs 0 for a Q5_K gate and a Q6_K down, `per_pair` 0 and 1). The tile
+builder uses step 16 and `KINDI_MOE_RT=2` selects it; `0` keeps the 32-token form.
+
+Measured on one real Qwen4 layer-0 expert, 2,048 pairs, GPU otherwise idle:
+
+| matrix | k32 32-token | k32 16-token | r2 16-token | speedup |
+|---|---:|---:|---:|---:|
+| gate Q5_K 512x2048 | 1.94 ms | 3.36 ms | **1.08 ms** | **1.80x** |
+| down Q6_K 2048x512 | 3.02 ms | 5.98 ms | **2.28 ms** | **1.32x** |
+
+The end-to-end 64K re-run with `KINDI_MOE_RT=2` is the remaining measurement; the 16-token
+tiles double the number of (expert, tile) groups, which the L2 absorbs because the tiles of
+one expert are adjacent in the list.
+
 Run-to-run note: the GPU QSA selection (`torch.topk`) is not bit-stable across runs when
 several blocks tie near the cutoff; the argmax/top-4 have been stable, but the last logits can
 move by ~1e-1. The kernel-level tests use fixed inputs and are bit-exact.

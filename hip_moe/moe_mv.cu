@@ -1961,6 +1961,98 @@ extern "C" __global__ void k_moe_gemm_k32(int ty, const u8* W, int rows, int col
     }
 }
 
+/* Row-tiled 16-token form: one warp computes R rows x 16 tokens. Each lane decodes its
+ * own block b for all R rows once and applies it to the 16 tokens, so an activation word
+ * is loaded once for R rows (the plain form reloads it per row). The per-lane block order
+ * and the warp reduction are unchanged: the result is bit-equal to the per-pair path. */
+template <int R>
+static __device__ __forceinline__ void moe_k32r_body(int ty, const u8* W, int rows, int cols,
+        const signed char* XQ, const float* XS, const int* XA, const int* PTOK,
+        const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
+        const int* NTILES, int per_pair, float* Y, int ldy, int r0, int tile) {
+    const int lane = threadIdx.x & 31, tid = threadIdx.x;
+    if (tile >= *NTILES) return;
+    const int e = TILE_E[tile], t0 = TILE_T0[tile];
+    const int p0 = SSTART[e] + t0;
+    const int nt = min(16, SLEN[e] - t0);
+    if (nt <= 0) return;
+    const long long rb = moe_rb(ty, cols);
+    const u8* base = W + (long long)e * rb * rows;
+    const int nb = cols >> 5;
+    __shared__ int stok[16];
+    if (!per_pair) {
+        if (tid < 16) stok[tid] = (t0 + tid < SLEN[e]) ? PTOK[p0 + tid] : 0;
+        __syncthreads();
+    }
+    float acc[R][16];
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+        #pragma unroll
+        for (int i = 0; i < 16; i++) acc[r][i] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        int q4[R][8]; float fa[R], fb[R], fd[R], corr[R];
+        int kind = 0;
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (r0 + r < rows)
+                moe_kdecode32(ty, base + (long long)(r0 + r) * rb, b, q4[r], fa[r], fb[r],
+                              fd[r], corr[r], kind);
+            else {
+                #pragma unroll
+                for (int k = 0; k < 8; k++) q4[r][k] = 0;
+                fa[r] = fb[r] = fd[r] = corr[r] = 0.f;
+            }
+        }
+        const bool full = (nt == 16);
+        #pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const int p = p0 + i;
+            const int t = (full || i < nt) ? (per_pair ? p : stok[i]) : 0;
+            const signed char* xp = XQ + (long long)t * cols + ((long long)b << 5);
+            const int4 xv0 = *(const int4*)xp;
+            const int4 xv1 = *(const int4*)(xp + 16);
+            const float xs = XS[(long long)t * nb + b];
+            const int xa = XA[(long long)t * nb + b];
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                int S0 = 0, S1 = 0;
+                S0 = sdot4(q4[r][0], xv0.x, S0);
+                S0 = sdot4(q4[r][1], xv0.y, S0);
+                S0 = sdot4(q4[r][2], xv0.z, S0);
+                S0 = sdot4(q4[r][3], xv0.w, S0);
+                S1 = sdot4(q4[r][4], xv1.x, S1);
+                S1 = sdot4(q4[r][5], xv1.y, S1);
+                S1 = sdot4(q4[r][6], xv1.z, S1);
+                S1 = sdot4(q4[r][7], xv1.w, S1);
+                if (kind == 2) acc[r][i] = __fmaf_rn(fa[r] * xs, (float)(S0 + S1), acc[r][i]);
+                else if (kind == 1)
+                    acc[r][i] = __fmaf_rn(xs, fd[r] * (fa[r] * (float)S0 + fb[r] * (float)S1), acc[r][i]);
+                else acc[r][i] = __fmaf_rn(xs, fa[r] * (float)(S0 + S1) - corr[r] * (float)xa, acc[r][i]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int i = 0; i < 16; i++) {
+            float a = acc[r][i];
+            for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+            if (lane == 0 && i < nt && r0 + r < rows)
+                Y[(long long)(p0 + i) * ldy + r0 + r] = a;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+k_moe_gemm_k32r2(int ty, const u8* W, int rows, int cols,
+        const signed char* XQ, const float* XS, const int* XA, const int* PTOK,
+        const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
+        const int* NTILES, int per_pair, float* Y, int ldy) {
+    moe_k32r_body<2>(ty, W, rows, cols, XQ, XS, XA, PTOK, SSTART, SLEN, TILE_E, TILE_T0,
+                     NTILES, per_pair, Y, ldy, blockIdx.x * 16 + (threadIdx.x >> 5) * 2,
+                     blockIdx.y);
+}
+
 /* Build the 8-pair tile list on the device: (expert, pair offset) for every expert with pairs.
  * One thread; n_exp <= 1024 and the tiles are a few thousand, so this is microseconds. */
 extern "C" __global__ void k_moe_build_tiles(const int* SSTART, const int* SLEN, int n_exp,

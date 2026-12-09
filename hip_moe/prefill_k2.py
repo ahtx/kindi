@@ -27,6 +27,9 @@ from kindi.lightning_tokenizer import LightningTokenizer
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf")
 N = int(os.environ.get("KINDI_PREFILL_N", "64"))
 S = int(os.environ.get("KINDI_SLAB", "2048"))
+RT = int(os.environ.get("KINDI_MOE_RT", "2"))
+RT = RT if RT in (0, 2, 4) else 0
+TSTEP = 16 if RT in (2, 4) else 32
 CTX = int(os.environ.get("KINDI_CTX", "65536"))
 PROBE = [int(x) for x in os.environ.get("KINDI_PROBE", "").split(",") if x.strip()]
 SAVE = os.environ.get("KINDI_SAVE_LOGITS", "")
@@ -137,7 +140,8 @@ for i, tk in enumerate(IDS):
     v = _emb.get(int(tk))
     if v is None:
         mm_, b, ne, ty = T["token_embd.weight"]
-        v = qdecode(ty, mm_[b + Q.nbytes(ty, int(tk) * ne[0]):], ne[0]).astype(np.float32)
+        off = b + Q.nbytes(ty, int(tk) * ne[0])
+        v = qdecode(ty, mm_[off:off + Q.nbytes(ty, ne[0])], ne[0]).astype(np.float32)
         _emb[int(tk)] = v
     X[i] = cp.asarray(v)
 print("embeddings in %.1f s, free %.2f GB" % (time.perf_counter() - t0, cp.cuda.runtime.memGetInfo()[0] / 1e9),
@@ -223,11 +227,11 @@ def mixer(l, t0c, n):
         IDXV = cp.asarray(top); WTV = cp.asarray(wv)
         K.route_list(IDXV, slot_v, WTV, n_vused, n, buf["vpslot"], buf["vptok"], buf["vpwt"],
                      n_vexp, buf["vss"], buf["vsl"], buf["vtlist"])
-        tmax = n * n_vused // 32 + n_vexp
-        K.build_tiles(buf["vss"], buf["vsl"], n_vexp, 32, tmax, buf["ve"], buf["vt0"], buf["vnt"])
+        tmax = n * n_vused // TSTEP + n_vexp
+        K.build_tiles(buf["vss"], buf["vsl"], n_vexp, TSTEP, tmax, buf["ve"], buf["vt0"], buf["vnt"])
         K.gemm_k32(d["vx"][3], CUR_VX, nkv * hd, H, buf["xq"], buf["xs"], buf["xa"],
                    buf["vptok"], buf["vss"], buf["vsl"], buf["ve"], buf["vt0"], tmax, 0,
-                   buf["vvals"], nkv * hd, ntiles_dev=buf["vnt"])
+                   buf["vvals"], nkv * hd, ntiles_dev=buf["vnt"], rt=RT)
         K.combineT_list_silu(buf["vvals"], buf["vpwt"], buf["vtlist"], n_vused, nkv * hd, n,
                              buf["vv"])
     posd[...] = t0c
@@ -271,17 +275,17 @@ def ffn(l, t0c, n):
     np_ = n * n_used
     K.route_list(IDX[t0c:t0c + n], slot_e, WT[t0c:t0c + n], n_used, n, buf["pslot"],
                  buf["ptok"], buf["pwt"], n_exp, buf["ss"], buf["sl"], buf["tlist"])
-    tmax = np_ // 32 + n_exp
-    K.build_tiles(buf["ss"], buf["sl"], n_exp, 32, tmax, buf["te"], buf["tt0"], buf["nt"])
+    tmax = np_ // TSTEP + n_exp
+    K.build_tiles(buf["ss"], buf["sl"], n_exp, TSTEP, tmax, buf["te"], buf["tt0"], buf["nt"])
     K.gemm_k32(d["eg"][3], CUR_EG, fd, H, hq, hss, haa, buf["ptok"], buf["ss"], buf["sl"],
-               buf["te"], buf["tt0"], tmax, 0, buf["he"], fd, ntiles_dev=buf["nt"])
+               buf["te"], buf["tt0"], tmax, 0, buf["he"], fd, ntiles_dev=buf["nt"], rt=RT)
     K.gemm_k32(d["eu"][3], CUR_EU, fd, H, hq, hss, haa, buf["ptok"], buf["ss"], buf["sl"],
-               buf["te"], buf["tt0"], tmax, 0, buf["heu"], fd, ntiles_dev=buf["nt"])
+               buf["te"], buf["tt0"], tmax, 0, buf["heu"], fd, ntiles_dev=buf["nt"], rt=RT)
     K.silu_mul(buf["he"], buf["heu"], buf["he"], np_ * fd)
     K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
     K.gemm_k32(d["ed"][3], CUR_ED, H, fd, buf["hq"], buf["hs"], buf["ha"], buf["ptok"],
                buf["ss"], buf["sl"], buf["te"], buf["tt0"], tmax, 1, buf["parts"], H,
-               ntiles_dev=buf["nt"])
+               ntiles_dev=buf["nt"], rt=RT)
     K.combineT_list(buf["parts"], buf["pwt"], buf["tlist"], buf["pslot"], n_used, H, n,
                     buf["zexp"])
     gmv(d["sg"][0], d["sg"][1], fd, H, hq, hss, haa, buf["h"][:n], buf["shg"], n, fd)

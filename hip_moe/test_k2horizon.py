@@ -202,7 +202,8 @@ def mova(d, hq):
 
 def step(tok, pos):
     mm_, b, ne, ty = T["token_embd.weight"]
-    row = decode(ty, mm_[b + Q.nbytes(ty, tok * ne[0]):], ne[0]).astype(np.float32)
+    off = b + Q.nbytes(ty, tok * ne[0])
+    row = decode(ty, mm_[off:off + Q.nbytes(ty, ne[0])], ne[0]).astype(np.float32)
     x = cp.asarray(row)
     posd[...] = pos
     for l in range(L):

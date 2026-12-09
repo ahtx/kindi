@@ -304,10 +304,15 @@ class Kernels(object):
              tile_e, tile_t0, ntiles_dev, np.int32(0), parts))
 
     def gemm_k32(self, ty, w, rows, cols, xq, xs, xa, ptok, sstart, slen, tile_e, tile_t0,
-                 ntiles, per_pair, y, ldy, ntiles_dev=None):
+                 ntiles, per_pair, y, ldy, ntiles_dev=None, rt=0):
+        # 32-token tile (rt=0) or the row-tiled 16-token kernels (rt=2/4, bit-equal)
         if ntiles_dev is None:
             ntiles_dev = self.cp.asarray(np.int32(ntiles))
-        self.fn("k_moe_gemm_k32")(((int(rows) + 7) // 8, int(ntiles)), (256,),
+        if int(rt) == 2:
+            name, rg = "k_moe_gemm_k32r2", 16
+        else:
+            name, rg = "k_moe_gemm_k32", 8
+        self.fn(name)(((int(rows) + rg - 1) // rg, int(ntiles)), (256,),
             (np.int32(ty), w, np.int32(rows), np.int32(cols), xq, xs, xa, ptok, sstart, slen,
              tile_e, tile_t0, ntiles_dev, np.int32(per_pair), y, np.int32(ldy)))
 

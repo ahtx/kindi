@@ -51,6 +51,14 @@ rel 0.122 vs the fp32 attention, the same order as the established hd=256 rot4 c
 On token [4] the slab gives **top5 `[13, 15, 27, 19, 17]` ? exactly the CPU oracle** (the token
 engine's fifth was 200; the slab's batching is closer to the fp32 reference).
 
+The first 64K attempt hung before the layer loop: the embedding loader sliced the model mmap
+with an open end (`mm_[off:]`), which copies the whole remaining 22 GB file for every unique
+token (8.5 s for a single token). The read is now bounded to the row
+(`mm_[off:off + row_bytes]`); the 65,536-token prompt embeds in **12.0 s**. A 128-token slab
+through the tokenizer path (all 48 layers) runs in **11.92 s** (mixer 0.6 s, FFN 0.7 s,
+the rest the first per-layer MoVA/expert loads); the slab is 10.7 tok/s there because the
+2,048-token slab is almost empty, not because of the kernels. The real 64K run is in flight.
+
 ## 64K path
 
 - The 36B has **48 full-attention layers** (no GDN/MoE hybrid), so a 64K prefill is
