@@ -50,6 +50,48 @@ tables and MXFP4 (type 39) experts. This file is the smaller **DeepSeek-V4-Flash
 
 It needs its own engine. The llama.cpp graph above is the semantic reference.
 
+## Performance contract (beat the starters)
+
+The community streaming engines are the floor, not the target:
+
+| engine | decode | prefill | notes |
+|---|---:|---:|---|
+| colibri, 284B official | 0.93-1.24 tok/s (32-63 GB CPU), 1.5-1.6 tok/s (CUDA) | 3,324-token prompt in 90 s (~37 tok/s) | per-token expert streaming, CPU/Vulkan/CUDA; no layer-major slab |
+| deepseek-v4-in-c | 1.62-1.74 s/token with GPU (~0.6 tok/s) | n/a in the README | 3.2 GB RSS, correctness-first |
+| existing CPU methods | 12+ tok/s | 400+ tok/s | the bar on the CPU side |
+| **this engine on the 6700 XT** | **>= 60 tok/s (5x the CPU bar)** | **>= 2,000 tok/s (5x)** | dense + hot plan in VRAM, warm in 48 GB RAM, cold on NVMe; layer-major slab + 32-token HIP MoE |
+
+The arithmetic on this machine: the routed experts are 6 of 256 per layer, 43 layers, at
+IQ2_XXS (~0.26 B/weight) ~1.7 GB of expert bytes per token (the 13B activated figure also
+includes the dense/shared path). 12 tok/s CPU is ~20 GB/s; the 6700 XT's 5x target is
+~100 GB/s effective, which is available from the card's ~384 GB/s HBM plus PCIe 4.0 x16
+(~32 GB/s) only if most active bytes come from VRAM. The hot-expert plan is therefore the
+whole game: calibrate the routing on the prompt, keep the top experts of every layer in the
+card (the 122B engine holds 6.4 GB of experts + 5.1 GB dense at 20-25 tok/s; this model's
+dense is ~6 GB, leaving ~6 GB of expert slots), keep the next tier in the 48 GB of RAM, and
+let only the cold tail hit the NVMe. 2,000 tok/s prefill is 64K in 33 s; layer-major slabs
+read each expert once per layer and apply it to every routed pair, so the 55 GB of expert
+weights is read about once per prompt instead of once per token. The measured hit rate and
+the achieved tok/s are the acceptance test, not the plan's promise.
+
+How the numbers are reached:
+
+1. **Layer-major slab prefill** (2K-4K tokens): route all tokens of the slab, then run each
+   expert once over all its pairs with the 32-token `k_moe_gemm_k32`/`r2` kernels. This is
+   the same structure that gives the 35B 258 tok/s at 64K and the 122B 16 tok/s at 64K; the
+   per-token streaming engines re-read each expert for every token.
+2. **Hot-expert plan**: a calibration prompt records the routing histogram; the top experts
+   by use are pinned in RAM (and the hottest in VRAM), the rest are served by `xstore.c`'s
+   direct-I/O slot cache with prefetch of the next layer. 48 GB holds most of the 57.5 GB
+   file, so the miss path is the exception, not the rule.
+3. **Decode batching**: one token routes 6 experts per layer; acquire them as a union, run
+   the fused gate/up/down GEMM, prefetch layer L+1 while layer L computes, release.
+4. **Compressed attention**: raw 128-token ring + one compressed row per 4 (CSA) or 128
+   (HCA) tokens, indexer top-512. No O(N^2) at 64K; the KV state is a few hundred MB.
+5. **Validation**: top-5 against llama.cpp `deepseek4` (runnable here) and colibri's
+   satetensors engine where it loads; the CPU reference (`deepseek-v4-in-c`'s
+   `tools/dsv4_ref.py`, Apache-2.0) is the per-op oracle.
+
 ## Reference implementations
 
 | source | what it gives us | can it run here? |
