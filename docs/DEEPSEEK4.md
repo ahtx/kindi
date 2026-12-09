@@ -369,6 +369,34 @@ tok/s needs ~26 TFLOP/s (near the int8 peak) or the shared-memory tiled GEMM. Th
 tok/s CPU bar is the first target; 2000 tok/s is the stretch that depends on the tiled
 kernel. These numbers are the contract the engine must be measured against, not promises.
 
+## Resident RAM plan: MoE hot set first, then shrink
+
+The first non-test budget is the **whole RAM**, not a 0.3 GB cache. With
+`KINDI_XS_GB=36` the store fits **5,077 of 6,880 experts** (74%) and, with the page
+cache warm:
+
+```
+pass 1: 258 misses, 1914 MB, 0.196 s   (all six experts of all 43 layers)
+pass 2: 251 misses (7 hits), 1780 MB, 0.195 s, resident 521, fallbacks 0, rfail 0
+```
+
+At 40 GB it fits 5,641 of 6,880 (82%), but 40 GB + the dense + the process is at the
+48 GB commit limit (the 40 GB pass hit a memory-pressure failure); 36 GB is the safe
+initial budget and still leaves ~12 GB of headroom for the dense/page cache. The MoE
+only needs the **active 6 of 160 per layer**; the 36 GB cache + the hot plan covers the
+routed set, and the cold 26% streams from the NVMe at 2.65 GB/s (0.48 GB/token worst
+case). The engine will start with this full-RAM plan and shrink the cache only after the
+routing histogram says which experts are actually cold.
+
+CPU ceiling on this box: the dense 8.77 GB (7.6 GB excluding the one-row embedding) is
+read per token; at the measured DDR4 ~45 GB/s that is ~5 tok/s **before** any expert or
+compute cost. That is consistent with llama.cpp CPU at 1.2-1.7 tok/s (its page cache
+cannot hold the 57.5 GB file). The CPU-first target is therefore the ~5 tok/s memory
+ceiling with the 36 GB hot cache and a CPU expert kernel; the GPU (384 GB/s dense +
+hot experts in VRAM) is what takes decode to the 15-60 tok/s range and prefill to the
+slab/tiled-GEMM numbers. The RAM plan is the base the GPU path will reuse (the same
+xstore slots, copied to the GPU slots per layer).
+
 ## Streaming store verified on Windows
 
 `tools/test_xstore_dsv4.py` registers all 43 expert layers (160 experts each) of the K160

@@ -9,6 +9,7 @@ Run: python tools/test_xstore_dsv4.py
 import ctypes
 import mmap
 import os
+import numpy as np
 import sys
 import time
 
@@ -130,6 +131,21 @@ def main():
     print("stats: acquires %d hits %d misses %d experts_read %d bytes %.1f MB slots %d resident %d"
           % (st[0], st[1], st[3], st[9], st[11] / 1e6, st[13], st[15]), flush=True)
     print("wait %.3f s read %.3f s" % (sec[0], sec[1]), flush=True)
+
+    if os.environ.get("KINDI_XS_ALL"):
+        rng = np.random.default_rng(int(os.environ.get("KINDI_XS_SEED", "7")))
+        for p in range(int(os.environ.get("KINDI_XS_PASSES", "2"))):
+            t0 = time.time(); miss = 0
+            for l in range(43):
+                e6 = rng.choice(n_exp, 6, replace=False).astype(np.int32)
+                idl = (ctypes.c_int * 6)(*[int(x) for x in e6])
+                ptr = (ctypes.c_void_p * 18)()
+                miss += lib.xs_acquire(l, 6, idl, ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p)))
+                lib.xs_release(l, 6, idl)
+            st = (ctypes.c_longlong * 16)(); sec = (ctypes.c_double * 2)()
+            lib.xs_stats(st, sec)
+            print("pass %d: miss %d in %.3f s, bytes %.1f MB, resident %d slots %d fallbacks %d rfail %d"
+                  % (p + 1, miss, time.time() - t0, st[11] / 1e6, st[15], st[13], st[5], st[10]), flush=True)
     k32.UnmapViewOfFile(ctypes.c_void_p(base)); k32.CloseHandle(ctypes.c_void_p(hm)); k32.CloseHandle(ctypes.c_void_p(hf))
 
 
