@@ -1,5 +1,5 @@
 # REAP-288 real 64K slab run. Refuses to start while another prefill engine is live.
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
     Where-Object { $_.CommandLine -match 'prefill_(qwen4_slab|k2|exact)\.py' } |
     ForEach-Object { throw ("a prefill engine is still running: pid {0}" -f $_.ProcessId) }
@@ -17,3 +17,4 @@ $env:KINDI_PROBE = "63,511,2099,4095,65535"
 $env:KINDI_SAVE_LOGITS = "C:\Users\rr\AppData\Local\Temp\opencode\reap288_64k.npz"
 Set-Location "C:\Users\rr\Desktop\kindi-AMDx-fresh"
 & "C:\Users\rr\AppData\Local\Programs\Python\Python312\python.exe" hip_moe/prefill_qwen4_slab.py *> "C:\Users\rr\AppData\Local\Temp\opencode\reap288_64k.log"
+if ($LASTEXITCODE -ne 0) { Write-Output ("reap288 prefill exited with {0}" -f $LASTEXITCODE) }

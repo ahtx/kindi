@@ -72,7 +72,7 @@ Files on `E:` and `C:\models`, measured from their GGUF headers:
 
 | file | arch | size | types | status |
 |---|---|---:|---|---|
-| `qwen3.8-flash-next-reap-288-Q4_K_M.gguf` | qwen4exp | 83.8 GB | 12/8/14/6/0/1/30 | engine family supported (48 layers, 288 experts, gate/up Q4_K, down Q8_0); needs a streamed plan and the QSA path above |
+| `qwen3.8-flash-next-reap-288-Q4_K_M.gguf` | qwen4exp | 83.8 GB | 12/8/14/6/0/1/30 | **runs; real 64K prompt 60.7 tok/s** (65,536 tokens in 1,079.93 s; mixer 698.0 s, MoE 380.2 s; probes 1203/198/279/6481/321), 48 layers, 288 experts top-10, 12 QSA layers, Q4_K/Q6_K/Q8_0 + Q5_0 dense |
 | `Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf` | qwen4exp | 67.0 GB | 13/14/20/17/18/10/8/7/1/0 | **runs; real 64K prompt 58.5 tok/s** (1,120 s; probes 1203/198/279/6481/321), 48 layers, 320 experts top-10, 32-head (rep=16) attention. IQ4_NL/Q2_K decoders 1.9e-7. |
 | `K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf` | k2-horizon | 22.4 GB | 0/12/14 | **runs; real 64K prompt 18.2 tok/s** (65,536 tokens in 3,600.07 s; mixer 3,346.4 s, FFN 244.3 s; probes 4327/93/1888/739/222), 48 full-attention layers, 100 experts top-8 + MoVA 4/64, softplus beta=ln2 |
 | `DeepSeek-V4-Flash-...-IQ2XXS...imatrix.gguf` | deepseek4 | 57.5 GB | 0/1/8/10/16/26 | **K160**: 160 experts top-6 (metadata says 256, tensors are 160), 43 layers, dense 8.77 GB + experts 48.70 GB, compressed CSA/HCA + indexer, mHC; CPU reference + xstore streaming verified (2.65 GB/s, byte-identical); engine in progress |

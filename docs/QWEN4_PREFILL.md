@@ -105,10 +105,11 @@ KINDI_PREFILL_N=65536 KINDI_SLAB=2048 KINDI_MOE_K32=1 KINDI_MOE_RT=2
 KINDI_PROBE=63,511,2099,4095,65535
 ```
 
-It is expected to land on the same probe chain (1203/198/279/6481/321) as the other
-engines. The per-expert bytes are 0.92 MB gate + 0.92 MB up + 1.74 MB down = 3.58 MB;
-288 experts/layer is 1.03 GB, so the two resident expert buffers fit like the REAP-320
-ones (1.18 GB).
+**Measured: 65,536 tokens in 1,079.93 s = 60.7 tok/s** (mixer 698.0 s, MoE 380.2 s,
+wait 1.6 s), probes **1203/198/279/6481/321** ? the same chain as the other engines and
+slightly faster than REAP-320 (58.5). The per-expert bytes are 0.92 MB gate + 0.92 MB up +
+1.74 MB down = 3.58 MB; 288 experts/layer is 1.03 GB, so the two resident expert buffers
+fit like the REAP-320 ones (1.18 GB).
 
 ## Flash-Next / REAP-320 coverage
 
