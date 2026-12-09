@@ -241,9 +241,14 @@ static void* xs_worker(void* a) {
         while (got < q.len) {
             ssize_t r = pread(F->fd, q.dst + got, q.len - got, q.off + (long)got);
             if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) { bad = r < 0 || got == 0; break; }   /* r == 0: the end of the file (the aligned tail) */
+            if (r <= 0) break;
             got += (size_t)r;
         }
+        /* A short read is a failure: marking it ready would leave the tail of the slot
+         * holding the previous expert's bytes, which is silent garbage and makes results
+         * depend on eviction history. The only legitimate short read is the aligned tail
+         * at the very end of the file. */
+        if (got < q.len && (!F->size || (long long)q.off + (long long)got < (long long)F->size)) bad = 1;
         double dt = xs_now() - t0;
         pthread_mutex_lock(&XS.mu);
         xs_qd(-1);

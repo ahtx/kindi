@@ -893,3 +893,25 @@ scales linearly with the prompt on those layers. That is exactly what the
 model's indexer exists to bound (`indexer.top_k`, `candidate.topk_blocks`).
 A real 64K run therefore wants the indexer's top-k selection implemented
 first; a run without it is possible but slow and unrepresentative.
+
+## Determinism fixed (verified: two identical runs are byte-identical)
+
+Two causes:
+1. `xs_worker` treated a **short read as success** (`bad = r < 0 || got == 0`), so a
+   request that stopped early was marked ready and the rest of the slot kept the
+   previous expert's bytes. Now any short read mid-file is a failure; only the
+   aligned tail at EOF is legitimate.
+2. The **multi-threaded overlapped read path races**: with 8 I/O threads two
+   identical runs differed in expert bytes (and produced different rank-4/5
+   orderings). With one thread the same workload is byte-identical and still
+   reads 21 GB in ~15 s (~1.4 GB/s). `KINDI_XS_THREADS` selects the count;
+   the engine now defaults to 1.
+
+Evidence (512 tokens, chunk 8, identical command twice):
+
+    pos 504 [74, 79, 4269, 73, 86]      pos 507 [1171, 80, 328, 261, 1200]
+    pos 504 [74, 79, 4269, 73, 86]      pos 507 [1171, 80, 328, 261, 1200]
+    pos 511 [71, 1171, 436, 411, 223]   rfail 0 fallbacks 0 miss 5036 bytes 35706 MB
+
+Both runs also reproduce the clean pre-indexer tail exactly, so the earlier
+74->73 / 71->1171 drift was this corruption, not the indexer.
