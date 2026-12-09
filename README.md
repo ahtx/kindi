@@ -48,6 +48,8 @@ recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
 | Qwen3-Coder-53B | Q4_K_M, 32.1 GB | token-by-token | 9.8–11.8 tok/s | ~12K (rot4) | plan + device routing |
 | Inkling-2-Mini | IQ2_M, 8.0 GB | **125.7 tok/s** | **27.5 tok/s** | **64K** | full-GPU HIP (`test_ik_full_gpu.py`) |
 
+Ternary Bonsai (separate ternary engine; not the HIP MoE port): Bonsai 2B **56.1 read / 71.9 write tok/s** on a GTX 1080 with a 2,048-token prompt; Bonsai 27B **43.1 tok/s decode** on this RX 6700 XT (recorded), 489 tok/s read on an RTX 3090, and 135–167 tok/s with the two-token MTP head. The HIP port does not run PTQ1/ternary formats.
+
 Every family also runs on the CPU; Inkling-2-Mini measures 8.0 tok/s prefill and 5.7 tok/s decode on
 the CPU path. The 122B IQ2 prefill is disk-bound (35.6 GB of experts per 512-token pass at 1.74 GB/s).
 The Qwen4 row is the 2.1K result; the 52.6 tok/s figure is the ≤2K graph path. The 122B decode row uses a **rot4** (3-bit rotated) KV cache: 448 B/position/layer versus 4 KB for fp32,

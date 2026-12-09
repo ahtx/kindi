@@ -128,6 +128,18 @@ class Kernels(object):
                                     o, np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(rdim),
                                     np.float32(eps), np.float32(scale)))
 
+    def attn_rot4_kg(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, pm, pl, part, o,
+                     nh, nkv, hd, rdim, lay, splits, eps, scale):
+        """split-K GQA rot4 attention: nkv*splits blocks, then a per-head combine"""
+        rep = int(nh) // int(nkv)
+        self.fn("k_moe_attn_rot4_kg")((int(nkv) * int(splits),), (rep * 32,),
+            (qg, kx, vx, qn, kn, invf, pos, kc, vc, pm, pl, part, np.int32(nh), np.int32(nkv),
+             np.int32(hd), np.int32(rdim), np.int32(lay), np.int32(splits), np.float32(eps),
+             np.float32(scale)))
+        self.fn("k_moe_attn_rot4_combine")((int(nh),), (int(hd),),
+            (qg, pm, pl, part, o, np.int32(nh), np.int32(nkv), np.int32(hd), np.int32(splits),
+             np.int32(lay)))
+
     def attn(self, qg, kx, vx, qn, kn, invf, pos, kc, vc, o, nh, nkv, hd, rdim, eps, scale):
         """one token's full attention (grid = nh, block = hd); pos is a device int32 scalar."""
         fence.need(qg, 0, 4 * 2 * nh * hd, "attn qg"); fence.need(kx, 0, 4 * nkv * hd, "attn kx")

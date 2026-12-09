@@ -752,6 +752,168 @@ extern "C" __global__ void k_moe_attn_rows(const float* QG, const float* KX, con
     O[h * hd + j] = (acc / l) / (1.f + __expf(-gate));
 }
 
+
+/* ---------------- split-K GQA rot4 attention (long context) ----------------
+ * Grid nkv*splits blocks. Each block has rep=nh/nkv warps, one q head each; the K/V row of the
+ * KV head is dequantized by every warp (8 values/lane), the score is warp-reduced (no block sync),
+ * and each split writes m/l/acc; the combine merges the splits. The diagonal is added by the last
+ * split only. The q is rotated per warp; the K/V for the write/diagonal is rotated block-wide. */
+static __device__ __forceinline__ void r4_rot_warp(float* v, int d, unsigned seed, int lane) {
+    unsigned long long base = r4_mix((unsigned long long)seed);
+    for (int k = 0; k < 8; k++) {
+        const int j = lane * 8 + k;
+        unsigned long long s = base;
+        for (int q = 0; q < (j >> 6); q++) s = r4_mix(s);
+        v[j] *= ((s >> (j & 63)) & 1ull) ? -1.f : 1.f;
+    }
+    __syncwarp();
+    for (int h = 1; h < d; h <<= 1) {
+        for (int i = lane; i < (d >> 1); i += 32) {
+            const int idx = (i / h) * (h << 1) + (i % h);
+            const float a = v[idx], b = v[idx + h];
+            v[idx] = a + b; v[idx + h] = a - b;
+        }
+        __syncwarp();
+    }
+    const float inv = 1.f / sqrtf((float)d);
+    for (int k = 0; k < 8; k++) v[lane * 8 + k] *= inv;
+    __syncwarp();
+}
+static __device__ __forceinline__ void r4_quant_serial(const float* v, int d, unsigned char* row) {
+    for (int b0 = 0; b0 < d; b0 += 32) {
+        float m2 = 0.f;
+        for (int i = 0; i < 32; i++) m2 = __fmaf_rn(v[b0 + i], v[b0 + i], m2);
+        const float s = sqrtf(m2 * (1.f / 32.f));
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const unsigned short sh = __half_as_ushort(__float2half(s));
+        unsigned char* p = row + (b0 >> 5) * 14;
+        p[0] = (unsigned char)(sh & 255); p[1] = (unsigned char)(sh >> 8);
+        for (int g = 0; g < 4; g++) {
+            unsigned acc = 0;
+            for (int b = 0; b < 8; b++) acc |= (unsigned)r4_nearest(v[b0 + g * 8 + b] * inv) << (3 * b);
+            p[2 + 3 * g] = (unsigned char)(acc & 255);
+            p[3 + 3 * g] = (unsigned char)(acc >> 8);
+            p[4 + 3 * g] = (unsigned char)(acc >> 16);
+        }
+    }
+}
+/* eight consecutive values of a rotated row (lane j0=lane*8, one 32-value block/group) */
+static __device__ __forceinline__ void r4_deq8(const unsigned char* row, int j0, float* out) {
+    const unsigned char* p = row + (j0 >> 5) * 14;
+    const float s = h2f_bits((unsigned short)(p[0] | (p[1] << 8)));
+    const int g = (j0 >> 3) & 3;
+    const unsigned a = (unsigned)p[2 + 3 * g] | ((unsigned)p[3 + 3 * g] << 8) |
+                       ((unsigned)p[4 + 3 * g] << 16);
+    for (int k = 0; k < 8; k++) out[k] = s * R4_CENT[(a >> (3 * k)) & 7u];
+}
+
+extern "C" __global__ void k_moe_attn_rot4_kg(const float* QG, const float* KX, const float* VX,
+        const float* QN, const float* KN, const float* INVF, const int* POS,
+        unsigned char* KC, unsigned char* VC, float* PM, float* PL, float* PART,
+        int nh, int nkv, int hd, int rdim, int lay, int splits, float eps, float scale) {
+    const int blk = blockIdx.x, kv = blk / splits, sp = blk % splits;
+    const int rep = nh / nkv, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = kv * rep + w, j0 = lane * 8, pos = *POS;
+    const int rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    __shared__ float sq[16][256], sk[256], sv[256], s8[8];
+    /* q: raw -> rms -> rope -> per-warp rotation */
+    float q[8], v[8], kraw[8];
+    for (int i = 0; i < 8; i++) {
+        q[i] = QG[(long long)h * 2 * hd + j0 + i];
+        v[i] = VX[kv * hd + j0 + i];
+        kraw[i] = KX[kv * hd + j0 + i];
+    }
+    float qs = 0.f, ks = 0.f;
+    for (int i = 0; i < 8; i++) { qs = __fmaf_rn(q[i], q[i], qs); ks = __fmaf_rn(kraw[i], kraw[i], ks); }
+    for (int o = 16; o; o >>= 1) { qs += __shfl_xor(qs, o); ks += __shfl_xor(ks, o); }
+    const float qn = rsqrtf(qs / (float)hd + eps), kn = rsqrtf(ks / (float)hd + eps);
+    const int half = rdim >> 1, lane_pair = half >> 3;
+    const float ang0 = (float)pos;
+    for (int i = 0; i < 8; i++) {
+        q[i] *= qn * QN[j0 + i];
+        kraw[i] *= kn * KN[j0 + i];
+    }
+    for (int i = 0; i < 8; i++) {
+        const int j = j0 + i;
+        if (j < rdim) {
+            const int pj = (j < half) ? j : j - half;
+            const float ang = ang0 * INVF[pj], c = __cosf(ang), s = __sinf(ang);
+            const float qp = __shfl_xor_sync(0xffffffffu, q[i], lane_pair);
+            const float kp = __shfl_xor_sync(0xffffffffu, kraw[i], lane_pair);
+            q[i] = (j < half) ? q[i] * c - qp * s : q[i] * c + qp * s;
+            kraw[i] = (j < half) ? kraw[i] * c - kp * s : kraw[i] * c + kp * s;
+        }
+        sq[w][j] = q[i];
+    }
+    __syncwarp();
+    r4_rot_warp(sq[w], hd, seed, lane);
+    __syncwarp();
+    for (int i = 0; i < 8; i++) q[i] = sq[w][j0 + i];
+    /* K/V for the write and the diagonal: warp 0 of every split builds it in shared */
+    if (w == 0) {
+        for (int i = 0; i < 8; i++) { sk[j0 + i] = kraw[i]; sv[j0 + i] = v[i]; }
+    }
+    __syncthreads();
+    r4_rot(sk, hd, seed, threadIdx.x, blockDim.x);
+    r4_rot(sv, hd, seed, threadIdx.x, blockDim.x);
+    __syncthreads();
+    if (sp == 0 && threadIdx.x == 0) {
+        r4_quant_serial(sk, hd, KC + (long long)pos * nkv * rb + (long long)kv * rb);
+        r4_quant_serial(sv, hd, VC + (long long)pos * nkv * rb + (long long)kv * rb);
+    }
+    float m = -1e30f, l = 0.f, acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int chunk = (pos + splits - 1) / splits;
+    const int t0 = sp * chunk, t1 = min(pos, t0 + chunk);
+    for (int t = t0; t < t1; t++) {
+        const unsigned char* kr = KC + (long long)t * nkv * rb + (long long)kv * rb;
+        const unsigned char* vr = VC + (long long)t * nkv * rb + (long long)kv * rb;
+        float kd[8], vd[8];
+        r4_deq8(kr, j0, kd); r4_deq8(vr, j0, vd);
+        float s = 0.f;
+        for (int i = 0; i < 8; i++) s = __fmaf_rn(q[i], kd[i], s);
+        for (int o = 16; o; o >>= 1) s += __shfl_xor(s, o);
+        s *= scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        for (int i = 0; i < 8; i++) acc[i] = __fmaf_rn(acc[i], eo, en * vd[i]);
+        m = mn;
+    }
+    if (sp == splits - 1) {                     /* the diagonal, once */
+        float s = 0.f;
+        for (int i = 0; i < 8; i++) s = __fmaf_rn(q[i], sk[j0 + i], s);
+        for (int o = 16; o; o >>= 1) s += __shfl_xor(s, o);
+        s *= scale;
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        for (int i = 0; i < 8; i++) acc[i] = __fmaf_rn(acc[i], eo, en * sv[j0 + i]);
+        m = mn;
+    }
+    const int pw = blk * rep + w;
+    if (lane == 0) { PM[pw] = m; PL[pw] = l; }
+    for (int i = 0; i < 8; i++) PART[(long long)pw * hd + j0 + i] = acc[i];
+}
+
+extern "C" __global__ void k_moe_attn_rot4_combine(const float* QG, const float* PM, const float* PL,
+        const float* PART, float* O, int nh, int nkv, int hd, int splits, int lay) {
+    const int h = blockIdx.x, j = threadIdx.x, rep = nh / nkv, kv = h / rep, w = h % rep;
+    __shared__ float so[256];
+    float m = -1e30f, l = 0.f, acc = 0.f;
+    for (int s = 0; s < splits; s++) {
+        const int pw = (kv * splits + s) * rep + w;
+        const float m2 = PM[pw], l2 = PL[pw], a = PART[(long long)pw * hd + j];
+        const float mn = fmaxf(m, m2), eo = __expf(m - mn), en = __expf(m2 - mn);
+        acc = __fmaf_rn(acc, eo, a * en);
+        l = l * eo + l2 * en;
+        m = mn;
+    }
+    so[j] = acc / l;
+    __syncthreads();
+    r4_unrot(so, hd, r4_seed(lay, kv), j, blockDim.x);
+    const float gate = QG[(long long)h * 2 * hd + hd + j];
+    O[h * hd + j] = so[j] / (1.f + __expf(-gate));
+}
+
 extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
                                      const float* CW, float* PREV, int kw, const float* SSMA,
                                      const float* DTB, const float* NORM, float* S, float* O,

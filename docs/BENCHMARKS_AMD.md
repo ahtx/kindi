@@ -33,17 +33,19 @@ gone; the cache size is the limit again.
 
 | model | fp32 KV / pos | rot4 KV / pos | 32K rot4 cache | max context (memory) | depth tested |
 |---|---:|---:|---:|---:|---:|
-| Ornith-122B | 49.2 KB | 5.4 KB | 176 MB | 32K at the 7.4 GB expert tier; 128K at ~6.5 GB | 512 tokens |
+| Ornith-122B | 49.2 KB | 5.4 KB | 176 MB (32K) | **256K tested** (native max; plan 6.85 GB, 82.9% picks, KV 1.41 GB) | 512 tokens + synthetic 64K/128K/256K |
 | Ornith/Qwen 35B | 40.0 KB | 4.5 KB | 143 MB | 128K (native 256K) | not depth-tested |
 | Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 143 MB | **4K tested** (QSA rows; 32K needs rot4 rows) | 2100 |
 | Qwen3-Coder-53B | 336 KB | 37.6 KB | 1.2 GB | ~12K | not depth-tested |
 | Inkling-2-Mini | - | - | - | **64K tested** (native engine) | 64K |
 | Bonsai-2-27B | 128 KB | 14.3 KB | 459 MB | ~32K | not depth-tested |
 
-Measured depth (122B IQ2, rot4, 32K cache allocation): 0.07 s/token at pos 63, 0.21 at 127, 0.28 at
-511; the fp32 path is the same 0.28 at 511, so the online kernel is cost-neutral and the depth cost
-is the host staging of the card misses (151/token at pos 511), not attention. Both paths give argmax
-198 at pos 511 and 1203 at pos 63.
+Measured depth (122B IQ2, rot4): 0.07 s/token at pos 63, 0.21 at 127, 0.28 at 511; the fp32 path is
+the same 0.28 at 511, so the earlier online kernel was cost-neutral and the depth cost is the host
+staging of the card misses (151/token at pos 511). Both paths give argmax 198 at pos 511 and 1203 at
+pos 63. The split-K GQA kernel is the long-context form: **3.7 ms/layer at 64K, 5.7 at 128K, 12.0 at
+256K** (12 attention layers: 45 / 69 / 145 ms/token of attention), and the 256K allocation was run
+end-to-end (0.07-0.11 s/token on an 8-token prompt, argmax 63263 -> 15).
 
 rot4 is a quality trade: the codec's measured KL is 8.8e-4 to 1.8e-2 on the KV, the 3-bit class. The
 exact prefill (`prefill_exact.py`) stays fp32; the decode path uses rot4 by default
@@ -71,6 +73,17 @@ Files on `E:` and `C:\models`, measured from their GGUF headers:
 The three families with engines today are qwen35moe, qwen4exp and qwen3moe plus Inkling and the
 ternary/dense engines. REAP-288 is the closest win: the expert types are all supported, so it needs
 the 48-layer streamed plan (84 GB, zero disk only if the active union fits) and the QSA rows path.
+
+## Ternary Bonsai (separate tuned ternary engine, recorded)
+
+These rows are from the ternary engine, not the HIP MoE port, so the hardware is named. The HIP port
+does not run the ternary/PTQ1 formats (its kernels cover Q4_K/Q5_K/Q6_K/Q8_0 and the IQ/Q3 family).
+
+| model | hardware | prefill | decode | note |
+|---|---|---:|---:|---|
+| Ternary Bonsai 2B | GTX 1080 8 GB | 56.09 tok/s | 71.91 tok/s | 2,048-token prompt; write |
+| Ternary Bonsai 27B | RX 6700 XT (recorded, tuned ternary engine) | not measured | 43.1 tok/s | the pack in `~/.kindi/pack_bonsai27*` |
+| Ternary Bonsai 27B | RTX 3090 24 GB | 489 tok/s read | 31.6-45.8 tok/s write | two-token MTP: 135-167 tok/s |
 
 ## Supported and measured
 

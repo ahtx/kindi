@@ -52,6 +52,7 @@ NANCHK = int(os.environ.get("KINDI_DBG_NAN", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 HOST_GB = float(os.environ.get("KINDI_HOST_CACHE_GB", "0"))
 ROT4 = int(os.environ.get("KINDI_ROT4", "1"))
+ATTN_KG = int(os.environ.get("KINDI_ATTN_KG", "1"))
 EXPERT_GB = float(os.environ.get("KINDI_EXPERT_GB", "7.4"))
 PROF = int(os.environ.get("KINDI_PROF", "0"))
 scale = 1.0 / hd ** 0.5
@@ -359,6 +360,9 @@ h = cp.zeros(H, cp.float32); x = cp.zeros(H, cp.float32); y = cp.zeros(H, cp.flo
 r = cp.zeros(n_exp, cp.float32); mr = cp.zeros(2 * nused, cp.int32)
 idx = mr[:nused]; wt = mr[nused:]
 pw = cp.zeros((L, 2 * nused), cp.int32)
+pmax = nkv * 64 * (nh // nkv)
+pm = cp.zeros(pmax, cp.float32); pl = cp.zeros(pmax, cp.float32)
+part = cp.zeros((pmax, hd), cp.float32)
 ptok = cp.zeros(nused, cp.int32)
 pslot = pw[0][:nused]; pwt = pw[0][nused:]
 pw_pin = [cp.cuda.alloc_pinned_memory(2 * nused * 4) for _ in range(L)]
@@ -504,8 +508,13 @@ def step(tok, pos):
             gmv(d["k"][0], d["k"][1], nkv * hd, H, hq8, hs8, ha8, x, kk, nkv * hd)
             gmv(d["v"][0], d["v"][1], nkv * hd, H, hq8, hs8, ha8, x, vv, nkv * hd)
             if ROT4:
-                K.attn_rot4(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
-                            nh, nkv, hd, rdim, l, eps, scale)
+                if ATTN_KG:
+                    splits = max(1, min(64, (pos + 2048) // 2048))
+                    K.attn_rot4_kg(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"],
+                                   pm, pl, part, oa2, nh, nkv, hd, rdim, l, splits, eps, scale)
+                else:
+                    K.attn_rot4(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
+                                nh, nkv, hd, rdim, l, eps, scale)
             else:
                 K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
                        nh, nkv, hd, rdim, eps, scale)
