@@ -39,7 +39,7 @@ recorded rows: [docs/BENCHMARKS_AMD.md](docs/BENCHMARKS_AMD.md).
 
 | model | quant / size | prefill | decode | max context | mode |
 |---|---|---:|---:|---:|---|
-| Ornith-1.5-122B | IQ2_XXS, 42.0 GB | **25.0 tok/s** | **8–10 tok/s** (generation; 14–16 unbatched prompt path) | **32K** (rot4) | 7.4 GB card + 9.9 GB pinned host, 0 disk bytes |
+| Ornith-1.5-122B | IQ2_XXS, 42.0 GB | **25.0 tok/s** (512, batched exact); **16.1 tok/s** (real 64K prompt, rot4) | **8–10 tok/s** (generation; 14–16 unbatched prompt path) | **256K** (rot4, native max; real 64K prompt) | 7.4 GB card + 9.9 GB pinned host, 0 disk bytes |
 | Ornith-1.5-122B | Q4_K_M, 79.4 GB | 15.9 tok/s | 20–25 tok/s | 4K (fp32) | plan + device routing, calibrated prompt |
 | Ornith-1.5-35B | Q4_K/Q5_K, 22.4 GB | 176.9 tok/s | 58.7 tok/s | 128K (rot4) | plan + graph |
 | Qwen3.5-35B | MXFP4, 19.7 GB | 106.7 tok/s | 68.5 tok/s | 128K (rot4) | plan + graph |
