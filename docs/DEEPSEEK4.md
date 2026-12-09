@@ -415,6 +415,21 @@ engine does, both kernels agree to 2e-7. The DeepSeek SwiGLU clamp is implemente
 as before) and in a new `k_moe_silu_mul_clamp` for the slab path; the scaled test above
 has gate/up above 10 and still matches at 2.9e-7.
 
+## First full-token engine vs the CPU oracle
+
+`hip_moe/test_deepseek4.py` ran all 43 layers of token 100 (dense Q8/F16 bytes on the GPU,
+the validated IQ2_XXS/Q2_K expert path, CPU mHC/rope/attention):
+
+```
+engine:   argmax 201  top5 [201, 271, 20, 12403, 539]   37.5 s (incl. first load/JIT)
+oracle:   argmax 201  top5 [201, 20, 271, 19, 12403]    181.1 s (kindi/deepseek4_ref.py)
+```
+
+Same argmax, 4/5 of the top-5, and the two swapped positions are the q8 activation noise
+already quantified above (1.0e-2 on the expert half). The engine is correct end to end at
+the first-token level; the next work is speed (it is a per-token prototype, not the 15-20
+tok/s path) and the compressor/indexer for positions >= 4 / 128.
+
 ## Reference loader smoke test (real weights)
 
 `kindi/deepseek4_ref.py` loads the K160 GGUF lazily. A real layer-0 pass (token 100,
