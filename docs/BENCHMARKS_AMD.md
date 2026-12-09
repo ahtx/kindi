@@ -10,6 +10,45 @@ token path named in the mode column. The 122B IQ2 rows are from this session; th
 Whittle / Coder rows are recorded plan+graph runs from
 [`docs/MODEL_TYPES_AND_PLAN.md`](MODEL_TYPES_AND_PLAN.md); they were not re-run for this table.
 
+## GPU and CPU paths
+
+Every supported family runs on both the HIP GPU and the CPU; "CPU" below means the engine's own CPU
+path (the `kindi` CPU kernels), except where the reference implementation is named.
+
+| family | GPU (HIP) | CPU | notes |
+|---|---|---|---|
+| qwen35moe (Ornith 35/122, Qwen3.5/3.6, Tiel) | ✓ | ✓ | decode in `hip_moe`; CPU reference `kindi/qwen35moe_ref.py` |
+| qwen4exp (Qwen4-35B, Whittle) | ✓ | ✓ | `hip_moe/test_qwen4.py`; CPU reference `kindi/qwen4exp_ref.py` |
+| qwen3moe (Coder53) | ✓ | ✓ | `hip_moe/test_coder53.py`; CPU reference `kindi/qwen3moe_ref.py` |
+| inkling2_loop (Inkling-2-Mini) | ✓ **125.7 / 27.5 tok/s** | ✓ **8.0 / 5.7 tok/s** | GPU `test_ik_full_gpu.py`, CPU `test_inkling.py` (IQ2_M, ctx 64K GPU) |
+| ternary Bonsai / Bitnet | ✓ | ✓ | the tuned ternary engine |
+| dense kq (MiniCPM5, Qwen2.5) | ✓ | ✓ | the dense `kq` engine |
+
+## Max context on 12 GB
+
+`rot4` is the 3-bit rotated KV codec (`kindi/kv_turbo_gpu.cu`): 14 B per 32 values, **448 B per
+position per layer** (K+V) for the 122B against 4 KB for fp32, i.e. **9.1x smaller** and 4.6x smaller
+than f16. The decode attention kernel now runs an online softmax, so the old `sc[4096]` score cap is
+gone; the cache size is the limit again.
+
+| model | fp32 KV / pos | rot4 KV / pos | 32K rot4 cache | max context (memory) | depth tested |
+|---|---:|---:|---:|---:|---:|
+| Ornith-122B | 49.2 KB | 5.4 KB | 176 MB | 32K at the 7.4 GB expert tier; 128K at ~6.5 GB | 512 tokens |
+| Ornith/Qwen 35B | 40.0 KB | 4.5 KB | 143 MB | 128K (native 256K) | not depth-tested |
+| Qwen4-35B / Whittle | 40.0 KB | 4.5 KB | 143 MB | **2048** (QSA indexer path not implemented above 2K) | 2K |
+| Qwen3-Coder-53B | 336 KB | 37.6 KB | 1.2 GB | ~12K | not depth-tested |
+| Inkling-2-Mini | - | - | - | **64K tested** (native engine) | 64K |
+| Bonsai-2-27B | 128 KB | 14.3 KB | 459 MB | ~32K | not depth-tested |
+
+Measured depth (122B IQ2, rot4, 32K cache allocation): 0.07 s/token at pos 63, 0.21 at 127, 0.28 at
+511; the fp32 path is the same 0.28 at 511, so the online kernel is cost-neutral and the depth cost
+is the host staging of the card misses (151/token at pos 511), not attention. Both paths give argmax
+198 at pos 511 and 1203 at pos 63.
+
+rot4 is a quality trade: the codec's measured KL is 8.8e-4 to 1.8e-2 on the KV, the 3-bit class. The
+exact prefill (`prefill_exact.py`) stays fp32; the decode path uses rot4 by default
+(`KINDI_ROT4=1`; `KINDI_ROT4=0` selects fp32).
+
 ## Supported and measured
 
 | model | arch | file | prefill | decode | mode / notes |

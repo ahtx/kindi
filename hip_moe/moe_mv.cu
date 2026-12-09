@@ -545,6 +545,161 @@ extern "C" __global__ void k_moe_attn(const float* QG, const float* KX, const fl
     O[h * hd + j] = acc / (1.f + __expf(-gate));
 }
 
+
+/* ---------------- rot4 KV: 3-bit rotated rows (14 B per 32 values) + online softmax ----------------
+ * Same codec as kindi/kv_turbo_gpu.cu (seeded block Hadamard, per-32 RMS, 3-bit Lloyd-Max), inlined
+ * so the attention kernel can quantize the current row and dequantize cached rows in place. The online
+ * form removes the sc[4096] cap: 32K positions cost 448 B/position/layer instead of 4 KB, and no score
+ * array is kept. */
+static __device__ __forceinline__ unsigned long long r4_mix(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+static __device__ __forceinline__ unsigned r4_seed(int layer, int kv) {
+    unsigned long long s = 0x243F6A8885A308D3ull;
+    s = r4_mix(s ^ (unsigned long long)((unsigned)layer + 1u));
+    s = r4_mix(s ^ (unsigned long long)((unsigned)kv + 1u));
+    return (unsigned)s;
+}
+__device__ __constant__ float R4_CENT[8] = {-2.15194566f,-1.34390926f,-0.75600525f,-0.24509420f,
+                                            0.24509420f,0.75600525f,1.34390926f,2.15194566f};
+__device__ __constant__ float R4_BND[7] = {-1.74793313f,-1.05003882f,-0.50062380f,0.0f,
+                                           0.50062380f,1.05003882f,1.74793313f};
+static __device__ __forceinline__ int r4_nearest(float t) {
+    int k = 0;
+    while (k < 7 && t > R4_BND[k]) k++;
+    return k;
+}
+/* in-place seeded signs and normalized Hadamard over one power-of-two length; block-parallel */
+static __device__ __forceinline__ void r4_rot(float* v, int d, unsigned seed, int j, int nthr) {
+    unsigned long long s = r4_mix((unsigned long long)seed);
+    for (int k = 0; k < (j >> 6); k++) s = r4_mix(s);
+    if (j < d) v[j] *= ((s >> (j & 63)) & 1ull) ? -1.f : 1.f;
+    __syncthreads();
+    for (int h = 1; h < d; h <<= 1) {
+        for (int i = j; i < (d >> 1); i += nthr) {
+            const int idx = (i / h) * (h << 1) + (i % h);
+            const float a = v[idx], b = v[idx + h];
+            v[idx] = a + b; v[idx + h] = a - b;
+        }
+        __syncthreads();
+    }
+    const float inv = 1.f / sqrtf((float)d);
+    for (int i = j; i < d; i += nthr) v[i] *= inv;
+    __syncthreads();
+}
+/* inverse of r4_rot for an orthogonal Hadamard: Hadamard then signs */
+static __device__ __forceinline__ void r4_unrot(float* v, int d, unsigned seed, int j, int nthr) {
+    for (int h = 1; h < d; h <<= 1) {
+        for (int i = j; i < (d >> 1); i += nthr) {
+            const int idx = (i / h) * (h << 1) + (i % h);
+            const float a = v[idx], b = v[idx + h];
+            v[idx] = a + b; v[idx + h] = a - b;
+        }
+        __syncthreads();
+    }
+    const float inv = 1.f / sqrtf((float)d);
+    for (int i = j; i < d; i += nthr) v[i] *= inv;
+    __syncthreads();
+    unsigned long long s = r4_mix((unsigned long long)seed);
+    for (int k = 0; k < (j >> 6); k++) s = r4_mix(s);
+    if (j < d) v[j] *= ((s >> (j & 63)) & 1ull) ? -1.f : 1.f;
+    __syncthreads();
+}
+/* quantize one already-rotated row of d values into (d/32)*14 bytes */
+static __device__ __forceinline__ void r4_quant(float* v, int d, unsigned char* row, int j, int nthr) {
+    for (int b0 = 0; b0 < d; b0 += 32) {
+        if (j == 0) {
+            float m2 = 0.f;
+            for (int i = 0; i < 32; i++) m2 = __fmaf_rn(v[b0 + i], v[b0 + i], m2);
+            const float s = sqrtf(m2 * (1.f / 32.f));
+            const float inv = s > 0.f ? 1.f / s : 0.f;
+            unsigned short sh = __half_as_ushort(__float2half(s));
+            unsigned char* p = row + (b0 >> 5) * 14;
+            p[0] = (unsigned char)(sh & 255); p[1] = (unsigned char)(sh >> 8);
+            for (int g = 0; g < 4; g++) {
+                unsigned acc = 0;
+                for (int b = 0; b < 8; b++)
+                    acc |= (unsigned)r4_nearest(v[b0 + g * 8 + b] * inv) << (3 * b);
+                p[2 + 3 * g] = (unsigned char)(acc & 255);
+                p[3 + 3 * g] = (unsigned char)((acc >> 8) & 255);
+                p[4 + 3 * g] = (unsigned char)((acc >> 16) & 255);
+            }
+        }
+    }
+    __syncthreads();
+}
+/* one value of a rotated 3-bit row of 256 (or 128) values */
+static __device__ __forceinline__ float r4_deq(const unsigned char* row, int j) {
+    const unsigned char* p = row + (j >> 5) * 14;
+    const float s = h2f_bits((unsigned short)(p[0] | (p[1] << 8)));
+    const int g = (j >> 3) & 3, b = j & 7;
+    const unsigned a = (unsigned)p[2 + 3 * g] | ((unsigned)p[3 + 3 * g] << 8) |
+                       ((unsigned)p[4 + 3 * g] << 16);
+    return s * R4_CENT[(a >> (3 * b)) & 7u];
+}
+
+/* Full attention with a rot4 cache and an online softmax. One block per q head, hd threads. */
+extern "C" __global__ void k_moe_attn_rot4(const float* QG, const float* KX, const float* VX,
+        const float* QN, const float* KN, const float* INVF, const int* POS,
+        unsigned char* KC, unsigned char* VC, float* O, int nh, int nkv, int hd, int rdim,
+        int lay, float eps, float scale) {
+    const int h = blockIdx.x, j = threadIdx.x, nthr = blockDim.x;
+    const int pos = *POS, rep = nh / nkv, kv = h / rep, rb = (hd >> 5) * 14;
+    const unsigned seed = r4_seed(lay, kv);
+    __shared__ float sq[256], skv[256], svv[256], s8[8];
+    const float gate = QG[(long long)h * 2 * hd + hd + j];
+    float q = QG[(long long)h * 2 * hd + j];
+    float k = KX[kv * hd + j], v = VX[kv * hd + j];
+    q *= rsqrtf(block_sum_w(q * q, s8, j, nthr >> 5) / (float)hd + eps) * QN[j];
+    k *= rsqrtf(block_sum_w(k * k, s8, j, nthr >> 5) / (float)hd + eps) * KN[j];
+    sq[j] = q; skv[j] = k; svv[j] = v;
+    __syncthreads();
+    float nq = q, nk = k;
+    if (j < rdim) {
+        const int half = rdim >> 1, pj = (j < half) ? j : j - half;
+        const float ang = (float)pos * INVF[pj];
+        const float c = __cosf(ang), s = __sinf(ang);
+        if (j < half) { nq = sq[j] * c - sq[j + half] * s; nk = skv[j] * c - skv[j + half] * s; }
+        else          { nq = sq[j] * c + sq[j - half] * s; nk = skv[j] * c + skv[j - half] * s; }
+    }
+    __syncthreads();
+    if (j < rdim) { sq[j] = nq; skv[j] = nk; }
+    __syncthreads();
+    r4_rot(sq, hd, seed, j, nthr);
+    r4_rot(skv, hd, seed, j, nthr);
+    r4_rot(svv, hd, seed, j, nthr);
+    if (h % rep == 0) {
+        r4_quant(skv, hd, KC + (long long)pos * nkv * rb + (long long)kv * rb, j, nthr);
+        r4_quant(svv, hd, VC + (long long)pos * nkv * rb + (long long)kv * rb, j, nthr);
+    }
+    float m = -1e30f, l = 0.f, acc = 0.f;
+    for (int t = 0; t < pos; t++) {
+        const unsigned char* kr = KC + (long long)t * nkv * rb + (long long)kv * rb;
+        const unsigned char* vr = VC + (long long)t * nkv * rb + (long long)kv * rb;
+        const float s = block_sum_w(sq[j] * r4_deq(kr, j), s8, j, nthr >> 5) * scale;
+        const float vj = r4_deq(vr, j);
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        acc = __fmaf_rn(acc, eo, en * vj);
+        m = mn;
+    }
+    {   /* the diagonal from this block's own rotated k/v */
+        const float s = block_sum_w(sq[j] * skv[j], s8, j, nthr >> 5) * scale;
+        const float vj = svv[j];
+        const float mn = fmaxf(m, s), eo = __expf(m - mn), en = __expf(s - mn);
+        l = l * eo + en;
+        acc = __fmaf_rn(acc, eo, en * vj);
+        m = mn;
+    }
+    sq[j] = acc / l;
+    __syncthreads();
+    r4_unrot(sq, hd, seed, j, nthr);
+    O[h * hd + j] = sq[j] / (1.f + __expf(-gate));
+}
+
 extern "C" __global__ void k_moe_gdn(const float* QKV, const float* Z, const float* B, const float* A,
                                      const float* CW, float* PREV, int kw, const float* SSMA,
                                      const float* DTB, const float* NORM, float* S, float* O,

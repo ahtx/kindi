@@ -51,6 +51,7 @@ NOEXP = int(os.environ.get("KINDI_NOEXP", "0"))
 NANCHK = int(os.environ.get("KINDI_DBG_NAN", "0"))
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 HOST_GB = float(os.environ.get("KINDI_HOST_CACHE_GB", "0"))
+ROT4 = int(os.environ.get("KINDI_ROT4", "1"))
 EXPERT_GB = float(os.environ.get("KINDI_EXPERT_GB", "7.4"))
 PROF = int(os.environ.get("KINDI_PROF", "0"))
 scale = 1.0 / hd ** 0.5
@@ -86,7 +87,11 @@ for l in range(L):
                       ("o", "attn_output.weight")):
             d[k] = tens(p + nm)
         d["qn"] = vec(p + "attn_q_norm.weight"); d["kn"] = vec(p + "attn_k_norm.weight")
-        d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32); d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
+        if ROT4:
+            rb = (hd // 32) * 14
+            d["kc"] = cp.zeros((CTX, nkv, rb), cp.uint8); d["vc"] = cp.zeros((CTX, nkv, rb), cp.uint8)
+        else:
+            d["kc"] = cp.zeros((CTX, nkv, hd), cp.float32); d["vc"] = cp.zeros((CTX, nkv, hd), cp.float32)
     else:
         for k, nm in (("qkv", "attn_qkv.weight"), ("ag", "attn_gate.weight"), ("be", "ssm_beta.weight"),
                       ("al", "ssm_alpha.weight"), ("so", "ssm_out.weight")):
@@ -498,7 +503,12 @@ def step(tok, pos):
             gmv(d["q"][0], d["q"][1], 2 * nh * hd, H, hq8, hs8, ha8, x, qg, 2 * nh * hd)
             gmv(d["k"][0], d["k"][1], nkv * hd, H, hq8, hs8, ha8, x, kk, nkv * hd)
             gmv(d["v"][0], d["v"][1], nkv * hd, H, hq8, hs8, ha8, x, vv, nkv * hd)
-            K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2, nh, nkv, hd, rdim, eps, scale)
+            if ROT4:
+                K.attn_rot4(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
+                            nh, nkv, hd, rdim, l, eps, scale)
+            else:
+                K.attn(qg, kk, vv, d["qn"], d["kn"], invf, posd, d["kc"], d["vc"], oa2,
+                       nh, nkv, hd, rdim, eps, scale)
             K.q8_into(oa2, nh * hd, aq, as_, aa)
             gmv(d["o"][0], d["o"][1], H, nh * hd, aq, as_, aa, oa2, y, H)
         else:
