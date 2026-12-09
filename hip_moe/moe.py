@@ -273,6 +273,17 @@ class Kernels(object):
         self.fn("k_moe_route")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
                                               pslot, ptok, pwt, np.int32(ns), sstart, slen))
 
+    def gate_up_multi8(self, ty, wg, wu, fd, k, xq, xs, xa, ptok, sstart, slen,
+                       tile_e, tile_t0, ntiles, h):
+        self.fn("k_moe_gate_up_multi8")(((int(fd) + 7) // 8, int(ntiles)), (256,),
+            (np.int32(ty), wg, wu, np.int32(fd), np.int32(k), xq, xs, xa, ptok, sstart, slen,
+             tile_e, tile_t0, np.int32(ntiles), np.int32(0), h))
+
+    def down_multi8(self, ty, wd, k, fd, hq, hs, ha, sstart, slen, tile_e, tile_t0, ntiles, parts):
+        self.fn("k_moe_down_multi8")(((int(k) + 7) // 8, int(ntiles)), (256,),
+            (np.int32(ty), wd, np.int32(k), np.int32(fd), hq, hs, ha, sstart, slen,
+             tile_e, tile_t0, np.int32(ntiles), np.int32(0), parts))
+
     def route_list(self, idx, slot, wt, nk, T, pslot, ptok, pwt, ns, sstart, slen, tlist):
         self.fn("k_moe_route_list")((1,), (256,), (idx, slot, wt, np.int32(nk), np.int32(T),
             pslot, ptok, pwt, np.int32(ns), sstart, slen, tlist))

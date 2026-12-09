@@ -100,15 +100,22 @@ the Python Q2_K decoder for the Q2_K token embedding. Both decoders are 1.9e-7 a
 references (IQ4_NL vs the repo decoder, Q2_K vs the `gemma4.cu` layout); the rep=16 attention
 is 1.4e-7 against the token kernel. A 64-token REAP-320 prefill gives argmax 1203.
 
-## Negative result: the 32-token/warp merged expert pass
+## Merged-expert pass: 8 tokens per warp
 
-A `k_moe_gate_up_multi`/`k_moe_down_multi` that kept 32 token accumulators per lane (one warp
-per weight row, 32 tokens) was measured on the 2,100-token prompt: MoE **7.7 -> 9.0 s** and the
-logits moved by rel 6e-2 (not bit-equal). 64 live floats per lane spill, and the existing
-per-pair kernel already shares one activation vector across its 8 warps (8 rows, one token).
-A real merged pass needs a shared-memory 32x32 Q5_K/Q6_K tile (weight tile and activation tile
-in LDS, K sliced), not a wider warp. The slab engine therefore keeps the expert-batched
-per-pair kernels (32 experts per launch).
+`k_moe_gate_up_multi8`/`k_moe_down_multi8` keep 8 tokens per warp (8 gate + 8 up accumulators,
+or 8 down accumulators). The pair list is slot-sorted, so a tile is (expert, pair offset); the
+weight row is read once for up to 8 pairs and the 16 independent accumulator chains give the
+sdot4 chains ILP. On fixed inputs the kernels are **bit-equal** to `gate_upT`/`downT`
+(`gate_up maxabs 0`, `down maxabs 0`), and the MoE on the 2,100-token prompt drops
+**8.4 -> 5.8 s**. `KINDI_MOE_MERGE8=0` keeps the expert-batched per-pair kernels as a fallback.
+
+A 32-token version was tried first and was slower (7.7 -> 9.0 s): 64 live floats/lane spill.
+The 8-token form is the usable point without a shared-memory tile. A shared 32x32 weight x
+activation tile with K slicing remains the next step for the full weight-once-per-expert pass.
+
+Run-to-run note: the GPU QSA selection (`torch.topk`) is not bit-stable across runs when
+several blocks tie near the cutoff; the argmax/top-4 have been stable, but the last logits can
+move by ~1e-1. The kernel-level tests use fixed inputs and are bit-exact.
 
 ## Bugs found and fixed
 

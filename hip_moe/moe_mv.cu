@@ -1812,6 +1812,74 @@ extern "C" __global__ void k_moe_gemmKB(int ty, const u8* W, int rows, int cols,
     }
 }
 
+/* Merged-expert pass, 8-token granularity: one warp per (row, 8-token tile). The pair list
+ * is slot-sorted; a tile is (expert, pair offset). Eight independent gate and up accumulators
+ * give the sdot4 chains ILP without the register spills of the 32-token form. The per-token
+ * block order and reduction are moe_row_dot's, so the output is bit-equal to the per-pair path. */
+extern "C" __global__ void k_moe_gate_up_multi8(int ty, const u8* Wg, const u8* Wu, int Fd, int K,
+        const signed char* XQ, const float* XS, const int* XA, const int* PTOK,
+        const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
+        int ntiles, int STRIDE, float* H) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int tile = blockIdx.y, lane = threadIdx.x & 31;
+    if (r >= Fd || tile >= ntiles) return;
+    const int e = TILE_E[tile], t0 = TILE_T0[tile];
+    const int p0 = SSTART[e] + t0;
+    const int nt = min(8, SLEN[e] - t0);
+    if (nt <= 0) return;
+    const long long rb = moe_rb(ty, K), eb = STRIDE ? STRIDE : rb * Fd;
+    const u8* rg = Wg + (long long)e * eb + (long long)r * rb;
+    const u8* ru = Wu + (long long)e * eb + (long long)r * rb;
+    const int nb = K >> 5;
+    float ag[8], au[8];
+    for (int i = 0; i < nt; i++) { ag[i] = 0.f; au[i] = 0.f; }
+    for (int b = lane; b < nb; b += 32) {
+        for (int i = 0; i < nt; i++) {
+            const int p = p0 + i, t = PTOK[p];
+            const signed char* xq = XQ + (long long)t * K;
+            const float* xs = XS + (long long)t * nb;
+            const int* xa = XA + (long long)t * nb;
+            ag[i] = moe_block_acc(ty, rg, b, xq, xs, xa, ag[i], rb);
+            au[i] = moe_block_acc(ty, ru, b, xq, xs, xa, au[i], rb);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float g = ag[i], u = au[i];
+        for (int off = 16; off; off >>= 1) { g += __shfl_down(g, off, 32); u += __shfl_down(u, off, 32); }
+        if (lane == 0) H[(long long)(p0 + i) * Fd + r] = g / (1.f + __expf(-g)) * u;
+    }
+}
+
+extern "C" __global__ void k_moe_down_multi8(int ty, const u8* Wd, int K, int Fd,
+        const signed char* HQ, const float* HS, const int* HA,
+        const int* SSTART, const int* SLEN, const int* TILE_E, const int* TILE_T0,
+        int ntiles, int STRIDE, float* PARTS) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int tile = blockIdx.y, lane = threadIdx.x & 31;
+    if (r >= K || tile >= ntiles) return;
+    const int e = TILE_E[tile], t0 = TILE_T0[tile];
+    const int p0 = SSTART[e] + t0;
+    const int nt = min(8, SLEN[e] - t0);
+    if (nt <= 0) return;
+    const long long rb = moe_rb(ty, Fd), eb = STRIDE ? STRIDE : rb * K;
+    const u8* row = Wd + (long long)e * eb + (long long)r * rb;
+    const int nb = Fd >> 5;
+    float acc[8];
+    for (int i = 0; i < nt; i++) acc[i] = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        for (int i = 0; i < nt; i++) {
+            const int p = p0 + i;
+            acc[i] = moe_block_acc(ty, row, b, HQ + (long long)p * Fd,
+                                   HS + (long long)p * nb, HA + (long long)p * nb, acc[i], rb);
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        float a = acc[i];
+        for (int off = 16; off; off >>= 1) a += __shfl_down(a, off, 32);
+        if (lane == 0) PARTS[(long long)(p0 + i) * K + r] = a;
+    }
+}
+
 extern "C" __global__ void k_moe_combineT_list(const float* PARTS, const float* WT, const int* TLIST,
                                                const int* PSLOT, int nk, int K, int T, float* Y) {
     const int t = blockIdx.x;

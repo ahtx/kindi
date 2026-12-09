@@ -39,6 +39,8 @@ DEBUG = int(os.environ.get("KINDI_DEBUG", "0"))
 SAVE = os.environ.get("KINDI_SAVE_LOGITS", "")
 SAVE_TAP = os.environ.get("KINDI_SAVE_TAP", "")
 EB = int(os.environ.get("KINDI_MOE_BATCH", "32"))
+MERGE8 = int(os.environ.get("KINDI_MOE_MERGE8", "1"))
+MULTI_TY = (8, 10, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23)
 
 m = Model(P)
 K = Kernels()
@@ -190,8 +192,7 @@ buf = dict(
     parts=cp.zeros(S * nused * H, cp.float32), yexp=cp.zeros((S, H), cp.float32),
     pslot=cp.zeros(S * nused, cp.int32), ptok=cp.zeros(S * nused, cp.int32),
     pwt=cp.zeros(S * nused, cp.float32), tlist=cp.zeros(S * nused, cp.int32),
-    tile_e=cp.zeros(S * nused // 8 + n_exp, cp.int32),
-    tile_t0=cp.zeros(S * nused // 8 + n_exp, cp.int32),
+    tile_e=cp.zeros(S * nused + n_exp, cp.int32), tile_t0=cp.zeros(S * nused + n_exp, cp.int32),
     sstart=cp.zeros(n_exp + 1, cp.int32),
     slen=cp.zeros(n_exp, cp.int32), r=cp.zeros((S, n_exp), cp.float32),
     idx=cp.zeros((S, nused), cp.int32), wt=cp.zeros((S, nused), cp.float32),
@@ -450,7 +451,24 @@ def moe_slab(l, t0c, n):
     np_ = n * nused
     K.route_list(IDX[t0c:t0c + n], slot_id, WT[t0c:t0c + n], nused, n, buf["pslot"],
                  buf["ptok"], buf["pwt"], n_exp, buf["sstart"], buf["slen"], buf["tlist"])
-    if EB <= 0 or EB >= n_exp:
+    if MERGE8 and int(d["ty_g"]) in MULTI_TY and int(d["ty_d"]) in MULTI_TY:
+        ss = cp.asnumpy(buf["sstart"][:n_exp + 1])
+        te, tt = [], []
+        for e in range(n_exp):
+            ln = int(ss[e + 1]) - int(ss[e])
+            for t0 in range(0, ln, 8):
+                te.append(e); tt.append(t0)
+        ntiles = len(te)
+        buf["tile_e"][:ntiles] = cp.asarray(np.asarray(te, np.int32))
+        buf["tile_t0"][:ntiles] = cp.asarray(np.asarray(tt, np.int32))
+        K.gate_up_multi8(d["ty_g"], d["wg%d" % bsel], d["wu%d" % bsel], fd, H, xq, xs, xa,
+                         buf["ptok"], buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"],
+                         ntiles, buf["he"])
+        K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
+        K.down_multi8(d["ty_d"], d["wd%d" % bsel], H, fd, buf["hq"], buf["hs"], buf["ha"],
+                      buf["sstart"], buf["slen"], buf["tile_e"], buf["tile_t0"], ntiles,
+                      buf["parts"])
+    elif EB <= 0 or EB >= n_exp:
         K.gate_upT(d["ty_g"], d["wg%d" % bsel], d["wu%d" % bsel], fd, H, xq, xs, xa,
                    buf["pslot"], buf["ptok"], np_, buf["he"])
         K.q8_into(buf["he"], np_ * fd, buf["hq"], buf["hs"], buf["ha"])
