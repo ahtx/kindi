@@ -1234,8 +1234,10 @@ stop it paying on the GPU path:
 What would change the verdict: numerical parity work on the GPU attention /
 compressor (to keep the drafter's input on the CPU trajectory), or a drafter
 that does not consume hidden states at all. The latter is what
-`DRAFTER-SPEC.md` describes (suffix/trie over committed token ids, exact target
-verification, checkpoint/replay on rejection); its own Qwen measurements were
+the DRAFTER-SPEC design describes (external design note, not in this tree; the
+contract is restated in `speculate()`'s docstring): suffix/trie over committed
+token ids, exact target verification, checkpoint/replay on rejection. Its own
+Qwen measurements were
 1.17-1.19x aggregate, 1.84-2.03x on repetitive prompts, and it is insensitive to
 GPU/CPU numerical drift. The verification contract in that spec (compare each
 proposal to the preceding input position's greedy prediction; checkpoint KV and

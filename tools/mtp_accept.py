@@ -137,10 +137,15 @@ def main():
         print("  draft %d: %d/%d = %.1f%%" % (i, hit[i], seen[i],
                                               100.0 * hit[i] / max(1, seen[i])), flush=True)
 
-    # ---- real verify(T=k+1) cost at one fixed position, same tokens each time
+    # ---- real verify(T=k+1) cost at one fixed position, same tokens each time.
+    # The verify mutates KV/compressor state, so restore the snapshot between the
+    # k measurements or each one runs on a growing, inconsistent cache.
     e.pos = P + a.max
+    snap = e._spec_snapshot()
     ver_k = {}
     for k in range(1, a.k + 1):
+        e._spec_restore(snap)
+        e.pos = P + a.max
         t1 = time.perf_counter()
         e.verify([t] + toks[:k], want_h=True)
         ver_k[k] = time.perf_counter() - t1
