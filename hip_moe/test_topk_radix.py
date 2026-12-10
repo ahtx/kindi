@@ -10,6 +10,8 @@ The kernel itself is gated on the GPU separately; this proves the algorithm.
 
 Run: python hip_moe/test_topk_radix.py
 """
+import os
+
 import numpy as np
 
 
@@ -93,8 +95,71 @@ def main():
                                      np.float32), 4)
     ok &= check("n == k", rng.random(512).astype(np.float32), 512)
     ok &= check("k == 1", rng.standard_normal(1000).astype(np.float32), 1)
+    if os.environ.get("KINDI_GPU_TESTS") == "1":
+        ok &= gpu_check(rng)
     print("ALL PASS" if ok else "FAILURES")
     raise SystemExit(0 if ok else 1)
+
+
+def gpu_check(rng):
+    """Run k160_topk and k160_topk_radix on the real GPU and compare + time them.
+
+    Kernel-only (no model load); enabled with KINDI_GPU_TESTS=1.
+    """
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import cupy as cp
+    from hip_moe.moe import Kernels
+
+    L = Kernels(source="dsv4_layer.cu")
+
+    def A(*args):
+        return tuple(np.int32(x) if isinstance(x, (int, np.integer)) else x.data.ptr
+                     for x in args)
+
+    def run(name, score, k):
+        n = score.size
+        d = cp.asarray(score)
+        out = cp.empty(k, cp.int32)
+        L.fn("k160_topk")((1,), (256,), A(d, n, k, out))
+        idx1 = cp.asnumpy(out)
+        v1 = np.sort(np.asarray(score))[-k:]
+        d = cp.asarray(score)
+        out = cp.empty(k, cp.int32)
+        L.fn("k160_topk_radix")((1,), (256,), A(d, n, k, out))
+        idx2 = cp.asnumpy(out)
+        same = np.array_equal(np.sort(np.asarray(score)[idx1]), v1) and \
+            np.array_equal(np.sort(np.asarray(score)[idx2]), v1)
+        s = np.sort(np.asarray(score))
+        tie = s.size > k and s[-k] == s[-k - 1]
+        extra = ""
+        if not tie:
+            extra = " set %s" % ("exact" if np.array_equal(idx1, idx2) else "MISMATCH")
+            same = same and np.array_equal(idx1, idx2)
+        else:
+            extra = " (boundary ties)"
+        # timing: 20 reps each on the real 64K-size input
+        d = cp.asarray(score)
+        out = cp.empty(k, cp.int32)
+        t = {}
+        for nm in ("k160_topk", "k160_topk_radix"):
+            ev0, ev1 = cp.cuda.Event(), cp.cuda.Event()
+            cp.cuda.Stream.null.synchronize()
+            ev0.record()
+            for _ in range(20):
+                L.fn(nm)((1,), (256,), A(d, n, k, out))
+            ev1.record()
+            cp.cuda.Stream.null.synchronize()
+            t[nm] = cp.cuda.get_elapsed_time(ev0, ev1) / 20
+        print("%-30s n=%-6d k=%-4d %s%s | legacy %.3f ms radix %.3f ms (%.1fx)"
+              % (name, n, k, "PASS" if same else "FAIL", extra,
+                 t["k160_topk"], t["k160_topk_radix"], t["k160_topk"] / t["k160_topk_radix"]))
+        return same
+
+    ok = run("gpu uniform n=16384 k=512", rng.random(16384).astype(np.float32), 512)
+    ok &= run("gpu normal n=16384 k=512", rng.standard_normal(16384).astype(np.float32), 512)
+    ok &= run("gpu duplicates", np.round(rng.random(4096) * 3).astype(np.float32), 512)
+    return bool(ok)
 
 
 if __name__ == "__main__":
