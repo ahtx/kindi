@@ -1690,15 +1690,31 @@ class Model(object):
         e_cold = idx_h.reshape(-1)[cold.reshape(-1)]
         uq, fi = np.unique(e_cold, return_index=True)
         uexp = uq[np.argsort(fi)]
+        # Bound the staging buffer. Growing it per layer with torch.empty left the
+        # old blocks in the caching allocator, and the walk reached the card's
+        # ceiling (measured: dedicated VRAM 12.0/12.0 GB, shared memory rising -
+        # Windows then spills over PCIe and the whole desktop goes sluggish, at
+        # 3% 3D utilisation). One bounded allocation, freed before any growth.
+        smax = int(os.environ.get("KINDI_QXG_STAGE_MAX", "96"))
+        if smax > 0:
+            uexp = uexp[:smax]
         need = len(uexp) * slot_b
         dev = self.hot[l].device
+        free_mb = torch.cuda.mem_get_info(dev)[0] / 2**20
+        if free_mb < 2400:
+            if dbg: print("stage l%d: only %.0f MB free, leaving the rest to the CPU" % (l, free_mb), flush=True)
+            return None
         if dbg:
             print("stage l%d: %d cold experts, slot %.0f KB, need %.0f MB, free %.0f MB"
-                  % (l, len(uexp), slot_b / 1024.0, need / 2**20,
-                     torch.cuda.mem_get_info(dev)[0] / 2**20), flush=True)
+                  % (l, len(uexp), slot_b / 1024.0, need / 2**20, free_mb), flush=True)
         buf = getattr(self, "_stage_buf", None)
         if buf is None or buf.numel() < need or buf.device != dev:
+            self._stage_buf = None                       # release before growing
             buf = self._stage_buf = torch.empty(need, dtype=torch.uint8, device=dev)
+            if dbg: print("stage l%d: staging buffer %.0f MB (once)" % (l, need / 2**20), flush=True)
+        self.times["stage_buf_mb"] = max(self.times.get("stage_buf_mb", 0.0), need / 2**20)
+        if buf.numel() < need:
+            return None
         # One gather + ONE asynchronous transfer per layer. Copying expert by
         # expert with non_blocking=False made the card idle on every copy (visible
         # as stutter) and cost the whole win. The host side is a small reusable
