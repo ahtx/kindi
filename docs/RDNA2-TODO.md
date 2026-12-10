@@ -168,15 +168,28 @@ retest condition stated rather than run.
 
 ---
 
-## P1-2 - DS4 f16 KV contradiction
+## P1-2 - DS4 f16 KV contradiction - **RESOLVED: the write and read are exact; the KL is real**
 
-- [ ] Run the cache-content diff: dump one layer's KV rows after 16 tokens under
-      `KINDI_KV_F16=0` and `=1`, cast f32→f16, compare bit patterns.
-- [ ] If the bytes match, the difference is arithmetic *after* the cache; if they
-      do not, the write path is wrong for compressed rows.
-- [ ] Gate: explain GPU KL 0.098 vs CPU oracle 6.4e-7 (docs/DEEPSEEK4.md), then
-      put rot4/turbo3 behind the same gate.
-- [ ] Until this is explained, every KV codec is blocked (f16 stays opt-in).
+- [x] The cache-content diff exists and ran: `--kv-dump PREFIX --kv-layer 0,2`
+      (a layer's 128 attention rows plus its compressed rows), `KINDI_DSV4_KV_SRC=1`
+      (pre-write source rows, for a within-run check), `tools/kv_f16_diff.py`
+      (bit comparison) and `tools/ds4_attn_ref.py` (NumPy `k160_attn` reference).
+- [x] Result: the f16 store equals `cast(source)` bit for bit (16/16 attention
+      rows, 4/4 compressed rows, layer 2, within one run), and cross-run layer 0
+      is 128/128 bit-identical. The GPU's attention output matches the NumPy
+      reference built from its own f16 rows to 4.9e-07 absolute (1.9e-07
+      relative). So neither the f16 write nor the f16 read is wrong.
+- [x] The difference is arithmetic *after* the cache: f16 rounding changes one
+      layer's attention output by 5.7e-04 absolute, and end to end f32-vs-f16 KV
+      gives mean KL **9.83e-2**, max **3.58e-1**, argmax **7/16** - the recorded
+      0.098/0.358/43.8% reproduced exactly (`lg0.npy` vs `lg1.npy`, 16 ids).
+- [ ] The CPU oracle's 6.4e-7 for the same flag is inconsistent with a 2-token
+      test: the first token (attention sees one f16-rounded row) already costs
+      1.6e-4 KL on the GPU. A 2-token oracle re-run in both modes is in flight;
+      if it reproduces ~1e-4, the old 6.4e-7 was a weaker probe (truncated or
+      quantize-dequantize-only), not a contradiction.
+- [x] Decision: f16 stays opt-in; rot4/turbo3 must now be compared against the
+      measured 0.098 mean KL, not against 6.4e-7.
 
 ---
 

@@ -1447,14 +1447,45 @@ quantization. On the 64 real q heads the score error is max 0.275 against
 first step should be f16 KV (2x, negligible error) with rot4 behind an
 end-to-end KL gate, not assumed. At 64K: 738 MB fp32 -> 369 f16 -> 81 rot4.
 
-## f16 KV path (implemented, opt-in; gate pending)
+## f16 KV path: the write and the read are exact; the 0.098 KL is the rounding itself
 
 `KINDI_KV_F16=1` stores the KV cache rows as f16: `k160_cache_write`/`k160_row_write`
 encode, `k160_attn`/`k160_attn_idx` decode (the kernels take `void*` + a `kvh` flag, so
 the f32 path stays selectable for the comparison). The indexer key array stays f32.
 Measured cost model: 738 MB fp32 -> 369 MB at 64K (375 -> 188 at 32K); the codec probe
-puts the row error at 2.0e-4 (vs 1.7e-1 for rot4). Default stays 0 until the
-f32-vs-f16 logits comparison runs.
+puts the row error at 2.0e-4 (vs 1.7e-1 for rot4).
+
+Three measurements settle the P1-2 question (16 tokens, ids 100..115, layer 2
+unless stated; hooks: `--kv-dump PREFIX --kv-layer 0,2` and
+`KINDI_DSV4_KV_SRC=1`, tools `tools/kv_f16_diff.py`, `tools/ds4_attn_ref.py`):
+
+1. **The write is exact rounding.** With `KINDI_DSV4_KV_SRC=1` the engine saves
+   the pre-write source rows *and* the stored row in the same run; the f16 store
+   equals `cast(source)` bit for bit on 16/16 attention rows and 4/4 compressed
+   rows. Cross-run, layer 0's 128 attention rows - one per position, each written
+   before any f16 read could feed back - are 128/128 bit-identical after casting.
+   A difference between the two runs' later layers is inherited from upstream
+   attention, not a corrupted write.
+2. **The read is exact.** `tools/ds4_attn_ref.py` recomputes `k160_attn` in
+   NumPy from the same dumped cache rows (MQA, k doubles as v, the per-head sink,
+   window order newest-first then the compressed rows). GPU `o_pre` vs NumPy:
+   max|diff| 4.9e-07 on max|o| 2.53, i.e. 1.9e-07 relative.
+3. **The cost is the rounding, accumulated.** At one layer/position the f16 cache
+   changes the attention output by 5.7e-04 absolute (2.3e-04 relative). End to
+   end, f32 vs f16 KV on the same 16 ids: **mean KL 9.83e-2, max 3.58e-1,
+   argmax agreement 7/16 (43.75%)** - exactly the recorded "GPU KL 0.098 / 0.358 /
+   43.8%", reproduced.
+
+So there is no GPU bug in the f16 path: it stores `round(f32)` and reads it
+correctly. The 0.098 is what f16 KV costs *this* model at 16 tokens (one 512-dim
+KV head, IQ2XXS experts, so the residual stream is sensitive). The CPU oracle's
+6.4e-7 for the same flag cannot be the same end-to-end experiment: the first
+token alone - where attention sees a single f16-rounded row - already costs
+1.6e-4 KL on the GPU.
+
+Decision unchanged until a rot4/turbo3 codec is measured the same way: **f16
+stays opt-in**, rot4 stays behind the same gate. A codec now has to beat 0.098
+mean KL, not 6.4e-7.
 
 ## The serial forward path does not implement the indexer (found in the T1 parity work)
 

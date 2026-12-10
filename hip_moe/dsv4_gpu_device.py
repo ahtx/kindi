@@ -102,6 +102,15 @@ class DevEngine(ResidentEngine):
             self.row0.append(nrows)
             nrows += 128 + self.cap[l]
         self.KVH = int(os.environ.get("KINDI_KV_F16", "0"))
+        # KINDI_DSV4_KV_SRC=1: keep the pre-write source values for the layers in
+        # KINDI_DSV4_KV_SRC_LAYERS, so a dump can compare stored vs source *within
+        # one run*. Without it, a later layer's rows differ between the f32 and
+        # f16 runs simply because its inputs already differ upstream, which hides
+        # whether the write kernel itself is exact.
+        self._kvsrc_on = os.environ.get("KINDI_DSV4_KV_SRC") == "1"
+        self._kvsrc_layers = {int(v) for v in os.environ.get("KINDI_DSV4_KV_SRC_LAYERS", "2").split(",")
+                              if v.strip()}
+        self._kvsrc = {}
         self.RADIX_TOPK = int(os.environ.get("KINDI_TOPK_RADIX", "1"))
         self.IDX_W = int(os.environ.get("KINDI_IDX_WARP", "0"))
         self.Dcache = D(nrows * HD, t=cp.float16 if self.KVH else cp.float32)
@@ -246,6 +255,10 @@ class DevEngine(ResidentEngine):
             L.fn("k160_rope")((1,), (32,), A(self.Dkv, 1, HD, RD, a["fc"], pos, 0))
             if dbg and l == DBGL:
                 self._dbg["kv"] = cp.asnumpy(self.Dkv).copy()
+            _ks = None
+            if self._kvsrc_on and l in self._kvsrc_layers:
+                _ks = self._kvsrc.setdefault(l, {"attn": [], "comp": []})
+                _ks["attn"].append(cp.asnumpy(self.Dkv).copy())
             Dc = self.Dcache[self.row0[l] * HD:]
             L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, self.Dkv, 128, pos, HD, self.KVH))
             if a["ratio"]:
@@ -272,6 +285,8 @@ class DevEngine(ResidentEngine):
                                                        self.Dq, self.Ds, self.Da, HD, eps, 0))
                     L.fn("k160_rope")((1,), (32,), A(self.Dcpool, 1, HD, RD, a["fc"],
                                                      pos + 1 - r, 0))
+                    if _ks is not None:
+                        _ks["comp"].append(cp.asnumpy(self.Dcpool).copy())
                     if dbg and l == DBGL:
                         self._dbg["pooled_rope"] = cp.asnumpy(self.Dcpool).copy()
                         self._dbg["ncomp"] = np.array([self._ncomp[l]])
@@ -329,6 +344,13 @@ class DevEngine(ResidentEngine):
                                                    NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
             if dbg and l == DBGL:
                 self._dbg["o_pre"] = cp.asnumpy(self.Do).copy()
+                self._dbg["sink"] = cp.asnumpy(a["sink"]).copy()
+                self._dbg["hd"] = np.array([HD])
+                self._dbg["win"] = np.array([128])
+                self._dbg["pos"] = np.array([pos])
+                # the value the attention call above actually used (the earlier
+                # dump inside the compressor block is one behind, pre-increment)
+                self._dbg["ncomp"] = np.array([self._ncomp[l]])
             L.fn("k160_rope")((NH,), (32,), A(self.Do, NH, HD, RD, a["fc"], pos, 1))
             if dbg and l == DBGL:
                 self._dbg["o"] = cp.asnumpy(self.Do).copy()
@@ -427,6 +449,35 @@ class DevEngine(ResidentEngine):
             # the MTP consumes the target's HC state before the output HC head
             return lgs, cp.asnumpy(self.Dh).copy()
         return lgs
+
+    def kv_rows(self, layer):
+        """The cache rows this layer holds now: the 128 attention rows (row p is
+        position p) followed by the `_ncomp[layer]` compressed rows. One flat
+        buffer holds every layer, so a layer starts at `row0[layer] * HD`."""
+        a = self.row0[layer]
+        n = 128 + self._ncomp[layer]
+        return cp.asnumpy(self.Dcache[a * HD:(a + n) * HD]).reshape(n, HD)
+
+    def kv_dump(self, path, layer=0):
+        """Save one layer's KV rows to .npy (KINDI_KV_F16=0 -> float32, =1 ->
+        float16) so the two write paths can be compared bit for bit. With
+        KINDI_DSV4_KV_SRC=1 it also saves the pre-write source rows to
+        <path minus .npy>.src.npz, which separates the write kernel from any
+        difference inherited from upstream layers."""
+        rows = self.kv_rows(layer)
+        np.save(path, rows)
+        print("kv dump: layer %d %d rows x %d (%s) -> %s"
+              % (layer, rows.shape[0], rows.shape[1], rows.dtype, path), flush=True)
+        s = self._kvsrc.get(layer)
+        if s is not None:
+            zero = np.zeros((0, HD), np.float32)
+            sp = path[:-4] + ".src.npz" if path.endswith(".npy") else path + ".src.npz"
+            np.savez(sp,
+                     attn=np.stack(s["attn"]) if s["attn"] else zero,
+                     comp=np.stack(s["comp"]) if s["comp"] else zero)
+            print("kv src: layer %d attn %d comp %d -> %s"
+                  % (layer, len(s["attn"]), len(s["comp"]), sp), flush=True)
+        return rows
 
     def _vbufs(self, T):
         """T-sized work buffers for verify(), allocated once per T."""
@@ -1055,6 +1106,9 @@ def main():
     ap.add_argument("--maxpos", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=0)
     ap.add_argument("--dump", default="", help="save the per-position logits to this .npy")
+    ap.add_argument("--kv-dump", default="", help="save KV cache rows to <prefix>.l<N>.npy after the run "
+                    "(KINDI_KV_F16=0 stores float32, =1 float16; the P1-2 write-path diff)")
+    ap.add_argument("--kv-layer", default="0", help="comma-separated layers whose rows --kv-dump saves")
     a = ap.parse_args()
     ids = [int(v) for v in a.ids.split(",") if v.strip()]
     e = DevEngine(a.model, xstore_gb=a.xs, maxpos=a.maxpos)
@@ -1123,6 +1177,9 @@ def main():
     if a.dump and dumps:
         np.save(a.dump, np.stack(dumps, axis=0))
         print("logits saved: %s %s" % (a.dump, np.stack(dumps, axis=0).shape), flush=True)
+    if a.kv_dump:
+        for l in [int(v) for v in a.kv_layer.split(",") if v.strip()]:
+            e.kv_dump("%s.l%d.npy" % (a.kv_dump, l), layer=l)
     if e.xs is not None:
         st, sec = e.xs.stats()
         print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
