@@ -88,6 +88,15 @@ class DevEngine(ResidentEngine):
         self.Dck = D(1024)
         self.Dcg = D(1024)
         self.Dcpool = D(HD)
+        self.TOPK = int(os.environ.get("KINDI_IDX_TOPK", self.c.get("indexer_top_k", 0)))
+        self.Dlkv = D(256)
+        self.Dlsc = D(256)
+        self.Dlp = D(128)
+        self.Dlq = D(8192)
+        self.Dlw = D(64)
+        self.Dlscore = D(self.cap and max(self.cap) or 4096)
+        self.Dcidx = D(self.TOPK or 1, t=cp.int32)
+        self._lid = {}
         self.Dhe = D(NE // NE * 6 * FD) if False else D(6 * FD)
         self.Dq_he = D(6 * FD, t=cp.int8)
         self.Ds_he = D(6 * FD // 32)
@@ -144,6 +153,13 @@ class DevEngine(ResidentEngine):
             d["cgate"] = self._raw(p + "attn_compressor_gate.weight")
             d["ape"] = cp.asarray(a["c_ape"].numpy())
             d["cnorm"] = cp.asarray(a["c_norm"].numpy())
+            if r == 4 and self.TOPK:
+                d["lid_wkv"] = self._raw(p + "indexer_compressor_kv.weight")
+                d["lid_wgate"] = self._raw(p + "indexer_compressor_gate.weight")
+                d["lid_ape"] = cp.asarray(a["lid_ape"].numpy())
+                d["lid_norm"] = cp.asarray(a["lid_norm"].numpy())
+                d["idx_q_b"] = self._raw(p + "indexer.attn_q_b.weight")
+                d["idx_proj"] = self._raw(p + "indexer.proj.weight")
         self._attrs_d[l] = d
         return d
 
@@ -162,6 +178,7 @@ class DevEngine(ResidentEngine):
         pos = self.pos
         if pos == 0:
             self._ncomp = [0] * c["n_layer"]
+            self._lid = {}
         Dh, Dh2 = self.Dh, self.Dh2
         self._lay = [] if os.environ.get("KINDI_DEVDBG_LAYERS") else None
         DBGL = int(os.environ.get("KINDI_DEVDBG_LAYER", "0"))
@@ -467,10 +484,57 @@ class DevEngine(ResidentEngine):
                             Dc, po, 128 + self._ncomp[l], HD))
                         self._ncomp[l] += 1
                         assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
+                if self.TOPK and a["ratio"] == 4:
+                    ld = self._lid.get(l)
+                    if ld is None:
+                        ld = self._lid[l] = dict(kv=cp.zeros(8 * 256, cp.float32),
+                                                 score=cp.full(8 * 256, -np.inf, np.float32),
+                                                 keys=cp.zeros(self.cap[l] * 128, cp.float32), n=0)
+                    K.gemmF16B(a["lid_wkv"], 256, H, v["xn"][t * H:], self.Dlkv, 1, 256)
+                    K.gemmF16B(a["lid_wgate"], 256, H, v["xn"][t * H:], self.Dlsc, 1, 256)
+                    lslot = 4 + (pos % 4)
+                    L.fn("k160_comp_write")((1,), (256,), A(ld["kv"], ld["score"], self.Dlkv,
+                                                           self.Dlsc, a["lid_ape"][pos % 4], lslot, 256))
+                    if (pos + 1) % 4 == 0:
+                        L.fn("k160_comp_pool")((1,), (128,), A(ld["kv"], ld["score"], self.Dlp,
+                                                              128, 256, 8, 1))
+                        L.fn("k160_comp_shift")((4,), (256,), A(ld["kv"], ld["score"], 1024))
+                        L.fn("k160_rmsq8")((1,), (256,), A(self.Dlp, a["lid_norm"], self.Dlp,
+                                                           v["qx"][t * H:], v["sx"][t * H // 32:],
+                                                           v["ax"][t * H // 32:], 128, eps, 0))
+                        L.fn("k160_rope")((1,), (32,), A(self.Dlp, 1, 128, 64, a["fc"], pos - 3, 0))
+                        L.fn("k160_row_write")((1,), (256,), A(ld["keys"], self.Dlp, ld["n"], 128))
+                        ld["n"] += 1
                 L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, v["kv"][t * HD:], 128, pos, HD))
-                L.fn("k160_attn")((NH,), (128,), A(
-                    v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
-                    NH, HD, 128, pos, HD ** -0.5, self._ncomp[l]))
+                nsel = -1
+                if self.TOPK and a["ratio"] == 4:
+                    ld = self._lid[l]
+                    nk = ld["n"]
+                    # engage as soon as the selection can bound the attention
+                    if nk > self.TOPK:
+                        K.gemmT8B(a["idx_q_b"], 8192, 1024, v["q1024"][t * 1024:],
+                                  v["s1024"][t * 32:], self.Dlq, 1, 8192)
+                        L.fn("k160_rope")((64,), (32,), A(self.Dlq, 64, 128, 64, a["fc"], pos, 0))
+                        K.gemmF16B(a["idx_proj"], 64, H, v["xn"][t * H:], self.Dlw, 1, 64)
+                        L.fn("k160_idx_score")((nk,), (128,), A(
+                            self.Dlq, ld["keys"], self.Dlw, self.Dlscore, 64, nk, 128,
+                            1.0 / (128.0 * 64) ** 0.5))
+                        if os.environ.get("KINDI_IDX_HOST"):
+                            sc = cp.asnumpy(self.Dlscore[:nk])
+                            sel = np.sort(np.argpartition(-sc, self.TOPK - 1)[:self.TOPK])
+                            self.Dcidx[:self.TOPK] = cp.asarray(sel.astype(np.int32))
+                        else:
+                            L.fn("k160_topk")((1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
+                        nsel = self.TOPK
+                        self.idx_calls = getattr(self, "idx_calls", 0) + 1
+                if nsel >= 0:
+                    L.fn("k160_attn_idx")((NH,), (128,), A(
+                        v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
+                        NH, HD, 128, pos, HD ** -0.5, self.Dcidx, nsel))
+                else:
+                    L.fn("k160_attn")((NH,), (128,), A(
+                        v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
+                        NH, HD, 128, pos, HD ** -0.5, self._ncomp[l]))
                 L.fn("k160_rope")((NH,), (32,), A(v["o"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 1))
                 K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
                           v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
@@ -652,6 +716,7 @@ def main():
             st, sec = e.xs.stats()
             print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
                   % (st[3], st[11] / 1e6, st[15], st[5], st[10], sec[0], sec[1]), flush=True)
+        print("indexer: %d selections of top-%d" % (getattr(e, "idx_calls", 0), e.TOPK), flush=True)
         e.close()
         return
     for step, tok in enumerate(ids[:a.max]):

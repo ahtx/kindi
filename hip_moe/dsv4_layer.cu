@@ -232,6 +232,102 @@ extern "C" __global__ void k160_comp_shift(float* kv, float* score, int rw) {
     score[i] = score[rw + i];
 }
 
+/* indexer score[j] = sum_h relu(dot(q[h], k[j])) * w[h] * ws; q [nh,d], k [nk,d] */
+extern "C" __global__ void k160_idx_score(const float* q, const float* k, const float* w,
+                                          float* score, int nh, int nk, int d, float ws) {
+    __shared__ float red[128];
+    const int j = blockIdx.x, t = threadIdx.x;
+    if (j >= nk) return;
+    const float* kj = k + (long long)j * d;
+    float s = 0.f;
+    for (int h = 0; h < nh; h++) {
+        const float* qh = q + (long long)h * d;
+        float p = 0.f;
+        for (int i = t; i < d; i += blockDim.x) p = fmaf(qh[i], kj[i], p);
+        red[t] = p;
+        __syncthreads();
+        for (int o = 64; o > 0; o >>= 1) { if (t < o) red[t] += red[t + o]; __syncthreads(); }
+        s = fmaf(fmaxf(red[0], 0.f), w[h] * ws, s);
+        __syncthreads();
+    }
+    if (t == 0) score[j] = s;
+}
+
+/* indexed attention: window rows (pos-r)%win, then compressed rows cidx[0..nsel) */
+extern "C" __global__ void k160_attn_idx(const float* q, const float* cache, const float* sink,
+                                         float* o, int nh, int hd, int win, int pos, float scale,
+                                         const int* cidx, int nsel) {
+    __shared__ float red[128];
+    const int h = blockIdx.x, t = threadIdx.x;
+    const int n = min(pos + 1, win);
+    const int ntot = n + nsel;
+    const float* qh = q + (long long)h * hd;
+    const int per = hd / blockDim.x;
+    float qv[8], acc[8];
+    for (int k = 0; k < per; k++) { qv[k] = qh[t + k * blockDim.x]; acc[k] = 0.f; }
+    float mx = -1e30f, den = 0.f;
+    for (int r = 0; r < ntot; r++) {
+        const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)cidx[r - n];
+        const float* kr = cache + row * hd;
+        float p = 0.f;
+        for (int k = 0; k < per; k++) p = fmaf(qv[k], kr[t + k * blockDim.x], p);
+        red[t] = p;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
+        const float pp = red[0] * scale;
+        const float m2 = fmaxf(mx, pp);
+        const float e1 = __expf(mx - m2), e2 = __expf(pp - m2);
+        den = den * e1 + e2;
+        for (int k = 0; k < per; k++)
+            acc[k] = fmaf(e2, kr[t + k * blockDim.x], acc[k] * e1);
+        mx = m2;
+    }
+    const float m2 = fmaxf(mx, sink[h]);
+    const float e1 = __expf(mx - m2), e2 = __expf(sink[h] - m2);
+    den = den * e1 + e2;
+    for (int k = 0; k < per; k++) {
+        const int d = t + k * blockDim.x;
+        o[(long long)h * hd + d] = acc[k] * e1 / den;
+    }
+}
+
+/* top-k of score[0..n) into idx[0..k) (order irrelevant for softmax attention);
+ * one block, repeated max-selection with masking. k is small (512). */
+extern "C" __global__ void k160_topk(float* score, int n, int k, int* idx) {
+    __shared__ float red[256];
+    __shared__ int ridx[256];
+    const int t = threadIdx.x;
+    for (int s = 0; s < k; s++) {
+        float best = -1e30f;
+        int bi = -1;
+        for (int i = t; i < n; i += blockDim.x) if (score[i] > best) { best = score[i]; bi = i; }
+        red[t] = best; ridx[t] = bi;
+        __syncthreads();
+        for (int o = 128; o > 0; o >>= 1) {
+            if (t < o && red[t + o] > red[t]) { red[t] = red[t + o]; ridx[t] = ridx[t + o]; }
+            __syncthreads();
+        }
+        if (t == 0) { idx[s] = ridx[0]; score[ridx[0]] = -1e30f; }
+        __syncthreads();
+    }
+    /* ascending index order, so the attention sums in the same order as the host path */
+    __shared__ int sid[512];
+    for (int i = t; i < k; i += blockDim.x) sid[i] = idx[i];
+    __syncthreads();
+    for (int size = 2; size <= k; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = t; i < k; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool asc = ((i & size) == 0);
+                    if ((sid[i] > sid[j]) == asc) { const int tmp = sid[i]; sid[i] = sid[j]; sid[j] = tmp; }
+                }
+            }
+            __syncthreads();
+        }
+    for (int i = t; i < k; i += blockDim.x) idx[i] = sid[i];
+}
+
 /* y += x */
 extern "C" __global__ void k160_add(float* y, const float* x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
