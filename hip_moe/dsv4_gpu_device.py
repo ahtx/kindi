@@ -796,9 +796,11 @@ def main():
     ap.add_argument("--xs", type=float, default=28.0)
     ap.add_argument("--maxpos", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=0)
+    ap.add_argument("--dump", default="", help="save the per-position logits to this .npy")
     a = ap.parse_args()
     ids = [int(v) for v in a.ids.split(",") if v.strip()]
     e = DevEngine(a.model, xstore_gb=a.xs, maxpos=a.maxpos)
+    dumps = []
     t0 = time.time()
     if a.chunk >= 1:
         for s in range(0, len(ids[:a.max]), a.chunk):
@@ -808,11 +810,24 @@ def main():
             t1 = time.time()
             lgs = e.verify(chunk)
             dt = time.time() - t1
+            if a.dump:
+                dumps.append(np.asarray(lgs, dtype=np.float32))
             for j in range(len(chunk)):
                 top = torch.topk(lgs[j], 5)
                 print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f acq %.2f attn %.2f moe %.2f rest %.2f head %.2f)"
                       % (s + j, chunk[j], int(top.indices[0]), top.indices.tolist(), dt / len(chunk),
                          e.t_up, e.t_acq, e.t_attn, e.t_moe, e.t_ffnrest, e.t_head), flush=True)
+        if getattr(e, "_xcb", None) is not None:
+            hh, hm = e._xchit, e._xcmiss
+            print("expert VRAM cache: %d hits / %d misses (%.0f%%), fills %d, one-shot %d, "
+                  "%d slots (%.2f per layer)"
+                  % (hh, hh + hm, 100.0 * hh / max(1, hh + hm), getattr(e, "_xcfill", 0),
+                     getattr(e, "_xcnoadmit", 0), e._xcn, e._xcn / 43.0), flush=True)
+        try:
+            free, total = cp.cuda.runtime.memGetInfo()
+            print("VRAM free %.2f / %.2f GiB" % (free / 2 ** 30, total / 2 ** 30), flush=True)
+        except Exception:
+            pass
         if e.xs is not None:
             st, sec = e.xs.stats()
             print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
@@ -826,6 +841,9 @@ def main():
                      **{"l%d_logits" % l: np.concatenate([a for a, _ in v]) for l, v in tr.items()},
                      **{"l%d_x" % l: np.concatenate([b for _, b in v]) for l, v in tr.items()})
             print("trace saved: %d layers" % len(tr), flush=True)
+        if a.dump and dumps:
+            np.save(a.dump, np.concatenate(dumps, axis=0))
+            print("logits saved: %s %s" % (a.dump, np.concatenate(dumps, axis=0).shape), flush=True)
         e.close()
         return
     for step, tok in enumerate(ids[:a.max]):
@@ -835,10 +853,15 @@ def main():
         t1 = time.time()
         lg = e.forward(tok)
         dt = time.time() - t1
+        if a.dump:
+            dumps.append(np.asarray(lg, dtype=np.float32))
         top = torch.topk(lg, 5)
         print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f = cp %.2f h2d %.2f sync %.2f)"
               % (step, tok, int(top.indices[0]), top.indices.tolist(), dt, e.t_up,
                  e.t_cp, e.t_h2d, e.t_sy), flush=True)
+    if a.dump and dumps:
+        np.save(a.dump, np.stack(dumps, axis=0))
+        print("logits saved: %s %s" % (a.dump, np.stack(dumps, axis=0).shape), flush=True)
     if e.xs is not None:
         st, sec = e.xs.stats()
         print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"

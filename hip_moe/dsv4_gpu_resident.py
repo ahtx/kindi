@@ -159,13 +159,42 @@ class ResidentEngine(BaseEngine):
         rg = Q.nbytes(tyg, cols) * rows
         rd = Q.nbytes(tyd, dcols) * drows
         per = 2 * rg + rd
-        self._xcn = max(1, int(mb * 1e6) // per)
+        want = int(mb * 1e6)
+        # the dense trunk uploads lazily, so init-time "free" is still ~the whole
+        # card: reserve what the trunk will take (computed from the GGUF) plus
+        # 1 GiB for the KV cache at 64K and kernel workspaces, and never exceed it
+        dense = 0
+        for name, (ne, ty, _) in self.W.t.items():
+            if "_exps.weight" in name:
+                continue
+            n = 1
+            for d in ne:
+                n *= int(d)
+            try:
+                dense += int(Q.nbytes(ty, n))
+            except Exception:
+                dense += n * 4
+        _, total = cp.cuda.runtime.memGetInfo()
+        reserve = int(float(os.environ.get("KINDI_EXPERT_CACHE_RESERVE_MB", "0")) * 1e6)
+        if reserve <= 0:
+            reserve = dense + 1024 * 10 ** 6
+        cap = max(per, int(total) - reserve)
+        if want > cap:
+            print("expert VRAM cache: capping %d MB -> %d MB (%.1f GB card, %.2f GB dense, "
+                  "%.2f GB reserved)"
+                  % (want // 10 ** 6, cap // 10 ** 6, total / 1e9, dense / 1e9,
+                     reserve / 1e9), flush=True)
+            want = cap
+        self._xcn = max(1, want // per)
         self._xcb = {"g": cp.zeros(self._xcn * rg, cp.uint8),
                      "u": cp.zeros(self._xcn * rg, cp.uint8),
                      "d": cp.zeros(self._xcn * rd, cp.uint8)}
         self._xcrg, self._xcrd = rg, rd
-        self._xcm = OrderedDict()
-        self._xcslot = 0
+        self._xcm = OrderedDict()     # (layer, expert) -> slot, admitted (second touch) only
+        self._xccnt = {}              # (layer, expert) -> selections seen
+        self._xcslot = 0              # next never-used slot
+        self._xcfill = 0
+        self._xcnoadmit = 0
         self._xchit = self._xcmiss = 0
         print("expert VRAM cache: %d slots (%.0f MB)" % (self._xcn, self._xcn * per / 1e6), flush=True)
 
@@ -194,43 +223,70 @@ class ResidentEngine(BaseEngine):
         tot_g = rg * nt
         tot_d = rd * nt
         if self._xcb is not None and nt <= self._xcn:
-            # VRAM expert cache: misses are read into their cache slot, every expert
-            # is then a device-to-device copy into the slab (a hit never touches PCIe)
-            slots, fresh = [], []
+            # VRAM expert cache: an expert enters VRAM only on its second selection
+            # (one-shot experts go straight into the slab), a hit is a D2D copy, and
+            # an eviction reuses the evicted key's own slot.
+            slots, state = [], []          # state: "hit" | "fill" | "slab"
             for eid in ids:
                 key = (l, eid)
                 s = self._xcm.get(key)
-                if s is None:
-                    if len(self._xcm) >= self._xcn:
-                        self._xcm.popitem(last=False)
-                    s = self._xcslot
-                    self._xcslot = (s + 1) % self._xcn
-                    self._xcm[key] = s
-                    self._xcmiss += 1
-                    fresh.append(True)
-                else:
+                if s is not None:
                     self._xcm.move_to_end(key)
                     self._xchit += 1
-                    fresh.append(False)
+                    slots.append(s)
+                    state.append("hit")
+                    continue
+                self._xcmiss += 1
+                if len(self._xccnt) > 200000:
+                    self._xccnt.clear()
+                c = self._xccnt.get(key, 0) + 1
+                self._xccnt[key] = c
+                if c < 2:
+                    self._xcnoadmit += 1
+                    slots.append(-1)
+                    state.append("slab")
+                    continue
+                if len(self._xcm) >= self._xcn:
+                    _, s = self._xcm.popitem(last=False)   # reuse the evicted slot
+                else:
+                    s = self._xcslot
+                    self._xcslot = (s + 1) % self._xcn
+                self._xcm[key] = s
+                self._xcfill += 1
                 slots.append(s)
-            pin, cap = self.K._pin(max(rg, rd))
+                state.append("fill")
+            # stage every host read at its own offset: reusing one pin buffer while
+            # the async H2D is still reading it clobbers the in-flight copy
+            ptr, cap = self.K._pin(2 * tot_g + tot_d)
+            offs = (0, tot_g, 2 * tot_g)
+            for m, nb in ((0, rg), (1, rg), (2, rd)):
+                o = offs[m]
+                for k in range(nt):
+                    if state[k] != "hit":
+                        self.plib.dsv4_pcopy(ctypes.c_void_p(ptr + o + k * nb),
+                                             ctypes.c_void_p(ptrs[3 * k + m]), nb)
+            t1 = time.perf_counter()
             for m, nb, nm in ((0, rg, "g"), (1, rg, "u"), (2, rd, "d")):
                 buf = self._xcb[nm]
+                slab = (wg, wu, wd)[m]
+                o = offs[m]
                 for k in range(nt):
-                    if not fresh[k]:
+                    if state[k] == "fill":
+                        dst = int(buf.data.ptr) + slots[k] * nb
+                    elif state[k] == "slab":
+                        dst = int(slab.data.ptr) + k * nb
+                    else:
                         continue
-                    self.plib.dsv4_pcopy(ctypes.c_void_p(pin), ctypes.c_void_p(ptrs[3 * k + m]), nb)
                     self.rt.hip.hipMemcpyAsync(
-                        ctypes.c_void_p(int(buf.data.ptr) + slots[k] * nb),
-                        ctypes.c_void_p(pin), ctypes.c_size_t(nb), self.memcpy_h2d, None)
-            t1 = time.perf_counter()
+                        ctypes.c_void_p(dst), ctypes.c_void_p(ptr + o + k * nb),
+                        ctypes.c_size_t(nb), self.memcpy_h2d, None)
             cp.cuda.Stream.null.synchronize()
             t2 = time.perf_counter()
             for m, (slab, nb) in enumerate(((wg, rg), (wu, rg), (wd, rd))):
-                nm = "gud"[m]
-                buf = self._xcb[nm]
+                buf = self._xcb["gud"[m]]
                 for k in range(nt):
-                    slab[k * nb:(k + 1) * nb] = buf[slots[k] * nb:(slots[k] + 1) * nb]
+                    if state[k] != "slab":
+                        slab[k * nb:(k + 1) * nb] = buf[slots[k] * nb:(slots[k] + 1) * nb]
             t3 = time.perf_counter()
             t_cp += t1 - t0; t_h2d += t2 - t1; t_sy += t3 - t2
         elif os.environ.get("KINDI_STAGE", "pinned") == "pageable":

@@ -1115,19 +1115,99 @@ once, then run its token chunks), and a VRAM expert cache for decode.
 Token-major saturates at chunk ~256 because each layer's union is already the
 whole layer. Beyond that only layer-major ordering reduces traffic.
 
-## VRAM expert cache (scaffolding in, not yet correct)
+## VRAM expert cache (fixed, bit-identical, +44% decode)
 
-`KINDI_EXPERT_CACHE_MB=N` allocates an LRU cache of expert slabs keyed by
-(layer, expert): a miss is read into its cache slot, every expert is then a
-device-to-device copy into the per-layer slab, so a hit never touches PCIe.
+`KINDI_EXPERT_CACHE_MB=N` keeps expert slabs in VRAM keyed by (layer, expert):
+an admitted expert is a device-to-device copy into the per-layer slab, so a hit
+never touches PCIe.
 
-State: the plumbing runs (slots assigned, misses counted, host copies issued)
-but the model output is wrong (pos 0 argmax 62296 instead of 201), which looks
-like a slab filled with zeros. The same H2D-into-cache + D2D-to-slab sequence
-passes in isolation on the null stream, so the fault is in the wiring, not the
-primitive. Kept off by default (`KINDI_EXPERT_CACHE_MB` unset); the next step is
-to compare slab bytes against the host bytes after the fill.
+Two bugs and one policy fault, all fixed:
 
-Why it is worth finishing: Moksha measured the equivalent pinning on the CPU
-tier at +7.7% decode with bit-identical logits, and a cache-only change cannot
-move the output by construction.
+1. **Shared pin buffer clobbered by the async H2D.** The first version reused one
+   pinned staging buffer while `hipMemcpyAsync` was still reading it, so each
+   next expert overwrote the in-flight copy -> garbage logits. The working path
+   stages every expert at its own offset and syncs once. Fixed; identical now.
+2. **Eviction wrote into a rotating slot, not the evicted key's slot.** Under a
+   non-sequential access order that would alias a live key and return the wrong
+   expert. Eviction now reuses the evicted entry's own slot.
+3. **It filled every miss and could exceed VRAM.** 6-10 GB requests silently
+   paged (worse: 0.309-0.362 s/token than 4 GB at 0.297). Now:
+   - an expert enters VRAM only on its **second** selection; one-shot experts go
+     straight into the slab (1977 one-shot selections skipped in the 48-token run)
+   - the cache is capped at `total VRAM - dense bytes - 1 GiB` (the dense trunk
+     uploads lazily, so init-time "free" is misleading); the cap kept 1.16 GiB
+     free and made 4/10 GB requests all resolve to the same 3076 MB, same speed.
+
+Measured, 48 greedy tokens from the 167-token prompt (decode `--chunk 1`), RX 6700 XT:
+
+| cache | slots | hits | fills | s/token | tok/s |
+|---|---|---|---|---|---|
+| off | - | - | - | 0.407 | 2.46 |
+| 2 GB | 289 | 59% | 3114 | 0.308 | 3.25 |
+| 4 GB (capped 3.0 GB) | 434 | 69% | 1903 | **0.282** | **3.55** |
+
+Correctness: full logits dumped for 48 positions, cache on vs off ->
+`array_equal True`, max |diff| 0.000e+00, argmax 48/48 (also 64/64 on a
+chunk-64 prefill run). The win is real and cannot move the output.
+
+An oversized cache is not free even inside VRAM: DwarfStar's own SSD-streaming
+guide warns "an oversized expert cache can displace those weights and slow
+decoding. More cache helps only while the rest of the working set still fits" -
+measured here as the 6-10 GB slowdown.
+
+Next lever for this cache is not more slots but a **per-layer hot list** (top-N
+by selection frequency, shipped statically) instead of a global LRU, which is
+what DwarfStar ships (`ds4_streaming_hotlist.inc`, "sorted by hits/weight").
+The online router is not a predictor: it selects, it does not look ahead.
+Hash-routed layers 0-2 are the exception - their expert set is a deterministic
+function of the token id (`ffn_gate_tid2eid`), so for prefill their union is
+known before the forward, and in decode the next token's hash-layer experts are
+known the moment the token is sampled. That is exact prefetch, not prediction.
+
+## Public sources (checked 2026-12) and what they change
+
+Primary sources: the official `deepseek-ai/DeepSeek-V4-Flash-0731` model card
+(arXiv 2606.19348), `0xSero/DeepSeek-V4-Flash-180B` (the REAP K160 recipe),
+`shi0203/DeepSeek-V4-Flash-0731-K160-REAP-GGUF` (the exact compact-GGUF
+conversion path), and `antirez/ds4` (DwarfStar, a standalone V4/V4.1 engine with
+ROCm/CUDA/Metal backends).
+
+Confirmed facts:
+
+- V4-Flash-0731: 43 layers, hidden 4096, 1 shared + **6 routed** experts per
+  token, 1M context, and **DSpark MTP attached to the same checkpoint**
+  (`--speculative-config '{"method":"dspark","num_speculative_tokens":7}'` in
+  the official vLLM recipe; SGLang `--speculative-algorithm DSPARK`).
+- Our file is REAP K160 (`reap.enabled True`, `keep_count 160` on all 43
+  layers, `reap.layout ds4-compact-v1`): 256 -> 160 routed experts, top-6
+  unchanged, expert ids remapped. The hash layers 0-2 carry a remapped
+  `ffn_gate_tid2eid` (verified max value 159, no stale 256-space indices), so
+  their deterministic routing is intact. **No engram keys, no engram tensors.**
+- The routed experts are natively MXFP4 in the official checkpoint (96% of the
+  weights); community GGUFs that requantize them introduce 5-30% weight error,
+  and this Q2_XXS file is a heavy requant. Quality must be judged against the
+  same file on another engine, not against the BF16/MXFP4 original.
+- Engram is a separate DeepSeek paper/module and is **not** in V4-Flash. It is
+  in V4.1: 2 layers (1 and 14), 4-gram hashing, 8 heads x 24 columns x 256 dim,
+  264-byte rows. The tables are external files referenced by path/offset, not
+  GGUF payload; DwarfStar reads them through an uncached fd, one row at a time
+  ("no whole table allocation", tables stay on disk in every mode) and has an
+  explicit dead/masked path (`DS4_ENGRAM_DEAD = -1`, "the graph must suppress
+  Engram at masked positions"). So running 4.1 without engram is supported by
+  construction: mask every position, skip the lookups, accept the loss on
+  static-memory patterns. Our 96 GB 4.1 file does not ship the tables, and its
+  in-file tensor names differ from dsv41.py's (`engram_wkv`/`engram_q`/`engram_k`
+  vs `engram_kv`/`engram_gate`), so the CPU-first 4.1 track should start with
+  the engram module off until those tables exist.
+- DwarfStar's SSD-streaming guidance matches our measurements: "an oversized
+  expert cache can displace those weights and slow decoding"; it ships a
+  measured per-layer hot list instead of a plain LRU; and for prefill it reads
+  selected experts in *file order*, combining adjacent reads, while single-token
+  decode keeps its original read order "which avoids a slowdown with small
+  expert caches". The read-order sort is a cheap change for our xstore.
+- DwarfStar's MTP evidence: MTP2 roughly doubles decode at long context on a
+  DGX Spark (24.4 tok/s at 200K), and `--mtp` raised Qwen4-35B from 71 -> 105
+  tok/s on an M5 Max. On our CPU track the measured acceptance was lower
+  (0.50-0.62 accepted per round, K=1..5); on the GPU the question is whether
+  drafting cost (0.07 s/step, CPU) stays below the accepted-token saving, so it
+  needs a direct measurement before it becomes a default.
