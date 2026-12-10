@@ -341,6 +341,73 @@ extern "C" __global__ void k160_topk(float* score, int n, int k, int* idx) {
     for (int i = t; i < k; i += blockDim.x) idx[i] = sid[i];
 }
 
+/* k-th largest by radix select over monotonic float keys: O(4n) reads instead of
+ * the O(k*n) scan above. Fills idx with k indices in ascending order (ties at the
+ * k boundary may pick different indices than k160_topk; the selected values match).
+ * Requires n >= k. score is not modified. */
+extern "C" __global__ void k160_topk_radix(const float* score, int n, int k, int* idx) {
+    __shared__ int hist[256];
+    __shared__ unsigned pre, premask, thresh;
+    __shared__ int nless, ntake, cnt;
+    __shared__ int sid[512];
+    const int t = threadIdx.x;
+    if (t == 0) { pre = 0; premask = 0; nless = 0; }
+    __syncthreads();
+    const int rank = k - 1;  /* 0-based rank among keys ascending (= scores descending) */
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        if (t < 256) hist[t] = 0;
+        __syncthreads();
+        for (int i = t; i < n; i += blockDim.x) {
+            const unsigned u = __float_as_uint(score[i]);
+            const unsigned m = u ^ ((((int)u) >> 31) | 0x80000000u);  /* ascending in m */
+            const unsigned key = ~m;                                 /* ascending in key = descending in score */
+            if ((key & premask) == pre) atomicAdd(&hist[(key >> sh) & 0xFF], 1);
+        }
+        __syncthreads();
+        if (t == 0) {
+            int cum = nless, bin = 0;
+            for (int b = 0; b < 256; b++) {
+                if (cum <= rank && rank < cum + hist[b]) { bin = b; break; }
+                cum += hist[b];
+            }
+            nless = cum;
+            pre |= (unsigned)bin << sh;
+            premask |= 0xFFu << sh;
+            if (sh == 0) { thresh = pre; ntake = k - nless; }
+        }
+        __syncthreads();
+    }
+    if (t == 0) cnt = 0;
+    __syncthreads();
+    for (int i = t; i < n; i += blockDim.x) {
+        const unsigned u = __float_as_uint(score[i]);
+        const unsigned key = ~(u ^ ((((int)u) >> 31) | 0x80000000u));
+        if (key < thresh) { const int s = atomicAdd(&cnt, 1); idx[s] = i; }
+    }
+    __syncthreads();
+    for (int i = t; i < n; i += blockDim.x) {
+        const unsigned u = __float_as_uint(score[i]);
+        const unsigned key = ~(u ^ ((((int)u) >> 31) | 0x80000000u));
+        if (key == thresh) { const int s = atomicAdd(&cnt, 1); if (s < k) idx[s] = i; }
+    }
+    __syncthreads();
+    /* ascending index order, same as k160_topk */
+    for (int i = t; i < k; i += blockDim.x) sid[i] = idx[i];
+    __syncthreads();
+    for (int size = 2; size <= k; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = t; i < k; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const bool asc = ((i & size) == 0);
+                    if ((sid[i] > sid[j]) == asc) { const int tmp = sid[i]; sid[i] = sid[j]; sid[j] = tmp; }
+                }
+            }
+            __syncthreads();
+        }
+    for (int i = t; i < k; i += blockDim.x) idx[i] = sid[i];
+}
+
 /* y += x */
 extern "C" __global__ void k160_add(float* y, const float* x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

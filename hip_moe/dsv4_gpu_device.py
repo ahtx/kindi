@@ -102,6 +102,7 @@ class DevEngine(ResidentEngine):
             self.row0.append(nrows)
             nrows += 128 + self.cap[l]
         self.KVH = int(os.environ.get("KINDI_KV_F16", "0"))
+        self.RADIX_TOPK = int(os.environ.get("KINDI_TOPK_RADIX", "0"))
         self.Dcache = D(nrows * HD, t=cp.float16 if self.KVH else cp.float32)
         kv_mb = nrows * HD * (2 if self.KVH else 4) / 1e6
         print("KV cache: %.1f MB %s at maxpos %d (fp32 %.1f MB, rot4 ~%.1f MB), %d rows"
@@ -314,7 +315,8 @@ class DevEngine(ResidentEngine):
                         sel = np.sort(np.argpartition(-sc, self.TOPK - 1)[:self.TOPK])
                         self.Dcidx[:self.TOPK] = cp.asarray(sel.astype(np.int32))
                     else:
-                        L.fn("k160_topk")((1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
+                        L.fn("k160_topk_radix" if self.RADIX_TOPK else "k160_topk")(
+                            (1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
                     nsel = self.TOPK
                     self.idx_calls = getattr(self, "idx_calls", 0) + 1
             if nsel >= 0:
@@ -613,7 +615,8 @@ class DevEngine(ResidentEngine):
                             sel = np.sort(np.argpartition(-sc, self.TOPK - 1)[:self.TOPK])
                             self.Dcidx[:self.TOPK] = cp.asarray(sel.astype(np.int32))
                         else:
-                            L.fn("k160_topk")((1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
+                            L.fn("k160_topk_radix" if self.RADIX_TOPK else "k160_topk")(
+                                (1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
                         nsel = self.TOPK
                         self.idx_calls = getattr(self, "idx_calls", 0) + 1
                 if nsel >= 0:
