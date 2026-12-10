@@ -120,7 +120,40 @@ allocation, capped by `KINDI_QXG_STAGE_MAX`, refusing below 2,400 MB free.
 
 ---
 
-## P1-1 - rocBLAS expert A/B (resident FP16)
+## P1-1 - rocBLAS resident-FP16 A/B - **REFUTED by the roofline (analysis, not built)**
+
+The plan was: expand the plan's resident experts to FP16 once, then run one
+fused `gemm_ex` per resident expert, gated on prompt-logits KL. The arithmetic
+says it cannot pay on this host, using only measured numbers:
+
+```
+per (expert, token) pair: gate 512x2048 + up 512x2048 + down 2048x512
+                        = 3.15M MAC = 6.3 MFLOP
+per token (8 experts x 40 layers)      = 2.0 GFLOP
+at the measured fp16 ceiling 18.41 TFLOP/s = 0.11 ms per token
+measured device time per token             = 32.7 ms   (tools/kindi_trace.py)
+                                             ^ 0.3%
+```
+
+So the expert *arithmetic* is 0.3% of the device time; the rest is launches,
+copies and waits. Replacing packed kernels with fp16 rocBLAS changes the 0.3%,
+and it is exactly the arithmetic-to-transfer trade that failed twice today
+(staging: 643 MB of faults for 3.4 s of CPU math; mailbox: a deadlock for
+<=27 ms). The same arithmetic also explains the CPU side honestly: 2.0 GFLOP a
+token x 256 tokens = 512 GFLOP, which at the pool's ~150 GFLOP/s is 3.4 s -
+measured `cpu_experts 3.59 s`.
+
+What *would* make it worth building: the model's raw bytes resident in RAM (so
+the expansion does not fault from disk) **and** the CPU pool removed from the
+path. Neither holds on 48 GB, so the experiment is closed by analysis with the
+retest condition stated rather than run.
+
+## P1-3 gate - exercised (`KINDI_HOST_GB`)
+
+| run | result |
+|---|---|
+| `KINDI_HOST_GB=8 KINDI_HOST_STRICT=1` | **refused**: `RuntimeError: host expert memory 13.9 GB exceeds KINDI_HOST_GB=8.0: raise the card budget (lower KINDI_QXG_RESERVE_GB / --reserve), lower the context, or raise the cap` |
+| default (no env) | reports `host experts: 13.9 GB resident for the CPU pool (cap 35.5 GB, RAM - 16 GB)` and runs |
 
 - [ ] Implement the A/B from `docs/ROCBLAS-EXPERTS.md`: expand the plan's
       resident experts to FP16 once, run one fused `gemm_ex` per expert for
