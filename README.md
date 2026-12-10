@@ -25,6 +25,38 @@ RTX 3080. Experimental: Qwen3.8-27B dense ([docs/QWEN27B-DENSE.md](docs/QWEN27B-
 adds the OpenAI Responses API, structured output and chat sessions (`kindi chat` saves sessions in `~/.kindi/state/sessions/` by default; `--no-record` turns this off). The CPU
 engine runs on CPUs without AVX. See the [CHANGELOG](CHANGELOG.md) and the [0.9 speed tests](docs/SPEED.md).
 
+### 2026-12-11 fixes
+
+- Qwen4's Q5_0 PLE table now decodes on the CPU (`fncpu.c` type 6). The CPU
+  run used to spin forever on the first PLE lookup: `decode_block` returned 0
+  values and `block_bytes` 0, so `decode_row` never advanced. The CPU path is
+  covered by `tools/test_fn_q5.c` (builds a known 22-byte block, checks every
+  code and weight; prints `ok`) and by `hip_moe/test_ik_formats.py` on four
+  real `per_layer_token_embd` rows: **0.000e+00 max|d|** against
+  `gguf.quants.dequantize` (the same run is also 0.000e+00 on Q4_K, Q5_K and
+  Q6_K expert rows).
+- `KINDI_QX_DN=32` is no longer forced on gfx8/9/10. K-quant files take 256
+  (`row_dot256_kq`); other files keep 64 on sm_80+ and 32 on RDNA2/low-cost
+  cards, where 32 is valid for Q2_0/IQ4_NL. At 32, `row_dot`/`codes4` has no
+  Q4_K/Q5_K case and decodes those down projections as Q2_0 (measured 0.87
+  relative error against 0.017, silently), which is why the K-quant branch
+  pins 256 before the library is loaded.
+- The NVIDIA `sm80` gates are off on HIP: `torch.cuda.get_device_capability()`
+  reports (10, 3) for gfx1031, so the tensor-core expert, QSA fp16 and pinned
+  stream paths were lighting up on RDNA2. One `_is_sm80()` helper now answers it.
+- The 256-expert qwen4exp calibration profile points at the existing
+  `kindi/qwen4-experts.json` (40 layers x 256). The old name
+  `qwen4moe-experts.json` never existed, so placement fell back to uniform --
+  the cold 3.9 tok/s path, not a kernel limit.
+
+Still open: the card Q5_0 decoder (`qx_gpu.cu`) has no direct GPU test yet; the
+CPU decoder that shares its formula is bit-exact on real PLE rows. MXFP4 experts
+are CPU-only. The local DeepSeek V4.1 file carries IQ1_M experts (type 29), not
+MXFP4, and `moe_cpu.c` still refuses IQ1_M; qwen3moe still needs a GGUF to run.
+The calibration fix is static-only: a default-config production run has not
+been re-measured since the profile name was corrected.
+
+
 ### Measured speed
 
 Every comparison uses the same hardware, the same model file and the same context for both engines. Tokens per

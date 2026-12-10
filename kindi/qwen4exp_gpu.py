@@ -35,6 +35,20 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+
+def _is_sm80(dev):
+    """True only on an NVIDIA device with compute capability >= 8.0.
+
+    torch.cuda.get_device_capability() reports the ROCm (major, minor) on a HIP
+    build, so gfx1031 comes back as (10, 3) and every `>= 8` test -- tensor-core
+    experts, the QSA fp16 path, the pinned-expert stream -- lit up on RDNA2
+    although the hardware has no WMMA/MFMA. Measured in kindi_hip/patches.py:
+    tcx=1 tokens [213613, 86196] against tcx=0 [11751, 264] on the same prompt.
+    The engine answers this itself now, not only when the shim is installed.
+    """
+    return (not getattr(torch.version, "hip", None)) and \
+        torch.cuda.get_device_capability(dev)[0] >= 8
+
 from kindi import moe
 from kindi import qwen4exp_quant as Q
 from kindi import qwen4exp_ref as R
@@ -1325,7 +1339,7 @@ class Model(object):
                 kr = torch.cat([st["ik"][l], kr])
             st["ik"][l] = kr
         if (env("KINDI_QXG_TENSOR_QSA") == "fp16" and kr.shape[0] >= 2 * R.QSA_TOKENS
-                and hd in (128, 256) and nh // nkv <= 16 and torch.cuda.get_device_capability(x.device)[0] >= 8):
+                and hd in (128, 256) and nh // nkv <= 16 and _is_sm80(x.device)):
             try:
                 from kindi.qx_prefill_qsa import selected_attention
             except ModuleNotFoundError as error:
@@ -1362,7 +1376,7 @@ class Model(object):
         TF32; fp16, fp16 inputs with an fp32 softmax"""
         fa = FAST["attn"]
         T, nkv, rep, _ = qg.shape
-        if fa == "qsafa" and hd == 256 and rep == 8 and torch.cuda.get_device_capability(qg.device)[0] >= 8:
+        if fa == "qsafa" and hd == 256 and rep == 8 and _is_sm80(qg.device):
             S = k.shape[0]
             words = (S + 31) // 32
             dv = qg.device
@@ -1432,7 +1446,7 @@ class Model(object):
         if not getattr(self, "stream", False) or T < int(os.environ.get("KINDI_QXG_STREAM_MIN", "64")):
             return None
         cc = self.cache_of.get(l)
-        if cc is None or len(self.devices) != 1 or torch.cuda.get_device_capability(self.devices[0])[0] < 8:
+        if cc is None or len(self.devices) != 1 or not _is_sm80(self.devices[0]):
             return None
         if not getattr(cc, "pinned", False):
             cc.pinned = cc._pin()
@@ -1865,7 +1879,7 @@ class Model(object):
             if _cc is None:
                 _cc = torch.cuda.get_device_capability(dv)
                 self._dev_cc = _cc
-            tcx = getattr(self, "tcx", False) and _cc[0] >= 8
+            tcx = getattr(self, "tcx", False) and _is_sm80(dv)
             xt = None
             if tcx and L.XTILE:                              # the tiled expert GEMM's tile list
                 tl, tstart = xtiles(pstart, L.XT_BN)
@@ -1941,7 +1955,7 @@ class Model(object):
         _cc = getattr(self, '_dev_cc', None)
         if _cc is None:
             _cc = torch.cuda.get_device_capability(dv); self._dev_cc = _cc
-        if not getattr(self, "tcx", False) or not L.XTILE or _cc[0] < 8:
+        if not getattr(self, "tcx", False) or not L.XTILE or not _is_sm80(dv):
             return None
         gty = m.w.t["blk.%d.ffn_gate_exps.weight" % l][3]
         dty = m.w.t["blk.%d.ffn_down_exps.weight" % l][3]
