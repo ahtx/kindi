@@ -69,27 +69,39 @@ Note the half layout: the first 16 values come from the low nibbles and the
 
 ---
 
-## P0-3 - Prefill: get the cold experts onto the card
+## P0-3 - Prefill: get the cold experts onto the card - **MEASURED, NEGATIVE**
 
-- [ ] The engine's own ring path (`_experts_stream`) still allocates its buffers
-      at run time and dies: driver log `Can't allocate memory size - 0x0D201000`
-      (151 MB) and `0x09001000` (144 MB) with 5,077 MiB free, then
-      `hipErrorInvalidValue` in `experts()`.
-- [ ] The alternative is committed and **unmeasured**: `KINDI_QXG_STAGE=1`
-      (`_stage_layer` in `kindi/qwen4exp_gpu.py`) copies a layer's cold experts
-      into one reusable buffer and runs them through the same grouped kernels.
-- [ ] Measure it on a short prompt first (avoid another 20 GB lock):
-      `KINDI_QXG_STAGE=1`, `--tokens 256`, `--reserve 2.5`, and compare
-      `cpu_experts` from `times` against the baseline (baseline at 1024 tokens:
-      `cpu_experts 11.902 s` of `14.94 s`).
-- [ ] Gate: prefill tok/s improves, and prompt logits equal the baseline path
-      (the staging only moves where the math runs, so it must be bit-identical
-      for the same kernels - check with a logits dump, as the KV gates do).
+Result (256-token prompt, ctx 4096, reserve 4.0, `KINDI_QXG_STAGE=1`,
+`KINDI_QXG_STAGE_MAX=32`, RX 6700 XT):
 
-Why: prefill is **80% CPU expert math** at `card_hit 0.2365`. The card holds
-3,045 of 10,240 experts; 76% of picks are computed on six cores. If they ran on
-the card, the same 1.45 TFLOP would be ~0.2-0.3 s of GPU plus ~1.4 s of PCIe per
-chunk instead of 11.9 s of CPU.
+| arm | prefill | cpu_experts | staged |
+|---|---:|---:|---:|
+| CPU path (staging off) | **5.74 s = 44.6 tok/s** | 3.59 s | 0 |
+| staging on | **56.57 s = 4.5 tok/s** | 0.19 s | 330 experts / 643 MB |
+
+The CPU expert time did collapse (3.59 s -> 0.19 s), so the plumbing works -
+but the copies come from the **GGUF mapping**, whose pages are not resident
+(the CPU pool holds its own decoded copy), so every staged expert faults in
+from disk: 643 MB of random 0.6 MB reads costs ~50 s here. Moving cold experts
+to the card is therefore slower than computing them on this host.
+
+What would make it win, and why it is not available here:
+- the raw expert bytes must already be in RAM. A page-locked copy was tried
+  (`ed03503`): 19.7 GB on top of the CPU pool's ~20 GB made the whole machine
+  sluggish (`E:0`/VRAM spill), so that route is closed on 48 GB of RAM.
+- or the file must be small enough that the mapping stays cached, i.e. a model
+  that already fits - a different regime from the one this path exists for.
+- the third option is fixing the engine's own ring (`_experts_stream`), which
+  fails earlier with `hipErrorInvalidValue` on a 151 MB VMA the driver refuses.
+
+Status: staging stays **off by default**; the code and the bounded buffer are
+kept (`20cc4e3`) because the measurement is why the negative is known, and
+because a host with the model in RAM would show a different number.
+
+Buffer safety (learned the hard way): the first version grew its buffer per
+layer and walked dedicated VRAM to 12.0/12.0 GB, after which Windows spilled to
+shared memory and the desktop went sluggish at 3% 3D utilisation. It is now one
+allocation, capped by `KINDI_QXG_STAGE_MAX`, refusing below 2,400 MB free.
 
 ---
 

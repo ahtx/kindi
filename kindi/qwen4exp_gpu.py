@@ -636,13 +636,23 @@ class Model(object):
         # There is no VirtualLock in the C sources: the ~20 GB a 21 GB model parks
         # on load is the CPU pool's resident expert memory sitting beside the
         # model's page cache, and with the desktop on top Windows starts trimming -
-        # measured, the machine goes sluggish on every load. KINDI_HOST_GB caps it
-        # (0 = no check): a warning by default, a refusal with KINDI_HOST_STRICT=1.
-        cap_gb = float(os.environ.get("KINDI_HOST_GB", "0") or 0)
+        # measured, the machine goes sluggish on every load. The cap defaults to
+        # what the machine can spare (installed RAM minus the same 16 GB headroom
+        # kindi.memfit uses); KINDI_HOST_GB overrides it, 0 disables the check.
+        # A warning by default, a refusal with KINDI_HOST_STRICT=1.
+        cap_env = os.environ.get("KINDI_HOST_GB")
+        if cap_env is None:
+            try:
+                from . import hostram, memfit
+                cap_gb = max(0.0, (hostram.total() - memfit.HEADROOM) / 1e9)
+            except Exception:
+                cap_gb = 0.0
+        else:
+            cap_gb = float(cap_env or 0)
         if cap_gb > 0:
             host_b = sum((m.n_exp - self.hot_count[l]) * eb[l] for l in range(self.L)) / 1e9
-            self.log("host experts: %.1f GB resident for the CPU pool (cap %.1f GB, KINDI_HOST_GB)"
-                     % (host_b, cap_gb))
+            self.log("host experts: %.1f GB resident for the CPU pool (cap %.1f GB, %s)"
+                     % (host_b, cap_gb, "KINDI_HOST_GB" if cap_env is not None else "RAM - 16 GB"))
             if host_b > cap_gb:
                 msg = ("host expert memory %.1f GB exceeds KINDI_HOST_GB=%.1f: raise the card budget "
                        "(lower KINDI_QXG_RESERVE_GB / --reserve), lower the context, or raise the cap"
