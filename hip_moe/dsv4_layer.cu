@@ -157,11 +157,11 @@ extern "C" __global__ void k160_attn(const float* q, const void* cache, const fl
     for (int r = 0; r < ntot; r++) {
         const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)(win + (r - n));
         const long long ro = row * hd;
-        float p = 0.f;
+        float p = 0.f, kr[8];
         for (int k = 0; k < per; k++) {
             const int d = t + k * blockDim.x;
-            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
-            p = fmaf(qv[k], kk, p);
+            kr[k] = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
+            p = fmaf(qv[k], kr[k], p);
         }
         red[t] = p;
         __syncthreads();
@@ -170,11 +170,7 @@ extern "C" __global__ void k160_attn(const float* q, const void* cache, const fl
         const float m2 = fmaxf(mx, pp);
         const float e1 = __expf(mx - m2), e2 = __expf(pp - m2);
         den = den * e1 + e2;
-        for (int k = 0; k < per; k++) {
-            const int d = t + k * blockDim.x;
-            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
-            acc[k] = fmaf(e2, kk, acc[k] * e1);
-        }
+        for (int k = 0; k < per; k++) acc[k] = fmaf(e2, kr[k], acc[k] * e1);
         mx = m2;
     }
     const float m2 = fmaxf(mx, sink[h]);
@@ -283,11 +279,11 @@ extern "C" __global__ void k160_attn_idx(const float* q, const void* cache, cons
     for (int r = 0; r < ntot; r++) {
         const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)cidx[r - n];
         const long long ro = row * hd;
-        float p = 0.f;
+        float p = 0.f, kr[8];
         for (int k = 0; k < per; k++) {
             const int d = t + k * blockDim.x;
-            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
-            p = fmaf(qv[k], kk, p);
+            kr[k] = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
+            p = fmaf(qv[k], kr[k], p);
         }
         red[t] = p;
         __syncthreads();
@@ -296,11 +292,7 @@ extern "C" __global__ void k160_attn_idx(const float* q, const void* cache, cons
         const float m2 = fmaxf(mx, pp);
         const float e1 = __expf(mx - m2), e2 = __expf(pp - m2);
         den = den * e1 + e2;
-        for (int k = 0; k < per; k++) {
-            const int d = t + k * blockDim.x;
-            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
-            acc[k] = fmaf(e2, kk, acc[k] * e1);
-        }
+        for (int k = 0; k < per; k++) acc[k] = fmaf(e2, kr[k], acc[k] * e1);
         mx = m2;
     }
     const float m2 = fmaxf(mx, sink[h]);
