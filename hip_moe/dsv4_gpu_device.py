@@ -547,7 +547,7 @@ class DevEngine(ResidentEngine):
                                                            v["qx"][t * H:], v["sx"][t * H // 32:],
                                                            v["ax"][t * H // 32:], 128, eps, 0))
                         L.fn("k160_rope")((1,), (32,), A(self.Dlp, 1, 128, 64, a["fc"], pos - 3, 0))
-                        L.fn("k160_row_write")((1,), (256,), A(ld["keys"], self.Dlp, ld["n"], 128))
+                        L.fn("k160_row_write")((1,), (256,), A(ld["keys"], self.Dlp, ld["n"], 128, 0))
                         ld["n"] += 1
                 L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, v["kv"][t * HD:], 128, pos, HD, self.KVH))
                 nsel = -1
