@@ -69,7 +69,7 @@ void* moe_node_alloc(size_t bytes, int node);
 int xs_acquire(int l, int n, const int* ids, const uint8_t** ptr);
 void xs_release(int l, int n, const int* ids);
 
-enum { QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23, QX_Q2_0 = 42 };
+enum { QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23, QX_MXFP4 = 39, QX_Q2_0 = 42 };
 /* K-quant experts (qwen35moe files): only on the 256-value activation blocks (gate/up, and the down with qx_dn 256) */
 enum { QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14 };
 static inline int qx_kq(int ty) { return ty == QX_Q4_K || ty == QX_Q5_K; }
@@ -107,6 +107,10 @@ static void qx_init(void) {
 
 static inline float qx_f16(const uint8_t* p) { uint16_t h; memcpy(&h, p, 2); return _cvtsh_ss(h); }
 
+/* MXFP4's shared exponent: E8M0, HALVED because the E2M1 code table is the
+   doubled one (ggml's ggml_e8m0_to_fp32_half) - value = 2^(e - 128). */
+static inline float qx_e8m0_half(uint8_t e) { return ldexpf(1.0f, (int)e - 128); }
+
 /* bytes and values of a block */
 static inline __attribute__((always_inline)) int qx_block(int ty, int* bytes) {
     switch (ty) {
@@ -115,6 +119,7 @@ static inline __attribute__((always_inline)) int qx_block(int ty, int* bytes) {
     case QX_IQ3_S: *bytes = 110; return 256;
     case QX_IQ4_XS: *bytes = 136; return 256;
     case QX_IQ4_NL: *bytes = 18; return 32;
+    case QX_MXFP4: *bytes = 17; return 32;
     case QX_Q2_0: *bytes = 18; return 64;
     case QX_Q4_K: *bytes = 144; return 256;
     case QX_Q5_K: *bytes = 176; return 256;
@@ -246,6 +251,19 @@ static inline __attribute__((always_inline)) __m256i qx_codes(int ty, const uint
         v = _mm256_and_si256(_mm256_blend_epi32(v, _mm256_srli_epi16(v, 4), 0xF0), _mm256_set1_epi8(15));
         m[0] = m[1] = 1; *dw = qx_f16(b);
         return _mm256_shuffle_epi8(tbl, v);
+    }
+    case QX_MXFP4: {
+        /* 16 nibble bytes -> 32 values: the LOW nibbles are values 0..15 and the
+           HIGH nibbles are 16..31 (ggml's dequantize_row_mxfp4 layout, not an
+           interleave). The table carries the sign because E2M1 is stored doubled,
+           and the block's E8M0 exponent is halved to match. */
+        static const int8_t kv4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const __m256i tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kv4));
+        const __m128i v = _mm_loadu_si128((const __m128i*)(b + 1));
+        const __m128i lo = _mm_and_si128(v, _mm_set1_epi8(15));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), _mm_set1_epi8(15));
+        m[0] = m[1] = 1; *dw = qx_e8m0_half(b[0]);
+        return _mm256_shuffle_epi8(tbl, _mm256_setr_m128i(lo, hi));
     }
     default: {                                            /* Q2_0: sub-block j is bytes 2 + 8j .. 2 + 8j + 7 */
         const uint8_t* q = b + 2 + 8 * j;
@@ -503,7 +521,7 @@ static inline __attribute__((always_inline)) void qx_r256_k(const int ty, const 
     }
     for (int i = 0; i < np; i++) out[i] = A[i];
 }
-#define QX_TYPES(F) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_Q2_0) F(QX_Q6_K) \
+#define QX_TYPES(F) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_MXFP4) F(QX_Q2_0) F(QX_Q6_K) \
                     F(QX_N_IQ3_XXS) F(QX_N_IQ3_S) F(QX_N_IQ2_S)
 /* nr rows (rb bytes apart) with np <= QX_NPMAX vectors: out[r * os + i]; returns 0 if the type or np has no copy
    here (the caller then takes the general kernels) */
@@ -577,6 +595,12 @@ static void qx_codes_ref(int ty, const uint8_t* b, int j, int8_t c[32], int* m, 
         for (int k = 0; k < 16; k++) { c[k] = qx_lv4[b[2 + k] & 15]; c[k + 16] = qx_lv4[b[2 + k] >> 4]; }
         m[0] = m[1] = 1; *dw = qx_f16(b);
         return;
+    case QX_MXFP4: {
+        static const int8_t kv4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        for (int k = 0; k < 16; k++) { c[k] = kv4[b[1 + k] & 15]; c[k + 16] = kv4[b[1 + k] >> 4]; }
+        m[0] = m[1] = 1; *dw = qx_e8m0_half(b[0]);
+        return;
+    }
     case QX_N_IQ3_XXS: case QX_N_IQ3_S: case QX_N_IQ2_S: {
         const int t = qx_nlut_of(ty);
         for (int k = 0; k < 16; k++) { c[k] = qx_nlut[t][b[18 + 16 * j + k] & 15]; c[k + 16] = qx_nlut[t][b[18 + 16 * j + k] >> 4]; }
@@ -703,7 +727,7 @@ int qx_dequant(int ty, const uint8_t* src, long n, float* out) {
     for (long bk = 0; bk < n / per; bk++) {
         const uint8_t* b = src + bk * bytes;
         float* o = out + bk * per;
-        const float d = qx_f16(b);
+        const float d = (ty == QX_MXFP4) ? qx_e8m0_half(b[0]) : qx_f16(b);
         for (int j = 0; j < per / 32; j++) {
             int8_t c[32]; int m[2]; float dw;
             qx_codes_ref(ty, b, j, c, m, &dw);
@@ -717,6 +741,7 @@ int qx_dequant(int ty, const uint8_t* src, long n, float* out) {
                 case QX_IQ3_S: v = d * (float)m[0] * a * sg; break;
                 case QX_IQ4_XS: v = d * (float)m[0] * (float)c[k]; break;
                 case QX_IQ4_NL: v = d * (float)c[k]; break;
+                case QX_MXFP4: v = d * (float)c[k]; break;   /* the table already carries the sign */
                 default: v = d * (float)c[k]; break;   /* Q2_0: d * (code - 1) */
                 }
                 o[32 * j + k] = v;
