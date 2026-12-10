@@ -51,6 +51,12 @@ class ResidentEngine(BaseEngine):
         self._gbuf = {}
         self.plib = ctypes.CDLL(build_cpu())
         self.plib.dsv4_pcopy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        self.plib.dsv4_q8_rows.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_void_p, ctypes.c_void_p]
+        self.plib.dsv4_mv.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_void_p]
+        self._qb = {}
         from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE
         self.rt = get_runtime()
         self.memcpy_h2d = HIP_MEMCPY_HOST_TO_DEVICE
@@ -121,6 +127,9 @@ class ResidentEngine(BaseEngine):
         if a["ratio"]:
             a["c_ape"] = W.dense(p + "attn_compressor_ape.weight", f32)
             a["c_norm"] = W.dense(p + "attn_compressor_norm.weight", f32)
+        if a["ratio"] == 4 and self.c.get("indexer_top_k"):
+            a["lid_ape"] = W.dense(p + "indexer_compressor_ape.weight", f32)
+            a["lid_norm"] = W.dense(p + "indexer_compressor_norm.weight", f32)
         self._small[l] = a
         return a
 

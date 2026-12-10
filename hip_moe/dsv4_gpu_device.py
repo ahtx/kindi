@@ -30,7 +30,7 @@ install()
 import cupy as cp
 
 from hip_moe.moe import Kernels
-from test_deepseek4_cpu import XStore, build_cpu
+from test_deepseek4_cpu import XStore, build_cpu, pv
 from dsv4_gpu_resident import ResidentEngine
 from kindi import deepseek4_ref as R
 from kindi import qwen4exp_quant as Q
@@ -567,6 +567,7 @@ class DevEngine(ResidentEngine):
             tm = time.perf_counter()
             K.gemmF16B(wgi, NE, H, v["xn"], v["router"], T, NE)
             lg = cp.asnumpy(v["router"]).reshape(T, NE)
+            xn_host = cp.asnumpy(v["xn"]).reshape(T, H)   # batched with the router readback
             pairs = []
             if a["tid2eid"] is None:
                 bias_np = a["gate_bias"].numpy()
@@ -584,6 +585,22 @@ class DevEngine(ResidentEngine):
                         pairs.append((ids_t[k], t, float(wt[0, k])))
             union = sorted(set(e for e, _, _ in pairs))
             routes[l] = union
+            # light-expert skip: pairs below tau x the token's max weight run on the
+            # CPU (which is idle while the GPU works), the rest on the GPU
+            tau = float(os.environ.get("KINDI_SKIP", "0"))
+            light = []
+            if tau > 0 and a["tid2eid"] is None:
+                mxw = {}
+                for e, t, w in pairs:
+                    if w > mxw.get(t, 0.0):
+                        mxw[t] = w
+                heavy = [q for q in pairs if q[2] >= tau * mxw[q[1]]]
+                light = [q for q in pairs if q[2] < tau * mxw[q[1]]]
+                if not heavy:
+                    heavy, light = pairs, []
+                pairs = heavy
+                union = sorted(set(e for e, _, _ in pairs))
+                routes[l] = union
             rank = {e: i for i, e in enumerate(union)}
             pairs.sort(key=lambda q: rank[q[0]])
             npair = len(pairs)
@@ -596,6 +613,11 @@ class DevEngine(ResidentEngine):
             K.q8_into(v["he"], npair * FD, v["hq"], v["hs"], v["ha"])
             K.downT(tyd, wd, H, FD, v["hq"], v["hs"], v["ha"], v["pslot"], npair, v["parts"])
             K.combineT(v["parts"], v["pwt"], v["ptok"], npair, H, T, v["moe"])
+            if light:
+                # runs while the GPU kernels above are in flight (xn was fetched earlier)
+                cpu_part = self._cpu_experts(l, light, xn_host)
+                v["moe"][:] += cp.asarray(cpu_part.reshape(-1))
+                self.skipped = getattr(self, "skipped", 0) + len(light)
             if sync:
                 cp.cuda.Stream.null.synchronize()
             self.t_moe += time.perf_counter() - tm
@@ -671,6 +693,65 @@ class DevEngine(ResidentEngine):
         w = orig / orig.sum(1, keepdims=True) * route_scale
         return w, idx
 
+    def q8c(self, x):
+        """CPU q8 (per-32 amax/127) into thread-local buffers, for the light-expert path."""
+        tl = getattr(self, "_tl", None)
+        if tl is None:
+            import threading
+            tl = self._tl = threading.local()
+        buf = getattr(tl, "qb", None)
+        if buf is None:
+            buf = tl.qb = {}
+        x32 = np.ascontiguousarray(x, np.float32)
+        n = x32.size
+        if n not in buf:
+            buf[n] = (np.empty(n, np.int8), np.empty(n // 32, np.float32))
+        q, sc = buf[n]
+        self.plib.dsv4_q8_rows(pv(x32), 1, n, pv(q), pv(sc))
+        return q, sc
+
+    def cmv(self, ty, ptr, rows, cols, xq, xs):
+        y = np.zeros(rows, np.float32)
+        self.plib.dsv4_mv(ty, ctypes.c_void_p(ptr), rows, cols, pv(xq), pv(xs), None, pv(y))
+        return torch.from_numpy(y)
+
+    def _cpu_experts(self, l, pairs, x32):
+        """Light experts on the CPU from the mapped file, while the GPU runs the heavy ones.
+        pairs: [(eid, token, weight)]; x32: [T, H] float32. Returns [T, H] float32."""
+        c = self.c
+        H, FD = c["hidden"], c["ff_exp"]
+        p = "blk.%d." % l
+        gne, gty, goff = self.W.t[p + "ffn_gate_exps.weight"]
+        une, uty, uoff = self.W.t[p + "ffn_up_exps.weight"]
+        dne, dty, doff = self.W.t[p + "ffn_down_exps.weight"]
+        rows, cols = int(gne[1]), int(gne[0])
+        drows, dcols = int(dne[1]), int(dne[0])
+        rbg = Q.nbytes(gty, cols) * rows
+        rbu = Q.nbytes(uty, cols) * rows
+        rbd = Q.nbytes(dty, dcols) * drows
+        base = self.xs.base + self.W.g.data_start
+        out = np.zeros((x32.shape[0], H), np.float32)
+        po = getattr(self, "_pool", None)
+        if po is None:
+            from concurrent.futures import ThreadPoolExecutor
+            import multiprocessing
+            po = self._pool = ThreadPoolExecutor(max_workers=int(
+                os.environ.get("KINDI_CPU_WORKERS", str(max(1, multiprocessing.cpu_count() // 2)))))
+
+        def one(job):
+            eid, t, w = job
+            xq, xs = self.q8c(x32[t])
+            g_ = self.cmv(gty, base + goff + rbg * eid, FD, H, xq, xs)
+            u_ = self.cmv(uty, base + uoff + rbu * eid, FD, H, xq, xs)
+            he = R.swiglu(g_, u_, c["swiglu"])
+            hq, hs = self.q8c(he.numpy())
+            part = self.cmv(dty, base + doff + rbd * eid, H, FD, hq, hs)
+            return t, float(w) * part.numpy()
+
+        for t, v in po.map(one, pairs):
+            out[t] += v
+        return out
+
     def _vec_dev(self, name):
         if not hasattr(self, "_vd"):
             self._vd = {}
@@ -716,7 +797,8 @@ def main():
             st, sec = e.xs.stats()
             print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
                   % (st[3], st[11] / 1e6, st[15], st[5], st[10], sec[0], sec[1]), flush=True)
-        print("indexer: %d selections of top-%d" % (getattr(e, "idx_calls", 0), e.TOPK), flush=True)
+        print("indexer: %d selections of top-%d; light experts on CPU: %d"
+              % (getattr(e, "idx_calls", 0), e.TOPK, getattr(e, "skipped", 0)), flush=True)
         e.close()
         return
     for step, tok in enumerate(ids[:a.max]):

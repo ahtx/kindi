@@ -944,3 +944,33 @@ instead of 128 + 16384 - a 25x reduction in attention work.
 Wall clock: 4096 tokens in ~18 min = **3.7 tok/s prefill**, still dominated by
 the expert path (upload 0.79 s + moe 1.84 s per 8-token chunk) rather than
 attention (0.30 s).
+
+## Light-expert skipping with CPU deferral (implemented, measured - net loss here)
+
+`KINDI_SKIP=tau` splits each token's routed pairs at `tau x max weight`: heavy
+pairs go to the GPU (one upload, grouped kernels), light pairs run on the CPU
+from the mapped file in a thread pool, overlapped with the queued GPU kernels,
+and their weighted sum is added to the MoE output.
+
+512 tokens, chunk 8:
+
+| | tau=0 | tau=0.3 (29% skipped) |
+|---|---|---|
+| s/token | **0.24** | 0.27-0.30 |
+| upload (s/chunk) | 0.64-0.77 | 0.41-0.78 |
+| disk wait (s/chunk) | 0.19-0.43 | 0.11-0.28 |
+| top-1 at pos 255 | 992 | 275 |
+| top-1 at pos 383 | 126 | 235 |
+
+What the skip does do: staging drops (upload -35%, acquire wait -60% at
+128 tokens). What it costs: the CPU expert path is ~9.5 ms/layer even with
+6 worker threads, against 3.4 ms for the grouped GPU kernels, so the CPU
+becomes the critical path; and at 29% the top-1 changes at half the checked
+positions.
+
+This is the opposite balance to the Strata fork's 5070 result, where the GPU
+expert path is the bottleneck. Here the GPU MoE is already 3.4 ms and staging
+is the cost, so the trick only pays if the CPU path gets much faster (batched
+AVX2 across experts via `dsv4_mv_batch`, which measured 148 GMAC/s vs 42.8
+single) or if the threshold is kept low enough to be quality-neutral.
+Default is off (`KINDI_SKIP=0`), so the validated path is unchanged.
