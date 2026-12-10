@@ -277,7 +277,7 @@ extern "C" __global__ void k160_attn_idx(const float* q, const void* cache, cons
     for (int k = 0; k < per; k++) { qv[k] = qh[t + k * blockDim.x]; acc[k] = 0.f; }
     float mx = -1e30f, den = 0.f;
     for (int r = 0; r < ntot; r++) {
-        const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)cidx[r - n];
+        const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)(win + cidx[r - n]);
         const long long ro = row * hd;
         float p = 0.f, kr[8];
         for (int k = 0; k < per; k++) {
