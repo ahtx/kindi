@@ -1446,3 +1446,21 @@ quantization. On the 64 real q heads the score error is max 0.275 against
 9.1x compression to *aim* for - the K2/Qwen engines ship it - but for DS4 the
 first step should be f16 KV (2x, negligible error) with rot4 behind an
 end-to-end KL gate, not assumed. At 64K: 738 MB fp32 -> 369 f16 -> 81 rot4.
+
+## f16 KV path (implemented, opt-in; gate pending)
+
+`KINDI_KV_F16=1` stores the KV cache rows as f16: `k160_cache_write`/`k160_row_write`
+encode, `k160_attn`/`k160_attn_idx` decode (the kernels take `void*` + a `kvh` flag, so
+the f32 path stays selectable for the comparison). The indexer key array stays f32.
+Measured cost model: 738 MB fp32 -> 369 MB at 64K (375 -> 188 at 32K); the codec probe
+puts the row error at 2.0e-4 (vs 1.7e-1 for rot4). Default stays 0 until the
+f32-vs-f16 logits comparison runs.
+
+## The serial forward path does not implement the indexer (found in the T1 parity work)
+
+`verify()` writes the indexer keys and, past 512 compressed rows (2048 tokens), attends
+to the raw window plus only the top-512 compressed rows - the model's mask. `forward()`
+never touches the indexer (`_lid` is unused there) and attends to every compressed row.
+Below 2048 tokens the two agree (proven bit-exact in T1); beyond it `forward` is a
+different, fuller attention than the model specifies. The target-only arm should run
+`verify()`, or `forward()` should get the same indexer block.

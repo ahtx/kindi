@@ -101,10 +101,12 @@ class DevEngine(ResidentEngine):
         for l in range(self.c["n_layer"]):
             self.row0.append(nrows)
             nrows += 128 + self.cap[l]
-        self.Dcache = D(nrows * HD)
-        kv_mb = nrows * HD * 4 / 1e6
-        print("KV cache: %.1f MB fp32 at maxpos %d (f16 %.1f MB, rot4 ~%.1f MB), %d rows"
-              % (kv_mb, maxpos, kv_mb / 2, kv_mb / 9.14, nrows), flush=True)
+        self.KVH = int(os.environ.get("KINDI_KV_F16", "0"))
+        self.Dcache = D(nrows * HD, t=cp.float16 if self.KVH else cp.float32)
+        kv_mb = nrows * HD * (2 if self.KVH else 4) / 1e6
+        print("KV cache: %.1f MB %s at maxpos %d (fp32 %.1f MB, rot4 ~%.1f MB), %d rows"
+              % (kv_mb, "f16" if self.KVH else "fp32", maxpos, nrows * HD * 4 / 1e6,
+                 nrows * HD * 4 / 9.14 / 1e6, nrows), flush=True)
         self._cs = {}
         self._ncomp = [0] * self.c["n_layer"]
         self.Dck = D(1024)
@@ -243,7 +245,7 @@ class DevEngine(ResidentEngine):
             if dbg and l == DBGL:
                 self._dbg["kv"] = cp.asnumpy(self.Dkv).copy()
             Dc = self.Dcache[self.row0[l] * HD:]
-            L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, self.Dkv, 128, pos, HD))
+            L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, self.Dkv, 128, pos, HD, self.KVH))
             if a["ratio"]:
                 r, w, n, ov = a["ratio"], a["cw"], a["cn"], a["cov"]
                 st = self._cs.get(l)
@@ -272,11 +274,11 @@ class DevEngine(ResidentEngine):
                         self._dbg["pooled_rope"] = cp.asnumpy(self.Dcpool).copy()
                         self._dbg["ncomp"] = np.array([self._ncomp[l]])
                     L.fn("k160_row_write")(((HD + 255) // 256,), (256,), A(
-                        Dc, self.Dcpool, 128 + self._ncomp[l], HD))
+                        Dc, self.Dcpool, 128 + self._ncomp[l], HD, self.KVH))
                     self._ncomp[l] += 1
                     assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
             L.fn("k160_attn")((NH,), (128,), A(self.Dqvec, Dc, a["sink"], self.Do,
-                                               NH, HD, 128, pos, HD ** -0.5, self._ncomp[l]))
+                                               NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
             if dbg and l == DBGL:
                 self._dbg["o_pre"] = cp.asnumpy(self.Do).copy()
             L.fn("k160_rope")((NH,), (32,), A(self.Do, NH, HD, RD, a["fc"], pos, 1))
@@ -523,7 +525,7 @@ class DevEngine(ResidentEngine):
                             v["ax"][t * H // 32:], HD, eps, 0))
                         L.fn("k160_rope")((1,), (32,), A(po, 1, HD, RD, a["fc"], pos + 1 - r, 0))
                         L.fn("k160_row_write")(((HD + 255) // 256,), (256,), A(
-                            Dc, po, 128 + self._ncomp[l], HD))
+                            Dc, po, 128 + self._ncomp[l], HD, self.KVH))
                         self._ncomp[l] += 1
                         assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
                 if self.TOPK and a["ratio"] == 4:
@@ -547,7 +549,7 @@ class DevEngine(ResidentEngine):
                         L.fn("k160_rope")((1,), (32,), A(self.Dlp, 1, 128, 64, a["fc"], pos - 3, 0))
                         L.fn("k160_row_write")((1,), (256,), A(ld["keys"], self.Dlp, ld["n"], 128))
                         ld["n"] += 1
-                L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, v["kv"][t * HD:], 128, pos, HD))
+                L.fn("k160_cache_write")(((HD + 255) // 256,), (256,), A(Dc, v["kv"][t * HD:], 128, pos, HD, self.KVH))
                 nsel = -1
                 if self.TOPK and a["ratio"] == 4:
                     ld = self._lid[l]
@@ -572,11 +574,11 @@ class DevEngine(ResidentEngine):
                 if nsel >= 0:
                     L.fn("k160_attn_idx")((NH,), (128,), A(
                         v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
-                        NH, HD, 128, pos, HD ** -0.5, self.Dcidx, nsel))
+                        NH, HD, 128, pos, HD ** -0.5, self.Dcidx, nsel, self.KVH))
                 else:
                     L.fn("k160_attn")((NH,), (128,), A(
                         v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
-                        NH, HD, 128, pos, HD ** -0.5, self._ncomp[l]))
+                        NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
                 L.fn("k160_rope")((NH,), (32,), A(v["o"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 1))
                 K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
                           v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
@@ -758,7 +760,7 @@ class DevEngine(ResidentEngine):
         ring, and the append counters."""
         n = self.c["n_layer"]
         if getattr(self, "_wsnap", None) is None:
-            self._wsnap = cp.empty(n * 128 * HD, cp.float32)
+            self._wsnap = cp.empty(n * 128 * HD, self.Dcache.dtype)
         for l in range(n):
             r0 = self.row0[l] * HD
             self._wsnap[l * 128 * HD:(l + 1) * 128 * HD] = self.Dcache[r0:r0 + 128 * HD]

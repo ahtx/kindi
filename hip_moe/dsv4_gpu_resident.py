@@ -185,7 +185,7 @@ class ResidentEngine(BaseEngine):
         if mp > 0:
             hd = self.c["head_dim"]
             rows = sum(128 + ((mp // r + 16) if r else 0) for r in self.c["ratios"])
-            kv = rows * hd * 4
+            kv = rows * hd * (2 if os.environ.get("KINDI_KV_F16", "0") == "1" else 4)
         budget = int(float(os.environ.get("KINDI_VRAM_BUDGET_MB", "0")) * 1e6)
         if budget > 0:
             # keep the whole process under a total VRAM target: the dense trunk is

@@ -141,10 +141,10 @@ extern "C" __global__ void k160_rope(float* x, int nv, int hd, int rd, const flo
 }
 
 /* window + compressed + sink attention (online softmax); cache rows:
- * window (pos-r)%win, compressed win+i; scale = hd^-0.5 */
-extern "C" __global__ void k160_attn(const float* q, const float* cache, const float* sink,
+ * window (pos-r)%win, compressed win+i; scale = hd^-0.5; kvh=1: the cache is f16 */
+extern "C" __global__ void k160_attn(const float* q, const void* cache, const float* sink,
                                      float* o, int nh, int hd, int win, int pos, float scale,
-                                     int ncomp) {
+                                     int ncomp, int kvh) {
     __shared__ float red[128];
     const int h = blockIdx.x, t = threadIdx.x;
     const int n = min(pos + 1, win);
@@ -156,9 +156,13 @@ extern "C" __global__ void k160_attn(const float* q, const float* cache, const f
     float mx = -1e30f, den = 0.f;
     for (int r = 0; r < ntot; r++) {
         const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)(win + (r - n));
-        const float* kr = cache + row * hd;
+        const long long ro = row * hd;
         float p = 0.f;
-        for (int k = 0; k < per; k++) p = fmaf(qv[k], kr[t + k * blockDim.x], p);
+        for (int k = 0; k < per; k++) {
+            const int d = t + k * blockDim.x;
+            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
+            p = fmaf(qv[k], kk, p);
+        }
         red[t] = p;
         __syncthreads();
         for (int s = 64; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
@@ -166,8 +170,11 @@ extern "C" __global__ void k160_attn(const float* q, const float* cache, const f
         const float m2 = fmaxf(mx, pp);
         const float e1 = __expf(mx - m2), e2 = __expf(pp - m2);
         den = den * e1 + e2;
-        for (int k = 0; k < per; k++)
-            acc[k] = fmaf(e2, kr[t + k * blockDim.x], acc[k] * e1);
+        for (int k = 0; k < per; k++) {
+            const int d = t + k * blockDim.x;
+            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
+            acc[k] = fmaf(e2, kk, acc[k] * e1);
+        }
         mx = m2;
     }
     const float m2 = fmaxf(mx, sink[h]);
@@ -180,16 +187,23 @@ extern "C" __global__ void k160_attn(const float* q, const float* cache, const f
 }
 
 
-/* cache[pos%win] = kv */
-extern "C" __global__ void k160_cache_write(float* cache, const float* kv, int win, int pos, int hd) {
+/* cache[pos%win] = kv (kvh=1: the cache is f16) */
+extern "C" __global__ void k160_cache_write(void* cache, const float* kv, int win, int pos, int hd,
+                                            int kvh) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < hd) cache[(long long)(pos % win) * hd + i] = kv[i];
+    if (i >= hd) return;
+    const long long o = (long long)(pos % win) * hd + i;
+    if (kvh) ((__half*)cache)[o] = __float2half(kv[i]);
+    else ((float*)cache)[o] = kv[i];
 }
 
-/* dst[row] = src */
-extern "C" __global__ void k160_row_write(float* dst, const float* src, int row, int hd) {
+/* dst[row] = src (kvh=1: dst is f16) */
+extern "C" __global__ void k160_row_write(void* dst, const float* src, int row, int hd, int kvh) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < hd) dst[(long long)row * hd + i] = src[i];
+    if (i >= hd) return;
+    const long long o = (long long)row * hd + i;
+    if (kvh) ((__half*)dst)[o] = __float2half(src[i]);
+    else ((float*)dst)[o] = src[i];
 }
 
 /* compressor slot update: score[slot] = cg + ape; kv[slot] = ck */
@@ -253,10 +267,10 @@ extern "C" __global__ void k160_idx_score(const float* q, const float* k, const 
     if (t == 0) score[j] = s;
 }
 
-/* indexed attention: window rows (pos-r)%win, then compressed rows cidx[0..nsel) */
-extern "C" __global__ void k160_attn_idx(const float* q, const float* cache, const float* sink,
+/* indexed attention: window rows (pos-r)%win, then compressed rows cidx[0..nsel); kvh=1: f16 */
+extern "C" __global__ void k160_attn_idx(const float* q, const void* cache, const float* sink,
                                          float* o, int nh, int hd, int win, int pos, float scale,
-                                         const int* cidx, int nsel) {
+                                         const int* cidx, int nsel, int kvh) {
     __shared__ float red[128];
     const int h = blockIdx.x, t = threadIdx.x;
     const int n = min(pos + 1, win);
@@ -268,9 +282,13 @@ extern "C" __global__ void k160_attn_idx(const float* q, const float* cache, con
     float mx = -1e30f, den = 0.f;
     for (int r = 0; r < ntot; r++) {
         const long long row = (r < n) ? (long long)((pos - r) % win) : (long long)cidx[r - n];
-        const float* kr = cache + row * hd;
+        const long long ro = row * hd;
         float p = 0.f;
-        for (int k = 0; k < per; k++) p = fmaf(qv[k], kr[t + k * blockDim.x], p);
+        for (int k = 0; k < per; k++) {
+            const int d = t + k * blockDim.x;
+            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
+            p = fmaf(qv[k], kk, p);
+        }
         red[t] = p;
         __syncthreads();
         for (int s = 64; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
@@ -278,8 +296,11 @@ extern "C" __global__ void k160_attn_idx(const float* q, const float* cache, con
         const float m2 = fmaxf(mx, pp);
         const float e1 = __expf(mx - m2), e2 = __expf(pp - m2);
         den = den * e1 + e2;
-        for (int k = 0; k < per; k++)
-            acc[k] = fmaf(e2, kr[t + k * blockDim.x], acc[k] * e1);
+        for (int k = 0; k < per; k++) {
+            const int d = t + k * blockDim.x;
+            const float kk = kvh ? __half2float(((const __half*)cache)[ro + d]) : ((const float*)cache)[ro + d];
+            acc[k] = fmaf(e2, kk, acc[k] * e1);
+        }
         mx = m2;
     }
     const float m2 = fmaxf(mx, sink[h]);
