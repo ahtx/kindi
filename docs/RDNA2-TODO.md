@@ -13,15 +13,23 @@ the table, **P2** hardening / evidence quality.
 
 ---
 
-## P0-1 - MXFP4 (ggml type 39) CPU expert decoder
+## P0-1 - MXFP4 (ggml type 39) CPU expert decoder - **DONE** (`dbe0b85`)
 
-- [ ] Add type 39 to `kindi/qx_cpu.c`: `qx_block` case (17 bytes / 32 values),
-      the row decode, and the `QX_TYPES` registration.
-- [ ] Gate: bit-exact against ggml's `dequantize_row_mxfp4` on real rows read
-      from the file (IN: tensor 39 of
-      `E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf`; OUT: C values, numpy values, compare
-      as `uint32` bit patterns, as the IQ4_NL engram check did in `08763de`).
-- [ ] Then: the file loads and the matrix row for Qwen3.5-35B turns green.
+- [x] Type 39 added to `kindi/qx_cpu.c` at every dispatch point: enum,
+      `qx_block` (17 bytes / 32 values), AVX2 `qx_codes`, scalar `qx_codes_ref`,
+      `QX_TYPES`, and the `qx_dequant` scale.
+- [x] Bit-exact against llama.cpp's `dequantize_row_mxfp4` on real rows of
+      `blk.0.attn_gate.weight` (ne=[2048, 4096]) in
+      `E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf`.
+- [x] Both paths agree: the scalar decode bit-for-bit, and the AVX2 kernel
+      through `qx_row_dot` on all 2,048 values with worst relative error 0.00e+00
+      (`tools/mxfp4_check.py`; it builds the real translation unit with the
+      pool/store symbols stubbed).
+- [ ] Still to do: run the file in the engine (needs an 18 GB load) and confirm
+      the matrix row turns green.
+- Note: `moe_cpu.c` (the DS4 engine's CPU path) already implemented MXFP4 with
+  the other convention (true E2M1 codes and 2^(e-127)); the two are equivalent
+  and both are now in the tree.
 
 Why: the GPU kernels read type 39 (it is in the supported list in
 `docs/MODEL_TYPES_AND_PLAN.md`), the CPU pool does not, so the load dies with
@@ -112,18 +120,25 @@ chunk instead of 11.9 s of CPU.
 
 ---
 
-## P1-3 - RAM-lock guard (the machine-hygiene fix)
+## P1-3 - Host-RAM guard (the machine-hygiene fix)
 
-- [ ] `qx_cpu` page-locks ~20 GB on load ("RAM 51.5 GB, 20.1 GB page-locked"),
-      and a second lock (the 19.7 GB expert copy) pushed it to ~40 GB of 51.5 GB
-      and made Windows sluggish. The staging path no longer takes that second
-      lock, but there is still no ceiling.
-- [ ] Add `KINDI_QX_LOCK_MAX` (GiB): refuse to start, with a named error, when the
-      planned lock exceeds it; default to something safe for 48 GB (e.g. 24).
-- [ ] Add a one-line startup report: locked, headroom, and what happens if it is
-      exceeded.
-- [ ] Gate: a run with `KINDI_QX_LOCK_MAX=8` either obeys it or refuses with the
-      reason; measured RAM stays under the ceiling.
+- [ ] Bound the engine's host memory, not a lock call: a load parks ~20.1 GB in
+      the CPU expert pool ("RAM 51.5 GB, 20.1 GB page-locked (experts + tables)")
+      on top of the model's page cache, and two such processes (or the old
+      19.7 GB pinned copy **plus** the pool) push Windows into trimming and the
+      desktop becomes sluggish. There is no `VirtualLock` in the C sources; the
+      figure is the pool's resident expert memory, so the knob has to be its
+      size.
+- [ ] Add `KINDI_HOST_GB` (default: a fraction of installed RAM) that caps the
+      host expert corpus and the page-lock accounting, and make the existing
+      startup line report the cap and what it clamped.
+- [ ] Refuse to start, with a named error, when the plan exceeds it.
+- [ ] Gate: a run with `KINDI_HOST_GB=8` obeys or refuses with the reason, and
+      measured RSS stays under the ceiling.
+
+Note: `kindi/windows_port.h` already exists (MinGW shims for mmap/madvise/pread/
+affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
+`inkling2_cpu.c`), so this item is about policy, not portability.
 
 ---
 
