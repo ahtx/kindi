@@ -162,6 +162,51 @@ For reference on the same card and prompt: Kraken 103.5 tok/s prefill /
 now owns prefill (2.3x the token engine) and the token engine still owns
 decode - the gap is the missing overlap, not the kernels.
 
+## ROCm version alignment (the startup warning)
+
+Symptom, on every Python run:
+
+```
+UserWarning: The program was compiled against a ROCm version matching
+'10.4.0a20261205' but the installed ROCm version in this Python environment
+is 10.1.0a20260817. This incompatibility may result in unexpected behavior
+```
+
+Cause: the Python `rocm_sdk` **meta package** was never upgraded. The 10.4
+wheel set installs `rocm-sdk-core`, `-devel`, `-libraries` and
+`-device-gfx1031`, plus torch 2.17, but the `rocm_sdk` module that torch imports
+is **orphaned 10.1 code with no dist-info** (`site-packages/rocm_sdk/`), and its
+`_dist_info.py` pins `__version__ = '10.1.0a20260817'`. `initialize_process()`
+compares that against the version torch was built for and warns.
+
+The clean fix is the matching meta wheel from AMD's index. It is **not on
+PyPI** (`pip download rocm-sdk==10.4.0a20261205` reports only `0.1.0`), so it
+has to come from the same place the other 10.4 wheels did.
+
+Applied here instead: the version string was aligned to the payload that is
+actually installed, with a backup. The module is a thin resolver (it maps
+library names to the installed packages by name), and those packages are 10.4,
+so the old string was the thing that was wrong:
+
+```
+site-packages/rocm_sdk/_dist_info.py:380
+- __version__ = '10.1.0a20260817'
++ __version__ = '10.4.0a20261205'
+backup: _dist_info.py.101.bak
+```
+
+Verified with warnings promoted to errors, so a surviving warning would fail:
+
+```
+torch 2.17.0a0+rocm10.4.0a20261205 hip 7.18.26484 -> no version warning, matmul ok
+```
+
+and through the engine: 0 occurrences of `UserWarning` in a full `qwen_bench`
+run (before the patch it appeared on every run).
+
+If a 10.4 meta wheel is installed later, delete `_dist_info.py.101.bak` and let
+the wheel own the file.
+
 ## Reproducing the matrix
 
 ```
