@@ -1211,3 +1211,37 @@ Confirmed facts:
   (0.50-0.62 accepted per round, K=1..5); on the GPU the question is whether
   drafting cost (0.07 s/step, CPU) stays below the accepted-token saving, so it
   needs a direct measurement before it becomes a default.
+
+## MTP (DSpark) drafter on the GPU path: measured, currently a loss
+
+The drafter file works: on the CPU target it accepts **0.45 drafts/round at k=4
+(11.4% of drafts)** and ~50% top-1, matching the earlier TPP numbers. Two things
+stop it paying on the GPU path:
+
+1. **The target hidden state drifts.** The MTP consumes the target's HC state
+   before the output head. GPU vs CPU on the same 14-token prompt: all four HC
+   rows are cos 0.987-0.997 at pos 13 (max |d| 9.4 on a norm of 1091), while the
+   target's own logits argmax matches at every position. Feeding the MTP the CPU
+   hidden puts the target's next token at rank 2; feeding it the GPU hidden drops
+   that token out of the top 5 and the draft becomes noise. Measured GPU
+   acceptance over 12 rounds: **0/12**. This is not a wiring bug - MTP logits on
+   the CPU and GPU hidden were bit-comparable (top-5 identical, cos 0.99992) when
+   given the same input, and the output-head matvec is bit-identical.
+2. **Batched verify is expensive**: T=2 measured 1.16 s vs 0.505 s for a plain
+   token at the same position, so even 50% acceptance is marginal unless the
+   verify path gets cheaper or the drafts share the token's expert set.
+
+What would change the verdict: numerical parity work on the GPU attention /
+compressor (to keep the drafter's input on the CPU trajectory), or a drafter
+that does not consume hidden states at all. The latter is what
+`DRAFTER-SPEC.md` describes (suffix/trie over committed token ids, exact target
+verification, checkpoint/replay on rejection); its own Qwen measurements were
+1.17-1.19x aggregate, 1.84-2.03x on repetitive prompts, and it is insensitive to
+GPU/CPU numerical drift. The verification contract in that spec (compare each
+proposal to the preceding input position's greedy prediction; checkpoint KV and
+recurrent state before the block, restore on rejection; never continue on stale
+state) is what any speculative loop here must implement.
+
+The 1.22 GB `DeepSeek-V4-Flash-0731-K160-REAP-MTP-...gguf` is a plain MTP block
+(32 tensors, `dspark.stage_count 1`, no markov/selector tensors), so there is no
+extra DSpark head to enable; the 50% top-1 is the file's ceiling.

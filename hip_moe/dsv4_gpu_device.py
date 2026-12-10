@@ -168,7 +168,7 @@ class DevEngine(ResidentEngine):
         return tuple(np.int32(x) if isinstance(x, (int, np.integer)) else
                      np.float32(x) if isinstance(x, (float, np.floating)) else x for x in args)
 
-    def forward(self, tok):
+    def forward(self, tok, want_h=False):
         c = self.c
         eps, hc_eps, sink = c["rms_eps"], c["hc_eps"], c["sinkhorn"]
         K, L = self.K, self.L
@@ -335,7 +335,11 @@ class DevEngine(ResidentEngine):
                      hc=hc, normed=cp.asnumpy(self.Dxn).copy())
         wo, ne, ty = self.dev("output.weight")
         K.gemmT8B(wo, c["vocab"], H, self.Dq, self.Ds, self.Dlogits, 1, c["vocab"])
-        return torch.from_numpy(cp.asnumpy(self.Dlogits))
+        lgs = torch.from_numpy(cp.asnumpy(self.Dlogits))
+        if want_h:
+            # the MTP consumes the target's HC state before the output HC head
+            return lgs, cp.asnumpy(self.Dh).copy()
+        return lgs
 
     def _vbufs(self, T):
         """T-sized work buffers for verify(), allocated once per T."""
@@ -395,7 +399,7 @@ class DevEngine(ResidentEngine):
         self._vt = v
         return v
 
-    def verify(self, toks):
+    def verify(self, toks, want_h=False):
         """T tokens through all layers in one pass: per-token attention/cache (the only
         cross-token dependency), one router round trip and one expert upload for the chunk,
         batched dense GEMMs (gemmT8B/gemmF16B over T rows) and the grouped MoE pair list."""
@@ -694,7 +698,11 @@ class DevEngine(ResidentEngine):
                      normed=cp.asnumpy(v["xn"]).copy(),
                      logits=cp.asnumpy(v["logits"][:c["vocab"]]).copy(),
                      layers=np.stack(self._vlay))
-        return torch.from_numpy(cp.asnumpy(v["logits"]).reshape(T, c["vocab"]))
+        lgs = torch.from_numpy(cp.asnumpy(v["logits"]).reshape(T, c["vocab"]))
+        if want_h:
+            # the MTP consumes the target's HC state before the output HC head
+            return lgs, cp.asnumpy(Dh[:T * HC * H]).reshape(T, HC, H).copy()
+        return lgs
 
     @staticmethod
     def _route_np(lg, bias, topk, route_scale):
@@ -712,6 +720,21 @@ class DevEngine(ResidentEngine):
         orig = np.sqrt(np.logaddexp(0.0, np.take_along_axis(x, idx, 1)))
         w = orig / orig.sum(1, keepdims=True) * route_scale
         return w, idx
+
+    def mv(self, name, x, off=0, rows=None, cols=None):
+        """host matvec on the main GGUF mapping (the MTP drafter's output head)."""
+        ne, ty, toff = self.W.t[name]
+        rows = int(rows if rows is not None else ne[1])
+        cols = int(cols if cols is not None else ne[0])
+        ptr = self.xs.base + self.W.g.data_start + toff + off
+        x32 = np.asarray(x.detach().cpu().numpy() if torch.is_tensor(x) else x, np.float32)
+        y = np.zeros(rows, np.float32)
+        if ty in (8, 10, 16):
+            xq, xs = self.q8c(x32)
+            self.plib.dsv4_mv(ty, ctypes.c_void_p(ptr), rows, cols, pv(xq), pv(xs), None, pv(y))
+        else:
+            self.plib.dsv4_mv(ty, ctypes.c_void_p(ptr), rows, cols, None, None, pv(x32), pv(y))
+        return torch.from_numpy(y)
 
     def q8c(self, x):
         """CPU q8 (per-32 amax/127) into thread-local buffers, for the light-expert path."""

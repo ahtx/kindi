@@ -68,18 +68,18 @@ class MapFile:
 class MTPModel:
     def __init__(self, main, path, verbose=True):
         self.main = main
-        self.lib = main.lib
+        self.lib = getattr(main, "lib", None) or main.plib
         self.M = MapFile(path)
         self.g = GGUF(path)
         self.T = {n: (tuple(int(v) for v in ne), int(ty), int(off)) for n, ne, ty, off in self.g.tensors}
         self.data_start = self.g.data_start
         self.pmm = mmap.mmap(os.open(path, os.O_RDONLY), 0, access=mmap.ACCESS_READ)
         c = main.c
-        self.hc = main.hc
+        self.hc = getattr(main, "hc", int(c.get("hc", 4)))
         self.hidden = c["hidden"]
         self.win = c["window"]
         self.cache = torch.zeros(self.win, c["head_dim"])
-        self.fc = main.fc_plain
+        self.fc = getattr(main, "fc_plain", getattr(getattr(main, "m", None), "fc_plain", None))
         # small dense tensors (norms, scales, bias) straight from the file
         self.enorm = self._vec("mtp.0.enorm.weight")
         self.hnorm = self._vec("mtp.0.hnorm.weight")
