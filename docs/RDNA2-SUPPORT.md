@@ -57,6 +57,14 @@ MiniCPM5-2B (dense kq)   loaded 42 layers 0.9 s   write 135.20 tok/s   read 520.
 Ternary-Bonsai-2 2B      pack 506 MB, 24.0 s      write 248.1 tok/s    read 377.5 tok/s (exact head)
 ```
 
+and `kindi verify` (greedy vs llama.cpp, done through the same shim):
+
+```
+Ternary-Bonsai-2 2B   ALL PASS   4 prompts x 40 tokens exact (160/160), 277.0 tok/s
+MiniCPM5-2B           PASS       585 of 589 teacher-forced tokens agree; the 4 misses are
+                                 near-ties (llama.cpp or Kindi top-2 gap < 0.15)
+```
+
 These two engines are the *positive* control for the MoE port: at 0.41 GB of
 5-trit weights per token, 248 tok/s is about 99 GB/s effective against the
 measured 160 GB/s D2D ceiling, and the ternary read is ~150 GB/s. The dense and

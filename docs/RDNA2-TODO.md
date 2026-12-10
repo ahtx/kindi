@@ -234,7 +234,11 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
       `graph.launch(stream)` (`AttributeError: 'int' object has no attribute
       'launch'`). Measured, ctx 1024: MiniCPM5-2B (dense kq) 135.2 tok/s write /
       520.5 tok/s read; Ternary-Bonsai-2 2B 248.1 tok/s write / 377.5 tok/s read
-      (exact head), 11,238 MiB free. Both rows are in `tools/rdna2_matrix.ps1`.
+      (exact head), 11,238 MiB free. Correctness through the same shim:
+      Ternary-Bonsai-2 2B is **token-exact** with llama.cpp (4 prompts x 40
+      tokens, 160/160, 277.0 tok/s); MiniCPM5-2B is 585/589 teacher-forced with
+      the 4 misses at top-2 gaps < 0.15 (llama.cpp or Kindi side). Both rows are
+      in `tools/rdna2_matrix.ps1`.
 - [x] Gate: `docs/RDNA2-SUPPORT.md` shows a row per family with a status and a
       command; nine family rows load and decode on this card.
 
