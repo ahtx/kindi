@@ -1103,3 +1103,14 @@ that traffic.
 
 Plan: layer-major prefill for the device engine (upload each layer's union
 once, then run its token chunks), and a VRAM expert cache for decode.
+
+### Chunk sweet spot (measured)
+
+| chunk | s/token | note |
+|---|---|---|
+| 128 | 0.14 | |
+| 256 | 0.13-0.14 | best; union ~160 experts/layer |
+| 512 | 0.16 | worse: the slab (1.06 GB/layer) and the 3949-slot store thrash, `resident 0`, every expert falls back to the mapping |
+
+Token-major saturates at chunk ~256 because each layer's union is already the
+whole layer. Beyond that only layer-major ordering reduces traffic.
