@@ -554,7 +554,7 @@ class DevEngine(ResidentEngine):
         # nine launches per token (measured 11.74 ms/token at T=1 against
         # 0.716 ms/token at T=160 in tools/ds4_o_bench.py). Off by default until
         # the logits gate passes.
-        OB = os.environ.get("KINDI_DSV4_O_BATCH", "0") == "1" and T >= 8
+        OB = os.environ.get("KINDI_DSV4_O_BATCH", "1") == "1" and T >= 8
         eps, hc_eps, sink = c["rms_eps"], c["hc_eps"], c["sinkhorn"]
         pos0 = self.pos
         for t, tok in enumerate(toks):
@@ -732,16 +732,22 @@ class DevEngine(ResidentEngine):
                 OD = os.environ.get("KINDI_DSV4_O_DEBUG") == "1"
                 if os.environ.get("KINDI_DSV4_O_SYNC") == "1":
                     cp.cuda.Stream.null.synchronize()
+                if os.environ.get("KINDI_DSV4_O_SYNC") == "4":
+                    cp.cuda.runtime.deviceSynchronize()
                 _n = T * NH * HD
-                L.fn("k160_repack_o")(((_n + 255) // 256,), (256,), A(v["o"], v["og"], np.int32(T)))
-                if os.environ.get("KINDI_DSV4_O_DUMP") == "1" and l == 0:
+                if os.environ.get("KINDI_DSV4_O_REPACK", "hip") == "hip":
+                    L.fn("k160_repack_o")(((_n + 255) // 256,), (256,), A(v["o"], v["og"], np.int32(T)))
+                else:
+                    v["og"].reshape(8, T, 4096)[:] = v["o"].reshape(T, 8, 4096).transpose(1, 0, 2)
+                if os.environ.get("KINDI_DSV4_O_DUMP") == "1" and l in (0, 42):
                     dd = os.path.join(os.environ.get("TEMP", "."), "opencode")
-                    np.save(os.path.join(dd, "dbg_o.npy"), cp.asnumpy(v["o"]))
-                    np.save(os.path.join(dd, "dbg_og.npy"), cp.asnumpy(v["og"]))
-                    print("o dump T=%d o %s og %s ptr %d/%d" % (T, v["o"].shape, v["og"].shape,
-                          v["o"].data.ptr, v["og"].data.ptr), flush=True)
+                    np.save(os.path.join(dd, "dbg_o_l%d.npy" % l), cp.asnumpy(v["o"]))
+                    np.save(os.path.join(dd, "dbg_og_l%d.npy" % l), cp.asnumpy(v["og"]))
+                    print("o dump L%d T=%d ptr %d/%d" % (l, T, v["o"].data.ptr, v["og"].data.ptr), flush=True)
                 if os.environ.get("KINDI_DSV4_O_SYNC") == "2":
                     cp.cuda.Stream.null.synchronize()
+                if os.environ.get("KINDI_DSV4_O_SYNC") == "3":
+                    cp.cuda.runtime.deviceSynchronize()
                 t_rp = time.perf_counter()
                 if OD:
                     cp.cuda.Stream.null.synchronize()

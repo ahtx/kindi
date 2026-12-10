@@ -330,14 +330,21 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
       transpose: the `o` split falls from 2.06 s to 0.20-0.25 s per chunk
       (12.9 -> ~1.5 ms/token). Its output buffer is exact (verified against the
       transpose at T=16 and T=160).
-- [ ] **Open**: with the HIP repack the T=160 logits differ from the baseline
-      (159/160 positions, max|diff| 4.96) even though the repacked buffer is
-      exact; the CuPy-repack version is bit-identical. A pre-repack and a
-      post-repack `Stream.null.synchronize()` do not change it, so it is not a
-      simple host-visible race. Suspect the two kernel modules launch on
-      different streams; `KINDI_DSV4_O_BATCH` stays off until it is settled.
-- [ ] Gate: bit-identical logits against `%TEMP%\opencode\obase.npy`
-      (160 positions) with the HIP repack, then tok/s.
+- [x] Gate **passed with the shipped defaults** (one xstore thread, o-batch on,
+      HIP repack): batched logits are `array_equal` to the baseline (max|diff| 0.0)
+      over 160 positions, and the `o` split falls from **1.97 s to 0.20 s per
+      chunk**. The whole chunk's attention drops 11.20 -> 7.55 s
+      (~17% off the chunk: attn 7.55 + moe 6.40 + rest 3.30 + head 0.34 vs
+      attn 11.20 + moe 6.50 + rest 3.28 + head 0.34), i.e. ~11 ms/token.
+- [x] The earlier "HIP repack differs" result was the **xstore 8-thread race**:
+      two identical baselines differed at 159/160 positions (max|diff| 4.96)
+      while the engine still defaulted to 8 I/O threads, although
+      `docs/DEEPSEEK4.md` said 1. `test_deepseek4_cpu.py` now defaults to 1;
+      single-threaded, baseline==baseline and batched==baseline are both exact.
+- [ ] Decode (T=1) still runs the per-token o-projection: 9 launches x 43 layers
+      = ~12.9 ms of a 160-280 ms token. Batching does not apply below T=8; the
+      fix there is fewer launches or the Radiance decode arm (8 lanes per weight
+      row, activations staged in LDS), not a slab.
 
 ---
 

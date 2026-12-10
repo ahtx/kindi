@@ -126,7 +126,7 @@ class XStore:
             return
         # 8 I/O threads: the slot-release race is fixed (drop_slot at pend == 0),
         # so concurrent reads no longer corrupt; one thread is the safe fallback.
-        n = L.xs_start(float(budget_gb) * 1e9, int(os.environ.get("KINDI_XS_THREADS", "8")), 1 << 20)
+        n = L.xs_start(float(budget_gb) * 1e9, int(os.environ.get("KINDI_XS_THREADS", "1")), 1 << 20)
         if n < 1:
             raise RuntimeError("xs_start %d" % n)
         print("xstore: %d experts resident budget (%.0f GB)" % (n, budget_gb), flush=True)

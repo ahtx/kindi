@@ -904,8 +904,15 @@ Two causes:
 2. The **multi-threaded overlapped read path races**: with 8 I/O threads two
    identical runs differed in expert bytes (and produced different rank-4/5
    orderings). With one thread the same workload is byte-identical and still
-   reads 21 GB in ~15 s (~1.4 GB/s). `KINDI_XS_THREADS` selects the count;
-   the engine now defaults to 1.
+   reads 21 GB in ~15 s (~1.4 GB/s). `KINDI_XS_THREADS` selects the count; the
+   **default is 1**.
+
+   Re-confirmed on 2026-12-11 at 160 tokens: two identical baseline runs (same
+   ids 100..259, `--chunk 160 --xs 4`) differed at **159/160 positions,
+   max|diff| 4.96** while the engine still defaulted to 8 threads. The doc said 1
+   but `hip_moe/test_deepseek4_cpu.py:129` still passed `"8"`; it now passes `"1"`.
+   Any bit-exact gate on this engine must run single-threaded, or it is measuring
+   the race.
 
 Evidence (512 tokens, chunk 8, identical command twice):
 
