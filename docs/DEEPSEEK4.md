@@ -1428,3 +1428,21 @@ The reference and the CpuModel/TPP compressed caches were fixed at
 `KINDI_DSV4_MAXPOS` (default 16384): r=4 layers get `maxpos/4 + 16` rows. A
 full 32K oracle run is ~7 h, so long-context validation remains the device's
 self-consistency gates plus the oracle at the largest feasible prefix.
+
+## rot4 KV on real DS4 rows: the codec error is measured before the port
+
+Numpy port of the `moe_mv.cu` codec (seeded signs + normalized Hadamard, per-32
+f16 RMS scale, 3-bit Lloyd-Max) on the real layer-2 KV row of the d2 dump:
+
+| format | B / 512 values | rel err | cos | max abs |
+|---|---:|---:|---:|---:|
+| f16 | 1024 | 2.0e-04 | 1.0000001 | 7.6e-04 |
+| q8 per 32 | 544 | 5.1e-03 | 0.9999874 | 8.6e-03 |
+| **rot4 (3-bit)** | **224** | **1.70e-01** | 0.9853787 | 2.8e-01 |
+
+The rotation round-trip itself is exact (2.2e-07), so the 17% is the 3-bit
+quantization. On the 64 real q heads the score error is max 0.275 against
+|s| max 5.37 (worst-case attention weight ratio 32%). rot4 is still the right
+9.1x compression to *aim* for - the K2/Qwen engines ship it - but for DS4 the
+first step should be f16 KV (2x, negligible error) with rot4 behind an
+end-to-end KL gate, not assumed. At 64K: 738 MB fp32 -> 369 f16 -> 81 rot4.
