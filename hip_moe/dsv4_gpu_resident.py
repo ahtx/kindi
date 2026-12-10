@@ -220,7 +220,23 @@ class ResidentEngine(BaseEngine):
         self._xtok = 0
         self._xrepin = int(os.environ.get("KINDI_HOT_REPIN", "32"))
         self._xhot = os.environ.get("KINDI_HOT", "0") == "1"
-        print("expert VRAM cache: %d slots (%.0f MB)" % (self._xcn, self._xcn * per / 1e6), flush=True)
+        # eviction policy: lru (default) or lfu (KINDI_XC_EVICT=lfu; SpecMD/
+        # least-stale line of work - the literature is split, so it is opt-in
+        # and must be measured on a real trace before becoming a default)
+        self._xclfu = os.environ.get("KINDI_XC_EVICT", "lru") == "lfu"
+        print("expert VRAM cache: %d slots (%.0f MB, %s victim)"
+              % (self._xcn, self._xcn * per / 1e6, "lfu" if self._xclfu else "lru"), flush=True)
+
+    def _xc_victim(self):
+        """The resident key to evict: LRU (default) or LFU (oldest on ties)."""
+        if not self._xclfu:
+            return next(iter(self._xcm))
+        best, bc = None, None
+        for key in self._xcm:
+            c = self._xccnt.get(key, 0)
+            if bc is None or c < bc:
+                best, bc = key, c
+        return best
 
     def _xpin_build(self):
         """Pin each layer's most-selected experts to its own slot block."""
@@ -300,6 +316,7 @@ class ResidentEngine(BaseEngine):
                 s = self._xcm.get(key)
                 if s is not None:
                     self._xcm.move_to_end(key)
+                    self._xccnt[key] = self._xccnt.get(key, 0) + 1   # real frequency for the LFU victim
                     self._xchit += 1
                     slots.append(s)
                     state.append("hit")
@@ -315,7 +332,7 @@ class ResidentEngine(BaseEngine):
                     state.append("slab")
                     continue
                 if len(self._xcm) >= self._xcn:
-                    _, s = self._xcm.popitem(last=False)   # reuse the evicted slot
+                    s = self._xcm.pop(self._xc_victim())   # reuse the evicted slot
                 else:
                     s = self._xcslot
                     self._xcslot = (s + 1) % self._xcn
