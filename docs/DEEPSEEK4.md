@@ -1333,3 +1333,32 @@ DirectStorage (D3D12), which would require importing a D3D12 buffer into HIP via
 12x batch gain is for 4-8 KiB requests at batch 128; our reads are 2.16 MB per
 tensor, so it does not transfer, and the host copy it would remove is only about
 0.06 s/token.
+
+## Windows NVMe -> VRAM: DirectStorage + HIP interop proven (measured)
+
+The bridge works on this box: NVMe -> DirectStorage 1.4 -> shared `ID3D12Resource`
+-> `hipImportExternalMemory` (`hipExternalMemoryHandleTypeD3D12Resource`) ->
+HIP pointer. Probes in `tools/`:
+
+- `hip_d3d12_probe.cpp`: D3D12 shared buffer imported into HIP, HIP kernel writes
+  a pattern, D3D12 readback matches (`40 41 42 43`).
+- `dstorage_hip_probe.cpp`: DirectStorage reads 64 MiB of the GGUF into the
+  shared buffer, HIP copies it out: **0/67,108,864 bytes differ**; sustained
+  **2.65 GB/s** over 8 x 64 MiB reads.
+
+Why it is not the default path: DirectStorage uses bypass I/O, so it cannot use
+the OS page cache. Our page-cache + pinned-gather staging runs at ~6.7 GB/s when
+warm (0.09 s for the ~0.6 GB/token that misses the VRAM cache); DirectStorage at
+2.65 GB/s would take ~0.21 s/token. It is the right path only when RAM is tight
+or the working set is cold. The interop itself is proven and reusable.
+
+Build notes: the HIP/DirectStorage DLLs must sit beside the exe
+(`amdhip64_7.dll`, `amd_comgr.dll`, `rocm_kpack.dll`, `dstorage.dll`,
+`dstoragecore.dll`), otherwise `C:\Windows\System32`'s runtime loads and reports
+0 devices; queue capacity must be >= 128 (0x80).
+
+## Prefill chunk sweep (1024 tokens, mapped mode)
+
+chunk 256: 0.13 s/token; chunk 512: **0.12 s/token**; chunk 1024: 0.16 s/token.
+The 1024 regression is the attention term (T x ncomp); 512 is the largest chunk
+before it. Still token-major, so the layer-major rewrite remains the big lever.
