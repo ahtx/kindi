@@ -30,7 +30,9 @@ from kindi_hip.rocm import get_runtime, HIP_MEMCPY_HOST_TO_DEVICE, HIP_MEMCPY_DE
 from kindi_hip.cupy_shim import get_elapsed_time
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Ornith-1.5-122B-Q4_K_M-UNCENSORED.gguf")
-PROMPT = [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")]
+F_IDS = os.environ.get("KINDI_IDS_FILE")
+PROMPT = ([int(x) for x in open(F_IDS).read().split()] if F_IDS
+          else [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")])
 K = Kernels()
 m = Model(P)
 W = m.w

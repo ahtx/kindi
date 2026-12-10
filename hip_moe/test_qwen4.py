@@ -37,7 +37,11 @@ from kindi.qwen4exp_ref import Model
 from kindi import qwen4exp_quant as Q
 
 P = os.environ.get("KINDI_MOE_MODEL", r"E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf")
-PROMPT = [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")]
+# A prompt past the OS command line's length limit (about 7k ids) comes from a
+# file: one id per whitespace-separated field.
+F_IDS = os.environ.get("KINDI_IDS_FILE")
+PROMPT = ([int(x) for x in open(F_IDS).read().split()] if F_IDS
+          else [int(x) for x in os.environ.get("KINDI_IDS", "760,6511,314").split(",")])
 K = Kernels()
 m = Model(P)
 W = m.w
