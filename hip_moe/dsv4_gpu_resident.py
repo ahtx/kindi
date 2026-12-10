@@ -175,17 +175,25 @@ class ResidentEngine(BaseEngine):
             except Exception:
                 dense += n * 4
         _, total = cp.cuda.runtime.memGetInfo()
+        # the KV cache is context-sized (58 MB at 4K, 738 MB at 64K fp32): reserve it
+        # explicitly instead of a fixed guess. DevEngine passes maxpos in first.
+        kv = 0
+        mp = int(getattr(self, "_maxpos_hint", 0) or 0)
+        if mp > 0:
+            hd = self.c["head_dim"]
+            rows = sum(128 + ((mp // r + 16) if r else 0) for r in self.c["ratios"])
+            kv = rows * hd * 4
         budget = int(float(os.environ.get("KINDI_VRAM_BUDGET_MB", "0")) * 1e6)
         if budget > 0:
             # keep the whole process under a total VRAM target: the dense trunk is
-            # fixed, 512 MB covers KV + workspaces, everything else is the cache
-            cap = max(per, budget - dense - 512 * 10 ** 6)
-            print("expert VRAM cache: total budget %d MB -> cache %d MB (dense %.2f GB)"
-                  % (budget // 10 ** 6, cap // 10 ** 6, dense / 1e9), flush=True)
+            # fixed, 512 MB covers workspaces/chunk buffers, plus the KV cache
+            cap = max(per, budget - dense - 512 * 10 ** 6 - kv)
+            print("expert VRAM cache: total budget %d MB -> cache %d MB (dense %.2f GB, kv %d MB)"
+                  % (budget // 10 ** 6, cap // 10 ** 6, dense / 1e9, kv // 10 ** 6), flush=True)
         else:
             reserve = int(float(os.environ.get("KINDI_EXPERT_CACHE_RESERVE_MB", "0")) * 1e6)
             if reserve <= 0:
-                reserve = dense + 1536 * 10 ** 6
+                reserve = dense + 1536 * 10 ** 6 + kv
             cap = max(per, int(total) - reserve)
         if want > cap:
             print("expert VRAM cache: capping %d MB -> %d MB (%.1f GB card, %.2f GB dense)"
@@ -417,6 +425,10 @@ class ResidentEngine(BaseEngine):
         w, idx = R.route(logits, a["gate_bias"], a["tid2eid"], torch.tensor([tok]),
                          c["topk"], c["route_scale"])
         ids = [int(e) for e in idx[0]]
+        # canonical reduction order: ascending expert id (EXPERT_CACHE INV-7).
+        # verify() already sorts its pairs this way, so forward and verify agree.
+        order = sorted(range(len(ids)), key=lambda k: ids[k])
+        ids = [ids[k] for k in order]
         K = self.K
         n, fd, nt = c["hidden"], c["ff_exp"], c["topk"]
         wg, wu, wd, tyg, tyd, miss = self._upload_experts(l, ids)
@@ -427,7 +439,7 @@ class ResidentEngine(BaseEngine):
         K.q8_into(cp.asarray(x.numpy().astype(np.float32)), n, xq, xs, xa)
         pslot = cp.arange(nt, dtype=cp.int32)
         ptok = cp.zeros(nt, cp.int32)
-        pwt = cp.asarray(w[0].numpy().astype(np.float32))
+        pwt = cp.asarray(w[0][order].numpy().astype(np.float32))
         he = cp.zeros(nt * fd, cp.float32)
         hq = cp.zeros(nt * fd, cp.int8)
         hs = cp.zeros(nt * fd // 32, cp.float32)

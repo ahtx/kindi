@@ -112,7 +112,7 @@ class XStore:
             self.layers.append((self.base + W.g.data_start + goff,
                                 self.base + W.g.data_start + uoff,
                                 self.base + W.g.data_start + doff, gb, db))
-            assert L.xs_add_layer(160, ctypes.c_void_p(self.base + W.g.data_start + goff),
+            assert L.xs_add_layer(int(gne[2]), ctypes.c_void_p(self.base + W.g.data_start + goff),
                                   ctypes.c_void_p(self.base + W.g.data_start + uoff),
                                   ctypes.c_void_p(self.base + W.g.data_start + doff), gb, db) == l
         # mapped mode: no arena at all, experts are read straight from the file

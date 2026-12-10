@@ -238,12 +238,18 @@ class TppModel(CpuModel):
         h = h.reshape(n, self.hc, c["hidden"])
         self._snap = {}
         self._comp = {}
+        self._wsnap = {}
         for l in range(c["n_layer"]):
             a = self._attrs(l)
             if l not in self.caches:
                 self.caches[l] = (torch.zeros(c["window"] + 4096, c["head_dim"]),
                                   R.CompressorState(a["ratio"], c["head_dim"]) if a["ratio"] else None,
                                   [0])
+            # the raw window ring is overwritten for every token of the batch; a
+            # rejected block must restore it or later tokens read stale rows
+            cache = self.caches[l][0]
+            rows = [((pos0 + j) % c["window"]) for j in range(n)]
+            self._wsnap[l] = (rows, cache[rows].clone())
             if a["ratio"]:
                 cache, cs, nc = self.caches[l]
                 self._snap[l] = (cs.kv.clone(), cs.score.clone(), nc[0])
@@ -271,6 +277,10 @@ class TppModel(CpuModel):
     def rollback_compressor(self, pos0, ncommit):
         c = self.c
         hd, rd = c["head_dim"], c["qk_rope"]
+        for l, (rows, vals) in self._wsnap.items():
+            # only the rejected tail is undone: the committed prefix's rows are
+            # exactly what a serial run would have written
+            self.caches[l][0][rows[ncommit:]] = vals[ncommit:]
         for l, (kv0, sc0, nc0) in self._snap.items():
             cache, cs, nc = self.caches[l]
             cs.kv.copy_(kv0)

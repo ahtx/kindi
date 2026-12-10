@@ -1362,3 +1362,43 @@ Build notes: the HIP/DirectStorage DLLs must sit beside the exe
 chunk 256: 0.13 s/token; chunk 512: **0.12 s/token**; chunk 1024: 0.16 s/token.
 The 1024 regression is the attention term (T x ncomp); 512 is the largest chunk
 before it. Still token-major, so the layer-major rewrite remains the big lever.
+
+## Verify/forward parity: canonical expert order (fixed, bit-identical)
+
+The speculative loop needs `verify(T)` to leave exactly the state of T serial forwards.
+It did not: 16 tokens, serial vs `--chunk 1`, **10/16 argmax, max|d| 2.68**; deterministic
+(two identical runs byte-identical). Two seeds, both fixed:
+
+1. **Pair accumulation order.** `forward` summed the six experts in route order, `verify`
+   in ascending expert-id order. Both now sort ascending (EXPERT_CACHE INV-7).
+2. **The two routers were 1 ulp apart.** `R.route` (torch) vs `_route_np` (numpy) on the
+   normalised weights differ by 1 ulp on 10/20 random rows. `forward` now uses `_route_np`.
+
+Measured after: **16/16 bit-equal at T=1 and T=4** (`array_equal`, max|d| 0); 64-token
+speculative run **PARITY EXACT (63/63 ids)**. Layers 0-2 were already bit-identical; the
+first divergence was layer 3 (first non-hash layer) before the fix, then monotone growth.
+
+## Gate-predictor slab prefetch: measured loss (negative, stashed)
+
+The Fate-style next-layer gate predictor with double-buffered slabs was measured at
+**1028/2016 prefetches used, 0.580-0.797 s/token vs 0.277 (3.61 tok/s)** off; logits
+bit-identical. It is structurally dominated: at ~51% coverage it moves 10 prefetched +
+6 x 49% re-uploaded experts per layer (~12.9) instead of 6, and the shared pinned staging
+buffer forces a copy-stream sync per layer. The VRAM expert cache (69% hit) already
+covers the same bytes without the extra reads. Stashed, not committed.
+
+## TPP rollback: the window ring is restored (fixed)
+
+`rollback_compressor` restored the compressor ring and replayed the committed prefix, but
+the 128-row raw KV ring kept the rejected block's rows; a later token reads them as older
+positions (slot `p%128` is read at `q` whenever `p = q - r + 128`). Now the rejected tail's
+rows are restored and the committed rows are kept: rejected rows max|d| **0.0**, committed
+rows 11.69 (real KV kept). The bug is latent below 128 tokens, which is why the 14-token
+parity run passed.
+
+## VRAM reserve now includes the KV cache
+
+The cache cap subtracted a fixed 512 MB for KV+workspaces; KV is context-sized (measured:
+**58 MB at 4K, 375 MB at 32K, 738 MB at 64K fp32**). The reserve now includes it: at an
+11 GB total budget the expert cache is 1662 / 1344 / 981 MB for 4K / 32K / 64K. At 64K the
+cache drops below the n_experts/8 regime - rot4 KV (81 MB) would give back ~650 MB.

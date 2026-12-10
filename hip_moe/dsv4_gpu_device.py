@@ -66,6 +66,7 @@ def suffix_propose(history, k):
 
 class DevEngine(ResidentEngine):
     def __init__(self, path, xstore_gb=28.0, maxpos=4096, verbose=True):
+        self._maxpos_hint = maxpos
         super().__init__(path, xstore_gb=xstore_gb, verbose=verbose)
         self.L = Kernels(source="dsv4_layer.cu")
         self.maxpos = maxpos
@@ -110,6 +111,9 @@ class DevEngine(ResidentEngine):
         self.Dcg = D(1024)
         self.Dcpool = D(HD)
         self.TOPK = int(os.environ.get("KINDI_IDX_TOPK", self.c.get("indexer_top_k", 0)))
+        # k160_topk keeps k in a 512-entry shared array and bitonic-sorts it
+        assert not self.TOPK or (self.TOPK <= 512 and not (self.TOPK & (self.TOPK - 1))), \
+            "indexer top-k must be a power of two <= 512 (k160_topk)"
         self.Dlkv = D(256)
         self.Dlsc = D(256)
         self.Dlp = D(128)
@@ -118,21 +122,22 @@ class DevEngine(ResidentEngine):
         self.Dlscore = D(self.cap and max(self.cap) or 4096)
         self.Dcidx = D(self.TOPK or 1, t=cp.int32)
         self._lid = {}
-        self.Dhe = D(NE // NE * 6 * FD) if False else D(6 * FD)
-        self.Dq_he = D(6 * FD, t=cp.int8)
-        self.Ds_he = D(6 * FD // 32)
-        self.Da_he = D(6 * FD // 32, t=cp.int32)
-        self.Dparts = D(6 * H)
+        nt = self.c["topk"]
+        self.Dhe = D(nt * FD)
+        self.Dq_he = D(nt * FD, t=cp.int8)
+        self.Ds_he = D(nt * FD // 32)
+        self.Da_he = D(nt * FD // 32, t=cp.int32)
+        self.Dparts = D(nt * H)
         self.Dsg = D(FD)
         self.Dsu = D(FD)
         self.Dsh = D(H)
         self.Drouter = D(NE)
         self._dbg = None
         self.Dlogits = D(self.c["vocab"])
-        self.Dpwt = D(6)
-        pslot = np.arange(6, dtype=np.int32)
+        self.Dpwt = D(nt)
+        pslot = np.arange(nt, dtype=np.int32)
         self.Dpslot = cp.asarray(pslot)
-        self.Dptok = cp.zeros(6, cp.int32)
+        self.Dptok = cp.zeros(nt, cp.int32)
         self._attrs_d = {}
         # fc cos/sin tables
         n = min(maxpos, self.m.fc_plain.shape[0])
@@ -300,16 +305,27 @@ class DevEngine(ResidentEngine):
             wgi, ne, ty = self.dev(p + "ffn_gate_inp.weight")
             K.gemmF16B(wgi, NE, H, self.Dxn, self.Drouter, 1, NE)
             lg = cp.asnumpy(self.Drouter)
-            w, idx = R.route(torch.from_numpy(lg).unsqueeze(0), a["gate_bias"], a["tid2eid"],
-                             torch.tensor([int(tok)]), c["topk"], c["route_scale"])
+            if a["tid2eid"] is None:
+                # same numpy routing as verify(): R.route differs by 1 ulp on the
+                # normalised weights, which the int8 quantiser then amplifies
+                wn, ixn = self._route_np(lg[None, :], a["gate_bias"].numpy(),
+                                        c["topk"], c["route_scale"])
+                w, idx = torch.from_numpy(wn), torch.from_numpy(ixn)
+            else:
+                w, idx = R.route(torch.from_numpy(lg).unsqueeze(0), a["gate_bias"], a["tid2eid"],
+                                 torch.tensor([int(tok)]), c["topk"], c["route_scale"])
             ids = [int(e) for e in idx[0]]
+            # canonical reduction order: ascending expert id (EXPERT_CACHE INV-7)
+            order = sorted(range(len(ids)), key=lambda k: ids[k])
+            ids = [ids[k] for k in order]
             wg, wu, wd, tyg, tyd, miss = self._upload_experts(l, ids)
-            self.Dpwt[...] = cp.asarray(w[0].numpy().astype(np.float32))
-            K.gate_upT(tyg, wg, wu, FD, H, self.Dq, self.Ds, self.Da, self.Dpslot, self.Dptok, 6,
+            self.Dpwt[...] = cp.asarray(w[0][order].numpy().astype(np.float32))
+            nt = c["topk"]
+            K.gate_upT(tyg, wg, wu, FD, H, self.Dq, self.Ds, self.Da, self.Dpslot, self.Dptok, nt,
                        self.Dhe, limit=c["swiglu"])
-            K.q8_into(self.Dhe, 6 * FD, self.Dq_he, self.Ds_he, self.Da_he)
-            K.downT(tyd, wd, H, FD, self.Dq_he, self.Ds_he, self.Da_he, self.Dpslot, 6, self.Dparts)
-            K.combineT(self.Dparts, self.Dpwt, self.Dptok, 6, H, 1, self.Dy)
+            K.q8_into(self.Dhe, nt * FD, self.Dq_he, self.Ds_he, self.Da_he)
+            K.downT(tyd, wd, H, FD, self.Dq_he, self.Ds_he, self.Da_he, self.Dpslot, nt, self.Dparts)
+            K.combineT(self.Dparts, self.Dpwt, self.Dptok, nt, H, 1, self.Dy)
             wsg, ne, ty = self.dev(p + "ffn_gate_shexp.weight")
             wsu, ne, ty = self.dev(p + "ffn_up_shexp.weight")
             K.gemmT8B(wsg, FD, H, self.Dq, self.Ds, self.Dsg, 1, FD)
@@ -397,11 +413,11 @@ class DevEngine(ResidentEngine):
         v["moe"] = D(T * H)
         v["sh"] = D(T * H)
         v["router"] = D(T * NE)
-        v["he"] = D(T * 6 * FD)
-        v["hq"] = D(T * 6 * FD, t=cp.int8)
-        v["hs"] = D(T * 6 * FD // 32)
-        v["ha"] = D(T * 6 * FD // 32, t=cp.int32)
-        v["parts"] = D(T * 6 * H)
+        v["he"] = D(T * nt * FD)
+        v["hq"] = D(T * nt * FD, t=cp.int8)
+        v["hs"] = D(T * nt * FD // 32)
+        v["ha"] = D(T * nt * FD // 32, t=cp.int32)
+        v["parts"] = D(T * nt * H)
         v["pslot"] = D(T * 6, t=cp.int32)
         v["ptok"] = D(T * 6, t=cp.int32)
         v["pwt"] = D(T * 6)
