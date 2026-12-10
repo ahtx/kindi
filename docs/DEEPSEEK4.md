@@ -1536,3 +1536,10 @@ The kernel-level test proves the f16 attention kernels are exact given the cache
 contents, and the engine is deterministic, so the GPU-side difference is NOT the
 codec rounding the oracle models - something else in the GPU path reacts to the
 f16 cache. Unresolved; f16 stays opt-in until it is explained.
+
+## >2048-token forward/verify parity: PASSED (after the attn_idx row fix)
+
+2100-token prompt (indexer engaged), 4 generated tokens, k=4:
+PARITY(k=4): EXACT (3/3 ids). Both arms run the corrected win+cidx row
+mapping (6601c1c); below 2048 tokens the indexer never engages, which is
+why the earlier 64-token parity could not see the bug.
