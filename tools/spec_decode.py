@@ -74,6 +74,7 @@ def main():
     ap.add_argument("--prompt", default=CODE)
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--k", type=int, default=8)
+    ap.add_argument("--ks", default="", help="comma list: sweep k (e.g. 2,4,8), one prefill each")
     ap.add_argument("--chunk", type=int, default=64)
     ap.add_argument("--xs", type=float, default=0.0)
     ap.add_argument("--maxpos", type=int, default=4096)
@@ -97,28 +98,30 @@ def main():
               % (len(tout), tdt, len(tout) / tdt, tout[:8]), flush=True)
         res["target_s"] = np.asarray([tdt])
     if a.mode in ("both", "spec"):
-        if a.mode == "both":
-            e.reset()
-        t0, sout, sdt, st = spec_decode(e, ids, a.tokens, a.k, a.chunk)
-        res["spec"] = np.asarray(sout)
-        res["spec_s"] = np.asarray([sdt])
-        print("spec:   %d tokens in %.2f s (%.2f tok/s) ids %s"
-              % (len(sout), sdt, len(sout) / sdt, sout[:8]), flush=True)
-        print("        rounds %d (%d proposed), drafts %d, accepted %d (%.2f/round, "
-              "%.1f%%), replays %d, verify %.2f s, propose %.2f s"
-              % (st["rounds"], st["proposed"], st["drafts"], st["accepted"],
-                 st["accepted"] / max(1, st["rounds"]),
-                 100.0 * st["accepted"] / max(1, st["drafts"]), st["replays"],
-                 st["t_ver"], st["t_prop"]), flush=True)
-        if a.mode == "both":
-            ok = (len(res["target"]) - 1 == len(sout)
-                  and np.array_equal(res["target"][1:], res["spec"]))
-            n_ok = int((res["target"][1:len(sout) + 1] == res["spec"]).sum())
-            print("PARITY: %s (%d/%d ids, first diff %s)"
-                  % ("EXACT" if ok else "MISMATCH", n_ok, len(sout),
-                     "none" if ok else int(np.argmax(
-                         res["target"][1:len(sout) + 1] != res["spec"]))), flush=True)
-            res["parity"] = np.asarray([1 if ok else 0])
+        ks = [int(v) for v in a.ks.split(",") if v.strip()] or [a.k]
+        for ki, kk in enumerate(ks):
+            if a.mode == "both" or ki > 0:
+                e.reset()
+            t0, sout, sdt, st = spec_decode(e, ids, a.tokens, kk, a.chunk)
+            res["spec"] = np.asarray(sout)
+            res["spec_s"] = np.asarray([sdt])
+            print("spec(k=%d): %d tokens in %.2f s (%.2f tok/s) ids %s"
+                  % (kk, len(sout), sdt, len(sout) / sdt, sout[:8]), flush=True)
+            print("        rounds %d (%d proposed), drafts %d, accepted %d (%.2f/round, "
+                  "%.1f%%), replays %d, verify %.2f s, propose %.2f s"
+                  % (st["rounds"], st["proposed"], st["drafts"], st["accepted"],
+                     st["accepted"] / max(1, st["rounds"]),
+                     100.0 * st["accepted"] / max(1, st["drafts"]), st["replays"],
+                     st["t_ver"], st["t_prop"]), flush=True)
+            if a.mode == "both":
+                ok = (len(res["target"]) - 1 == len(sout)
+                      and np.array_equal(res["target"][1:], sout))
+                n_ok = int((res["target"][1:len(sout) + 1] == sout).sum())
+                print("PARITY(k=%d): %s (%d/%d ids, first diff %s)"
+                      % (kk, "EXACT" if ok else "MISMATCH", n_ok, len(sout),
+                         "none" if ok else int(np.argmax(
+                             res["target"][1:len(sout) + 1] != sout))), flush=True)
+                res["parity"] = np.asarray([1 if ok else 0])
     if a.dump:
         np.savez(a.dump, ids=np.asarray(ids), **res)
         print("saved %s" % a.dump, flush=True)
