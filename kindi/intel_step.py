@@ -749,6 +749,69 @@ __kernel void l2norm_heads(__global float *cs, uint NK, uint HK) {
     for (uint e = 0; e < HK; e++) row[e] *= sc;
 }
 
+/* One value head's delta-rule update, shared by `gdn_delta` and `gdn_delta_l2` so the
+   order-sensitive loops have one owner.  Eight independent loads per iteration give the
+   compiler eight outstanding memory requests; the additions still take the rows in
+   i-ascending order, one accumulator each, so the result is the scalar loop's. */
+inline void gdn_delta_cell(__global float *M, uint moff, uint h, uint j, uint HK,
+                           float e, __local const float *ks, __local const float *qs,
+                           __local float *dd, float v, float gbh, __local float *go) {
+    float sk = 0.0f;
+    if ((HK & 7u) == 0u) {
+        for (uint i = 0; i < HK; i += 8u) {
+            size_t mb = moff + ((size_t)h * HK + i) * HK + j;
+            float m0 = M[mb], m1 = M[mb + HK], m2 = M[mb + 2u * HK], m3 = M[mb + 3u * HK];
+            float m4 = M[mb + 4u * HK], m5 = M[mb + 5u * HK], m6 = M[mb + 6u * HK];
+            float m7 = M[mb + 7u * HK];
+            sk += m0 * e * ks[i];
+            sk += m1 * e * ks[i + 1u];
+            sk += m2 * e * ks[i + 2u];
+            sk += m3 * e * ks[i + 3u];
+            sk += m4 * e * ks[i + 4u];
+            sk += m5 * e * ks[i + 5u];
+            sk += m6 * e * ks[i + 6u];
+            sk += m7 * e * ks[i + 7u];
+        }
+    } else {
+        for (uint i = 0; i < HK; i++)
+            sk += M[moff + ((size_t)h * HK + i) * HK + j] * e * ks[i];
+    }
+    dd[j] = (v - sk) * gbh;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float o = 0.0f;
+    if ((HK & 7u) == 0u) {
+        for (uint i = 0; i < HK; i += 8u) {
+            size_t mb = moff + ((size_t)h * HK + i) * HK + j;
+            float m0 = M[mb], m1 = M[mb + HK], m2 = M[mb + 2u * HK], m3 = M[mb + 3u * HK];
+            float m4 = M[mb + 4u * HK], m5 = M[mb + 5u * HK], m6 = M[mb + 6u * HK];
+            float m7 = M[mb + 7u * HK];
+            float mm0 = m0 * e + ks[i] * dd[j];
+            float mm1 = m1 * e + ks[i + 1u] * dd[j];
+            float mm2 = m2 * e + ks[i + 2u] * dd[j];
+            float mm3 = m3 * e + ks[i + 3u] * dd[j];
+            float mm4 = m4 * e + ks[i + 4u] * dd[j];
+            float mm5 = m5 * e + ks[i + 5u] * dd[j];
+            float mm6 = m6 * e + ks[i + 6u] * dd[j];
+            float mm7 = m7 * e + ks[i + 7u] * dd[j];
+            M[mb] = mm0; o += mm0 * qs[i];
+            M[mb + HK] = mm1; o += mm1 * qs[i + 1u];
+            M[mb + 2u * HK] = mm2; o += mm2 * qs[i + 2u];
+            M[mb + 3u * HK] = mm3; o += mm3 * qs[i + 3u];
+            M[mb + 4u * HK] = mm4; o += mm4 * qs[i + 4u];
+            M[mb + 5u * HK] = mm5; o += mm5 * qs[i + 5u];
+            M[mb + 6u * HK] = mm6; o += mm6 * qs[i + 6u];
+            M[mb + 7u * HK] = mm7; o += mm7 * qs[i + 7u];
+        }
+    } else {
+        for (uint i = 0; i < HK; i++) {
+            float mm = M[moff + ((size_t)h * HK + i) * HK + j] * e + ks[i] * dd[j];
+            M[moff + ((size_t)h * HK + i) * HK + j] = mm;
+            o += mm * qs[i];
+        }
+    }
+    go[j] = o * (1.0f / sqrt((float)HK));
+}
+
 __kernel void gdn_delta(__global const float *qk, uint qoff,
                         __global const float *cs, uint voff,
                         __global const float *gb, __global const float *gg,
@@ -767,18 +830,7 @@ __kernel void gdn_delta(__global const float *qk, uint qoff,
     qs[j] = qk[qoff + (size_t)kh * HK + j];
     vv[j] = cs[voff + (size_t)h * HK + j];
     barrier(CLK_LOCAL_MEM_FENCE);
-    float sk = 0.0f;
-    for (uint i = 0; i < HK; i++)
-        sk += M[moff + ((size_t)h * HK + i) * HK + j] * e * ks[i];
-    dd[j] = (vv[j] - sk) * gbh;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float o = 0.0f;
-    for (uint i = 0; i < HK; i++) {
-        float mm = M[moff + ((size_t)h * HK + i) * HK + j] * e + ks[i] * dd[j];
-        M[moff + ((size_t)h * HK + i) * HK + j] = mm;
-        o += mm * qs[i];
-    }
-    go[j] = o * (1.0f / sqrt((float)HK));
+    gdn_delta_cell(M, moff, h, j, HK, e, ks, qs, dd, vv[j], gbh, go);
     red[j] = go[j] * go[j];
     barrier(CLK_LOCAL_MEM_FENCE);
     if (j == 0) {
@@ -840,18 +892,7 @@ __kernel void gdn_delta_l2(__global const float *qk, uint qoff,
     ks[j] *= scs[1];
     qs[j] *= scs[0];
     barrier(CLK_LOCAL_MEM_FENCE);
-    float sk = 0.0f;
-    for (uint i = 0; i < HK; i++)
-        sk += M[moff + ((size_t)h * HK + i) * HK + j] * e * ks[i];
-    dd[j] = (vv[j] - sk) * gbh;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float o = 0.0f;
-    for (uint i = 0; i < HK; i++) {
-        float mm = M[moff + ((size_t)h * HK + i) * HK + j] * e + ks[i] * dd[j];
-        M[moff + ((size_t)h * HK + i) * HK + j] = mm;
-        o += mm * qs[i];
-    }
-    go[j] = o * (1.0f / sqrt((float)HK));
+    gdn_delta_cell(M, moff, h, j, HK, e, ks, qs, dd, vv[j], gbh, go);
     red[j] = go[j] * go[j];
     barrier(CLK_LOCAL_MEM_FENCE);
     if (j == 0) {
@@ -2006,10 +2047,10 @@ class ArcStep(object):
 
         `norm_fold` owns one work-group: it performs the same compensated square sum
         and tree reduction as `rms_sum`, adds the pending block output to h in place
-        (add == 2), then serializes the Hadamard blocks that `fold_sign` used to run
-        as parallel work-groups.  One launch replaces two while the arithmetic order
-        stays the same (the blocks are independent, so serializing them changes no
-        result).
+        (add == 2), then butterflies every Hadamard block from local memory with one
+        barrier per stage.  One launch replaces two, and the blocks share the stage
+        barriers instead of running one after another (their arithmetic is independent,
+        so this changes no result).
         """
         dev = self.dev
         lib, k = dev.lib, dev.norm_fold
@@ -2017,13 +2058,12 @@ class ArcStep(object):
         if D % HB:
             raise ValueError("kindi: width %d is not a multiple of the %d-wide Hadamard block"
                              % (D, HB))
-        if HB % RMS_LANES:
-            raise ValueError("kindi: Hadamard block %d is not a multiple of the %d-lane "
-                             "reduction; norm_fold cannot keep each h element on one lane"
-                             % (HB, RMS_LANES))
+        if HB & (HB - 1):
+            raise ValueError("kindi: Hadamard block %d is not a power of two; the fold's "
+                             "stage count and pair coverage are undefined" % HB)
         add = 2 if add_buf is not None else 0
         kname = b"norm_fold"
-        obytes = HB * 4
+        obytes = D * 4          # every Hadamard block of the vector stays resident
         cache = self.__dict__.setdefault("_norm_kernels", {})
         k = cache.get(w_name)
         if k is None and getattr(dev, "norm_program", None) is not None:
@@ -3356,6 +3396,13 @@ def run_generate(pack_dir, prompt_ids, ntokens, loader=None, opener=None, device
         report["traceback"] = traceback.format_exc()
     finally:
         if runner is not None:
+            # Queue-profile events are valid only while the device is open: total them before
+            # close() releases it. A profiling failure must not hide the run itself.
+            if report.get("profile_mode") == "queue":
+                try:
+                    runner.profile_finish()
+                except Exception:
+                    pass
             try:
                 runner.close()
             except Exception:

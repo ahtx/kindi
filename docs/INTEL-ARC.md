@@ -97,14 +97,14 @@ kernels.
 - Multi-card and CPU+Arc tandem are not implemented; `KINDI_INTEL_DEVICES` must name one device.
 - The server path requires f16 K/V. The default resident path uses device attention with a host
   K/V mirror; q8_0/k8v4 caches remain `intel-step` probe modes.
-- Qwen4-35B-A3B is not a native Arc server here. Its native reference path is about 1.2 tok/s;
-  the 50.34 tok/s Vulkan result is an external llama.cpp path and stays in PR #108.
+- Qwen4-35B-A3B is not a native Arc server here. Its native reference path is about 1.3-1.4 tok/s;
+  the 25.43-26.18 tok/s Vulkan result is an external llama.cpp path and stays in PR #108.
 
 ## Validation
 
 ```text
 python -m pytest -q
-370 passed, 13 skipped
+371 passed, 13 skipped
 ```
 
 A real A770 server run on the 5-trit pack is recorded in the

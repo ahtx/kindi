@@ -1,0 +1,12 @@
+<home>\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+[kindi 07:28:51] speculation: unavailable (this engine has no spec_begin); verifying the ArcEngine engine
+[kindi 07:28:51] kindi-arc ready: Intel(R) Arc(TM) A770 Graphics, ctx 1024, f16 K/V, host attention, full logits for sampling
+[kindi 07:28:51] kindi: <home>\.kindi\packs\bonsai-2b -> the bonsai backend (bonsai2-2b)
+[kindi 07:28:51] pack files: no record (a pack from before 0.7.0; kindi convert --force adds it)
+[kindi 07:28:53] prompt 1 'The sky is blue because'                                    PASS  40/40 tokens match  (2.1s)
+[kindi 07:28:55] prompt 2 'The capital of France is'                                   PASS  40/40 tokens match  (2.0s)
+[kindi 07:28:57] prompt 3 'Water boils at a lower temperature on mountains because'    PASS  40/40 tokens match  (2.2s)
+[kindi 07:28:59] prompt 4 'def add_two_numbers('                                       PASS  40/40 tokens match  (2.0s)
+[kindi 07:28:59] ALL PASS: token-exact with llama.cpp (speculation off) - 21.9 tokens/s over the run
+[kindi 07:28:59] verify result kept in <home>/.kindi/verified.json (by sha256)

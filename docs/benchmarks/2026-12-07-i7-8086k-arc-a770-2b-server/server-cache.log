@@ -1,0 +1,8 @@
+...                                                                      [100%]
+============================== warnings summary ===============================
+tests/test_intel_server.py::test_the_arc_http_route_streams_the_same_reply_and_counts_metrics
+  <home>\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+3 passed, 1 warning in 17.12s

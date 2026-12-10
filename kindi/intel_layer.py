@@ -158,13 +158,12 @@ __kernel void fold_sign(__global const float *h, __global const float *res, __gl
 #ifdef KINDI_FUSED
 /* The resident pair fusion: rms_sum(add) and fold_sign in one work-group.
    A single work-group owns the whole vector: it computes the same compensated
-   reduction as rms_sum, keeps the reciprocal RMS in local memory, then walks the
-   Hadamard blocks one at a time with the exact stage order of fold_sign.  A global
-   barrier is not available in OpenCL 1.2, so the blocks are serialized instead of
-   the old one-work-group-per-block launch; that is the measured trade (one launch
-   saved per norm instead of D/HB fold groups in parallel).  The arithmetic is the
-   same operation order: the truncation-free square pair, the tree reduction, the
-   (h*s)*w product, the sign multiply and the butterflies. */
+   reduction as rms_sum, keeps the reciprocal RMS in local memory, stages every
+   Hadamard block in local memory, and then walks one stage across all blocks.
+   That pays one barrier set per norm instead of one per block while keeping the
+   exact per-block stage order of fold_sign.  The arithmetic is the same operation
+   order: the truncation-free square pair, the tree reduction, the (h*s)*w product,
+   the sign multiply and the butterflies. */
 __kernel void norm_fold(__global float *h, __global const float *res,
                         __global const float *w, __global const float *sg,
                         __global float *xn, __global float *xp,
@@ -199,38 +198,41 @@ __kernel void norm_fold(__global float *h, __global const float *res,
         float accn = q + (rem + llo[0]) / nf;
         scal[0] = 1.0f / sqrt(accn + 1e-6f);
     }
-    /* One 256-lane work-group; hb is a multiple of the lane count (guarded by
-       _norm_fold_fused), so each h[e] written by add == 2 is read back by the
-       same lane in the block phase. The local barrier publishes scal[0]. */
-    barrier(CLK_LOCAL_MEM_FENCE);
+    /* Every block is independent, so all of them stay in local memory and one stage
+       walk covers the whole vector: nine barriers per norm instead of nine per block.
+       Each pair is still updated once per stage, in the same order, so every block's
+       value is unchanged. The local barrier publishes scal[0]. */
+    /* add == 2 wrote h[e] in the reduction loop and phase two reads it from
+       other lanes: a local-only fence does not publish those global stores. */
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
     float sig = scal[0];
     uint blocks = n / hb;
-    for (uint b = 0; b < blocks; b++) {
-        uint base = b * hb;
-        for (uint j = t; j < hb; j += nt) {
-            uint e = base + j;
-            /* add == 2 already wrote the sum into h in the reduction phase; add == 1
-               is the non-mutating residual path and still needs the addition here. */
-            float xf = (add == 1) ? (h[e] + res[e]) : h[e];
-            float x = (xf * sig) * w[e];
-            xn[e] = x;
-            o[j] = sg[e] * x;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        for (uint step = 1; step < hb; step <<= 1) {
-            uint per = step << 1;
-            for (uint m = t; m < (hb >> 1); m += nt) {
-                uint i = (m / step) * per + (m % step);
+    uint pairs = hb >> 1;
+    for (uint e = t; e < n; e += nt) {
+        /* add == 2 already wrote the sum into h in the reduction phase; add == 1
+           is the non-mutating residual path and still needs the addition here. */
+        float xf = (add == 1) ? (h[e] + res[e]) : h[e];
+        float x = (xf * sig) * w[e];
+        xn[e] = x;
+        o[e] = sg[e] * x;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint sh = 0;
+    for (uint step = 1; step < hb; step <<= 1, ++sh) {
+        uint per = step << 1, mask = step - 1;
+        for (uint q = t; q < pairs; q += nt) {
+            uint j = ((q >> sh) << (sh + 1)) + (q & mask);
+            for (uint b = 0; b < blocks; ++b) {
+                uint i = b * hb + j;
                 float a = o[i], c = o[i + step];
                 o[i] = a + c;
                 o[i + step] = a - c;
             }
-            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        float sc = 1.0f / sqrt((float)hb);
-        for (uint j = t; j < hb; j += nt) { xp[base + j] = o[j] * sc; }
-        barrier(CLK_LOCAL_MEM_FENCE);   /* next block overwrites o */
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
+    float sc = 1.0f / sqrt((float)hb);
+    for (uint e = t; e < n; e += nt) { xp[e] = o[e] * sc; }
 }
 
 #endif

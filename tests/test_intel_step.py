@@ -1074,15 +1074,33 @@ def test_resident_fusions_are_one_launch_each(monkeypatch):
     assert [x[0] for x in launched] == ["clEnqueueNormFold", "clEnqueueSiluFold",
                                        "clEnqueueGdnMixFold"]
     assert [x[1] for x in launched] == [256, 17 * 256, 6 * 256]
-    assert locals_seen == [1024, 1024, 4096, 4, 4096, 4096]
+    # norm_fold keeps every Hadamard block of the vector resident, so all blocks share one
+    # stage barrier; the old kernel held one block and serialized the rest.
+    assert locals_seen == [1024, 1024, 5120 * 4, 4, 4096, 4096]
     assert step.dev.enqueues == 3
 
-    # The fused norm keeps each h element on the lane that wrote it.  A block
-    # that is not a whole number of reduction lanes would make a fold lane read
-    # another lane's write, so it is refused rather than raced.
+    # Every h element is written in the reduction phase and read after the
+    # barrier in the block phase, so a block that is not a power of two cannot
+    # define the stage walk and is refused rather than raced.
     step.D, step.HB = 2000, 1000
-    with pytest.raises(ValueError, match="not a multiple of the 256-lane"):
+    with pytest.raises(ValueError, match="not a power of two"):
         step._norm_fold_fused("w")
+
+
+def test_gdn_delta_batches_m_loads_without_changing_the_serial_sum():
+    """Eight independent M loads per iteration, same i-ascending accumulation order.
+
+    The delta loop is latency-bound: one lane owns one M column and every iteration
+    waits on the previous global load to update `sk`.  Loading eight rows before the
+    first add gives the compiler eight outstanding loads while `sk` still takes the
+    rows in the exact order the host reference uses, so the result is unchanged.
+    """
+    src = intel_step.GATES_SOURCE
+    body = src[src.index("inline void gdn_delta_cell"):src.index("__kernel void gdn_delta(")]
+    assert "float m0 = M[mb]" in body
+    assert "float m7 = M[mb + 7u * HK]" in body
+    assert body.index("sk += m0 * e * ks[i];") < body.index("sk += m7 * e * ks[i + 7u];")
+    assert "o += mm0 * qs[i];" in body and "o += mm7 * qs[i + 7u];" in body
 
 
 def test_fused_kernels_are_only_compiled_under_the_fused_define():
