@@ -285,12 +285,27 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
 
 ## P2-2 - T6 layer-major prefill for DS4
 
-- [ ] DS4 prefill is 0.13 s/token (7.7 tok/s); the tandem.cpp reference measured
+- [x] DS4 prefill is 0.13 s/token (7.7 tok/s); the tandem.cpp reference measured
       199 → 61 s for 15.7k tokens with layer-major prompts.
-- [ ] Start with the cheapest slice: batch the o-projection path over T in
-      `verify()` and gate the logits against
-      `%TEMP%\opencode\obase.npy` (already dumped for this purpose).
-- [ ] Gate: bit-identical logits, then tok/s.
+- [x] The o-projection slice is measured in isolation (`tools/ds4_o_bench.py`,
+      real kernels and Q8_0 layout, 43 layers, 9 launches/layer/token):
+
+      T=1    submit 10.00 ms  wall 11.74 ms   (25.8 us/launch, 387 launches/token)
+      T=160  submit 10.56 ms  wall 114.55 ms  -> 0.716 ms/token
+
+      So the o-projection is **9.0% of the 130 ms/token prefill** (11.7 ms), and
+      a perfect batch over the chunk saves ~11.0 ms/token. The cause is
+      weight traffic, not FLOPs: 71 MB of o-projection weights per layer is
+      3.05 GB per token at T=1, read once per 160 tokens when batched.
+      Submission is 10.0 ms of the 11.7 - the launch count (387/token) dominates
+      at T=1, and batching drops it to 19 launches per chunk/layer.
+- [ ] Implement: attention keeps writing `v["o"]` per token, then a repack to
+      group-major, one `q8_into` per group over T rows, 8 `gemmT8B` with T,
+      `wo_b` with T, and `hc_post` per token afterwards (same arithmetic order).
+- [ ] Gate: bit-identical logits against `%TEMP%\opencode\obase.npy`
+      (160 positions, already dumped), then tok/s. `gemmT8B` is documented as
+      bit-equal to `gemmT8`, and the quantization blocks (32) never cross the
+      4096 group boundary, so a bit-identical result is expected.
 
 ---
 

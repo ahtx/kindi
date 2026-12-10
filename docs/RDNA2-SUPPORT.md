@@ -20,7 +20,7 @@ decode, does it exit clean. Throughput at depth lives in
 | **qwen35moe** | `Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL` | **works** | 0.02-0.03 s/token |
 | **qwen35moe** | `Tiel-Coder-35B-A3B-MTP-APEX` (Q5) | **works** | 0.02 s/token |
 | **qwen35moe** | `Ornith-1.5-122B-UD-IQ2_XXS` (39 GB) | **works** | 0.04 s/token |
-| **qwen4exp** | `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` | **works** | 0.050 s/token |
+| **qwen4exp** | `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` | **works** | 0.050 s/token; Engram table is inside shard 1 (see below) |
 | **qwen4exp** | `Whittle-Next-27B-A3B-v4.4-Q5_K_M` | **works** | 0.048 s/token |
 | **qwen4exp** | `Qwen3.8-Flash-Next-REAP-320` (62 GB) | **works** | 0.080 s/token |
 | **k2-horizon** | `K2-Horizon-MoVA-36B-A4B-Q4_K_M` | **works** | top5 sane, 3/3 positions |
@@ -34,6 +34,23 @@ decode, does it exit clean. Throughput at depth lives in
 
 Nine family rows now load and decode on this card; the one GPU failure and the
 one blocked family are below, with what is known.
+
+### The Qwen4 Engram shard duplicates data already inside shard 1
+
+`Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf` (13.11 GiB) is
+published as the Engram table. On this disk it is redundant: shard 1
+(`...-00001-of-00002`, 35.93 GiB = 38.58 GB) is a complete GGUF with all 912
+tensors, including a unique `per_layer_token_embd.weight` (type 6 = Q5_0,
+`ne=[128, 160003584]`, 14.08 GB at bytes 0.56-14.64 GB of the file, overlapping
+no other tensor). The first 4 MiB of that tensor in shard 1 and in shard 2 are
+byte-identical, and shard 2 carries the same `ne`/type with `split.no=1`,
+`split.count=2`.
+
+So the engine loads the complete model from shard 1 alone; the extra shard is a
+13.11 GiB copy that can be deleted to reclaim the space (or kept to match the
+HF split layout). Worth knowing: the `GGUF` reader is single-file and does not
+merge shards - it reads `split.*` keys but does not act on them - so a model
+whose tensors are genuinely spread over files is not supported by this loader.
 
 ### The dense kq and ternary engines: run them through `kindi_hip`
 
