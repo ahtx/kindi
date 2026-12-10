@@ -526,10 +526,12 @@ class DevEngine(ResidentEngine):
                                            score=cp.full(n * w, -np.inf, np.float32))
             # ---- attention: per token (the KV cache orders the chunk)
             ta = time.perf_counter()
+            ts = self.t_split = {"q": 0.0, "kv": 0.0, "comp": 0.0, "idx": 0.0, "core": 0.0, "o": 0.0}
             if pf_on and prev_route and l in prev_route:
                 self.xs.prefetch(l, prev_route[l])
             for t in range(T):
                 pos = pos0 + t
+                tq = time.perf_counter()
                 hr = Dh[t * HC * H:]
                 L.fn("k160_hc_pre")((1,), (256,), A(
                     hr, a["hc_attn_fn"], a["hc_attn_scale"], a["hc_attn_base"],
@@ -548,12 +550,16 @@ class DevEngine(ResidentEngine):
                           v["qv"][t * NH * HD:], 1, NH * HD)
                 L.fn("k160_head_rms")((NH,), (256,), A(v["qv"][t * NH * HD:], NH, HD, eps))
                 L.fn("k160_rope")((NH,), (32,), A(v["qv"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 0))
+                ts["q"] += time.perf_counter() - tq
+                tk = time.perf_counter()
                 K.gemmT8B(wkv, HD, 4096, v["qx"][t * H:], v["sx"][t * H // 32:],
                           v["kv"][t * HD:], 1, HD)
                 L.fn("k160_rmsq8")((1,), (256,), A(
                     v["kv"][t * HD:], a["kv_norm"], v["kv"][t * HD:], v["qx"][t * H:],
                     v["sx"][t * H // 32:], v["ax"][t * H // 32:], HD, eps, 0))
                 L.fn("k160_rope")((1,), (32,), A(v["kv"][t * HD:], 1, HD, RD, a["fc"], pos, 0))
+                ts["kv"] += time.perf_counter() - tk
+                tc = time.perf_counter()
                 if a["ratio"]:
                     phase = pos % r
                     slot = (r + phase) if ov else phase
@@ -576,6 +582,8 @@ class DevEngine(ResidentEngine):
                             Dc, po, 128 + self._ncomp[l], HD, self.KVH))
                         self._ncomp[l] += 1
                         assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
+                ts["comp"] += time.perf_counter() - tc
+                ti = time.perf_counter()
                 if self.TOPK and a["ratio"] == 4:
                     ld = self._lid.get(l)
                     if ld is None:
@@ -620,6 +628,8 @@ class DevEngine(ResidentEngine):
                                 (1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
                         nsel = self.TOPK
                         self.idx_calls = getattr(self, "idx_calls", 0) + 1
+                ts["idx"] += time.perf_counter() - ti
+                tcore = time.perf_counter()
                 if nsel >= 0:
                     L.fn("k160_attn_idx")((NH,), (128,), A(
                         v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
@@ -629,6 +639,8 @@ class DevEngine(ResidentEngine):
                         v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
                         NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
                 L.fn("k160_rope")((NH,), (32,), A(v["o"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 1))
+                ts["core"] += time.perf_counter() - tcore
+                to = time.perf_counter()
                 K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
                           v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
                 for gi in range(8):
@@ -643,6 +655,7 @@ class DevEngine(ResidentEngine):
                 L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
                     v["y"][t * H:], hr, v["post"][t * HC:], v["comb"][t * HC * HC:],
                     Dh2[t * HC * H:], H, HC))
+                ts["o"] += time.perf_counter() - to
             # ---- FFN: batched across the chunk
             # PROMPT_SKIP: past layer L only the last 128 rows need the experts (older
             # rows are outside every later token's 128-row window); they keep h_attn.
@@ -1053,9 +1066,12 @@ def main():
                 dumps.append(np.asarray(lgs, dtype=np.float32))
             for j in range(len(chunk)):
                 top = torch.topk(lgs[j], 5)
-                print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f acq %.2f attn %.2f moe %.2f rest %.2f head %.2f)"
+                print("pos %d tok %d -> argmax %d top5 %s (%.2f s; upload %.2f acq %.2f attn %.2f [q %.2f kv %.2f comp %.2f idx %.2f core %.2f o %.2f] moe %.2f rest %.2f head %.2f)"
                       % (s + j, chunk[j], int(top.indices[0]), top.indices.tolist(), dt / len(chunk),
-                         e.t_up, e.t_acq, e.t_attn, e.t_moe, e.t_ffnrest, e.t_head), flush=True)
+                         e.t_up, e.t_acq, e.t_attn,
+                         e.t_split["q"], e.t_split["kv"], e.t_split["comp"],
+                         e.t_split["idx"], e.t_split["core"], e.t_split["o"],
+                         e.t_moe, e.t_ffnrest, e.t_head), flush=True)
         if getattr(e, "_xcb", None) is not None:
             hh, hm = e._xchit, e._xcmiss
             print("expert VRAM cache: %d hits / %d misses (%.0f%%), fills %d, one-shot %d, "

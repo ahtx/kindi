@@ -1517,3 +1517,22 @@ the real 64K indexer size (n=16384, k=512): the selected index set is
 exactly equal to the legacy kernel's, and the kernel is **31x faster**
 (2.928 ms -> 0.094 ms; normal 24.7x). `KINDI_TOPK_RADIX` now defaults to 1;
 set it to 0 for the old scan kernel.
+
+## Prefill split (T6 groundwork, 512-token chunk, maxpos 4096)
+
+Per chunk, warm page cache: upload 9.1 s, moe 9.6 s, attn 38.7 s, rest 9.2 s, head 0.4 s
+(~0.13 s/token). Cold cache the upload/moe buckets are ~5x larger (50/51 s); attn is
+stable across runs, so it is the one genuinely restructurable cost (~24% warm).
+Sub-timers on the per-token loop (last layer): q 0.08 kv 0.03 comp 0.04 idx 0.04
+core 0.02 o 0.14 s - spread over launches, not one kernel. Launch cost itself is
+~8 us (measured), so the win is in batching the per-token launches, i.e. T6.
+
+## f16 KV: CPU oracle vs GPU gate disagree - open question
+
+The CPU reference with f16-rounded KV writes (KINDI_REF_KV_F16=1, same code path,
+shares no GPU code) gives KL(f32||f16) 6.4e-7 mean, 1.3e-6 max, argmax 16/16 agree
+on 8 tokens. The GPU engine gives KL 0.098 mean / 0.358 max, argmax 43.8% on 16.
+The kernel-level test proves the f16 attention kernels are exact given the cache
+contents, and the engine is deterministic, so the GPU-side difference is NOT the
+codec rounding the oracle models - something else in the GPU path reacts to the
+f16 cache. Unresolved; f16 stays opt-in until it is explained.

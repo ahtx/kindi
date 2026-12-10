@@ -29,6 +29,11 @@ from kindi.gguf import GGUF
 
 torch.set_grad_enabled(False)
 
+# KINDI_REF_KV_F16=1 rounds every KV cache write through f16 before it is read
+# back, so the CPU oracle can measure how much this model amplifies KV storage
+# precision. It shares no code with the GPU cache - a cross-check, not a port.
+_KV_DTYPE = torch.float16 if os.environ.get("KINDI_REF_KV_F16") == "1" else None
+
 
 # ---------------------------------------------------------------- RMSNorm ---
 def rmsnorm(x, weight, eps):
@@ -351,7 +356,7 @@ class Model:
         kv = rmsnorm(x @ a["wkv"].float().T, a["kv_norm"], eps)
         kv = torch.cat([kv[:hd - rd], apply_rope(kv[hd - rd:], fc[pos])], dim=-1)
         win = c["window"]
-        cache[pos % win] = kv
+        cache[pos % win] = kv.to(_KV_DTYPE).float() if _KV_DTYPE is not None else kv
         if a["ratio"]:
             ck = x @ a["c_wkv"].float().T
             csc = x @ a["c_wgate"].float().T
@@ -362,7 +367,8 @@ class Model:
                                     apply_rope(pooled[hd - rd:], fc[pos + 1 - a["ratio"]])], dim=-1)
                 if win + n_comp[0] >= cache.shape[0]:
                     raise RuntimeError("reference compressed cache full; use the indexer path")
-                cache[win + n_comp[0]] = pooled
+                cache[win + n_comp[0]] = (pooled.to(_KV_DTYPE).float()
+                                          if _KV_DTYPE is not None else pooled)
                 n_comp[0] += 1
         n = min(pos + 1, win)
         idxs = [(pos - k) % win for k in range(n)] + [-1] * (win - n)
