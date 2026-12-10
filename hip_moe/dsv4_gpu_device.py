@@ -103,6 +103,7 @@ class DevEngine(ResidentEngine):
             nrows += 128 + self.cap[l]
         self.KVH = int(os.environ.get("KINDI_KV_F16", "0"))
         self.RADIX_TOPK = int(os.environ.get("KINDI_TOPK_RADIX", "1"))
+        self.IDX_W = int(os.environ.get("KINDI_IDX_WARP", "0"))
         self.Dcache = D(nrows * HD, t=cp.float16 if self.KVH else cp.float32)
         kv_mb = nrows * HD * (2 if self.KVH else 4) / 1e6
         print("KV cache: %.1f MB %s at maxpos %d (fp32 %.1f MB, rot4 ~%.1f MB), %d rows"
@@ -307,7 +308,7 @@ class DevEngine(ResidentEngine):
                               self.Ds1024, self.Dlq, 1, 8192)
                     L.fn("k160_rope")((64,), (32,), A(self.Dlq, 64, 128, 64, a["fc"], pos, 0))
                     K.gemmF16B(a["idx_proj"], 64, H, self.Dxn, self.Dlw, 1, 64)
-                    L.fn("k160_idx_score")((nk,), (128,), A(
+                    L.fn("k160_idx_score_w" if self.IDX_W else "k160_idx_score")((nk,), (128,), A(
                         self.Dlq, ld["keys"], self.Dlw, self.Dlscore, 64, nk, 128,
                         1.0 / (128.0 * 64) ** 0.5))
                     if os.environ.get("KINDI_IDX_HOST"):
@@ -607,7 +608,7 @@ class DevEngine(ResidentEngine):
                                   v["s1024"][t * 32:], self.Dlq, 1, 8192)
                         L.fn("k160_rope")((64,), (32,), A(self.Dlq, 64, 128, 64, a["fc"], pos, 0))
                         K.gemmF16B(a["idx_proj"], 64, H, v["xn"][t * H:], self.Dlw, 1, 64)
-                        L.fn("k160_idx_score")((nk,), (128,), A(
+                        L.fn("k160_idx_score_w" if self.IDX_W else "k160_idx_score")((nk,), (128,), A(
                             self.Dlq, ld["keys"], self.Dlw, self.Dlscore, 64, nk, 128,
                             1.0 / (128.0 * 64) ** 0.5))
                         if os.environ.get("KINDI_IDX_HOST"):

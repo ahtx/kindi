@@ -263,6 +263,34 @@ extern "C" __global__ void k160_idx_score(const float* q, const float* k, const 
     if (t == 0) score[j] = s;
 }
 
+/* the same score, warp-parallel: one warp per head (heads round-robin), the dot
+ * reduced by shuffles, and one block sync per key instead of eight per head.
+ * The summation order differs from k160_idx_score, so the selected set is the gate. */
+extern "C" __global__ void k160_idx_score_w(const float* q, const float* k, const float* w,
+                                            float* score, int nh, int nk, int d, float ws) {
+    const int j = blockIdx.x;
+    if (j >= nk) return;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const float* kj = k + (long long)j * d;
+    float s = 0.f;
+    for (int h = wid; h < nh; h += nw) {
+        const float* qh = q + (long long)h * d;
+        float p = 0.f;
+        for (int i = lane; i < d; i += 32) p = fmaf(qh[i], kj[i], p);
+        for (int o = 16; o > 0; o >>= 1) p += __shfl_down(p, o);
+        p = __shfl(p, 0);
+        s = fmaf(fmaxf(p, 0.f), w[h] * ws, s);
+    }
+    __shared__ float sw[8];
+    sw[wid] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.f;
+        for (int i = 0; i < nw; i++) tot += sw[i];
+        score[j] = tot;
+    }
+}
+
 /* indexed attention: window rows (pos-r)%win, then compressed rows cidx[0..nsel); kvh=1: f16 */
 extern "C" __global__ void k160_attn_idx(const float* q, const void* cache, const float* sink,
                                          float* o, int nh, int hd, int win, int pos, float scale,
