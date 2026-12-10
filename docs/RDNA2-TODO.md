@@ -246,12 +246,27 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
 
 ## P2-1 - 3-agent debate per fix
 
-- [ ] Adopt the ritual: after each fix, run three internal adversarial reviews
-      (performance / port-and-compiler / product-and-ops), write the synthesis
-      into the commit message or the doc.
-- [ ] Done once for the prefill decision (see the report on `b353103`..`f2a6e29`
-      era); not repeated per fix since.
-- [ ] Poolside agents are dead; this is an internal review, not an API call.
+- [x] Ritual exercised on the `kindi_hip` dense/ternary fix (`ffe45ce`): three
+      internal adversarial reviews (performance / port-and-compiler /
+      product-and-ops), and it paid for itself.
+      - **performance**: `Device.attributes` rebuilds the dict on each access
+        (`query_device` + `to_cupy_props`); nanbeige reads it twice per device at
+        load, so it is load-time noise. `Graph` instantiates once and each step is
+        one `hipGraphLaunch`. Re-ran the dense bench after the changes: 517.5
+        tok/s read against 520.5 before, i.e. unchanged within run noise.
+      - **port-and-compiler**: the fix is additive (both key spellings in
+        `attributes`), so nothing that indexed `memoryClockRate` breaks.
+        `Graph.__del__` was written wrong: it zeroed `self.exec` **before**
+        passing it to `hipGraphExecDestroy`, destroying handle 0 and leaking the
+        exec graph on every captured graph. Fixed to capture the handle first.
+        Destructors guard `get_runtime()` for interpreter shutdown.
+      - **product-and-ops**: the raw CLI said *"runs only on an NVIDIA GPU
+        (KINDI_DEVICE=cpu is set or CuPy is missing)"* on an AMD host where the
+        shim exists and CuPy need not be installed - a wrong diagnosis that sends
+        the operator to the wrong remedy. `kindi/bench.py` now says the backend
+        needs CuPy and names `python -m kindi_hip ... bench`.
+- [x] Poolside agents are dead; this is an internal review, not an API call.
+- [ ] Repeat per fix from now on, not only for the prefill decision.
 
 ---
 

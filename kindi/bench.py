@@ -38,13 +38,15 @@ def run(cfg, log=print):
     man = __import__("json").load(open(mp)) if os.path.exists(mp) else {}
     if man.get("backend") in ("kindi_nanbeige", "kindi_kq"):
         if cp is None:
-            log("kindi bench: the Nanbeige backend runs only on an NVIDIA GPU (KINDI_DEVICE=cpu is set or CuPy is missing)")
+            log("kindi bench: the Nanbeige backend needs CuPy (KINDI_DEVICE=cpu is set or CuPy is "
+                "not installed); on AMD/ROCm run 'python -m kindi_hip ... bench' instead")
             return 2
         from .nanbeige_cli import bench
         return bench(cfg, man, log=log)
     if man.get("backend") == "kindi_lightning":
         if cp is None:
-            log("kindi bench: the Lightning backend runs only on an NVIDIA GPU (KINDI_DEVICE=cpu is set or CuPy is missing)")
+            log("kindi bench: the Lightning backend needs CuPy (KINDI_DEVICE=cpu is set or CuPy is "
+                "not installed); on AMD/ROCm run 'python -m kindi_hip ... bench' instead")
             return 2
         from .lightning_cli import bench
         return bench(cfg, man, log=log)

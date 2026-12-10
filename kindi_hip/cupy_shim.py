@@ -895,9 +895,10 @@ class Graph:
         except Exception:
             return
         if getattr(self, "exec", 0):
+            ex = self.exec
             self.exec = 0
             try:
-                rt.hip.hipGraphExecDestroy(ctypes.c_void_p(self.exec or 0))
+                rt.hip.hipGraphExecDestroy(ctypes.c_void_p(ex))
             except Exception:
                 pass
         if getattr(self, "graph", 0):
