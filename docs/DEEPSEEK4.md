@@ -1077,3 +1077,29 @@ Two bugs found while measuring this:
 Ways off the remaining bound, in expected order: a VRAM expert cache (about
 4 GB free = ~600 slots, and the xstore hit rate is ~91%), fewer expert bytes
 (4:8-sparse / lower-bit), and only then more kernel work.
+
+## Prefill vs decode: two different levers (byte arithmetic)
+
+Expert traffic for a prompt depends entirely on ordering:
+
+| ordering | bytes for a 64K prompt | staging @2.65 GB/s |
+|---|---|---|
+| token-major, chunk 8 | 115 TB | 12 h |
+| token-major, chunk 256 | 11.7 TB | 74 min |
+| token-major, chunk 2048 | 1.5 TB | 9 min |
+| layer-major (one pass per layer) | **47 GB** | **18 s** |
+
+Token-major re-uploads every layer's expert set once per chunk, so traffic
+scales with prompt/chunk; layer-major uploads each layer's <=160 experts once
+for the whole prompt and is constant. This is why `hip_moe/prefill_exact.py`
+(Ornith) and Strata's slab prefill are layer-major, and why the chunk sweep
+kept improving - it is the same lever pushed asymptotically.
+
+A VRAM expert cache does not help prefill: at chunk 256 each layer needs
+~1.06 GB and the cache would have to hold all 43 layers (45 GB) to avoid a
+re-upload. It does help decode: at T=1 the routed set is 1.75 GB/token and a
+4 GB cache (~14 experts x 43 layers) with the 91% RAM hit rate removes most of
+that traffic.
+
+Plan: layer-major prefill for the device engine (upload each layer's union
+once, then run its token chunks), and a VRAM expert cache for decode.
