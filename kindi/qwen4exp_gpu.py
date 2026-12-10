@@ -3714,6 +3714,18 @@ class GraphDecoder(object):
                                                self.ma_fn, self.ma_ctx, 60.0)
             t_srv = time.time() - t_srv
             if r != 0:
+                if os.environ.get("KINDI_QXG_PASS_DEBUG") == "1":
+                    # The serve loop walked every layer up to the failure, so the
+                    # card has had the whole timeout to post. Report each layer's
+                    # posted/done words (offsets 0 and 64 in the mailbox row) to
+                    # show whether the replay stopped or the CPU missed a post.
+                    for l in range(m.L):
+                        b = self.box_h + l * self.box_off[3]
+                        posted = ctypes.cast(b, ctypes.POINTER(ctypes.c_uint32))[0]
+                        done = ctypes.cast(b + 64, ctypes.POINTER(ctypes.c_uint32))[0]
+                        if posted != self.seq_h or done != self.seq_h:
+                            print("pass debug l%d: posted %d done %d (seq %d)"
+                                  % (l, posted, done, self.seq_h), flush=True)
                 raise RuntimeError("mailbox pass: layer %d failed or timed out" % (-r - 1))
             picks_of = lambda l: np.ctypeslib.as_array(   # noqa: E731
                 ctypes.cast(self.box_h + l * self.box_off[3] + self.box_off[0], ctypes.POINTER(ctypes.c_int32)),
