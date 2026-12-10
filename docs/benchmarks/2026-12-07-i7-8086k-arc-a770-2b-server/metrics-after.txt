@@ -1,0 +1,93 @@
+# HELP kindi_up 1 while the server is up
+# TYPE kindi_up gauge
+kindi_up 1
+# HELP kindi_uptime_seconds seconds since the engine started
+# TYPE kindi_uptime_seconds gauge
+kindi_uptime_seconds 4.944
+# HELP kindi_model_info the served model
+# TYPE kindi_model_info gauge
+kindi_model_info{model="bonsai2-2b",ctx="1024",head="exact"} 1
+# HELP kindi_queue_depth requests admitted and waiting for the engine
+# TYPE kindi_queue_depth gauge
+kindi_queue_depth 0
+# HELP kindi_queue_max KINDI_QUEUE_MAX: requests that may wait behind the active one
+# TYPE kindi_queue_max gauge
+kindi_queue_max 8
+# HELP kindi_requests_total generation requests completed
+# TYPE kindi_requests_total counter
+kindi_requests_total 1
+# HELP kindi_requests_rejected_total requests rejected because the queue was full
+# TYPE kindi_requests_rejected_total counter
+kindi_requests_rejected_total 0
+# HELP kindi_rate_limit_per_min KINDI_RATE_LIMIT_PER_MIN: per-client generation budget
+# TYPE kindi_rate_limit_per_min gauge
+kindi_rate_limit_per_min 0
+# HELP kindi_rate_limited_total requests rejected by the per-client rate limit
+# TYPE kindi_rate_limited_total counter
+kindi_rate_limited_total 0
+# HELP kindi_request_errors_total requests that failed after admission
+# TYPE kindi_request_errors_total counter
+kindi_request_errors_total 0
+# HELP kindi_cache_errors_total cache fallbacks after a damaged opening or failed unpark
+# TYPE kindi_cache_errors_total counter
+kindi_cache_errors_total 0
+# HELP kindi_opening_save_failures_total saved-opening writes that failed and were skipped
+# TYPE kindi_opening_save_failures_total counter
+kindi_opening_save_failures_total 0
+# HELP kindi_turn_save_failures_total saved-turn writes that failed and were skipped
+# TYPE kindi_turn_save_failures_total counter
+kindi_turn_save_failures_total 0
+# HELP kindi_ckpt_pinned_fallback_total checkpoint copies that fell back to pageable host memory (pinned pool full or absent)
+# TYPE kindi_ckpt_pinned_fallback_total counter
+kindi_ckpt_pinned_fallback_total 0
+# HELP kindi_cache_budget_bytes host prompt-cache byte budget
+# TYPE kindi_cache_budget_bytes gauge
+kindi_cache_budget_bytes 6841685606
+# HELP kindi_cache_used_bytes host prompt-cache bytes held now
+# TYPE kindi_cache_used_bytes gauge
+kindi_cache_used_bytes 60604416
+# HELP kindi_cache_peak_bytes host prompt-cache peak bytes held
+# TYPE kindi_cache_peak_bytes gauge
+kindi_cache_peak_bytes 60604416
+# HELP kindi_cache_checkpoints host prompt-cache checkpoints held
+# TYPE kindi_cache_checkpoints gauge
+kindi_cache_checkpoints 3
+# HELP kindi_cache_parked host prompt-cache parked conversations held
+# TYPE kindi_cache_parked gauge
+kindi_cache_parked 0
+# HELP kindi_cache_evictions_total host prompt-cache copies dropped to fit the budget
+# TYPE kindi_cache_evictions_total counter
+kindi_cache_evictions_total 0
+# HELP kindi_cache_evicted_bytes_total host prompt-cache bytes evicted
+# TYPE kindi_cache_evicted_bytes_total counter
+kindi_cache_evicted_bytes_total 0
+# HELP kindi_cache_checkpoints_dropped_total host prompt-cache checkpoints dropped
+# TYPE kindi_cache_checkpoints_dropped_total counter
+kindi_cache_checkpoints_dropped_total 0
+# HELP kindi_cache_parked_dropped_total host prompt-cache parked conversations dropped
+# TYPE kindi_cache_parked_dropped_total counter
+kindi_cache_parked_dropped_total 0
+# HELP kindi_prompt_tokens_total prompt tokens processed
+# TYPE kindi_prompt_tokens_total counter
+kindi_prompt_tokens_total 17
+# HELP kindi_cached_prompt_tokens_total prompt tokens served from the cache
+# TYPE kindi_cached_prompt_tokens_total counter
+kindi_cached_prompt_tokens_total 0
+# HELP kindi_completion_tokens_total completion tokens generated
+# TYPE kindi_completion_tokens_total counter
+kindi_completion_tokens_total 8
+# HELP kindi_spec_mode_effective the effective speculation mode, 1 for the mode now running (none when off)
+# TYPE kindi_spec_mode_effective gauge
+kindi_spec_mode_effective{mode="none"} 1
+# HELP kindi_spec_drafted_tokens_total tokens proposed by speculative drafting, over all modes (see kindi_spec_mode_effective)
+# TYPE kindi_spec_drafted_tokens_total counter
+kindi_spec_drafted_tokens_total 0
+# HELP kindi_spec_accepted_tokens_total drafted tokens accepted by the verify pass, over all modes (see kindi_spec_mode_effective)
+# TYPE kindi_spec_accepted_tokens_total counter
+kindi_spec_accepted_tokens_total 0
+# HELP kindi_generation_seconds_total seconds spent generating
+# TYPE kindi_generation_seconds_total counter
+kindi_generation_seconds_total 0.334
+# HELP kindi_last_generation_tokens_per_second tokens/s of the last generation
+# TYPE kindi_last_generation_tokens_per_second gauge
+kindi_last_generation_tokens_per_second 23.98

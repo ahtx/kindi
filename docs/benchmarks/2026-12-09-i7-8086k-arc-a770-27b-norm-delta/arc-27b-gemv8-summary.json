@@ -1,0 +1,28 @@
+{
+  "measured": "2026-12-09",
+  "host": "i7-8086K, 32 GiB RAM, Windows",
+  "device": "Intel(R) Arc(TM) A770 Graphics, 16 GiB, driver 32.0.101.9175, OpenCL C 1.2",
+  "pack": "~/.kindi/packs/bonsai25-27b-5trit",
+  "pack_trit": 5,
+  "prompt": "The capital of France is",
+  "tokens": 8,
+  "ctx": 2048,
+  "command": "python -m kindi intel-run --resident --pack <PACK> --prompt \"The capital of France is\" --tokens 8 --ctx 2048 --device-name Arc --json",
+  "runs_tok_s": {
+    "four_row_28_parts": [19.66, 19.96, 20.08],
+    "eight_row_28_parts": [20.17, 19.97, 20.0],
+    "eight_row_1_part": [2.55, 2.54, 2.55],
+    "eight_row_16_parts": [17.77, 17.71],
+    "eight_row_12_parts": [15.73, 15.73]
+  },
+  "medians_tok_s": {
+    "four_row_28_parts": 19.96,
+    "eight_row_28_parts": 20.0,
+    "eight_row_1_part": 2.55,
+    "eight_row_16_parts": 17.74,
+    "eight_row_12_parts": 15.73
+  },
+  "enqueues_per_step": 645.0,
+  "same_tokens": [11751, 13, 248046],
+  "verdict": "The eight-row grouped GEMV was inside run noise and the lower phase-part counts were slower; the four-row/28-part group and the 28-part default stay. Raw runs were local and are not tracked."
+}

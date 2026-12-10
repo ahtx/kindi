@@ -1,9 +1,10 @@
 # Intel Arc A770 support on Kindi 0.9.6
 
-Status: **experimental probe and decode path, not an M3 support claim.** This branch rebases the
-measured Arc work onto Kindi 0.9.6 and carries the latest resident/5-trit speed pass. The CPU suite
-and a real A770 server run are recorded below; the installer, multi-card/tandem path, backend
-registry/catalog integration and the M3 `kindi verify` gate remain open.
+Status: **experimental Arc path with one measured Bonsai gate.** This branch rebases the measured
+Arc work onto Kindi 0.9.6 and carries the latest resident/5-trit speed pass. The Bonsai 2 2B passes
+the measured M3 `kindi verify` and M4 server/cache gate. The Bonsai 2.5 27B server and resident
+paths are measured but remain experimental. The installer, multi-card/tandem path, backend
+registry/catalog integration and M8 remain open.
 
 The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` is set.
 
@@ -19,6 +20,9 @@ The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` i
   `feed`/`step`/`reset` and `M`/`conv`/`Kc`/`Vc` contract. `engine.make_engine` routes
   `KINDI_DEVICE=intel` to `ArcEngine` for dense Bonsai packs and refuses other families instead of
   silently falling back to the CPU.
+- **Bonsai 2 2B server**: the gate accepts the measured PTQ1_0 2B artifact and `ArcEngine.generate`
+  supplies the greedy contract `kindi verify` calls. A same-shaped Bonsai 2 27B and 2B packs from
+  other quantizations stay `intel-step` probes.
 - **Resident server path**: the server builds the resident layer loop by default
   (`KINDI_INTEL_SERVER_RESIDENT=1`) with device attention and a lazy host f16 K/V mirror. Saved
   openings and turns work through `begin_restore`/`state_restored`; `KINDI_INTEL_SERVER_RESIDENT=0`
@@ -48,16 +52,19 @@ The existing CUDA/ROCm and CPU paths are unchanged unless `KINDI_DEVICE=intel` i
 | Hardware / Level Zero / OpenCL qualification | 16,384 MiB A770, driver 32.0.101.9175, 1 Level Zero device, exact vector-add/GEMM | [2026-11-22](benchmarks/2026-11-22-i7-8086k-arc-a770/README.md) |
 | Four-row packed ternary GEMV | 1.357x the one-row-per-work-item kernel at 4096x8192 | [2026-11-25 rows4](benchmarks/2026-11-25-i7-8086k-arc-a770-gemv-rows4/README.md) |
 | Full 2B decode step | 8/8 greedy tokens vs `cpu.Engine`, max abs logit delta 2.63e-04 | [2026-11-26 step](benchmarks/2026-11-26-i7-8086k-arc-a770-step/README.md) |
+| Bonsai 2 2B server | 4/4 prompts token-exact, 40/40 tokens, **21.9-23.4 tok/s**; 3 server/cache tests | [2026-12-07 2B](benchmarks/2026-12-07-i7-8086k-arc-a770-2b-server/RESULTS.md) |
 | q8_0 K/V | 285,212,672 bytes vs 536,870,912 at 8,192 context (53.1%), same 16 tokens, ~3-4% more ms/step | [2026-11-29 q8 K/V](benchmarks/2026-11-29-i7-8086k-arc-a770-q8-kv/README.md) |
 | Dory Q5_K + Q6_K | 2.0 s at loops=1 and 4.6 s at loops=4 vs 61.6/163.1 s host; k=1 gate 3/4 | [2026-11-30 Dory Q6](benchmarks/2026-11-30-i7-8086k-arc-a770-dory-q6/README.md) |
 | 27B server/cache | 2/2 A770 tests passed in 151.99 s; real HTTP `/v1/models` and one-token completion | [2026-12-04 server](benchmarks/2026-12-04-i7-8086k-arc-a770-bonsai27b-server/README.md) |
-| 27B resident decode | 55.025 ms/token median, 18.17 tok/s, 2.16x the measured starting speed | [2026-12-07 resident](benchmarks/2026-12-07-i7-8086k-arc-a770-5trit-speedup/README.md) |
+| 27B resident decode | **20.08 tok/s** median of five, 49.69 ms/token at 5-trit; 17.63 tok/s at 4-trit | [2026-12-09 resident](benchmarks/2026-12-09-i7-8086k-arc-a770-27b-norm-delta/README.md) |
+| 27B resident start | 55.025 ms/token median, 18.17 tok/s, 2.16x the measured starting speed | [2026-12-07 resident](benchmarks/2026-12-07-i7-8086k-arc-a770-5trit-speedup/README.md) |
 | 27B 5-trit server | 20.34 tok/s median (6 x 8-token: 1 cold, 5 warm), 0.93-0.95 s warm prompt read; 16.95 tok/s sustained over 64 tokens | [2026-12-08 server](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md) |
 | Dory Q6_V reference | latest shared-context trace and gate | [2026-12-04 Dory P2](benchmarks/2026-12-04-i7-8086k-arc-a770-dory-p2-q6v/README.md) |
 
-Rows through 2026-12-04 are earlier evidence from the fork's A770 test rig. The 2026-12-07
-resident row is the carried resident pass, and the 2026-12-08 server row is a fresh run of this
-head. None is a support promise for another card or driver.
+Rows through 2026-12-04 are earlier evidence from the fork's A770 test rig. The 2026-12-07 2B row
+is the measured M3/M4 gate, the 2026-12-09 resident row is the latest speed pass, and the
+2026-12-08 server row is a fresh run of this head. None is a support promise for another card or
+driver.
 
 ## Commands
 
@@ -90,6 +97,8 @@ kernels.
 - Multi-card and CPU+Arc tandem are not implemented; `KINDI_INTEL_DEVICES` must name one device.
 - The server path requires f16 K/V. The default resident path uses device attention with a host
   K/V mirror; q8_0/k8v4 caches remain `intel-step` probe modes.
+- Qwen4-35B-A3B is not a native Arc server here. Its native reference path is about 1.2 tok/s;
+  the 50.34 tok/s Vulkan result is an external llama.cpp path and stays in PR #108.
 
 ## Validation
 
@@ -101,5 +110,8 @@ python -m pytest -q
 A real A770 server run on the 5-trit pack is recorded in the
 [2026-12-08 page](benchmarks/2026-12-08-i7-8086k-arc-a770-5trit-096/README.md): 20.34 tok/s median
 over six eight-token requests (one cold, five warm) and 16.95 tok/s over four 64-token requests, with a 0.93-0.95 s warm
-prompt read. The skips are the hardware-gated A770 tests (`KINDI_ARC_PACK` and `KINDI_DORY_GGUF`)
-and the platform-specific probes; no model weights or secrets are included in this branch.
+prompt read. The Bonsai 2 2B gate is recorded in the
+[2026-12-07 page](benchmarks/2026-12-07-i7-8086k-arc-a770-2b-server/RESULTS.md): 4/4 prompts
+token-exact at 21.9-23.4 tok/s. The skips are the hardware-gated A770 tests (`KINDI_ARC_PACK` and
+`KINDI_DORY_GGUF`) and the platform-specific probes; no model weights or secrets are included in
+this branch.
