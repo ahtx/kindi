@@ -29,10 +29,32 @@ decode, does it exit clean. Throughput at depth lives in
 | ternary Bonsai / Bitnet | packs under `~/.kindi` | not smoked here | documented in BENCHMARKS_AMD.md |
 | dense kq (MiniCPM5, Qwen2.5) | `MiniCPM5-2B-Q4_K_M` | not smoked here | dense `kq` engine |
 | qwen3moe (Coder53) | no file on disk | untested | needs a Coder53 GGUF |
-| deepseek41 | `C:\models` shards | **blocked** | `kindi/dsv41_cpu.c` is POSIX-only (mmap/pthread); no Linux toolchain on this host |
+| **deepseek41** | `C:\models` shards | **builds + loads on Windows** | `windows_port.h` shims; running needs the 110 GB engram (untested) |
 
 Seven of eight families with weights on disk load and decode. The one GPU
 failure and the one blocked family are below, with what is known.
+
+## deepseek41: builds on Windows now
+
+`kindi/dsv41_cpu.c` was POSIX-only and could not build with MinGW (`sys/mman.h`
+missing). It now compiles and links on Windows: `kindi/windows_port.h` already
+provided mmap/madvise/pread/affinity/futex, and this session added the rest of
+the surface it needed - `dlopen`/`dlsym`/`dlerror` over
+`LoadLibrary`/`GetProcAddress` (only the optional GPU library uses them),
+an empty `dirent` (the engine's one `/proc/self/task` walk returns 0 tasks, a
+path the caller already handles), `mincore` returning "unsupported" so the NUMA
+page-migration block is skipped (`SYS_move_pages` likewise), and the Linux-only
+`SCHED_IDLE` name.
+
+`kindi/dsv41.py` now builds `dsv41_cpu_<tag>.dll` on Windows (no `-fPIC`, no
+`-ldl`, `-static` so it does not depend on the MinGW runtime DLLs) and loads it:
+
+```
+driver built and loaded: <CDLL 'C:\Users\rr\.cache\kindi\dsv41_cpu_3f8a5e2551ff.dll'>
+```
+
+What is still untested is *running* it: that needs the 40 GB Coder shards plus
+the 110.6 GB Engram table, and the IQ4_NL engram decode validated in `08763de`.
 
 ## The one GPU failure: inkling2
 
@@ -54,14 +76,6 @@ RuntimeError: ik_gpu_init failed for mode gpu_full
   process does, and it is the only thing running when the fault is reported.
 - Workaround today: the CPU path (`hip_moe/test_inkling.py`), documented at
   8.0 / 5.7 tok/s in BENCHMARKS_AMD.md.
-
-## The one blocked family: deepseek41
-
-`kindi/dsv41_cpu.c` is a POSIX engine (`sys/mman.h`, `pthread`, AVX2). It
-builds with `gcc` on Linux and cannot build with MinGW on Windows; there is
-no WSL on this host. The engine itself is complete (the IQ4_NL engram decode
-was validated bit-exact against the real 110.6 GB table, commit `08763de`);
-what is missing is a Windows port or a Linux host.
 
 ## Two gaps that show up while using it
 

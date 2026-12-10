@@ -86,6 +86,15 @@ static inline int pthread_attr_setaffinity_np(pthread_attr_t *attr, size_t cpuse
 #define SYS_mbind 237
 #define SYS_getcpu 309
 #define SYS_set_mempolicy 238
+/* Linux-only names the engine references but that have no Windows meaning:
+   SCHED_IDLE is accepted and treated as the normal policy, and move_pages
+   reports "unsupported" so the NUMA code takes its documented fallback. */
+#ifndef SCHED_IDLE
+#define SCHED_IDLE 5
+#endif
+#ifndef SYS_move_pages
+#define SYS_move_pages 279
+#endif
 
 typedef BOOL (WINAPI *kindi_wait_on_address_fn)(volatile VOID*, PVOID, SIZE_T, DWORD);
 typedef VOID (WINAPI *kindi_wake_by_address_fn)(PVOID);
@@ -165,7 +174,16 @@ static inline long syscall(long num, ...) {
         if (node) *node = 0;
         return 0;
     }
+    if (num == SYS_move_pages) return -1;   /* no NUMA page migration here: unsupported */
     return 0; /* set_mempolicy/mbind: no-op */
+}
+
+/* ---- mincore: only used to pick pages for NUMA page migration, which this
+        platform has no equivalent for (SYS_move_pages returns -1 above), so
+        report "not supported" and let the caller skip that block. ---- */
+static inline int mincore(void *addr, size_t len, unsigned char *vec) {
+    (void)addr; (void)len; (void)vec;
+    return -1;
 }
 
 /* ---- mmap/munmap/madvise ---- */
@@ -319,6 +337,33 @@ static inline void _kindi_free(void *p) {
 
 /* MinGW supports __thread natively (emutls). Do NOT redefine to __declspec(thread)
  * because __declspec(thread) is broken in LoadLibrary-loaded DLLs and MinGW may ignore it. */
+
+/* ---- dlfcn: only the optional GPU library (KINDI_DSV_GPU_LIB) loads through it ---- */
+#ifndef RTLD_NOW
+#define RTLD_NOW 2
+#endif
+#ifndef RTLD_LOCAL
+#define RTLD_LOCAL 0
+#endif
+static inline void *dlopen(const char *path, int flags) { (void)flags; return (void *)LoadLibraryA(path); }
+static inline void *dlsym(void *h, const char *sym) { return (void *)GetProcAddress((HMODULE)h, sym); }
+static inline int dlclose(void *h) { return FreeLibrary((HMODULE)h) ? 0 : -1; }
+static inline char *dlerror(void) {
+    static char msg[128];
+    _snprintf(msg, sizeof msg, "win32 error %lu", (unsigned long)GetLastError());
+    return msg;
+}
+
+/* ---- dirent: the engine walks /proc/self/task, absent here. An empty listing
+        is the path the caller already handles (it returns 0 tasks). ---- */
+#ifndef KIND_WINDOWS_DIRENT
+#define KIND_WINDOWS_DIRENT
+typedef struct _kindi_DIR DIR;
+struct dirent { char d_name[260]; };
+static inline DIR *opendir(const char *p) { (void)p; return NULL; }
+static inline struct dirent *readdir(DIR *d) { (void)d; return NULL; }
+static inline int closedir(DIR *d) { (void)d; return 0; }
+#endif
 
 #endif /* _WIN32 */
 #endif /* KINDI_WINDOWS_PORT_H */

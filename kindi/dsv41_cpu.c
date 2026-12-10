@@ -21,12 +21,19 @@
 #include <immintrin.h>
 #include <math.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+/* mmap/munmap/madvise/pread, affinity, futex, sleep and clock_gettime for
+   MinGW, plus the dlfcn and dirent surfaces this engine uses (the loader is
+   only for the optional GPU library; the /proc walk is absent, which the
+   caller already handles). */
+#include "windows_port.h"
+#else
+#include <sched.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -34,6 +41,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#endif
 
 /* moe_cpu.c (separate object) */
 typedef struct moe_layer_opaque moe_layer;

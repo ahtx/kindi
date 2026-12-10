@@ -154,17 +154,27 @@ def lib():
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
         tag = hashlib.sha1(("fpc1" + "".join(srcs)).encode()).hexdigest()[:12]
-        so = os.path.join(cache, "dsv41_cpu_%s.so" % tag)
+        win = os.name == "nt"
+        so = os.path.join(cache, ("dsv41_cpu_%s.dll" if win else "dsv41_cpu_%s.so") % tag)
         if not os.path.exists(so):
             objs = []
             for name, src in zip(("dsv41_cpu", "moe_cpu", "xstore", "moeaccel"), srcs[:4]):
                 c = os.path.join(cache, "%s_%s.c" % (name, tag))
                 open(c, "w", encoding="utf-8").write(src)
-                # no implicit FMA contraction, so a code change does not move results by an ulp
-                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-ffp-contract=off", "-I", HERE, "-c",
-                                       "-o", c + ".o", c])
+                # no implicit FMA contraction, so a code change does not move results by an ulp.
+                # MinGW has no -fPIC (it is the default for shared objects) and no -ldl: the
+                # dlfcn surface comes from kindi/windows_port.h instead.
+                flags = ["-O3", "-march=native", "-pthread", "-ffp-contract=off", "-I", HERE, "-c"]
+                if not win:
+                    flags.insert(3, "-fPIC")
+                subprocess.check_call(["gcc"] + flags + ["-o", c + ".o", c])
                 objs.append(c + ".o")
-            subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
+            if win:
+                # -static: a DLL that depends on the MinGW runtime DLLs fails to load
+                # from a process that does not have them on PATH
+                subprocess.check_call(["gcc", "-shared", "-static", "-pthread", "-o", so + ".tmp"] + objs + ["-lm"])
+            else:
+                subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
             os.replace(so + ".tmp", so)
         if os.environ.get("KINDI_DSV_GPU", "0") not in ("", "0") and not os.environ.get("KINDI_DSV_GPU_LIB"):
             os.environ["KINDI_DSV_GPU_LIB"] = gpu_lib(cache)

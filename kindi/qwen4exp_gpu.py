@@ -632,6 +632,24 @@ class Model(object):
             self.log("drafting %s: %.2f GB of experts on the cards beside the head (KINDI_MTP_MIN_HOT_GB %s)" % (
                 "pays (draft_ok)" if self.draft_ok else "would not pay (draft_ok false)", hot_gb,
                 os.environ.get("KINDI_MTP_MIN_HOT_GB", "0")))
+        # ---- host memory: what the CPU expert pool will hold ------------------
+        # There is no VirtualLock in the C sources: the ~20 GB a 21 GB model parks
+        # on load is the CPU pool's resident expert memory sitting beside the
+        # model's page cache, and with the desktop on top Windows starts trimming -
+        # measured, the machine goes sluggish on every load. KINDI_HOST_GB caps it
+        # (0 = no check): a warning by default, a refusal with KINDI_HOST_STRICT=1.
+        cap_gb = float(os.environ.get("KINDI_HOST_GB", "0") or 0)
+        if cap_gb > 0:
+            host_b = sum((m.n_exp - self.hot_count[l]) * eb[l] for l in range(self.L)) / 1e9
+            self.log("host experts: %.1f GB resident for the CPU pool (cap %.1f GB, KINDI_HOST_GB)"
+                     % (host_b, cap_gb))
+            if host_b > cap_gb:
+                msg = ("host expert memory %.1f GB exceeds KINDI_HOST_GB=%.1f: raise the card budget "
+                       "(lower KINDI_QXG_RESERVE_GB / --reserve), lower the context, or raise the cap"
+                       % (host_b, cap_gb))
+                if os.environ.get("KINDI_HOST_STRICT") == "1":
+                    raise RuntimeError(msg)
+                self.log("WARNING: " + msg)
         self.cpu = getattr(self, "cpu", None)              # made by the cache calibration, or below
         if not self.all_on_cards and self.cpu is None:
             if cpu_experts.startswith("tcp:"):
