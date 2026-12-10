@@ -1464,3 +1464,26 @@ never touches the indexer (`_lid` is unused there) and attends to every compress
 Below 2048 tokens the two agree (proven bit-exact in T1); beyond it `forward` is a
 different, fuller attention than the model specifies. The target-only arm should run
 `verify()`, or `forward()` should get the same indexer block.
+
+## Part 15 research set (MoE streaming, DeepSeek V4, Qwen): what changes here
+
+Read from `part-15-filtered-moe-streaming-deepseek-v4-qwen.md` (77 rows). Numbers are
+author-reported; none was re-measured here. Only the rows that touch this engine:
+
+| paper | claim | our status | action |
+|---|---|---|---|
+| 2609.15627 V4-Flash on gfx90a | routed-expert **W2 layout** fix restores correctness on AMD | our downT path validated 2.2e-7 vs the q8 ref | keep `test_dsv4_moe` down-layout as a regression gate |
+| 2606.21868 WiSP | prefetching does not help under one VRAM budget | matches our measured slab-prefetch loss (0.58-0.80 vs 0.277 s/tok) | prefetch stays stashed |
+| 2608.12103 Who Owns the Expert Cache | the OS page cache as the expert tier is 1.09-1.10x faster steady decode | matches mapped mode beating small arenas (3.16 vs 3.25 tok/s at 6 GB) | mapped stays default for small RAM budgets |
+| 2602.03921 SpecMD / 2511.05814 | least-stale eviction; LFU beats LRU on real traces | we run LRU + second-touch admission | candidate eviction upgrade after the 32K run |
+| 2605.02568 StreamIndex / 2611.02508 AttentionIndex | indexer top-k without materialising scores; inverted index selection | `k160_topk` materialises `Dlscore` (nk) and does k sequential scans; at 64K nk=16384 | attention-side hot spot for 64K - next kernel after KV |
+| 2609.24698 Tree SD for V4 | tree verify under online compression, accepted length 2.83-3.41 | suffix spec accepts 0.09/round (16.7% of drafts) | the spec upgrade path, with the 2610.34440 byte model |
+| 2606.26744 HyperDFlash | condition the drafter on **pre-collapse residual** states | our MTP consumes the post-HC state and accepts 0/12 on GPU | addresses the measured hidden drift |
+| 2606.09079 FlashMemory V4 | KV placement 3.73 -> 0.37 GB, 2.8x | our 64K KV is 0.74 GB fp32 (0.37 f16) | f16 KV path is implemented (opt-in); rot4 gated |
+| 2608.08081 RotaryQuant | bit-width per architectural role + fused 3-bit KV | rot4 codec measured at 17% row error | supports f16 first, rot4 only behind the KL gate |
+| 2609.13537 Dynamic HBM Repartitioning | move the weight/KV boundary at runtime | our reserve is static per maxpos | future: one pool for weights+KV |
+| 2612.15161 Expert Tiering on Unified Memory | 30 tok/s at 82 GiB with 60% experts resident | our tiers: VRAM cache + RAM page cache + file | validates the tier design; the gap is residency, not plumbing |
+
+The two with near-term value here are **StreamIndex-style indexer top-k** (it removes a
+k-scan over nk at 64K) and **tree verification** (our suffix drafter is exact but rarely
+accepted). Both need the GPU.
