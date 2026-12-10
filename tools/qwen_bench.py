@@ -72,6 +72,10 @@ def main():
               % (len(times), sum(times), len(times) / max(sum(times), 1e-9),
                  1e3 * sum(times) / len(times)), flush=True)
     print("tokens %s" % (out[:8],), flush=True)
+    try:
+        print("stats %s" % (m.stats(),), flush=True)
+    except Exception as e:
+        print("stats unavailable: %s" % e, flush=True)
 
     # The engine's shared libraries are torn down by the interpreter's exit
     # path, and on this port that path can fault after the measurement is

@@ -119,6 +119,7 @@ class Model(G.Model):
         for d in devices:
             torch.cuda.get_device_capability(d)
         super().__init__(path, devices=devices, **kw)
+        self._hn_cache = {}
         self._split_eh_proj()
 
     def _split_eh_proj(self):
@@ -255,12 +256,33 @@ class GraphDecoder(G.GraphDecoder):
         self.ctx = (self.ctx + [tok])[-(m.ple_n - 1):]
         return self.logits[0]
 
+    def _hn_buf(self, h):
+        """A stable output buffer for the fused pre-norm.
+
+        `torch.empty_like(h)` in _mixer was the first allocation the decode
+        graph capture met, and on this HIP port an allocation inside capture
+        faults (0xC0000005 in c10_hip, at _capture -> _pre_a -> _pre -> _mixer).
+        The warm-up pass before the capture cannot help: the mixer allocated a
+        fresh tensor on every call, so capture allocated again. Keyed by
+        shape/dtype/device, so the graph sees one address and eager calls reuse
+        it.
+        """
+        key = (h.device, h.dtype, tuple(h.shape))
+        cache = getattr(self, "_hn_cache", None)
+        if cache is None:
+            cache = self._hn_cache = {}
+        b = cache.get(key)
+        if b is None:
+            b = torch.empty_like(h)
+            cache[key] = b
+        return b
+
     def _mixer(self, h, pre, inject=True):
         g, m = self.g, self.m
         if not self.fused:
             return g.mixer(h, pre, inject)
         d_, st = G._st(h)
-        hn = torch.empty_like(h)
+        hn = self._hn_buf(h)
         G.lib().rms_g(d_, st, G._p(h), G._p(g.vec[norm_name(pre)]), G._p(hn), 1, G.H, m.eps)
         return (hn, h, _ones(self._ones_c, h.device)) if inject else hn
 
@@ -269,7 +291,7 @@ class GraphDecoder(G.GraphDecoder):
         m = self.m
         T = h.shape[0]
         d_, st = G._st(h)
-        hn = torch.empty_like(h)
+        hn = self._hn_buf(h)
         G.lib().rms_gT(d_, st, G._p(h), G._p(self.g.vec[norm_name(pre)]), G._p(hn), 1, G.H, m.eps, T)
         return (hn, h, _ones(self._ones_c, h.device, T)) if inject else hn
 

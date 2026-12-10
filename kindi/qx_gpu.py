@@ -294,7 +294,11 @@ class Kernels(object):
         self._ctx(dev)
         h = ctypes.c_void_p()
         self._chk(self.cu.cuMemHostAlloc(ctypes.byref(h), ctypes.c_size_t(nbytes), 0x01 | 0x02), "cuMemHostAlloc")
-        d = ctypes.c_uint64()
+        # the API takes void** (the bridge's argtype is LPVOID); a c_uint64 here
+        # raised "expected LP_c_void_p instance instead of pointer to
+        # c_ulonglong" and took the whole mailbox pass path (KINDI_QXG_PASS=1)
+        # down with it before a single token.
+        d = ctypes.c_void_p()
         self._chk(self.cu.cuMemHostGetDevicePointer_v2(ctypes.byref(d), h, 0), "cuMemHostGetDevicePointer")
         ctypes.memset(h, 0, nbytes)
         return h.value, d.value

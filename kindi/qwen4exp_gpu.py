@@ -18,12 +18,18 @@ import math
 import time
 import os
 
-# the caching allocator in expandable segments (KINDI_QXG_EXPSEG, 1; before torch makes its first card allocation):
-# the layer-major prompt's large, short-lived buffers otherwise leave reserved but unusable blocks behind, and the
-# drafted long read peaked above the plain one (B62, 3060: 11.39 against 11.07 GB). Rented RTX 3080 test machine: the drafted read
-# peak 9.53 -> 9.31 GiB, reads and bits unchanged. A PYTORCH_CUDA_ALLOC_CONF set by the caller is kept.
-if os.environ.get("KINDI_QXG_EXPSEG", "1") == "1":
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# The caching allocator's segment size, set before torch makes its first card
+# allocation. On the gfx1031 HIP port the graph capture fails without it: at
+# capture begin torch asks the driver for one ~1.48 GiB VA range (0x5EE00000)
+# and PAL refuses it - "failed to create a va range mem object" - even with
+# 7,756 MiB free, which then surfaces as a 0xC0000005 in c10_hip. With the
+# segment capped the same capture succeeds: 512-token prompt 45.5 -> 56.6 tok/s
+# and decode 205 -> 77 ms/token. `expandable_segments` does NOT fix it (it was
+# the previous default, and the capture still faulted); a caller's own setting
+# is kept, so KINDI_QXG_ALLOC_CONF=... or either PYTORCH_*_ALLOC_CONF wins.
+_conf = os.environ.get("KINDI_QXG_ALLOC_CONF") or "max_split_size_mb:64"
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", _conf)
+os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", _conf)
 
 import numpy as np
 import torch
@@ -2792,7 +2798,12 @@ class GraphDecoder(object):
                 gp, gb, gq = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
                 if dv not in pools:
                     # a pool and a capture stream per card (torch's default capture stream lives on one card)
-                    pools[dv] = torch.cuda.graph_pool_handle()
+                    if os.environ.get("KINDI_QXG_DEBUG_CAP"):
+                        f, t = torch.cuda.mem_get_info(dv)
+                        print("capture layer %d: free %.0f MiB / total %.0f MiB before the graph pool"
+                              % (l, f / 2**20, t / 2**20), flush=True)
+                    pools[dv] = (None if os.environ.get("KINDI_QXG_NOPOOL")
+                                 else torch.cuda.graph_pool_handle())
                     cap[dv] = torch.cuda.Stream(dv)
                 with torch.cuda.graph(gp, pool=pools[dv], stream=cap[dv]):
                     self._pre_a(l, h)
