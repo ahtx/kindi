@@ -551,23 +551,31 @@ class DevEngine(ResidentEngine):
                     v["y"][t * H:], hr, v["post"][t * HC:], v["comb"][t * HC * HC:],
                     Dh2[t * HC * H:], H, HC))
             # ---- FFN: batched across the chunk
-            for t in range(T):
+            # PROMPT_SKIP: past layer L only the last 128 rows need the experts (older
+            # rows are outside every later token's 128-row window); they keep h_attn.
+            ps = int(os.environ.get("KINDI_PROMPT_SKIP", "0"))
+            s0 = T - 128 if (ps and l >= ps and T > 128) else 0
+            na = T - s0
+            if s0:
+                self.pskipped = getattr(self, "pskipped", 0) + s0
+            for t in range(s0, T):
                 hrow = Dh2[t * HC * H:]
                 L.fn("k160_hc_pre")((1,), (256,), A(
                     hrow, a["hc_ffn_fn"], a["hc_ffn_scale"], a["hc_ffn_base"],
-                    v["x"][t * H:], v["post"][t * HC:], v["comb"][t * HC * HC:],
-                    H, HC, sink, eps, hc_eps))
+                    v["x"][(t - s0) * H:], v["post"][(t - s0) * HC:],
+                    v["comb"][(t - s0) * HC * HC:], H, HC, sink, eps, hc_eps))
                 L.fn("k160_rmsq8")((1,), (256,), A(
-                    v["x"][t * H:], a["ffn_norm"], v["xn"][t * H:], v["qx"][t * H:],
-                    v["sx"][t * H // 32:], v["ax"][t * H // 32:], H, eps, 1))
+                    v["x"][(t - s0) * H:], a["ffn_norm"], v["xn"][(t - s0) * H:],
+                    v["qx"][(t - s0) * H:], v["sx"][(t - s0) * H // 32:],
+                    v["ax"][(t - s0) * H // 32:], H, eps, 1))
             wgi, ne, ty = self.dev(p + "ffn_gate_inp.weight")
             if sync:
                 cp.cuda.Stream.null.synchronize()
             self.t_attn += time.perf_counter() - ta
             tm = time.perf_counter()
-            K.gemmF16B(wgi, NE, H, v["xn"], v["router"], T, NE)
-            lg = cp.asnumpy(v["router"]).reshape(T, NE)
-            xn_host = cp.asnumpy(v["xn"]).reshape(T, H)   # batched with the router readback
+            K.gemmF16B(wgi, NE, H, v["xn"], v["router"], na, NE)
+            lg = cp.asnumpy(v["router"][:na * NE]).reshape(na, NE)
+            xn_host = cp.asnumpy(v["xn"][:na * H]).reshape(na, H)   # batched with the router readback
             if os.environ.get("KINDI_TRACE"):
                 tr = getattr(self, "_trace", None)
                 if tr is None:
@@ -577,13 +585,13 @@ class DevEngine(ResidentEngine):
             if a["tid2eid"] is None:
                 bias_np = a["gate_bias"].numpy()
                 wnp, ixn = self._route_np(lg, bias_np, c["topk"], c["route_scale"])
-                for t in range(T):
+                for t in range(na):
                     for k in range(c["topk"]):
                         pairs.append((int(ixn[t, k]), t, float(wnp[t, k])))
             else:
-                for t in range(T):
+                for t in range(na):
                     wt, idx = R.route(torch.from_numpy(np.ascontiguousarray(lg[t:t + 1])),
-                                      a["gate_bias"], a["tid2eid"], torch.tensor([toks[t]]),
+                                      a["gate_bias"], a["tid2eid"], torch.tensor([toks[t + s0]]),
                                       c["topk"], c["route_scale"])
                     ids_t = [int(e) for e in idx[0]]
                     for k in range(c["topk"]):
@@ -617,7 +625,7 @@ class DevEngine(ResidentEngine):
                        npair, v["he"], limit=c["swiglu"])
             K.q8_into(v["he"], npair * FD, v["hq"], v["hs"], v["ha"])
             K.downT(tyd, wd, H, FD, v["hq"], v["hs"], v["ha"], v["pslot"], npair, v["parts"])
-            K.combineT(v["parts"], v["pwt"], v["ptok"], npair, H, T, v["moe"])
+            K.combineT(v["parts"], v["pwt"], v["ptok"], npair, H, na, v["moe"])
             if light:
                 # runs while the GPU kernels above are in flight (xn was fetched earlier)
                 cpu_part = self._cpu_experts(l, light, xn_host)
@@ -630,14 +638,14 @@ class DevEngine(ResidentEngine):
             wsg, ne, ty = self.dev(p + "ffn_gate_shexp.weight")
             wsu, ne, ty = self.dev(p + "ffn_up_shexp.weight")
             wsd, ne, ty = self.dev(p + "ffn_down_shexp.weight")
-            K.gemmT8B(wsg, FD, H, v["qx"], v["sx"], v["sg"], T, FD)
-            K.gemmT8B(wsu, FD, H, v["qx"], v["sx"], v["su"], T, FD)
-            for t in range(T):
+            K.gemmT8B(wsg, FD, H, v["qx"], v["sx"], v["sg"], na, FD)
+            K.gemmT8B(wsu, FD, H, v["qx"], v["sx"], v["su"], na, FD)
+            for t in range(na):
                 K.silu_mul_clamp(v["sg"][t * FD:], v["su"][t * FD:], v["sg"][t * FD:],
                                  FD, c["swiglu"])
-            K.q8_into(v["sg"], T * FD, v["qsh"], v["ssh"], v["ash"])
-            K.gemmT8B(wsd, H, FD, v["qsh"], v["ssh"], v["sh"], T, H)
-            L.fn("k160_add")(((T * H + 255) // 256,), (256,), A(v["moe"], v["sh"], T * H))
+            K.q8_into(v["sg"], na * FD, v["qsh"], v["ssh"], v["ash"])
+            K.gemmT8B(wsd, H, FD, v["qsh"], v["ssh"], v["sh"], na, H)
+            L.fn("k160_add")(((na * H + 255) // 256,), (256,), A(v["moe"], v["sh"], na * H))
             if os.environ.get("KINDI_VDBG") and l == int(os.environ.get("KINDI_VDBG_LAYER", "0")):
                 np.savez(os.path.join(os.environ.get("TEMP", "."), "opencode", "vdbg.npz"),
                          yattn=cp.asnumpy(v["y"]).copy(), h_attn=cp.asnumpy(Dh2).copy(),
@@ -646,10 +654,13 @@ class DevEngine(ResidentEngine):
                          pslot=cp.asnumpy(v["pslot"]).copy(), pwt=cp.asnumpy(v["pwt"]).copy(),
                          x=cp.asnumpy(v["x"]).copy(), xn=cp.asnumpy(v["xn"]).copy(),
                          post=cp.asnumpy(v["post"]).copy(), comb=cp.asnumpy(v["comb"]).copy())
-            for t in range(T):
+            for t in range(s0, T):
                 L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
-                    v["moe"][t * H:], Dh2[t * HC * H:], v["post"][t * HC:],
-                    v["comb"][t * HC * HC:], Dh[t * HC * H:], H, HC))
+                    v["moe"][(t - s0) * H:], Dh2[t * HC * H:], v["post"][(t - s0) * HC:],
+                    v["comb"][(t - s0) * HC * HC:], Dh[t * HC * H:], H, HC))
+            if s0:
+                # rows the skip left out keep their attention output (no FFN residual)
+                Dh[:s0 * HC * H] = Dh2[:s0 * HC * H]
             if self._vlay is not None:
                 self._vlay.append(cp.asnumpy(Dh[:HC * H]).copy())
             if sync:
@@ -802,8 +813,9 @@ def main():
             st, sec = e.xs.stats()
             print("xstore miss %d bytes %.0f MB resident %d fallbacks %d rfail %d wait_s %.1f read_s %.1f"
                   % (st[3], st[11] / 1e6, st[15], st[5], st[10], sec[0], sec[1]), flush=True)
-        print("indexer: %d selections of top-%d; light experts on CPU: %d"
-              % (getattr(e, "idx_calls", 0), e.TOPK, getattr(e, "skipped", 0)), flush=True)
+        print("indexer: %d selections of top-%d; light experts on CPU: %d; prompt-skip rows: %d"
+              % (getattr(e, "idx_calls", 0), e.TOPK, getattr(e, "skipped", 0),
+                 getattr(e, "pskipped", 0)), flush=True)
         tr = getattr(e, "_trace", None)
         if tr:
             np.savez(os.path.join(os.environ.get("TEMP", "."), "opencode", "route_trace.npz"),

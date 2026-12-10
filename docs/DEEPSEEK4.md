@@ -1035,3 +1035,19 @@ Verified: 256 tokens, chunk 64, 8 I/O threads, two runs - **256/256 positions
 identical** (top-1 and top-5), so concurrency is now safe and the default is
 back to 8 threads. A zero-byte-read retry was tried and reverted: retrying
 races the still-in-flight original and corrupts (24/128 identical).
+
+## PROMPT_SKIP (Strata's `STRATA_DS4_PROMPT_SKIP=2`) - implemented
+
+`KINDI_PROMPT_SKIP=L`: past layer L, only the last 128 rows of a chunk run the
+FFN; older rows keep their attention output (they are outside every later
+token's 128-row window). 512 tokens, chunk 256:
+
+| | off | L=20 |
+|---|---|---|
+| s/token (pos 511 chunk) | 0.15 | **0.12** |
+| rows skipped | 0 | 5888 (23 layers x 128 x 2) |
+| top-1 at pos 511 | 71 | 71 |
+| top-1 at pos 255 | 992 | 295 (992 at rank 2) |
+
+About 20% off prefill for a small quality drift - the same trade Strata
+reports (they measure it by KL). Off by default (`KINDI_PROMPT_SKIP=0`).
