@@ -181,10 +181,41 @@ def _setup_gpu_env(cfg):
     os.environ.setdefault("CUDA_CACHE_MAXSIZE", str(512 * 1024 * 1024))
 
 
+def cmd_loop_info(cfg, a):
+    """Inspect a looped-transformer GGUF map without loading any tensor data."""
+    from . import dory
+    from .gguf import GGUF
+
+    try:
+        g = GGUF(a.gguf)
+    except Exception as e:  # noqa: BLE001 - a malformed GGUF is a CLI error, not a traceback
+        raise SystemExit("kindi loop-info: %s" % e) from None
+    changed = dory.mismatch(g)
+    if changed:
+        raise SystemExit("kindi loop-info: " + changed)
+    spec = dory.spec_from_gguf(g)
+    if spec is None:
+        raise SystemExit("kindi loop-info: %s is not a recognized looped GGUF" % a.gguf)
+    try:
+        loops = spec.loops if a.loops is None else a.loops
+        plan = dory.plan(spec, loops)
+    except ValueError as e:
+        raise SystemExit("kindi loop-info: %s" % e) from None
+    if a.json:
+        print(json.dumps(dory.report_dict(spec, loops), indent=2, sort_keys=True))
+    else:
+        for line in dory.render(spec, loops):
+            print(line)
+    return 0 if len(plan) == dory.spec_virtual_layers(spec, loops) else 1
+
+
 def cmd_convert(cfg, a):
     if not a.gguf:
         raise SystemExit("kindi convert: give the model GGUF")
-    from .convert import convert
+    from .convert import convert, file_refusal
+    reason = file_refusal(a.gguf)
+    if reason:
+        raise SystemExit("kindi convert: " + reason)
     out = a.out or cfg["pack"]
     if os.path.exists(os.path.join(out, "kindi_pack.json")) and not a.force:
         raise SystemExit("kindi: %s already holds a pack (use --force to rebuild)" % out)
@@ -456,6 +487,10 @@ def main(argv=None):
                         "the adapter field or the model alias MODEL+NAME)")
     p.add_argument("--version", action="version", version="kindi " + __version__)
     sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("loop-info", help="inspect a looped-transformer GGUF map (no tensor data loaded)")
+    s.add_argument("gguf")
+    s.add_argument("--loops", type=int, help="Dory: plan this loop count (1-4, default: the file's dory.num_loops)")
+    s.add_argument("--json", action="store_true", help="one JSON report")
     s = sub.add_parser("convert", help="build the weight pack from the GGUF")
     s.add_argument("gguf", nargs="?")
     s.add_argument("--out", help="pack directory (default: the configured pack)")
@@ -556,7 +591,7 @@ def main(argv=None):
     if isinstance(ov.get("lora"), list):
         ov["lora"] = ",".join(ov["lora"])
     cfg = C.load(a.config, ov)
-    return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
+    return {"loop-info": cmd_loop_info, "convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
             "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
             "models": cmd_models, "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
             "turbo": cmd_turbo}[a.cmd](cfg, a)
