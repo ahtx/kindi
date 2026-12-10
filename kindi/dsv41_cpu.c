@@ -153,7 +153,8 @@ static struct {
     Mat out;
     const float* out_norm;
     const uint8_t* tok_embd;      /* Q8_0 [VOCAB][D] (mapped file) */
-    const uint8_t* eng_tab;       /* MXFP8 [rows][256] (mapped file) */
+    const uint8_t* eng_tab;       /* engram table [rows][256]: MXFP8 or IQ4_NL (mapped file) */
+    int eng_iq4;                 /* 1: the engram table is IQ4_NL (18-byte blocks), 0: MXFP8 (33) */
     int32_t tokmap[VOCAB];
     int64_t eng_mult[2][4], eng_prime[2][ENG_COLS], eng_off[2][ENG_COLS];
     int eng_pad;
@@ -1357,10 +1358,11 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
     const Tensor* pe = find("per_layer_token_embd.weight", 0);
     if (!te || !pe) return -4;
     M.tok_embd = te->p; M.eng_tab = pe->p;
+    M.eng_iq4 = pe->type == 20;   /* IQ4_NL (ISTA's GSQ-RCO engram) vs MXFP8 */
     if (stream && !(getenv("KINDI_DSV_READAHEAD") && atoi(getenv("KINDI_DSV_READAHEAD")))) {
         /* the engram table is read a row (264 bytes) at a time at random: no read-ahead, which filled the page cache
            with GBs of neighbouring rows per prompt (eng_prefetch asks for the rows a forward needs instead) */
-        const size_t bytes = (size_t)pe->ne1 * (pe->ne2 > 0 ? pe->ne2 : 1) * (size_t)(pe->ne0 / 32) * 33;
+        const size_t bytes = (size_t)pe->ne1 * (pe->ne2 > 0 ? pe->ne2 : 1) * (size_t)(pe->ne0 / 32) * (M.eng_iq4 ? 18 : 33);
         const uintptr_t a0 = (uintptr_t)pe->p & ~(uintptr_t)4095;
         madvise((void*)a0, (uintptr_t)pe->p + bytes - a0, MADV_RANDOM);
     }
@@ -1656,6 +1658,23 @@ static void post_tok(int t, void* a) {
 static void hc_post(const float* y, int T) { TIMED(1, kp_for(T, post_tok, (void*)y)); }
 
 /* ---------------------------------------------------------------- engram */
+/* the engram table row bytes: MXFP8 is 33 a 32-value block, IQ4_NL is 18 */
+static inline size_t eng_rb(void) { return (size_t)(ENG_HD / 32) * (M.eng_iq4 ? 18 : 33); }
+
+/* IQ4_NL's 16 non-linear 4-bit values (ggml's kvalues_iq4nl) */
+static const int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                    1, 13, 25, 38, 53, 69, 89, 113};
+
+/* the optional bf16 storage rounding (F_BF16_ENG), shared by both table formats */
+static inline float eng_round(float v) {
+    if (M.flags & F_BF16_ENG) {
+        uint32_t u; memcpy(&u, &v, 4);
+        u = (u + 0x7fff + ((u >> 16) & 1)) & 0xffff0000u;
+        memcpy(&v, &u, 4);
+    }
+    return v;
+}
+
 static void eng_rows_tok(int t, void* a) {
     const Layer* L = a;
     int s = L->eng, p = M.pos + t;
@@ -1672,17 +1691,22 @@ static void eng_rows_tok(int t, void* a) {
         for (int hh = 0; hh < 8; hh++) {
             int c = (i - 1) * 8 + hh;
             int64_t row = roll % M.eng_prime[s][c] + M.eng_off[s][c];
-            const uint8_t* src = M.eng_tab + (size_t)row * (ENG_HD / 32) * 33;
-            for (int b = 0; b < ENG_HD / 32; b++) {
-                float sc = ldexpf(1.f, (int)src[b * 33] - 127);
-                for (int j = 0; j < 32; j++) {
-                    float v = e4m3_tab[src[b * 33 + 1 + j]] * sc;
-                    if (M.flags & F_BF16_ENG) {
-                        uint32_t u; memcpy(&u, &v, 4);
-                        u = (u + 0x7fff + ((u >> 16) & 1)) & 0xffff0000u;
-                        memcpy(&v, &u, 4);
+            const uint8_t* src = M.eng_tab + (size_t)row * eng_rb();
+            if (M.eng_iq4) {
+                /* IQ4_NL: fp16 d + 16 nibble bytes per 32 values, value = d * kvalues[code] */
+                for (int b = 0; b < ENG_HD / 32; b++) {
+                    const uint8_t* blk = src + b * 18;
+                    const float d = h2f(blk);
+                    for (int j = 0; j < 16; j++) {
+                        e[c * ENG_HD + b * 32 + j] = eng_round(d * (float)kv_iq4nl[blk[2 + j] & 15]);
+                        e[c * ENG_HD + b * 32 + 16 + j] = eng_round(d * (float)kv_iq4nl[blk[2 + j] >> 4]);
                     }
-                    e[c * ENG_HD + b * 32 + j] = v;
+                }
+            } else {
+                for (int b = 0; b < ENG_HD / 32; b++) {
+                    float sc = ldexpf(1.f, (int)src[b * 33] - 127);
+                    for (int j = 0; j < 32; j++)
+                        e[c * ENG_HD + b * 32 + j] = eng_round(e4m3_tab[src[b * 33 + 1 + j]] * sc);
                 }
             }
         }
@@ -1698,7 +1722,7 @@ static void eng_prefetch(int T) {
     static int on = -1;
     if (on < 0) on = !(getenv("KINDI_DSV_ENG_PF") && !atoi(getenv("KINDI_DSV_ENG_PF")));
     if (!on) return;
-    const size_t rb = (size_t)(ENG_HD / 32) * 33;
+    const size_t rb = eng_rb();
     for (int s = 0; s < 2; s++)
         for (int t = 0; t < T; t++) {
             int p = M.pos + t, blocked = 0;
