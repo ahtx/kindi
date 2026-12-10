@@ -1,0 +1,194 @@
+# RDNA2 / Kindi - open work
+
+The items below are the ones identified by measurement and **not** done yet.
+Each carries the evidence that put it on the list, the files it touches, the
+change, and the gate that would close it. Done items are at the bottom so the
+list stays auditable.
+
+Machine: RX 6700 XT (gfx1031, 12 GiB), Ryzen 5 5600X, 47.9 GiB RAM, Windows,
+ROCm 10.4 / torch 2.17.0a0+rocm10.4.0a20261205, HIP 7.18.26484.
+
+Priorities: **P0** blocks a user-visible capability, **P1** measured speed on
+the table, **P2** hardening / evidence quality.
+
+---
+
+## P0-1 - MXFP4 (ggml type 39) CPU expert decoder
+
+- [ ] Add type 39 to `kindi/qx_cpu.c`: `qx_block` case (17 bytes / 32 values),
+      the row decode, and the `QX_TYPES` registration.
+- [ ] Gate: bit-exact against ggml's `dequantize_row_mxfp4` on real rows read
+      from the file (IN: tensor 39 of
+      `E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf`; OUT: C values, numpy values, compare
+      as `uint32` bit patterns, as the IQ4_NL engram check did in `08763de`).
+- [ ] Then: the file loads and the matrix row for Qwen3.5-35B turns green.
+
+Why: the GPU kernels read type 39 (it is in the supported list in
+`docs/MODEL_TYPES_AND_PLAN.md`), the CPU pool does not, so the load dies with
+
+```
+ValueError: layer 0: expert types 39/39 are not supported
+```
+
+Reference (from the local llama.cpp `ggml-quants.c`):
+
+```
+block_mxfp4 = { uint8_t e; uint8_t qs[QK_MXFP4/2]; }   // 17 bytes, QK=32
+d  = GGML_E8M0_TO_FP32_HALF(e)                          // e == 0 -> 2^-127 path
+y[j]        = kvalues_mxfp4[qs[j] & 0x0F] * d
+y[j + 16]   = kvalues_mxfp4[qs[j] >> 4]   * d
+kvalues_mxfp4 = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}
+```
+
+Note the half layout: the first 16 values come from the low nibbles and the
+**next 16** from the high nibbles of the same 16 bytes - not interleaved.
+
+---
+
+## P0-2 - Mailbox pass deadlocks at layer 38
+
+- [ ] `KINDI_QXG_PASS=1` runs 38 of 40 layers, then
+      `mailbox pass: layer 38 failed or timed out` (the worker waits for a
+      `posted == seq` that the card never writes; `ma_box_serve_pass(... 60.0)`).
+- [ ] Find why the card stops posting at layer 38: dump `posted`/`done` per layer
+      for one step, or run with 39 layers to see whether it is index- or
+      content-dependent.
+- [ ] Gate: a decode step completes with `PASS=1`, and its tokens equal the
+      no-pass run.
+- [ ] Payoff: the CPU expert time (25-33 ms/token) is currently additive to the
+      device time; overlapping it is the remaining decode win
+      (`tools/kindi_trace.py`: 32.7 ms device + ~20 ms host + 27 ms CPU ≈ 76 ms).
+
+---
+
+## P0-3 - Prefill: get the cold experts onto the card
+
+- [ ] The engine's own ring path (`_experts_stream`) still allocates its buffers
+      at run time and dies: driver log `Can't allocate memory size - 0x0D201000`
+      (151 MB) and `0x09001000` (144 MB) with 5,077 MiB free, then
+      `hipErrorInvalidValue` in `experts()`.
+- [ ] The alternative is committed and **unmeasured**: `KINDI_QXG_STAGE=1`
+      (`_stage_layer` in `kindi/qwen4exp_gpu.py`) copies a layer's cold experts
+      into one reusable buffer and runs them through the same grouped kernels.
+- [ ] Measure it on a short prompt first (avoid another 20 GB lock):
+      `KINDI_QXG_STAGE=1`, `--tokens 256`, `--reserve 2.5`, and compare
+      `cpu_experts` from `times` against the baseline (baseline at 1024 tokens:
+      `cpu_experts 11.902 s` of `14.94 s`).
+- [ ] Gate: prefill tok/s improves, and prompt logits equal the baseline path
+      (the staging only moves where the math runs, so it must be bit-identical
+      for the same kernels - check with a logits dump, as the KV gates do).
+
+Why: prefill is **80% CPU expert math** at `card_hit 0.2365`. The card holds
+3,045 of 10,240 experts; 76% of picks are computed on six cores. If they ran on
+the card, the same 1.45 TFLOP would be ~0.2-0.3 s of GPU plus ~1.4 s of PCIe per
+chunk instead of 11.9 s of CPU.
+
+---
+
+## P1-1 - rocBLAS expert A/B (resident FP16)
+
+- [ ] Implement the A/B from `docs/ROCBLAS-EXPERTS.md`: expand the plan's
+      resident experts to FP16 once, run one fused `gemm_ex` per expert for
+      resident picks, packed kernels for the rest.
+- [ ] Gate: prompt logits KL against the packed baseline (fused ≠ split by
+      3.9e-3, so bit-exactness is not available), plus prefill tok/s, decode
+      tok/s (expected unchanged - that is a result), peak VRAM, expansion bytes
+      and seconds.
+- [ ] Decision rule already measured: 12-15 TFLOP/s at T≥128, launch-bound at
+      T≤8; only a **resident, reused** FP16 copy can win, because FP16 is 3.55x
+      the bytes.
+
+---
+
+## P1-2 - DS4 f16 KV contradiction
+
+- [ ] Run the cache-content diff: dump one layer's KV rows after 16 tokens under
+      `KINDI_KV_F16=0` and `=1`, cast f32→f16, compare bit patterns.
+- [ ] If the bytes match, the difference is arithmetic *after* the cache; if they
+      do not, the write path is wrong for compressed rows.
+- [ ] Gate: explain GPU KL 0.098 vs CPU oracle 6.4e-7 (docs/DEEPSEEK4.md), then
+      put rot4/turbo3 behind the same gate.
+- [ ] Until this is explained, every KV codec is blocked (f16 stays opt-in).
+
+---
+
+## P1-3 - RAM-lock guard (the machine-hygiene fix)
+
+- [ ] `qx_cpu` page-locks ~20 GB on load ("RAM 51.5 GB, 20.1 GB page-locked"),
+      and a second lock (the 19.7 GB expert copy) pushed it to ~40 GB of 51.5 GB
+      and made Windows sluggish. The staging path no longer takes that second
+      lock, but there is still no ceiling.
+- [ ] Add `KINDI_QX_LOCK_MAX` (GiB): refuse to start, with a named error, when the
+      planned lock exceeds it; default to something safe for 48 GB (e.g. 24).
+- [ ] Add a one-line startup report: locked, headroom, and what happens if it is
+      exceeded.
+- [ ] Gate: a run with `KINDI_QX_LOCK_MAX=8` either obeys it or refuses with the
+      reason; measured RAM stays under the ceiling.
+
+---
+
+## P1-4 - Support-matrix gaps
+
+- [ ] `qwen3moe` (Coder-53B): no file on this host - record as untested, or fetch
+      one and smoke it.
+- [ ] `deepseek41`: blocked by the POSIX-only engine (`kindi/dsv41_cpu.c` needs
+      `sys/mman.h`/pthread). Needs a Windows shim (mmap/madvise/pread through
+      `CreateFileMapping`) or a Linux host.
+- [ ] Ternary Bonsai / Bitnet and dense `kq`: not smoked through the matrix yet
+      (`tools/rdna2_matrix.ps1` has no rows for them).
+- [ ] Gate: `docs/RDNA2-SUPPORT.md` shows a row per family with a status and a
+      command.
+
+---
+
+## P2-1 - 3-agent debate per fix
+
+- [ ] Adopt the ritual: after each fix, run three internal adversarial reviews
+      (performance / port-and-compiler / product-and-ops), write the synthesis
+      into the commit message or the doc.
+- [ ] Done once for the prefill decision (see the report on `b353103`..`f2a6e29`
+      era); not repeated per fix since.
+- [ ] Poolside agents are dead; this is an internal review, not an API call.
+
+---
+
+## P2-2 - T6 layer-major prefill for DS4
+
+- [ ] DS4 prefill is 0.13 s/token (7.7 tok/s); the tandem.cpp reference measured
+      199 → 61 s for 15.7k tokens with layer-major prompts.
+- [ ] Start with the cheapest slice: batch the o-projection path over T in
+      `verify()` and gate the logits against
+      `%TEMP%\opencode\obase.npy` (already dumped for this purpose).
+- [ ] Gate: bit-identical logits, then tok/s.
+
+---
+
+## House rules learned the hard way
+
+- Never run two GPU engines at once. Kraken (ROCm in `C:\Rocm10`) and the Python
+  stack (`rocm_sdk`) each hide their VRAM from the other's `mem_get_info`; that
+  combination hung the card once.
+- Keep >= 2 GiB VRAM free. An allocation-to-failure test (allocating until OOM)
+  hung the display driver.
+- Do not pin a second copy of the experts while the CPU pool holds its own; the
+  two together exceed the RAM that Windows needs to stay responsive.
+- `torch.profiler` with CUDA activity corrupts the router output on this port
+  (garbage expert ids). Profile CPU only, or use controlled A/B runs.
+
+---
+
+## Done (for audit)
+
+| item | commit | evidence |
+|---|---|---|
+| Card engine ran at all (graph capture, mixer alloc, `void**` ctypes) | `b353103` | 45.5 → 56.6 tok/s prefill; 205 → 77 ms decode; reference token chain |
+| fp16 prompt GEMM had no BLAS on ROCm | `e61e253` | `cuBLAS not found` gone |
+| Expert pinning refused on the GGUF mapping | `ed03503` | pinned copy works, 19.7 GB |
+| Staging path through the resident kernels | `6ae5590` | code; measurement open (P0-3) |
+| Inkling placement + dtype guard | `333283a` | 123-126 tok/s prefill, 27.7-28.6 decode, reference match |
+| Support matrix | `05b4679` | 7 of 8 families run |
+| Kraken loader gaps (DS4 names, K2 gate, `--prompt-file`) | `ea6b320` | files load |
+| Kraken release-path device syncs | `f2a6e29` | 42,280 → 0 |
+| ROCm 10.4 + torch 2.17 | install | HIP 7.18; same speed as 10.1 at 1024 tokens |
+| rocBLAS gfx1031 verified | `9ce41ec` | native fp16/int8 kernels, 21.28 TFLOP/s |
+| Calculus of Association distilled | `c93548c` | `docs/CALCULUS-OF-ASSOCIATION.md` |
