@@ -541,6 +541,32 @@ def attach(engine, usage, log=print):
     moe_fn = ctypes.cast(engine.lib.ik_cpu_moe_slots, ctypes.c_void_p)
     hooks = _IkGpuHooks()
 
+    # ---- dense dtypes this backend can repack -------------------------------
+    # ik_gpu_init's dense upload reads Q8_0 and Q4_0 (upload_dense_slice), F32
+    # and BF16 (upload_f32_or_bf16) and the NVFP4 path; anything else is fed to
+    # the Q8_0 repack at the wrong row stride. Measured on a 12 GiB RX 6700 XT:
+    # files whose dense tensors are Q5_K/Q6_K/Q4_K/IQ4_XS (the llama.cpp-style
+    # Unsloth GGUFs) do not fail cleanly - the repack runs off the end, the
+    # palette stops accepting commands, and every later HIP call returns
+    # hipErrorLaunchFailure, so the process is dead even if the caller retries.
+    # Refuse here, with the tensors and types named, and point at a file whose
+    # dense tensors are Q8_0/Q4_0 (e.g. AH-Inkling-2-Mini-IQ2_M) or the CPU path.
+    _DENSE_OK = (0, 2, 8, 30, TY_NVFP4)          # F32, Q4_0, Q8_0, BF16, NVFP4
+    bad = {}
+    for nm, (_ne, ty, _off) in spec.tmap.items():
+        if "exps" in nm:
+            continue                              # routed banks have their own path
+        if ty not in _DENSE_OK:
+            bad.setdefault(ty, nm)
+    if bad:
+        detail = ", ".join("%s (tensor %s)" % (ty, nm) for ty, nm in sorted(bad.items())[:4])
+        raise RuntimeError(
+            "inkling2 GPU: dense tensors use type(s) %s, which this backend cannot repack "
+            "(it reads Q8_0/Q4_0, F32/BF16 and NVFP4 only); feeding them to the Q8_0 "
+            "repack faults the device instead of failing. Use a file whose dense tensors "
+            "are Q8_0/Q4_0 (AH-Inkling-2-Mini-IQ2_M works on this card), or run the CPU "
+            "path with KINDI_INKLING2_MODE=cpu." % detail)
+
     ctx_ptr = lib.ik_gpu_init(
         engine.model_path.encode("utf-8"),
         ctypes.c_size_t(spec.data_start),

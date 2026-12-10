@@ -634,18 +634,17 @@ def _probe_gpus():
         return []
 
 
-def _choose_mode(gpus, vram_mb=None):
-    forced = os.environ.get("KINDI_INKLING2_MODE", "").strip().lower()
-    if forced:
-        return forced
+def _auto_mode(gpus, vram_mb=None):
     if not gpus:
         return "cpu"
     frees = sorted((g[3] for g in gpus), reverse=True)
     tots = sorted((g[4] for g in gpus), reverse=True)
     if vram_mb is not None:
-        if frees[0] >= vram_mb + 450:
+        # Same measured margin as _choose_mode: the weights alone fitting is not
+        # enough, init also allocates KV, workspaces and staging afterwards.
+        if frees[0] >= vram_mb + 4096:
             return "gpu_full"
-        if len(gpus) >= 2 and frees[0] >= vram_mb / 2.0 + 260 and frees[1] >= vram_mb / 2.0 + 260:
+        if len(gpus) >= 2 and frees[0] >= vram_mb / 2.0 + 2048 and frees[1] >= vram_mb / 2.0 + 2048:
             return "gpu_full_multi"
     if tots[0] >= 18000:
         return "gpu_full"
@@ -656,6 +655,44 @@ def _choose_mode(gpus, vram_mb=None):
     if tots[0] >= 1400:
         return "hetero_k420"
     return "cpu"
+
+
+def _choose_mode(gpus, vram_mb=None):
+    """The placement mode: an explicit KINDI_INKLING2_MODE wins, but gpu_full
+    is honoured only when the whole weight set actually fits.
+
+    `gpu_full` puts every expert in VRAM. On a card that cannot hold the file
+    the driver does not report an out-of-memory: the first large allocation
+    wedges the queue (PAL 'failed to submit CMD', then hipSetDevice returning
+    hipErrorLaunchFailure and every later call failing with it), and the run
+    dies inside ik_gpu_init with 'unspecified launch failure'. Measured on the
+    12 GiB RX 6700 XT with all three Inkling files, in every forced mode that
+    shared that init. So a forced gpu_full that does not fit is downgraded to
+    what the auto chooser would pick, and says so - the alternative was a
+    driver-level failure with no mention of memory.
+    """
+    forced = os.environ.get("KINDI_INKLING2_MODE", "").strip().lower()
+    auto = _auto_mode(gpus, vram_mb)
+    if not forced:
+        return auto
+    if forced in ("gpu_full", "gpu_full_multi") and gpus and vram_mb is not None:
+        frees = sorted((g[3] for g in gpus), reverse=True)
+        # The margin is measured, not guessed. On a 12 GiB card with 12,130 MiB
+        # free: 7.4 GB of weights in gpu_full works (124 tok/s, reference chain
+        # match), 8.5 GB and 10.6 GB both wedge the driver. The old 450 MiB
+        # margin let all three through because the weights alone do fit - it
+        # counts nothing for the KV cache, the workspaces and the staging
+        # buffers that init allocates afterwards. 4 GiB of headroom separates
+        # every case that worked from every case that failed, and the downgrade
+        # is only ever towards a mode that keeps the experts in host RAM.
+        need = vram_mb + 4096
+        if frees[0] < need:
+            print("inkling2: %s needs about %.0f MiB of VRAM (weights plus working room), "
+                  "the best card has %.0f MiB free -> %s (a mode that cannot fit wedges "
+                  "the driver instead of reporting an allocation failure)"
+                  % (forced, need, frees[0], auto), flush=True)
+            return auto
+    return forced
 
 
 def _load_usage(spec):
