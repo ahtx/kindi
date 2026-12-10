@@ -102,7 +102,7 @@ class DevEngine(ResidentEngine):
             self.row0.append(nrows)
             nrows += 128 + self.cap[l]
         self.KVH = int(os.environ.get("KINDI_KV_F16", "0"))
-        self.RADIX_TOPK = int(os.environ.get("KINDI_TOPK_RADIX", "0"))
+        self.RADIX_TOPK = int(os.environ.get("KINDI_TOPK_RADIX", "1"))
         self.Dcache = D(nrows * HD, t=cp.float16 if self.KVH else cp.float32)
         kv_mb = nrows * HD * (2 if self.KVH else 4) / 1e6
         print("KV cache: %.1f MB %s at maxpos %d (fp32 %.1f MB, rot4 ~%.1f MB), %d rows"

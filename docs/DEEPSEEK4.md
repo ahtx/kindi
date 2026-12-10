@@ -1487,3 +1487,33 @@ author-reported; none was re-measured here. Only the rows that touch this engine
 The two with near-term value here are **StreamIndex-style indexer top-k** (it removes a
 k-scan over nk at 64K) and **tree verification** (our suffix drafter is exact but rarely
 accepted). Both need the GPU.
+
+## f16 KV gate: FAILED on logits (default stays f32)
+
+Same 16 tokens, `KINDI_KV_F16=0` vs `1`, dumped logits compared
+(`--max 16 --maxpos 4096`, mapped mode). Control: f32 vs f32 rerun is
+**bit-identical** (max|d| 0.0), so the engine is deterministic and the
+difference is the KV dtype alone.
+
+| positions | max abs logit diff | argmax agreement |
+|---|---|---|
+| 0 (1 KV row) | 0.149 (|logit|max 42) | same |
+| 1 | 1.229 | flipped |
+| 2 | 1.746 | same |
+| 3 | 3.719 | flipped |
+| all 16 | 4.588 (mean 0.320) | 43.8% |
+
+The codec row error is 2e-4 relative (measured), so the model amplifies a
+tiny KV perturbation about 1000x by the logits - this is model
+sensitivity, not a codec bug (the same amplification explains why rot4 at
+1.7e-1 would be unusable). f16 KV stays opt-in for memory-limited runs
+only; it is not an exactness-preserving option and the default remains
+f32. 64K KV stays 738 MB.
+
+## Radix top-k gate: PASSED (now the default)
+
+`KINDI_GPU_TESTS=1 python hip_moe/test_topk_radix.py` on the 6700 XT at
+the real 64K indexer size (n=16384, k=512): the selected index set is
+exactly equal to the legacy kernel's, and the kernel is **31x faster**
+(2.928 ms -> 0.094 ms; normal 24.7x). `KINDI_TOPK_RADIX` now defaults to 1;
+set it to 0 for the old scan kernel.
