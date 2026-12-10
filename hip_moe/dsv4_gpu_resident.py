@@ -158,6 +158,9 @@ class ResidentEngine(BaseEngine):
         t_acq0 = time.perf_counter()
         ptrs, miss = self.xs.acquire(l, ids)
         self.t_acq = getattr(self, "t_acq", 0.0) + (time.perf_counter() - t_acq0)
+        # the slab is reused every layer: wait for the previous layer's kernels to
+        # finish reading it before the copies overwrite it
+        self.rt.hip.hipStreamSynchronize(ctypes.c_void_p(0))
         rg = Q.nbytes(tyg, cols) * rows
         rd = Q.nbytes(tyd, dcols) * drows
         t0 = time.perf_counter()

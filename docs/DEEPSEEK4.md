@@ -1051,3 +1051,29 @@ token's 128-row window). 512 tokens, chunk 256:
 
 About 20% off prefill for a small quality drift - the same trade Strata
 reports (they measure it by KL). Off by default (`KINDI_PROMPT_SKIP=0`).
+
+## Are we staging bound? (measured at chunk 256, 512 tokens)
+
+Per-token split at chunk 256 (two runs, 512/512 identical):
+
+| phase | s/token | share |
+|---|---|---|
+| expert staging (copy + H2D) | 0.039 | 28% |
+| MoE compute (router, grouped kernels, combine) | 0.062 | 44% |
+| attention | 0.037 | 26% |
+| FFN rest + head | 0.004 | 3% |
+| **total** | **0.14** | |
+
+At chunk 8 staging was 0.10 of 0.24 s/token (42%); large chunks amortise it.
+So the bound has moved off staging and onto MoE compute and attention.
+
+Two bugs found while measuring this:
+- `_upload_experts` overwrote the expert slab on the copy stream while the
+  previous layer's kernels were still reading it (the removed `xn` readback had
+  been serialising it by accident). It now waits for the default stream first.
+- `xn_host` (4 MB) was being read back every layer even with skipping off; it
+  is now fetched only when the light-expert path runs.
+
+Ways off the remaining bound, in expected order: a VRAM expert cache (about
+4 GB free = ~600 slots, and the xstore hit rate is ~91%), fewer expert bytes
+(4:8-sparse / lower-bit), and only then more kernel work.

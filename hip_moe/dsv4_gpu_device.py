@@ -575,11 +575,13 @@ class DevEngine(ResidentEngine):
             tm = time.perf_counter()
             K.gemmF16B(wgi, NE, H, v["xn"], v["router"], na, NE)
             lg = cp.asnumpy(v["router"][:na * NE]).reshape(na, NE)
-            xn_host = cp.asnumpy(v["xn"][:na * H]).reshape(na, H)   # batched with the router readback
+            xn_host = None
             if os.environ.get("KINDI_TRACE"):
                 tr = getattr(self, "_trace", None)
                 if tr is None:
                     tr = self._trace = {}
+                if xn_host is None:
+                    xn_host = cp.asnumpy(v["xn"][:na * H]).reshape(na, H)
                 tr.setdefault(l, []).append((lg.copy(), xn_host.copy()))
             pairs = []
             if a["tid2eid"] is None:
@@ -627,7 +629,9 @@ class DevEngine(ResidentEngine):
             K.downT(tyd, wd, H, FD, v["hq"], v["hs"], v["ha"], v["pslot"], npair, v["parts"])
             K.combineT(v["parts"], v["pwt"], v["ptok"], npair, H, na, v["moe"])
             if light:
-                # runs while the GPU kernels above are in flight (xn was fetched earlier)
+                # runs while the GPU kernels above are in flight; fetched only when needed
+                if xn_host is None:
+                    xn_host = cp.asnumpy(v["xn"][:na * H]).reshape(na, H)
                 cpu_part = self._cpu_experts(l, light, xn_host)
                 v["moe"][:] += cp.asarray(cpu_part.reshape(-1))
                 self.skipped = getattr(self, "skipped", 0) + len(light)
