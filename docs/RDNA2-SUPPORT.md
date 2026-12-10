@@ -35,22 +35,31 @@ decode, does it exit clean. Throughput at depth lives in
 Nine family rows now load and decode on this card; the one GPU failure and the
 one blocked family are below, with what is known.
 
-### The Qwen4 Engram shard duplicates data already inside shard 1
+### The Qwen4 Engram shard duplicates the table already in the local file
 
-`Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf` (13.11 GiB) is
-published as the Engram table. On this disk it is redundant: shard 1
-(`...-00001-of-00002`, 35.93 GiB = 38.58 GB) is a complete GGUF with all 912
-tensors, including a unique `per_layer_token_embd.weight` (type 6 = Q5_0,
-`ne=[128, 160003584]`, 14.08 GB at bytes 0.56-14.64 GB of the file, overlapping
-no other tensor). The first 4 MiB of that tensor in shard 1 and in shard 2 are
-byte-identical, and shard 2 carries the same `ne`/type with `split.no=1`,
-`split.count=2`.
+The model card says: *"Download every shard for your chosen quant into the same
+folder and open shard 1... Shard 2 contains only the n-gram lookup tensor
+(`per_layer_token_embd.weight`). The remaining tensors are in shard 1."* The
+AD-Q4_K_M row is 38.58 GB in total.
 
-So the engine loads the complete model from shard 1 alone; the extra shard is a
-13.11 GiB copy that can be deleted to reclaim the space (or kept to match the
-HF split layout). Worth knowing: the `GGUF` reader is single-file and does not
-merge shards - it reads `split.*` keys but does not act on them - so a model
-whose tensors are genuinely spread over files is not supported by this loader.
+On this disk the local `-00001-of-00002` is the **pre-split monolithic file
+renamed**, not the published shard 1: it is 38.58 GB, has no `split.*` keys, and
+carries all 912 tensors including a unique `per_layer_token_embd.weight`
+(type 6 = Q5_0, `ne=[128, 160003584]`, 14.08 GB at bytes 0.56-14.64 GB,
+overlapping nothing). The downloaded `-00002` (14.08 GB, `split.no=1`,
+`split.count=2`, one tensor) is byte-identical to that table: the first 4 MiB
+match exactly and carry the same sha256.
+
+So the engine can load the complete model from the local file alone, and the
+extra 13.11 GiB is a duplicate here. Two consequences:
+
+- If the real HF shard 1 (which excludes the PLE) is used instead, the single-file
+  `GGUF` reader would not find `per_layer_token_embd.weight` - it reads `split.*`
+  keys but does not merge shards. Multi-file merge would have to be added first.
+- The model card's own fidelity table gives this quant **mean KL 0.104770 vs Qwen
+  BF16**, which is the same order as the f16-KV cost measured in P1-2 (0.098):
+  f16 KV is about as expensive as the whole Q4_K_M quantization, which is why it
+  stays opt-in.
 
 ### The dense kq and ternary engines: run them through `kindi_hip`
 

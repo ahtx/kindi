@@ -504,6 +504,9 @@ class DevEngine(ResidentEngine):
         v["qv"] = D(T * NH * HD)
         v["kv"] = D(T * HD)
         v["o"] = D(T * NH * HD)
+        # group-major copy of v["o"] for the batched o-projection (P2-2):
+        # (8 groups of 4096) x T, so each wo_a slab is contiguous over T rows
+        v["og"] = D(T * NH * HD)
         v["qo"] = D(T * NH * HD, t=cp.int8)
         v["so"] = D(T * NH * HD // 32)
         v["ao"] = D(T * NH * HD // 32, t=cp.int32)
@@ -547,6 +550,11 @@ class DevEngine(ResidentEngine):
         A = self._a
         T = len(toks)
         v = self._vbufs(T)
+        # KINDI_DSV4_O_BATCH=1: one o-projection for the whole chunk instead of
+        # nine launches per token (measured 11.74 ms/token at T=1 against
+        # 0.716 ms/token at T=160 in tools/ds4_o_bench.py). Off by default until
+        # the logits gate passes.
+        OB = os.environ.get("KINDI_DSV4_O_BATCH", "0") == "1" and T >= 8
         eps, hc_eps, sink = c["rms_eps"], c["hc_eps"], c["sinkhorn"]
         pos0 = self.pos
         for t, tok in enumerate(toks):
@@ -697,21 +705,42 @@ class DevEngine(ResidentEngine):
                         NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
                 L.fn("k160_rope")((NH,), (32,), A(v["o"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 1))
                 lap("core", tcore)
+                if not OB:
+                    to = time.perf_counter()
+                    K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
+                              v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
+                    for gi in range(8):
+                        K.gemmT8B(wo_a[gi * 1024 * rb:], 1024, 4096,
+                                  v["qo"][t * NH * HD + gi * 4096:],
+                                  v["so"][t * NH * HD // 32 + gi * 128:],
+                                  v["oa"][t * 8192 + gi * 1024:], 1, 1024)
+                    K.q8_into(v["oa"][t * 8192:], 8192, v["qoa"][t * 8192:],
+                              v["soa"][t * 256:], v["aoa"][t * 256:])
+                    K.gemmT8B(wo_b, 4096, 8192, v["qoa"][t * 8192:], v["soa"][t * 256:],
+                              v["y"][t * H:], 1, 4096)
+                    L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
+                        v["y"][t * H:], hr, v["post"][t * HC:], v["comb"][t * HC * HC:],
+                        Dh2[t * HC * H:], H, HC))
+                    lap("o", to)
+            if OB:
+                # one o-projection for the chunk: repack o to group-major, quantize
+                # all T rows in one pass (32-element blocks never cross a 4096
+                # group boundary, so this is the per-token q8 bit for bit), then
+                # one T-row GEMM per wo_a group and one for wo_b. hc_post stays
+                # per token, after y exists for every token.
                 to = time.perf_counter()
-                K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
-                          v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
+                v["og"][:] = v["o"].reshape(T, 8, 4096).transpose(1, 0, 2).reshape(-1)
+                K.q8_into(v["og"], T * NH * HD, v["qo"], v["so"], v["ao"])
                 for gi in range(8):
                     K.gemmT8B(wo_a[gi * 1024 * rb:], 1024, 4096,
-                              v["qo"][t * NH * HD + gi * 4096:],
-                              v["so"][t * NH * HD // 32 + gi * 128:],
-                              v["oa"][t * 8192 + gi * 1024:], 1, 1024)
-                K.q8_into(v["oa"][t * 8192:], 8192, v["qoa"][t * 8192:],
-                          v["soa"][t * 256:], v["aoa"][t * 256:])
-                K.gemmT8B(wo_b, 4096, 8192, v["qoa"][t * 8192:], v["soa"][t * 256:],
-                          v["y"][t * H:], 1, 4096)
-                L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
-                    v["y"][t * H:], hr, v["post"][t * HC:], v["comb"][t * HC * HC:],
-                    Dh2[t * HC * H:], H, HC))
+                              v["qo"][gi * T * 4096:], v["so"][gi * T * 128:],
+                              v["oa"][gi * 1024:], T, 8192)
+                K.q8_into(v["oa"], T * 8192, v["qoa"], v["soa"], v["aoa"])
+                K.gemmT8B(wo_b, 4096, 8192, v["qoa"], v["soa"], v["y"], T, 4096)
+                for t in range(T):
+                    L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
+                        v["y"][t * H:], Dh[t * HC * H:], v["post"][t * HC:],
+                        v["comb"][t * HC * HC:], Dh2[t * HC * H:], H, HC))
                 lap("o", to)
             # ---- FFN: batched across the chunk
             # PROMPT_SKIP: past layer L only the last 128 rows need the experts (older

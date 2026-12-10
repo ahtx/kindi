@@ -183,13 +183,28 @@ retest condition stated rather than run.
       layer's attention output by 5.7e-04 absolute, and end to end f32-vs-f16 KV
       gives mean KL **9.83e-2**, max **3.58e-1**, argmax **7/16** - the recorded
       0.098/0.358/43.8% reproduced exactly (`lg0.npy` vs `lg1.npy`, 16 ids).
-- [ ] The CPU oracle's 6.4e-7 for the same flag is inconsistent with a 2-token
-      test: the first token (attention sees one f16-rounded row) already costs
-      1.6e-4 KL on the GPU. A 2-token oracle re-run in both modes is in flight;
-      if it reproduces ~1e-4, the old 6.4e-7 was a weaker probe (truncated or
-      quantize-dequantize-only), not a contradiction.
+- [x] The CPU oracle's 6.4e-7 does **not** reproduce at 2 tokens: the re-run gives
+      mean KL **9.68e-8** (pos 0 3.1e-11, pos 1 1.9e-7), 2/2 top-1, same top-5 as
+      f32 at both positions - while the GPU's pos 0 already differs by 1.6e-4.
+      So the oracle's f16 flag changes its logits ~1e-7 where the GPU changes
+      ~1e-4 at the same position. The code says the oracle's rounding is genuine
+      (`apply_rope` and `rmsnorm` upcast to f32, `cache` is f32, the write casts
+      through `_KV_DTYPE`), so this is **still open**. Next step: dump the
+      oracle's stored row for layer 0/pos 0 in both modes and compare it with the
+      GPU's row (one forward per mode, ~3 min each).
+- [x] Metric context, from an independent engine: Radiance (Codeberg, 2.9.0) measures
+      Qwen4-35B with BF16 weights + int8 KV at **mean KL 0.1366 but stable-position
+      KL 0.00146**, and warns "over long sequences the model amplifies any
+      perturbation... compare quants by median, tail, top-1 or stable-position KL
+      rather than mean KL alone". Our DS4 f16-KV mean 0.098 on 16 positions is the
+      same regime, so the gate number should be restated as median/stable-position
+      KL, not only the mean.
+- [ ] Settle (a): print the dtype at the oracle's cache write, then (if f16 is not a
+      no-op there) run the oracle on the **same 16 ids** (~45 min per mode) and
+      compare median/stable-position KL with the GPU's.
 - [x] Decision: f16 stays opt-in; rot4/turbo3 must now be compared against the
-      measured 0.098 mean KL, not against 6.4e-7.
+      measured 0.098 mean KL **and** its stable-position/median counterpart, not
+      against 6.4e-7.
 
 ---
 
