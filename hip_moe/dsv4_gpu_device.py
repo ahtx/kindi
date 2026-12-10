@@ -675,7 +675,7 @@ class DevEngine(ResidentEngine):
                 if xn_host is None:
                     xn_host = cp.asnumpy(v["xn"][:na * H]).reshape(na, H)
                 cpu_part = self._cpu_experts(l, light, xn_host)
-                v["moe"][:] += cp.asarray(cpu_part.reshape(-1))
+                v["moe"][:na * H] += cp.asarray(cpu_part.reshape(-1))
                 self.skipped = getattr(self, "skipped", 0) + len(light)
             if sync:
                 cp.cuda.Stream.null.synchronize()
@@ -773,6 +773,13 @@ class DevEngine(ResidentEngine):
 
     def _spec_restore(self, s):
         self._ncomp = list(s["ncomp"])
+        # entries created after the snapshot did not exist before the block
+        for l in list(self._cs):
+            if l not in s["cs"]:
+                del self._cs[l]
+        for l in list(self._lid):
+            if l not in s["lid"]:
+                del self._lid[l]
         for l, (m, kv, sc) in s["cs"].items():
             self._cs[l]["kv"][:m] = kv
             self._cs[l]["score"][:m] = sc
