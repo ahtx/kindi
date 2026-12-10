@@ -248,8 +248,14 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
       `dsv41.py` (no `-fPIC`/`-ldl`, `-static`). All four translation units
       compile, the DLL links with no missing symbols, and
       `kindi.dsv41.lib()` loads it.
-- [ ] `deepseek41` **running** is still untested: needs the 40 GB Coder shards
-      plus the 110.6 GB Engram table.
+- [ ] `deepseek41` **running** is blocked by the expert codec, not by the Engram:
+      the Engram shard is present (`C:\models\...-00006-of-00006.gguf`, 103 GB,
+      `per_layer_token_embd.weight` `[256,768022850]`, split 6/6, 6 shards
+      discovered by `dsv41.shards()`), but the first real run stops with
+      `blk.11.ffn_down_exps.weight uses GGUF type 29, but the DeepSeek expert
+      kernels require MXFP4 (39)`. Type 29 is **IQ1_M**. Needs either the official
+      MXFP4-expert DeepSeek-V4.1 release (the file `families.json` names) or an
+      IQ1_M expert decoder in `dsv41_cpu.c`.
 - [ ] `qwen3moe` (Coder-53B): no file on this host - record as untested, or fetch
       one and smoke it.
 - [x] Ternary Bonsai and dense `kq` are smoked through the matrix now, through

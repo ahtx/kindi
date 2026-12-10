@@ -30,7 +30,7 @@ decode, does it exit clean. Throughput at depth lives in
 | **ternary Bonsai** | `Ternary-Bonsai-2-2B-PTQ1_0` (0.40 GB) | **works** (`kindi_hip`) | 377.5 tok/s read, 248.1 tok/s write (exact head), 11,238 MiB free |
 | ternary Bitnet | `Bitnet-SmolLM-135M`, `bitnet-b1.58-2B-4T` | not smoked | same pack engine as Bonsai |
 | qwen3moe (Coder53) | no file on disk | untested | needs a Coder53 GGUF |
-| **deepseek41** | `C:\models` shards | **builds + loads on Windows** | `windows_port.h` shims; running needs the 110 GB engram (untested) |
+| **deepseek41** | `C:\models` shards | **builds + loads on Windows; cannot run these shards** | Engram shard present (103 GB, `per_layer_token_embd` 6/6), but the Coder shards' experts are **IQ1_M (type 29)** and `dsv41_cpu.c` requires **MXFP4 (39)**. Needs the official MXFP4-expert release or an IQ1_M decoder |
 
 Nine family rows now load and decode on this card; the one GPU failure and the
 one blocked family are below, with what is known.
