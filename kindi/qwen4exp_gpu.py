@@ -175,7 +175,18 @@ def _fast_config():
       shapes take tf32)
     Measured and left out (B22): fp16 dense prompt GEMMs (slower on the 3060), attention over the union of a query
     block's QSA selections (+1.5%: the union is nearly every key; a per-query sparse kernel is a 0.8 item)."""
-    on = os.environ.get("KINDI_FAST", "1") == "1"
+    on = os.environ.get("KINDI_FAST")
+    if on is None:
+        # On ROCm the lossy default is not a win. The fast items target NVIDIA
+        # paths (TF32 products, qsafa tensor-core attention), and the tail skip
+        # DROPS a CPU expert pick at rank >= R - upstream records only 12 of 48
+        # greedy answers identical over 64 tokens for +7% decode on a 3060.
+        # Measured on gfx1031 (Ornith-35B, 32-token prompt, 8 tokens): identical
+        # token ids and identical speed with the mode on (11.4 vs 11.5 tok/s).
+        # So the exact path is the default here; KINDI_FAST=1 opts back in.
+        on = not getattr(torch.version, "hip", None)
+    else:
+        on = on == "1"
     item = lambda k, d: os.environ.get(k) or (d if on else "0")  # noqa: E731
     f = {"tail": int(item("KINDI_FAST_TAIL", "7")), "attn": item("KINDI_FAST_ATTN", "tf32")}
     f["attn"] = f["attn"] if f["attn"] in ("tf32", "fp16", "qsafa") else ""
@@ -3724,8 +3735,13 @@ class GraphDecoder(object):
             self.seq_h += 1
             self.gpass.replay()
             t_srv = time.time()
+            # The deadline inside ma_box_serve_pass counts from the call's entry,
+            # not per layer, so one slow layer makes the NEXT layer report
+            # "failed or timed out" even when its post is on the way. Raise it to
+            # separate a slow step from a real deadlock (KINDI_QXG_PASS_TIMEOUT).
             r = qx_cpu.lib().ma_box_serve_pass(self.box_h, m.L, 1, self.nsel, H * 4, H * 4, 1, self.seq_h,
-                                               self.ma_fn, self.ma_ctx, 60.0)
+                                               self.ma_fn, self.ma_ctx,
+                                               float(os.environ.get("KINDI_QXG_PASS_TIMEOUT", "60")))
             t_srv = time.time() - t_srv
             if r != 0:
                 # Distinguish "blocked" from "aborted": if a kernel in the replay
