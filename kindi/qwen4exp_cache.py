@@ -369,12 +369,30 @@ class CardCache(object):
                 # read-only, and mapped into the card's address space (the PCIe share reads it from the card)
                 r = cu.cuMemHostRegister_v2(ctypes.c_void_p(a + lo), ctypes.c_size_t(hi - lo), 0x08 | 0x02)
                 if r:
-                    # once per process (a container without page-locking, CUDA error 801 on a rented RTX 4060 Ti
-                    # box, printed this line for every expert cache, about 250 times)
-                    _PIN_FAILED = r
-                    self.g.log("KINDI_QXG_PIN=1: page-locking the experts failed (CUDA error %d); staging copies" % r)
-                    return False
-                d = ctypes.c_uint64()
+                    # A file-backed mapping cannot be registered on this driver
+                    # (CUDA error 1 on Windows/gfx1031, 801 in some containers).
+                    # Pin a COPY of the same bytes instead: the layout is
+                    # identical, so device_src()'s offset arithmetic still holds,
+                    # and the stream path then copies from page-locked memory -
+                    # which is the whole reason it wanted pinning.
+                    p = ctypes.c_void_p()
+                    rc = cu.cuMemHostAlloc(ctypes.byref(p), ctypes.c_size_t(hi - lo), 0x01 | 0x02)
+                    if rc or not p.value:
+                        _PIN_FAILED = r
+                        self.g.log("KINDI_QXG_PIN=1: page-locking the experts failed (CUDA error %d) and "
+                                   "the pinned copy could not be allocated (CUDA error %d); staging copies"
+                                   % (r, rc))
+                        return False
+                    ctypes.memmove(p, ctypes.c_void_p(a + lo), hi - lo)
+                    d = ctypes.c_void_p()
+                    if cu.cuMemHostGetDevicePointer_v2(ctypes.byref(d), p, 0) == 0:
+                        copies = getattr(self, "_pinned_copies", None)
+                        if copies is None:
+                            copies = self._pinned_copies = []
+                        copies.append(p)                      # keep the block alive for the run
+                        self._addr[a + lo] = (hi - lo, d.value)
+                    continue
+                d = ctypes.c_void_p()
                 if cu.cuMemHostGetDevicePointer_v2(ctypes.byref(d), ctypes.c_void_p(a + lo), 0) == 0:
                     self._addr[a + lo] = (hi - lo, d.value)
         self.g.log("KINDI_QXG_PIN=1: card memory free %.3f -> %.3f GB around the page-locking" % (

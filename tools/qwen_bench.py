@@ -76,6 +76,12 @@ def main():
         print("stats %s" % (m.stats(),), flush=True)
     except Exception as e:
         print("stats unavailable: %s" % e, flush=True)
+    try:
+        t = getattr(m, "times", None)
+        if t:
+            print("times %s" % ({k: round(float(v), 3) for k, v in t.items()},), flush=True)
+    except Exception as e:
+        print("times unavailable: %s" % e, flush=True)
 
     # The engine's shared libraries are torn down by the interpreter's exit
     # path, and on this port that path can fault after the measurement is

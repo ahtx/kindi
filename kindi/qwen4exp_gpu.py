@@ -134,7 +134,10 @@ class _CopyAttributes(ctypes.Structure):
 
 def _submit_weight_copies(cu, stream, origins, destinations, sizes):
     batch = getattr(cu, "cuMemcpyBatchAsync_v2", None)
-    if batch is not None:
+    # The batch entry point is a CUDA 12.8 API. A HIP layer can expose the
+    # symbol and still reject the descriptor ("invalid argument", measured on
+    # gfx1031 while the same copies succeed one at a time), so it is opt-out.
+    if batch is not None and os.environ.get("KINDI_QXG_NO_BATCH") != "1":
         p = ctypes.c_void_p
         batch.argtypes = [p, p, p, ctypes.c_size_t, ctypes.POINTER(_CopyAttributes), p, ctypes.c_size_t, p]
         batch.restype = ctypes.c_int
