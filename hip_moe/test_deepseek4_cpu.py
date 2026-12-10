@@ -83,6 +83,7 @@ class XStore:
         L.xs_stats.argtypes = [ctypes.POINTER(ctypes.c_longlong), ctypes.POINTER(ctypes.c_double)]
         self.W = W
         self.size = os.path.getsize(W.path)
+        self.layers = []
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateFileW.restype = ctypes.c_void_p
         k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
@@ -108,9 +109,21 @@ class XStore:
             dne, dty, doff = W.t[p + "ffn_down_exps.weight"]
             gb = Q.nbytes(gty, gne[0]) * gne[1]
             db = Q.nbytes(dty, dne[0]) * dne[1]
+            self.layers.append((self.base + W.g.data_start + goff,
+                                self.base + W.g.data_start + uoff,
+                                self.base + W.g.data_start + doff, gb, db))
             assert L.xs_add_layer(160, ctypes.c_void_p(self.base + W.g.data_start + goff),
                                   ctypes.c_void_p(self.base + W.g.data_start + uoff),
                                   ctypes.c_void_p(self.base + W.g.data_start + doff), gb, db) == l
+        # mapped mode: no arena at all, experts are read straight from the file
+        # mapping and the OS page cache decides what stays in RAM (Strata-style)
+        self.mapped = budget_gb <= 0
+        if self.mapped:
+            print("xstore: mapped mode (OS page cache, no arena)", flush=True)
+            self.ids = (ctypes.c_int * 6)()
+            self.ptrs = (ctypes.c_void_p * 18)()
+            self._ncap = 6
+            return
         # 8 I/O threads: the slot-release race is fixed (drop_slot at pend == 0),
         # so concurrent reads no longer corrupt; one thread is the safe fallback.
         n = L.xs_start(float(budget_gb) * 1e9, int(os.environ.get("KINDI_XS_THREADS", "8")), 1 << 20)
@@ -130,6 +143,12 @@ class XStore:
     def acquire(self, l, ids):
         n = len(ids)
         self._n = n
+        if self.mapped:
+            g, u, d, gb, db = self.layers[l]
+            p = []
+            for e in ids:
+                p += [g + gb * e, u + gb * e, d + db * e]
+            return p, 0
         self._reserve(n)
         for i, e in enumerate(ids):
             self.ids[i] = int(e)
@@ -138,10 +157,14 @@ class XStore:
         return [int(self.ptrs[i]) for i in range(3 * n)], miss
 
     def release(self, l):
+        if self.mapped:
+            return
         self.lib.xs_release(l, self._n, self.ids)
 
     def prefetch(self, l, ids):
         """start background reads for a predicted route (previous token's ids for this layer)"""
+        if self.mapped:
+            return 0
         n = len(ids)
         self._reserve(n)
         buf = (ctypes.c_int * n)(*[int(e) for e in ids])

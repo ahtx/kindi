@@ -75,7 +75,7 @@ def main():
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--k", type=int, default=8)
     ap.add_argument("--chunk", type=int, default=64)
-    ap.add_argument("--xs", type=float, default=6.0)
+    ap.add_argument("--xs", type=float, default=0.0)
     ap.add_argument("--maxpos", type=int, default=4096)
     ap.add_argument("--mode", choices=("both", "target", "spec"), default="both")
     ap.add_argument("--dump", default="", help="save ids/timings to this .npz")

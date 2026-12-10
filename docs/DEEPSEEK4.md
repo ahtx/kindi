@@ -1283,3 +1283,28 @@ rejection, replay the accepted prefix. A 12-token run is token-exact (11/11);
 a 64-token run still diverges at id 49 (49/63), which is either the compressor
 ring rollback or batched-vs-serial logits and is under investigation. Speed is
 not yet a win: the proposer fires on 6 of 54 rounds on that prompt.
+
+## Mapped mode (Strata-style): no arena, OS page cache (measured)
+
+`--xs 0` returns expert pointers straight from the GGUF mapping; there is no
+slot arena and no `pread` scratch, so the OS page cache owns residency and the
+memory is reclaimable. Same 48 decode tokens, 3 GB VRAM cache:
+
+| host holding | decode |
+|---|---|
+| 28 GB arena | 3.52 tok/s |
+| 6 GB arena | 3.25 tok/s |
+| none (mapped) | **3.16 tok/s** |
+
+3% slower than the 6 GB arena, with 6 GB less committed RAM and no second copy
+of anything. This is now the default (`--xs 0`).
+
+The `arxiv-ML-Techs` corpus has a normative expert-cache spec
+(`EXPERT_CACHE_V0_1.md`) that explains our cache results: the papers' working
+range is 25-50% of experts resident, and below n_experts/8 (12.5%) it expects
+protected evictions and hit-rate collapse. Our 3 GB cache is 10/160 = 6% and the
+1.2 GB cache (4/layer) collapsed to 2% hits, exactly as the spec predicts. It
+also defers retention/hysteresis as a state machine that needs its own gate
+(our pinning lost to the LRU at the same size), and specifies the adjacent-layer
+gate predictor (layer l+1's gate on layer l's hidden, no training, ~82.5%
+coverage) as the correct prefetch signal instead of a learned JEPA predictor.

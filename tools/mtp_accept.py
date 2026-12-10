@@ -47,7 +47,7 @@ def main():
     ap.add_argument("--max", type=int, default=32, help="greedy tokens to decode")
     ap.add_argument("--k", type=int, default=4, help="drafts per round")
     ap.add_argument("--prompt-chunk", type=int, default=64)
-    ap.add_argument("--xs", type=float, default=28.0)
+    ap.add_argument("--xs", type=float, default=0.0)
     ap.add_argument("--maxpos", type=int, default=4096)
     a = ap.parse_args()
 

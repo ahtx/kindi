@@ -934,7 +934,7 @@ def main():
         r"E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf"))
     ap.add_argument("--ids", default="100")
     ap.add_argument("--max", type=int, default=2)
-    ap.add_argument("--xs", type=float, default=6.0)
+    ap.add_argument("--xs", type=float, default=0.0)
     ap.add_argument("--maxpos", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=0)
     ap.add_argument("--dump", default="", help="save the per-position logits to this .npy")
