@@ -356,10 +356,17 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
       while the engine still defaulted to 8 I/O threads, although
       `docs/DEEPSEEK4.md` said 1. `test_deepseek4_cpu.py` now defaults to 1;
       single-threaded, baseline==baseline and batched==baseline are both exact.
-- [ ] Decode (T=1) still runs the per-token o-projection: 9 launches x 43 layers
-      = ~12.9 ms of a 160-280 ms token. Batching does not apply below T=8; the
-      fix there is fewer launches or the Radiance decode arm (8 lanes per weight
-      row, activations staged in LDS), not a slab.
+- [x] Decode (T=1): the 8 wo_a launches are merged into one `k_moe_gemm8o`
+      (generic module; same block loop, lane order and shfl tree as
+      `k_moe_gemmT8B` at T=1). Launches per layer drop 9 -> 4 (q8, merged gemm,
+      q8, wo_b), i.e. 387 -> 172 per token. Bit-identical on the 16-token
+      forward path (`array_equal`, max|diff| 0.0), shipped by default
+      (`KINDI_DSV4_O1=0` restores the eight launches). Wall time in that run
+      0.52 -> 0.46 s/token including I/O.
+- [ ] The remaining decode cost is not the o-projection: 27 ms CPU experts and
+      32.7 ms device time dominate. The Radiance decode arm (8 lanes walk one
+      weight row, several activation rows staged in LDS) is the next kernel idea
+      for the expert gate/up, not another o-projection change.
 
 ---
 

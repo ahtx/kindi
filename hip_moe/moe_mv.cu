@@ -3116,6 +3116,33 @@ extern "C" __global__ void k_moe_gemmT8B(const u8* W, int rows, int cols, const 
     }
 }
 
+/* o-projection: one launch over all 8 wo_a groups (rows = 8 * grows). Each group
+   of `grows` output rows reads its own `cols`-wide input slice. Same block loop,
+   same lane order and same shfl tree as k_moe_gemmT8B at T=1, so the result is
+   bit-identical to the eight per-group launches it replaces. */
+extern "C" __global__ void k_moe_gemm8o(const u8* W, const signed char* XQ, const float* XS,
+                                        float* Y, int rows, int grows, int cols) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const int gi = row / grows;
+    const int nb = cols >> 5;
+    const u8* r = W + (long long)row * nb * 34;
+    const signed char* x = XQ + (long long)gi * cols;
+    const float* xs = XS + (long long)gi * nb;
+    float acc = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        const u8* blk = r + (long long)b * 34;
+        const int* q = (const int*)(blk + 2);
+        const float d = h2f_bits((unsigned short)(blk[0] | (blk[1] << 8)));
+        const int* xq = (const int*)(x + ((long long)b << 5));
+        int s2 = 0;
+        for (int j = 0; j < 8; j++) s2 = sdot4(q[j], xq[j], s2);
+        acc = __fmaf_rn(d * xs[b], (float)s2, acc);
+    }
+    for (int off = 16; off; off >>= 1) acc += __shfl_down(acc, off, 32);
+    if (lane == 0) Y[row] = acc;
+}
+
 /* Big-T F32 GEMM, the same shape: one weight row read once per 32 tokens. */
 extern "C" __global__ void k_moe_gemmT32B(const float* W, int rows, int cols, const float* X,
                                           float* Y, int T, int ldy) {

@@ -709,11 +709,16 @@ class DevEngine(ResidentEngine):
                     to = time.perf_counter()
                     K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
                               v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
-                    for gi in range(8):
-                        K.gemmT8B(wo_a[gi * 1024 * rb:], 1024, 4096,
-                                  v["qo"][t * NH * HD + gi * 4096:],
-                                  v["so"][t * NH * HD // 32 + gi * 128:],
-                                  v["oa"][t * 8192 + gi * 1024:], 1, 1024)
+                    if os.environ.get("KINDI_DSV4_O1", "1") == "1":
+                        K.fn("k_moe_gemm8o")((4096,), (32,), A(
+                            wo_a, v["qo"][t * NH * HD:], v["so"][t * NH * HD // 32:],
+                            v["oa"][t * 8192:], np.int32(4096), np.int32(1024), np.int32(4096)))
+                    else:
+                        for gi in range(8):
+                            K.gemmT8B(wo_a[gi * 1024 * rb:], 1024, 4096,
+                                      v["qo"][t * NH * HD + gi * 4096:],
+                                      v["so"][t * NH * HD // 32 + gi * 128:],
+                                      v["oa"][t * 8192 + gi * 1024:], 1, 1024)
                     K.q8_into(v["oa"][t * 8192:], 8192, v["qoa"][t * 8192:],
                               v["soa"][t * 256:], v["aoa"][t * 256:])
                     K.gemmT8B(wo_b, 4096, 8192, v["qoa"][t * 8192:], v["soa"][t * 256:],
