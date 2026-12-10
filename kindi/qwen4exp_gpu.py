@@ -292,6 +292,20 @@ def _p(t):
     return t.data_ptr()
 
 
+# KINDI_QXG_HIPRI (1): create the engine's streams at the driver's highest
+# priority (priority_range() is (0, -1) here). On Windows the desktop compositor
+# and other compute share the GPU queues, and "High Priority Compute" is a real
+# engine in Task Manager. Same kernels, same order - only scheduling.
+HIPRI = os.environ.get("KINDI_QXG_HIPRI", "1") != "0"
+
+
+def _stream(dv):
+    try:
+        return torch.cuda.Stream(device=dv, priority=-1 if HIPRI else 0)
+    except Exception:
+        return torch.cuda.Stream(device=dv)
+
+
 class RemoteExperts(object):
     """the CPU experts of another process (tools/qx_cpu_serve.py), e.g. in WSL when the cards run on Windows:
     the same forward_parts() as kindi.qx_cpu.Experts, over a TCP socket"""
@@ -1428,7 +1442,7 @@ class Model(object):
             self._prefetch_bank = bank
         side = getattr(self, "_ring_stream", None)
         if side is None:
-            side = self._ring_stream = torch.cuda.Stream(dv)
+            side = self._ring_stream = _stream(dv)
         if new_bank:
             # The main stream may still use the caching allocator's previous occupant.
             side.wait_stream(torch.cuda.current_stream(dv))
@@ -1603,7 +1617,7 @@ class Model(object):
 
         side = getattr(self, "_ring_stream", None)
         if side is None:
-            side = self._ring_stream = torch.cuda.Stream(dv)
+            side = self._ring_stream = _stream(dv)
         side.wait_stream(main)                               # the ring's last users (the previous layer) come first
         run(0, n_hot)
         if n_ready > n_hot:
@@ -2410,7 +2424,7 @@ class GraphDecoder(object):
         ew, ety, ecols, erb = g.draft_emb
         nv = g.mat["mtp.draft_out"][2]
         torch.cuda.synchronize(dv)
-        cap = torch.cuda.Stream(dv)
+        cap = _stream(dv)
         pool = torch.cuda.graph_pool_handle()
         self.gchain = []
         keep = self.mtp_lg, self.mtp_hout             # the one-step head graphs' outputs (head_step returns them)
@@ -2475,7 +2489,7 @@ class GraphDecoder(object):
             g.mv_multi(self._attn_names(p), x1)
             g.mv_multi([p + "ffn_gate_inp.weight", p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"], x1)
             torch.cuda.synchronize(dv)
-        cap = torch.cuda.Stream(dv)
+        cap = _stream(dv)
         self._in_pass = True
         try:
             with torch.cuda.device(dv):
@@ -2864,7 +2878,7 @@ class GraphDecoder(object):
         for layers in groups:
             dv = g.devices[g.dev_of[layers[0]]]
             with torch.cuda.device(dv):
-                s = torch.cuda.Stream(dv)
+                s = _stream(dv)
                 s.wait_stream(torch.cuda.current_stream(dv))
                 with torch.cuda.stream(s):                    # warm-up outside the graph
                     h = self.hin[layers[0]]
@@ -2873,7 +2887,7 @@ class GraphDecoder(object):
                         h = self._post(l)
                 torch.cuda.current_stream(dv).wait_stream(s)
                 pools[dv] = torch.cuda.graph_pool_handle()
-                cap = torch.cuda.Stream(dv)
+                cap = _stream(dv)
                 gr = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(gr, pool=pools[dv], stream=cap):
                     h = self.hin[layers[0]]
@@ -2887,7 +2901,7 @@ class GraphDecoder(object):
             hl = self.hout[m.L - 1]
             self.hhead = hl if g.dev_of[m.L - 1] == len(g.devices) - 1 else torch.zeros_like(hl, device=dv)
             gh = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(gh, pool=pools[dv], stream=torch.cuda.Stream(dv)):
+            with torch.cuda.graph(gh, pool=pools[dv], stream=_stream(dv)):
                 x = self._mixer(self.hhead, "output_hc", inject=False)
                 self.logits = g.mv("output.weight", x)
             self.ghead = gh
@@ -2938,7 +2952,7 @@ class GraphDecoder(object):
             with torch.cuda.device(dv):
                 if self.hin[l] is not None:
                     h = self.hin[l]
-                s = torch.cuda.Stream(dv)
+                s = _stream(dv)
                 s.wait_stream(torch.cuda.current_stream(dv))
                 with torch.cuda.stream(s):                  # warm-up outside the graph (allocations, autotuning)
                     self._pre(l, h)
@@ -2953,7 +2967,7 @@ class GraphDecoder(object):
                               % (l, f / 2**20, t / 2**20), flush=True)
                     pools[dv] = (None if os.environ.get("KINDI_QXG_NOPOOL")
                                  else torch.cuda.graph_pool_handle())
-                    cap[dv] = torch.cuda.Stream(dv)
+                    cap[dv] = _stream(dv)
                 with torch.cuda.graph(gp, pool=pools[dv], stream=cap[dv]):
                     self._pre_a(l, h)
                 with torch.cuda.graph(gb, pool=pools[dv], stream=cap[dv]):
@@ -3148,7 +3162,7 @@ class GraphDecoder(object):
         s3, nb = f["src"][l]
         dv = self.g.devices[0]
         main = torch.cuda.current_stream(dv)
-        side = f.setdefault("side", torch.cuda.Stream(dv))
+        side = f.setdefault("side", _stream(dv))
         ea = torch.cuda.Event()
         ea.record(main)
         side.wait_event(ea)
@@ -3429,7 +3443,7 @@ class GraphDecoder(object):
             if l in m.ple_layers:
                 self._prep_multiT([p + "ple_key.weight", p + "ple_value.weight"], T, dv)
         torch.cuda.synchronize(dv)
-        cap = torch.cuda.Stream(dv)
+        cap = _stream(dv)
         self._in_pass = True
         try:
             with torch.cuda.device(dv):
@@ -3714,6 +3728,15 @@ class GraphDecoder(object):
                                                self.ma_fn, self.ma_ctx, 60.0)
             t_srv = time.time() - t_srv
             if r != 0:
+                # Distinguish "blocked" from "aborted": if a kernel in the replay
+                # faulted, synchronising raises here; if the graph is simply
+                # waiting, the sync returns (or blocks) cleanly.
+                try:
+                    torch.cuda.synchronize()
+                    err = "queue idle (graph blocked on a wait, no kernel error)"
+                except Exception as ex:
+                    err = "device error: %s" % str(ex).split("\n")[0][:120]
+                print("pass debug: %s" % err, flush=True)
                 if os.environ.get("KINDI_QXG_PASS_DEBUG") == "1":
                     # The serve loop walked every layer up to the failure, so the
                     # card has had the whole timeout to post. Report each layer's
