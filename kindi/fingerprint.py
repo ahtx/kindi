@@ -393,7 +393,7 @@ def identity(shards):
 # tensors, *_exps; "*": every other tensor). None: the engine has no path there.
 
 def _qwen_dense_types():
-    return {0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42}     # kindi/qwen4exp_quant.py BLOCK
+    return {0, 1, 6, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42}  # Q5_0 (6): the PLE/n-gram row type (k_deq)
 
 
 QX_EXPERTS = {12, 13, 14, 18, 20, 21, 22, 23, 42}                   # kindi/qx_cpu.c QX_TYPES, kindi/qx_gpu.cu

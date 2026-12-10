@@ -233,8 +233,12 @@ class Experts(object):
         L = lib()
         cl = cpus(cpu_list or os.environ.get("KINDI_QX_CPUS") or _default_cpus())
         self.files, t = [], {}
+        self.n_trunk = None
         for p in shards(path):
             g = GGUF(p)
+            if self.n_trunk is None and "qwen4exp.block_count" in g.kv:
+                self.n_trunk = int(g.kv["qwen4exp.block_count"]) - int(
+                    g.kv.get("qwen4exp.nextn_predict_layers", 0) or 0)
             size = ctypes.c_longlong()
             base = L.qx_map(p.encode(), ctypes.byref(size))
             if not base:
@@ -313,7 +317,7 @@ class Experts(object):
         self.threads = _pool
         self.layer, self.types = {}, {}
         l = 0
-        while "blk.%d.ffn_gate_exps.weight" % l in t:
+        while l < (self.n_trunk or 1 << 30) and "blk.%d.ffn_gate_exps.weight" % l in t:
             pre = "blk.%d.ffn_" % l
             g, u, d = t[pre + "gate_exps.weight"], t[pre + "up_exps.weight"], t[pre + "down_exps.weight"]
             K, F, E = g[1][0], g[1][1], g[1][2]

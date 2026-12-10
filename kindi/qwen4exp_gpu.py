@@ -525,6 +525,16 @@ class Model(object):
         # the seed profile: the given one, else KINDI_QXG_USAGE (a routing trace's OUT.json), else the shipped one
         use = moe.Usage.load(spec, usage or os.environ.get("KINDI_QXG_USAGE")
                              or os.path.join(HERE, getattr(m, "usage_file", "qwen4exp-experts.json")))
+        if not use.has_counts():
+            # A cold placement is a PERFORMANCE decision, not a detail of the
+            # load log: with no routing profile the card cache fills by expert
+            # index, which is the slow path this engine's calibration exists to
+            # avoid. Name it once, with the command that fixes it, instead of
+            # letting the user compare a cold run against a warm number.
+            self.log("expert placement: no routing profile (KINDI_QXG_USAGE is unset and "
+                     "the shipped usage file was not found) -- the card cache fills by expert "
+                     "index; run one calibration pass and point KINDI_QXG_USAGE at its OUT.json "
+                     "for the measured placement")
         self._prefetch_priority = {
             l: np.argsort(-np.asarray(counts, dtype=np.float64), kind="stable") for l, counts in use.counts.items()
         }

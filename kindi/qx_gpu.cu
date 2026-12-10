@@ -52,7 +52,7 @@ static __device__ __forceinline__ float f2h2f(float x) {       /* round to fp16 
     return h2f(h);
 }
 
-enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
+enum { T_F32 = 0, T_F16 = 1, T_Q5_0 = 6, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
        T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42 , T_Q8R = 108 };
 #define PB 8
 #define DTOK 16
@@ -514,6 +514,13 @@ static __device__ __forceinline__ float deq(int ty, const uint8_t* row, int blk,
     case T_F32: return ((const float*)row)[32 * blk + v];
     case T_F16: return h2f(((const uint16_t*)row)[32 * blk + v]);
     case T_BF16: return __uint_as_float((uint32_t)((const uint16_t*)row)[32 * blk + v] << 16);
+    case T_Q5_0: {   /* 22 B per 32 values: fp16 d, 4 high-bit bytes, 16 nibble bytes */
+        const uint8_t* b = row + 22 * blk;
+        const uint32_t qh = (uint32_t)b[2] | ((uint32_t)b[3] << 8) |
+                            ((uint32_t)b[4] << 16) | ((uint32_t)b[5] << 24);
+        const int nib = (v < 16) ? (b[6 + v] & 15) : (b[6 + (v - 16)] >> 4);
+        return f16(b) * (float)((nib | (int)((qh >> v) & 1) << 4) - 16);
+    }
     case T_Q8_0: { const uint8_t* b = row + 34 * blk; return f16(b) * (float)(int8_t)b[2 + v]; }
     case T_Q8R: {               /* Q8_0 regrouped (q4perf): per 8 blocks their 256 int8 values, then their 8 scales */
         const uint8_t* b = row + 272 * (blk >> 3);

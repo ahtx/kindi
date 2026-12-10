@@ -1,9 +1,11 @@
-"""Loader for the HIP MoE kernels. CuPy RawModule only: no CUDA transpiler, no compat shim.
+﻿"""Loader for the HIP MoE kernels. CuPy RawModule only: no CUDA transpiler, no compat shim.
 
 The kernels keep the GGUF's own formats (Q8_0 / Q4_K / Q6_K) and decode fp16 scales by integer
 arithmetic. The 27B's substrate (kindi/spec.py's RawModule path, tc_hip.cu) is the reference.
 """
 import os
+_LAUNCHES = 0
+_LAUNCH_COUNT = os.environ.get("KINDI_LAUNCH_COUNT") == "1"
 
 import numpy as np
 
@@ -53,6 +55,9 @@ class Kernels(object):
         rt.check(h.hipStreamSynchronize(ctypes.c_void_p(0)), "hipStreamSynchronize")
 
     def fn(self, name):
+        global _LAUNCHES
+        if _LAUNCH_COUNT:
+            _LAUNCHES += 1
         if name not in self._fn:
             self._fn[name] = self.mod.get_function(name)
         return self._fn[name]
@@ -567,3 +572,7 @@ class Kernels(object):
 
     def topkT(self, logits, n, k, idx, wt, T):
         self.fn("k_moe_topkT")((int(T),), (256,), (logits, np.int32(n), np.int32(k), idx, wt, np.int32(T)))
+
+if _LAUNCH_COUNT:
+    import atexit
+    atexit.register(lambda: print("[launch-count] %d kernel launches" % _LAUNCHES, flush=True))
