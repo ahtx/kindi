@@ -478,13 +478,18 @@ class Model(object):
             for f, p, size in expert_only:
                 L.dsv_drop_file(p, size, f.encode())
         kv = self.meta
-        tokmap = np.array(kv["deepseek41.engram.token_map"], np.int32)
-        mult = np.array(kv["deepseek41.ple.layer_multipliers"], np.int64)
-        primes = np.array(kv["deepseek41.ple.head_vocab_sizes"], np.int64)
-        offs = np.array(kv["deepseek41.ple.head_offsets"], np.int64)
-        self._eng = (tokmap, mult, primes, offs)
-        L.dsv_set_engram(tokmap.ctypes.data, mult.ctypes.data, primes.ctypes.data, offs.ctypes.data,
-                         int(kv["deepseek41.engram.pad_token_id"]))
+        if "deepseek41.engram.token_map" in kv:
+            tokmap = np.array(kv["deepseek41.engram.token_map"], np.int32)
+            mult = np.array(kv["deepseek41.ple.layer_multipliers"], np.int64)
+            primes = np.array(kv["deepseek41.ple.head_vocab_sizes"], np.int64)
+            offs = np.array(kv["deepseek41.ple.head_offsets"], np.int64)
+            self._eng = (tokmap, mult, primes, offs)
+            L.dsv_set_engram(tokmap.ctypes.data, mult.ctypes.data, primes.ctypes.data, offs.ctypes.data,
+                             int(kv["deepseek41.engram.pad_token_id"]))
+        else:
+            # engram-optional: a GGUF without the table loads (the C side skips the
+            # engram layers when their tensors are absent; the global stays empty)
+            self._eng = None
         self.tok = Tok(kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"], kv["tokenizer.ggml.merges"])
         self.eos = self.tok.sid[EOS]
         self.ctx, self.tmax = ctx, tmax
