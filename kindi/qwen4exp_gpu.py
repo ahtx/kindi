@@ -825,7 +825,14 @@ class Model(object):
           the experts page-locked (KINDI_QXG_PIN=1: it takes about 50 GB of locked RAM, so the host decides)
         - prompt_chunk: the chunk the callers should feed (4096 with the stream, else 256)
         Any of them set explicitly wins."""
-        sm80 = all(torch.cuda.get_device_capability(d)[0] >= 8 for d in self.devices)
+        # `get_device_capability()` reports the ROCm (major, minor) on a HIP
+        # build, so gfx1031 reads (10, 3) and the NVIDIA sm80 test would turn on
+        # tensor-core expert/prompt paths this card does not have (measured in
+        # kindi_hip/patches.py: tcx=1 tokens [213613, 86196] vs tcx=0
+        # [11751, 264]). The engine must answer this itself, not rely on the
+        # shim being installed.
+        sm80 = (not getattr(torch.version, "hip", None)) and all(
+            torch.cuda.get_device_capability(d)[0] >= 8 for d in self.devices)
         local = not cpu_experts.startswith("tcp:")
         dn = int(os.environ.get("KINDI_QX_DN") or (64 if sm80 and local else 32))
         os.environ["KINDI_QX_DN"] = str(dn)

@@ -1486,6 +1486,21 @@ static void decode_row(int ty, const uint8_t* p, int C, float* out) {
     blk_t B; int v = 0;
     while (v < C) {
         const int nb = decode_block(ty, p, &B);
+        // A type with no decoder returns 0 values and 0 block bytes. The old
+        // loop then never advanced and spun forever on the Qwen4 PLE table
+        // (type 6, Q5_0, before its case existed). Fail visibly and zero the
+        // row instead of hanging a worker.
+        if (nb <= 0 || block_bytes(ty) <= 0) {
+            static int said = 0;
+            if (!said) {
+                said = 1;
+                fprintf(stderr,
+                        "fnmodel: the PLE table's type %d has no CPU decoder "
+                        "in fncpu.c\n", ty);
+            }
+            for (; v < C; v++) out[v] = 0.0f;
+            return;
+        }
         p += block_bytes(ty);
         for (int i = 0; i < nb; i++) {
             float w;
@@ -1493,7 +1508,7 @@ static void decode_row(int ty, const uint8_t* p, int C, float* out) {
             else if (ty == T_IQ4_XS) w = B.d * B.m16[(i / 32) * 2] * lv4[(int)B.c[i]];
             else if (ty == T_Q4_K || ty == T_Q5_K) w = B.d * B.m16[i / 16] * B.c[i] - B.dmin * B.mn[i / 32];
             else if (ty == T_Q6_K) w = B.d * B.m16[i / 16] * B.c[i];
-            else if (ty == T_Q8_0) w = B.h[0] * B.c[i];
+            else if (ty == T_Q8_0 || ty == T_Q5_0) w = B.h[0] * B.c[i];
             else w = 0;
             out[v + i] = w;
         }

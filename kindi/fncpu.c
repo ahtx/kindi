@@ -56,7 +56,7 @@ void moe_pool_barrier(void);
 int moe_pool_threads(void);
 int moe_pool_node_of(int t);
 
-enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
+enum { T_F32 = 0, T_F16 = 1, T_Q5_0 = 6, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
        T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42 };
 enum { META_SUP = 0, META_H32 = 1 };
 #define FC_TMAX 8                       /* tokens per product call on the decode kernels */
@@ -131,6 +131,20 @@ static int decode_block(int ty, const uint8_t* b, blk_t* B) {
             for (int p = 0; p < 4; p++) { B->m16[8 * n + 2 * p] = S[2 * p]; B->m16[8 * n + 2 * p + 1] = S[2 * p + 1]; }
         }
         return 256;
+    }
+    case T_Q5_0: {
+        // 22 B per 32 values: fp16 d, 4 high-bit bytes, 16 nibble bytes. The
+        // low nibbles are elements 0..15 and the high nibbles 16..31; bit j of
+        // qh is that element's 5th bit, and the stored code is value + 16.
+        uint32_t qh;
+        B->h[0] = f16(b);
+        memcpy(&qh, b + 2, 4);
+        for (int j = 0; j < 16; j++) {
+            B->c[j] = (int8_t)(((b[6 + j] & 15) | (((qh >> j) & 1) << 4)) - 16);
+            B->c[16 + j] =
+                (int8_t)(((b[6 + j] >> 4) | (((qh >> (16 + j)) & 1) << 4)) - 16);
+        }
+        return 32;
     }
     case T_Q8_0:
         B->h[0] = f16(b);
@@ -220,7 +234,7 @@ static int block_bytes(int ty) {
     switch (ty) {
     case T_Q4_K: return 144; case T_Q5_K: return 176; case T_Q6_K: return 210; case T_Q8_0: return 34;
     case T_IQ4_NL: return 18; case T_IQ4_XS: return 136; case T_Q2_0: return 18; case T_IQ3_XXS: return 98;
-    case T_IQ3_S: return 110; case T_IQ2_S: return 82;
+    case T_IQ3_S: return 110; case T_IQ2_S: return 82; case T_Q5_0: return 22;
     }
     return 0;
 }

@@ -394,7 +394,7 @@ class TestTranspilerOnRealKindiSources(unittest.TestCase):
 
         kdir = os.path.join(REPO_ROOT, "kindi")
         files = sorted(glob.glob(os.path.join(kdir, "*.cu")) + glob.glob(os.path.join(kdir, "*.cuh")))
-        self.assertEqual(len(files), 33)
+        self.assertEqual(len(files), 36)
         for fp in files:
             with open(fp, encoding="utf-8", errors="replace") as fh:
                 src = fh.read()

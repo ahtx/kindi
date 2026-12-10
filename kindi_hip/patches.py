@@ -126,7 +126,12 @@ def configure_environment(info: DeviceInfo) -> Dict[str, str]:
     arch = (info.gcn_arch or "").lower()
     if arch.startswith(("gfx8", "gfx9", "gfx10")):
         _default("KINDI_QXG_TCX", "0")
-        _default("KINDI_QX_DN", "32")
+        # KINDI_QX_DN is deliberately NOT forced here. The engine sets 256 for
+        # the K-quant path (row_dot256_kq) and 64 otherwise; the old shim's 32
+        # sent Q4_K/Q5_K down projections through row_dot, whose codes4 has no
+        # K-quant case and decodes them as Q2_0 (one expert measured 0.87 rel.
+        # error against 0.017, silently). Let the engine answer from the types
+        # it loaded.
         _default("KINDI_QXG_STREAM", os.environ.get("KINDI_QXG_STREAM", "auto"))
         # the streamed prompt path needs the tensor-core tiles; keep it off unless asked for
         _default("KINDI_QXG_PIN", "0")
