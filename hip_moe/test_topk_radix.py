@@ -108,6 +108,8 @@ def gpu_check(rng):
     """
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from kindi_hip import install
+    install()
     import cupy as cp
     from hip_moe.moe import Kernels
 
