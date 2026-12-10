@@ -111,9 +111,9 @@ class XStore:
             assert L.xs_add_layer(160, ctypes.c_void_p(self.base + W.g.data_start + goff),
                                   ctypes.c_void_p(self.base + W.g.data_start + uoff),
                                   ctypes.c_void_p(self.base + W.g.data_start + doff), gb, db) == l
-        # 1 I/O thread: the multi-threaded overlapped path races (two identical runs
-        # produced different expert bytes); one thread is deterministic at ~1.4 GB/s.
-        n = L.xs_start(float(budget_gb) * 1e9, int(os.environ.get("KINDI_XS_THREADS", "1")), 1 << 20)
+        # 8 I/O threads: the slot-release race is fixed (drop_slot at pend == 0),
+        # so concurrent reads no longer corrupt; one thread is the safe fallback.
+        n = L.xs_start(float(budget_gb) * 1e9, int(os.environ.get("KINDI_XS_THREADS", "8")), 1 << 20)
         if n < 1:
             raise RuntimeError("xs_start %d" % n)
         print("xstore: %d experts resident budget (%.0f GB)" % (n, budget_gb), flush=True)

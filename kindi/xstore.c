@@ -220,6 +220,18 @@ static void xs_qd(int delta) {           /* under XS.mu: the reads in flight cha
     XS.inflight += delta;
     if (XS.inflight > XS.qd_max) XS.qd_max = XS.inflight;
 }
+/* free a failed expert's slot only when none of its requests are in flight: with
+ * several I/O threads a still-running chunk write would otherwise land in a slot
+ * that has already been handed to another expert (silent corruption). Under XS.mu. */
+static void drop_slot(XsExp* X) {
+    if (X->slot >= 0) {
+        XS.owner[X->slot] = -1;
+        XS.freel[XS.nfree++] = X->slot;
+        X->slot = -1;
+    }
+    X->state = 0;
+}
+
 static void* xs_worker(void* a) {
     const int dv = (int)(intptr_t)a;          /* this thread's drive */
     pthread_mutex_lock(&XS.mu);
@@ -259,6 +271,7 @@ static void* xs_worker(void* a) {
                 dumped++;
                 fprintf(stderr, "xstore: read FAILED key=%d mat=%d off=%lld len=%zu got=%zu errno=%d",
                         q.key, q.mat, (long long)q.off, q.len, got, errno);
+                fprintf(stderr, " fsize=%lld", (long long)F->size);
 #if defined(_WIN32) || defined(__CYGWIN__)
                 fprintf(stderr, " winerr=%lu", (unsigned long)GetLastError());
 #endif
@@ -271,9 +284,9 @@ static void* xs_worker(void* a) {
         XS.read_s += dt; XS.chunks++; XS.bytes += (long long)got;
         if (bad) { X->state = 3; XS.rfail++; }
         if (--X->pend == 0) {
+            if (X->state == 3) drop_slot(X);   /* every chunk is done: safe to release */
             if (X->state == 1) {
-                X->state = 2; XS.reads++;
-                if (XS.check) {
+                X->state = 2; XS.reads++;                if (XS.check) {
                     const uint8_t* s = XS.arena + (size_t)X->slot * XS.slot_bytes;
                     for (int m = 0; m < 3; m++) {
                         const uint8_t* p = s + (m ? XS.mat_cap[0] : 0) + (m == 2 ? XS.mat_cap[1] : 0) + (X->off[m] & (XS_ALIGN - 1));
@@ -473,10 +486,8 @@ int xs_acquire(int l, int n, const int* ids, const uint8_t** ptr) {
         else {                                    /* no slot or a failed read: the mapped file */
             for (int m = 0; m < 3; m++) ptr[i * 3 + m] = X->mm[m];
             XS.fallbacks++; X->fb = 1;
-            if (X->state == 3) {                  /* give the slot back */
-                if (X->slot >= 0) { XS.owner[X->slot] = -1; XS.freel[XS.nfree++] = X->slot; X->slot = -1; }
-                X->state = 0;
-            }
+            /* the slot is released by the worker once its last chunk completes
+             * (drop_slot), never here: requests may still be in flight */
         }
         X->demand = 0;
     }

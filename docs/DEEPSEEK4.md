@@ -997,3 +997,41 @@ measuring how much of layer l+1's true top-6 is recovered:
 Mixture-of-Recursions (arXiv 2507.10524) routes recursion depth per token with
 routers trained end-to-end, so it needs a retrained checkpoint; it cannot be
 applied to a frozen DeepSeek-V4.
+
+## Strata fork (latest README) - what it says about our bottlenecks
+
+Reading `midokino/kuu-Strata-fork` (v0.2.12 engine, Dec 8 settings) gave three
+directly relevant facts:
+
+- **Prefill chunking**: they read prompts in `--prefill-chunk 8192` so each
+  layer's experts cross PCIe once per 8K tokens. We were chunking at 8.
+  Measured here on 512 tokens (identical outputs): chunk 8 = 0.24 s/token,
+  32 = 0.17, 64 = 0.16, 128 = 0.14, 256 = 0.13 - a 1.85x prefill gain from a
+  flag. The same applies to `hip_moe/prefill_exact.py` (Ornith-122B/35B),
+  which still streams in 8-token chunks; K2 and Qwen4 already have slab
+  prefills (`prefill_k2.py` KINDI_SLAB=2048, `prefill_qwen4_slab.py`).
+- **`STRATA_DS4_PROMPT_SKIP=2`**: past layer 20, only the last 128 rows compute
+  experts during long prompts. Not implemented here; it is the next big
+  prefill lever.
+- **`STRATA_DS4_DROP_SHARDS=1`**: on Windows a mapped file makes unbuffered
+  reads of the same file slow. Tested in isolation
+  (`tools/stress_mapped_read.py`): zero-byte completions appeared WITHOUT the
+  mapping (864/1200) and vanished with it, so it is not our failure mode.
+
+Their engine's balance is different from ours: decode is two thirds CPU-lane
+expert compute at 43-48 GB/s of RAM, SSD wait is only 6-15%. Ours is
+staging-bound with 4-8 tok/s, so the chunk and prompt-skip levers matter more
+here than their kernel-level tuning.
+
+## xstore read race: fixed (verified at 8 I/O threads)
+
+The race was the failed-read path: `xs_acquire` released an expert's slot as
+soon as one chunk reported state 3, while other chunk requests for the same
+expert could still be in flight - they then wrote into a slot already given to
+another expert. Fixed with `drop_slot`, which releases the slot only when
+`pend == 0` (every chunk done).
+
+Verified: 256 tokens, chunk 64, 8 I/O threads, two runs - **256/256 positions
+identical** (top-1 and top-5), so concurrency is now safe and the default is
+back to 8 threads. A zero-byte-read retry was tried and reverted: retrying
+races the still-in-flight original and corrupts (24/128 identical).
