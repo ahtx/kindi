@@ -504,6 +504,7 @@ class DevEngine(ResidentEngine):
         Dh, Dh2 = v["h"], v["h2"]
         self._vlay = [] if os.environ.get("KINDI_VDBG") else None
         self.t_attn = self.t_moe = self.t_ffnrest = 0.0
+        self.t_split = {"q": 0.0, "kv": 0.0, "comp": 0.0, "idx": 0.0, "core": 0.0, "o": 0.0}
         sync = os.environ.get("KINDI_SYNC")
         pf_on = os.environ.get("KINDI_PF", "1") != "0" and self.xs is not None
         prev_route = getattr(self, "_prev_route", None)
@@ -526,7 +527,12 @@ class DevEngine(ResidentEngine):
                                            score=cp.full(n * w, -np.inf, np.float32))
             # ---- attention: per token (the KV cache orders the chunk)
             ta = time.perf_counter()
-            ts = self.t_split = {"q": 0.0, "kv": 0.0, "comp": 0.0, "idx": 0.0, "core": 0.0, "o": 0.0}
+            ts = self.t_split
+
+            def lap(key, t0):
+                ts[key] += time.perf_counter() - t0
+                if sync:
+                    cp.cuda.Stream.null.synchronize()   # attribute the GPU work to this section
             if pf_on and prev_route and l in prev_route:
                 self.xs.prefetch(l, prev_route[l])
             for t in range(T):
@@ -550,7 +556,7 @@ class DevEngine(ResidentEngine):
                           v["qv"][t * NH * HD:], 1, NH * HD)
                 L.fn("k160_head_rms")((NH,), (256,), A(v["qv"][t * NH * HD:], NH, HD, eps))
                 L.fn("k160_rope")((NH,), (32,), A(v["qv"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 0))
-                ts["q"] += time.perf_counter() - tq
+                lap("q", tq)
                 tk = time.perf_counter()
                 K.gemmT8B(wkv, HD, 4096, v["qx"][t * H:], v["sx"][t * H // 32:],
                           v["kv"][t * HD:], 1, HD)
@@ -558,7 +564,7 @@ class DevEngine(ResidentEngine):
                     v["kv"][t * HD:], a["kv_norm"], v["kv"][t * HD:], v["qx"][t * H:],
                     v["sx"][t * H // 32:], v["ax"][t * H // 32:], HD, eps, 0))
                 L.fn("k160_rope")((1,), (32,), A(v["kv"][t * HD:], 1, HD, RD, a["fc"], pos, 0))
-                ts["kv"] += time.perf_counter() - tk
+                lap("kv", tk)
                 tc = time.perf_counter()
                 if a["ratio"]:
                     phase = pos % r
@@ -582,7 +588,7 @@ class DevEngine(ResidentEngine):
                             Dc, po, 128 + self._ncomp[l], HD, self.KVH))
                         self._ncomp[l] += 1
                         assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
-                ts["comp"] += time.perf_counter() - tc
+                lap("comp", tc)
                 ti = time.perf_counter()
                 if self.TOPK and a["ratio"] == 4:
                     ld = self._lid.get(l)
@@ -628,7 +634,7 @@ class DevEngine(ResidentEngine):
                                 (1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
                         nsel = self.TOPK
                         self.idx_calls = getattr(self, "idx_calls", 0) + 1
-                ts["idx"] += time.perf_counter() - ti
+                lap("idx", ti)
                 tcore = time.perf_counter()
                 if nsel >= 0:
                     L.fn("k160_attn_idx")((NH,), (128,), A(
@@ -639,7 +645,7 @@ class DevEngine(ResidentEngine):
                         v["qv"][t * NH * HD:], Dc, a["sink"], v["o"][t * NH * HD:],
                         NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
                 L.fn("k160_rope")((NH,), (32,), A(v["o"][t * NH * HD:], NH, HD, RD, a["fc"], pos, 1))
-                ts["core"] += time.perf_counter() - tcore
+                lap("core", tcore)
                 to = time.perf_counter()
                 K.q8_into(v["o"][t * NH * HD:], NH * HD, v["qo"][t * NH * HD:],
                           v["so"][t * NH * HD // 32:], v["ao"][t * NH * HD // 32:])
@@ -655,7 +661,7 @@ class DevEngine(ResidentEngine):
                 L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
                     v["y"][t * H:], hr, v["post"][t * HC:], v["comb"][t * HC * HC:],
                     Dh2[t * HC * H:], H, HC))
-                ts["o"] += time.perf_counter() - to
+                lap("o", to)
             # ---- FFN: batched across the chunk
             # PROMPT_SKIP: past layer L only the last 128 rows need the experts (older
             # rows are outside every later token's 128-row window); they keep h_attn.
