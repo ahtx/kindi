@@ -162,7 +162,7 @@ For reference on the same card and prompt: Kraken 103.5 tok/s prefill /
 now owns prefill (2.3x the token engine) and the token engine still owns
 decode - the gap is the missing overlap, not the kernels.
 
-## ROCm version alignment (the startup warning)
+## ROCm version alignment (the startup warning) - do NOT hand-patch
 
 Symptom, on every Python run:
 
@@ -179,33 +179,40 @@ is **orphaned 10.1 code with no dist-info** (`site-packages/rocm_sdk/`), and its
 `_dist_info.py` pins `__version__ = '10.1.0a20260817'`. `initialize_process()`
 compares that against the version torch was built for and warns.
 
-The clean fix is the matching meta wheel from AMD's index. It is **not on
-PyPI** (`pip download rocm-sdk==10.4.0a20261205` reports only `0.1.0`), so it
-has to come from the same place the other 10.4 wheels did.
+### The version string was aligned, and here is the confound to avoid
 
-Applied here instead: the version string was aligned to the payload that is
-actually installed, with a backup. The module is a thin resolver (it maps
-library names to the installed packages by name), and those packages are 10.4,
-so the old string was the thing that was wrong:
+`_dist_info.py:380` pinned `__version__ = '10.1.0a20260817'`; it is now
+`'10.4.0a20261205'` (backup `_dist_info.py.101.bak`), so the resolver and the
+installed 10.4 payload agree and the warning is gone.
 
-```
-site-packages/rocm_sdk/_dist_info.py:380
-- __version__ = '10.1.0a20260817'
-+ __version__ = '10.4.0a20261205'
-backup: _dist_info.py.101.bak
-```
+This looked harmful for a while and was not. The evidence, in order:
 
-Verified with warnings promoted to errors, so a surviving warning would fail:
+| measurement | prefill | decode |
+|---|---:|---:|
+| patched, two stray matmul probes spinning in the background | 3.1 tok/s | 6121 ms/token |
+| reverted, probes killed | 20.0 tok/s | 84.3 ms/token |
+| **patched, nothing else running** | **19.7 tok/s** | 103 ms/token (3 steps) |
 
-```
-torch 2.17.0a0+rocm10.4.0a20261205 hip 7.18.26484 -> no version warning, matmul ok
-```
+The 20x regression was **contention from the two stuck probes** (778 s and
+561 s of CPU that never exited), not the patch. The code says the same:
+`__version__` is used only by `get_dist_package_choice()`'s requirement string
+(`... + f"=={__version__}"`) and by the version check itself - never by
+`find_libraries()`, which resolves python packages by NAME
+(`"_" + dist_name + PY_PACKAGE_SUFFIX_NONCE`, and the installed nonce is `''`).
 
-and through the engine: 0 occurrences of `UserWarning` in a full `qwen_bench`
-run (before the patch it appeared on every run).
+Rules this leaves behind:
 
-If a 10.4 meta wheel is installed later, delete `_dist_info.py.101.bak` and let
-the wheel own the file.
+1. Before any measurement, confirm no stray `python`/`kraken` process exists.
+   A "6-second" benchmark that has burned 500 s of CPU is a stray, and it will
+   halve or quarter every number taken beside it.
+2. Compare like with like: 3 decode steps are noise (9.7 vs 11.9 tok/s between
+   identical builds); use >= 8 steps.
+3. `__version__` in `_dist_info` is safe to align to the payload. Changing the
+   **nonce** or the package names would not be - those select the modules.
+
+The real 10.4 meta wheel is still the cleaner fix when it is available
+(`pip download rocm-sdk==10.4.0a20261205` finds only `0.1.0` on PyPI, so it has
+to come from AMD's index). Until then this file keeps the resolver honest.
 
 ## Reproducing the matrix
 
