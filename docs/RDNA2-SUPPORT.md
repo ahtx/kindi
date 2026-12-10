@@ -51,7 +51,17 @@ overlapping nothing). The downloaded `-00002` (14.08 GB, `split.no=1`,
 match exactly and carry the same sha256.
 
 So the engine can load the complete model from the local file alone, and the
-extra 13.11 GiB is a duplicate here. Two consequences:
+extra 13.11 GiB is a duplicate here. Verified by running the engine on the
+renamed shard 1 (`hip_moe/test_qwen4.py`, `KINDI_MODE=plan`, ctx 1024):
+
+```
+H=2048 L=40 hc=4 lr=256 | ... | attn 10, ple [1]
+pos 0 tok 760 -> argmax 2614  0.059 s/token, 0 uploads
+gen 0 -> 279  0.052 s/token   card top5 [279, 264, 220, 1478, 449]
+```
+
+`ple [1]` is the Engram branch active at layer 1, and the harness reads the
+160M-row table row by row from that same file. Two consequences:
 
 - If the real HF shard 1 (which excludes the PLE) is used instead, the single-file
   `GGUF` reader would not find `per_layer_token_embd.weight` - it reads `split.*`
