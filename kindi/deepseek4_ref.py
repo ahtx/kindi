@@ -289,6 +289,7 @@ class Model:
         self.fc_comp = freqs_cis(self.c["qk_rope"], rope_len, self.c["orig_ctx"],
                                  self.c["compress_base"], self.c["factor"],
                                  self.c["beta_fast"], self.c["beta_slow"])
+        self.maxpos = int(os.environ.get("KINDI_DSV4_MAXPOS", "16384"))
         self.hc = self.c["hc"]
         self.caches = {}
         self.uv = None
@@ -403,7 +404,8 @@ class Model:
             x = rmsnorm(x, a["norm"], c["rms_eps"])
             key = l
             if key not in self.caches:
-                self.caches[key] = (torch.zeros(c["window"] + 4096, c["head_dim"]),
+                cap = (self.maxpos // a["ratio"] + 16) if a["ratio"] else 0
+                self.caches[key] = (torch.zeros(c["window"] + cap, c["head_dim"]),
                                     CompressorState(a["ratio"], c["head_dim"]) if a["ratio"] else None,
                                     [0])
             cache, cs, nc = self.caches[key]

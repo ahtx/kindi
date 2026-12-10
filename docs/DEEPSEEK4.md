@@ -1402,3 +1402,27 @@ The cache cap subtracted a fixed 512 MB for KV+workspaces; KV is context-sized (
 **58 MB at 4K, 375 MB at 32K, 738 MB at 64K fp32**). The reserve now includes it: at an
 11 GB total budget the expert cache is 1662 / 1344 / 981 MB for 4K / 32K / 64K. At 64K the
 cache drops below the n_experts/8 regime - rot4 KV (81 MB) would give back ~650 MB.
+
+## Batched CPU expert lane: the light-expert skip now pays (measured)
+
+`_cpu_experts` ran one row per kernel call; each expert's pairs are now one
+`dsv4_mv_batch` pass (the measured 148 vs 42.8 GMAC/s path). 512 tokens, chunk 8,
+mapped mode:
+
+| tau | s/token | light experts on CPU |
+|---|---:|---:|
+| 0 | 0.2419 | 0 |
+| **0.3** | **0.2260** | 35,605 |
+| 0.5 | 0.2313 | 62,617 |
+
+Previously tau=0.3 was a loss (0.27-0.30 vs 0.24); the batched lane flips the
+sign. Quality drift is unchanged and still keeps the default at 0: top-1 at
+pos 511 is 71 in both, ranks 4-5 of the top-5 differ.
+
+## Reference/CPU caches sized by context
+
+The reference and the CpuModel/TPP compressed caches were fixed at
+`window + 4096` rows, which caps them at ~16K tokens. They now size from
+`KINDI_DSV4_MAXPOS` (default 16384): r=4 layers get `maxpos/4 + 16` rows. A
+full 32K oracle run is ~7 h, so long-context validation remains the device's
+self-consistency gates plus the oracle at the largest feasible prefix.

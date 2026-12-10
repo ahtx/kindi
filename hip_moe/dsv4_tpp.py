@@ -242,7 +242,8 @@ class TppModel(CpuModel):
         for l in range(c["n_layer"]):
             a = self._attrs(l)
             if l not in self.caches:
-                self.caches[l] = (torch.zeros(c["window"] + 4096, c["head_dim"]),
+                cap = (self.maxpos // a["ratio"] + 16) if a["ratio"] else 0
+                self.caches[l] = (torch.zeros(c["window"] + cap, c["head_dim"]),
                                   R.CompressorState(a["ratio"], c["head_dim"]) if a["ratio"] else None,
                                   [0])
             # the raw window ring is overwritten for every token of the batch; a

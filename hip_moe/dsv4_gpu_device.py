@@ -385,6 +385,7 @@ class DevEngine(ResidentEngine):
             return v
         D = lambda *s, t=cp.float32: cp.zeros(s, t)  # noqa: E731
         v = {"T": T}
+        nt = self.c["topk"]
         v["h"] = D(T * HC * H)
         v["h2"] = D(T * HC * H)
         v["x"] = D(T * H)
@@ -915,19 +916,42 @@ class DevEngine(ResidentEngine):
             po = self._pool = ThreadPoolExecutor(max_workers=int(
                 os.environ.get("KINDI_CPU_WORKERS", str(max(1, multiprocessing.cpu_count() // 2)))))
 
-        def one(job):
-            eid, t, w = job
-            xq, xs = self.q8c(x32[t])
-            g_ = self.cmv(gty, base + goff + rbg * eid, FD, H, xq, xs)
-            u_ = self.cmv(uty, base + uoff + rbu * eid, FD, H, xq, xs)
+        def one(item):
+            eid, items = item
+            ts = [t for t, _ in items]
+            xr = x32[ts]
+            g_ = self.cmvb(gty, base + goff + rbg * eid, FD, H, xr)
+            u_ = self.cmvb(uty, base + uoff + rbu * eid, FD, H, xr)
             he = R.swiglu(g_, u_, c["swiglu"])
-            hq, hs = self.q8c(he.numpy())
-            part = self.cmv(dty, base + doff + rbd * eid, H, FD, hq, hs)
-            return t, float(w) * part.numpy()
+            part = self.cmvb(dty, base + doff + rbd * eid, H, FD, he.numpy())
+            for i, (t, w) in enumerate(items):
+                out[t] += w * part[i].numpy()
 
-        for t, v in po.map(one, pairs):
-            out[t] += v
+        groups = {}
+        for eid, t, w in pairs:
+            groups.setdefault(eid, []).append((t, float(w)))
+        list(po.map(one, list(groups.items())))
         return out
+
+    def cmvb(self, ty, ptr, rows, cols, xrows):
+        """batched (N-row) expert matvec: one weight pass for all rows of an expert."""
+        x = np.ascontiguousarray(xrows, np.float32)
+        n = x.shape[0]
+        q, s = self.q8b(x)
+        y = np.zeros(n * rows, np.float32)
+        self.plib.dsv4_mv_batch(ty, ctypes.c_void_p(ptr), rows, cols, pv(q), pv(s), None, n, pv(y))
+        return torch.from_numpy(y.reshape(n, rows))
+
+    def q8b(self, xrows):
+        """per-32 q8 of N rows into reusable buffers (same kernel as the batch MV)."""
+        x = np.ascontiguousarray(xrows, np.float32)
+        n, cols = x.shape
+        key = (n, cols)
+        if key not in self._qb:
+            self._qb[key] = (np.empty(n * cols, np.int8), np.empty(n * cols // 32, np.float32))
+        q, s = self._qb[key]
+        self.plib.dsv4_q8_rows(pv(x), n, cols, pv(q), pv(s))
+        return q, s
 
     def _vec_dev(self, name):
         if not hasattr(self, "_vd"):

@@ -380,7 +380,8 @@ class CpuModel(R.Model):
                                      self.hc, c["rms_eps"], c["hc_eps"], c["sinkhorn"])
             x = R.rmsnorm(x, a["norm"], c["rms_eps"])
             if l not in self.caches:
-                self.caches[l] = (torch.zeros(c["window"] + 4096, c["head_dim"]),
+                cap = (self.maxpos // a["ratio"] + 16) if a["ratio"] else 0
+                self.caches[l] = (torch.zeros(c["window"] + cap, c["head_dim"]),
                                   R.CompressorState(a["ratio"], c["head_dim"]) if a["ratio"] else None, [0])
             cache, cs, nc = self.caches[l]
             x = self._attention(x, a, l, self.pos, cache, cs, nc)
