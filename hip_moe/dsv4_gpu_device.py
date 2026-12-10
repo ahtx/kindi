@@ -277,8 +277,53 @@ class DevEngine(ResidentEngine):
                         Dc, self.Dcpool, 128 + self._ncomp[l], HD, self.KVH))
                     self._ncomp[l] += 1
                     assert self._ncomp[l] <= self.cap[l], "compressed cache full at layer %d" % l
-            L.fn("k160_attn")((NH,), (128,), A(self.Dqvec, Dc, a["sink"], self.Do,
-                                               NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
+            nsel = -1
+            if self.TOPK and a["ratio"] == 4:
+                # the indexer: its own ratio-4 compressor, then top-k selection over
+                # the compressed rows (verify() has the same block)
+                ld = self._lid.get(l)
+                if ld is None:
+                    ld = self._lid[l] = dict(kv=cp.zeros(8 * 256, cp.float32),
+                                             score=cp.full(8 * 256, -np.inf, np.float32),
+                                             keys=cp.zeros(self.cap[l] * 128, cp.float32), n=0)
+                K.gemmF16B(a["lid_wkv"], 256, H, self.Dxn, self.Dlkv, 1, 256)
+                K.gemmF16B(a["lid_wgate"], 256, H, self.Dxn, self.Dlsc, 1, 256)
+                lslot = 4 + (pos % 4)
+                L.fn("k160_comp_write")((1,), (256,), A(ld["kv"], ld["score"], self.Dlkv,
+                                                       self.Dlsc, a["lid_ape"][pos % 4], lslot, 256))
+                if (pos + 1) % 4 == 0:
+                    L.fn("k160_comp_pool")((1,), (128,), A(ld["kv"], ld["score"], self.Dlp,
+                                                          128, 256, 8, 1))
+                    L.fn("k160_comp_shift")((4,), (256,), A(ld["kv"], ld["score"], 1024))
+                    L.fn("k160_rmsq8")((1,), (256,), A(self.Dlp, a["lid_norm"], self.Dlp,
+                                                       self.Dq, self.Ds, self.Da, 128, eps, 0))
+                    L.fn("k160_rope")((1,), (32,), A(self.Dlp, 1, 128, 64, a["fc"], pos - 3, 0))
+                    L.fn("k160_row_write")((1,), (256,), A(ld["keys"], self.Dlp, ld["n"], 128, 0))
+                    ld["n"] += 1
+                nk = ld["n"]
+                if nk > self.TOPK:
+                    K.gemmT8B(a["idx_q_b"], 8192, 1024, self.Dq1024,
+                              self.Ds1024, self.Dlq, 1, 8192)
+                    L.fn("k160_rope")((64,), (32,), A(self.Dlq, 64, 128, 64, a["fc"], pos, 0))
+                    K.gemmF16B(a["idx_proj"], 64, H, self.Dxn, self.Dlw, 1, 64)
+                    L.fn("k160_idx_score")((nk,), (128,), A(
+                        self.Dlq, ld["keys"], self.Dlw, self.Dlscore, 64, nk, 128,
+                        1.0 / (128.0 * 64) ** 0.5))
+                    if os.environ.get("KINDI_IDX_HOST"):
+                        sc = cp.asnumpy(self.Dlscore[:nk])
+                        sel = np.sort(np.argpartition(-sc, self.TOPK - 1)[:self.TOPK])
+                        self.Dcidx[:self.TOPK] = cp.asarray(sel.astype(np.int32))
+                    else:
+                        L.fn("k160_topk")((1,), (256,), A(self.Dlscore, nk, self.TOPK, self.Dcidx))
+                    nsel = self.TOPK
+                    self.idx_calls = getattr(self, "idx_calls", 0) + 1
+            if nsel >= 0:
+                L.fn("k160_attn_idx")((NH,), (128,), A(self.Dqvec, Dc, a["sink"], self.Do,
+                                                       NH, HD, 128, pos, HD ** -0.5, self.Dcidx,
+                                                       nsel, self.KVH))
+            else:
+                L.fn("k160_attn")((NH,), (128,), A(self.Dqvec, Dc, a["sink"], self.Do,
+                                                   NH, HD, 128, pos, HD ** -0.5, self._ncomp[l], self.KVH))
             if dbg and l == DBGL:
                 self._dbg["o_pre"] = cp.asnumpy(self.Do).copy()
             L.fn("k160_rope")((NH,), (32,), A(self.Do, NH, HD, RD, a["fc"], pos, 1))
