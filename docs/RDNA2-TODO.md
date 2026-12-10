@@ -199,12 +199,21 @@ retest condition stated rather than run.
       rather than mean KL alone". Our DS4 f16-KV mean 0.098 on 16 positions is the
       same regime, so the gate number should be restated as median/stable-position
       KL, not only the mean.
-- [ ] Settle (a): print the dtype at the oracle's cache write, then (if f16 is not a
-      no-op there) run the oracle on the **same 16 ids** (~45 min per mode) and
-      compare median/stable-position KL with the GPU's.
-- [x] Decision: f16 stays opt-in; rot4/turbo3 must now be compared against the
+- [x] Settled at the row level. The oracle's hook saves the pre-write and stored
+      row; with `KINDI_REF_KV_F16=1` its store is **exact rounding** (`stored ==
+      cast(src)` on **512/512 bits**, dtype float32, KV_DTYPE float16). But the
+      oracle's f32 row and the GPU's f32 row share **0/512** bits and differ by
+      **6.887e-3 max** - 30x the f16 rounding - because the oracle runs the dense
+      weights in f16 while the GPU uses the file's Q8_0/F16 bytes. `cast(oracle)`
+      matches the GPU's f16 row on only 33/512 bits.
+- [x] Conclusion: the 6.4e-7 and the 0.098 are the sensitivities of **two
+      different numerical models** to the same f16 write; the CPU oracle is not a
+      reference for the GPU. Within the GPU the path is proven: write exact
+      (16/16 rows == cast(source)), read exact (4.9e-07 vs NumPy), end-to-end
+      mean KL 9.83e-2. No GPU bug remains in P1-2.
+- [x] Decision: f16 stays opt-in; rot4/turbo3 must be compared against the
       measured 0.098 mean KL **and** its stable-position/median counterpart, not
-      against 6.4e-7.
+      against 6.4e-7. (`tools/oracle_kv_row.py` holds the comparison.)
 
 ---
 

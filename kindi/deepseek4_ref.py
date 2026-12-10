@@ -357,6 +357,13 @@ class Model:
         kv = torch.cat([kv[:hd - rd], apply_rope(kv[hd - rd:], fc[pos])], dim=-1)
         win = c["window"]
         cache[pos % win] = kv.to(_KV_DTYPE).float() if _KV_DTYPE is not None else kv
+        if os.environ.get("KINDI_REF_KV_DUMP") and l == 0 and pos == 0:
+            p = os.environ["KINDI_REF_KV_DUMP"]
+            np.save(p + ".src.npy", kv.detach().float().numpy())
+            np.save(p + ".stored.npy", cache[pos % win].detach().float().numpy())
+            print("kv dump: src %s %s  stored %s %s  KV_DTYPE %s"
+                  % (tuple(kv.shape), kv.dtype, tuple(cache[pos % win].shape),
+                     cache.dtype, _KV_DTYPE), flush=True)
         if a["ratio"]:
             ck = x @ a["c_wkv"].float().T
             csc = x @ a["c_wgate"].float().T

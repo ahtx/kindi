@@ -1486,9 +1486,15 @@ unless stated; hooks: `--kv-dump PREFIX --kv-layer 0,2` and
 So there is no GPU bug in the f16 path: it stores `round(f32)` and reads it
 correctly. The 0.098 is what f16 KV costs *this* model at 16 tokens (one 512-dim
 KV head, IQ2XXS experts, so the residual stream is sensitive). The CPU oracle's
-6.4e-7 for the same flag cannot be the same end-to-end experiment: the first
-token alone - where attention sees a single f16-rounded row - already costs
-1.6e-4 KL on the GPU.
+6.4e-7 is not a reference for it: at layer 0 / pos 0 the oracle's f32 KV row and
+the GPU's f32 row share **0/512** bits and differ by **6.887e-3** (the oracle
+runs dense weights in f16, the GPU uses the file's Q8_0/F16 bytes), while the
+f16 rounding itself is only ~2e-4. Both implementations round exactly - the
+oracle's store is `stored == cast(src)` on 512/512 bits - but they are two
+different numerical models, and the two KL numbers measure each model's own
+sensitivity. Compare codecs within one implementation, and by median/tail rather
+than mean KL (an independent engine, Radiance, reports the same thing on Qwen4:
+int8 KV mean KL 0.1366 against stable-position 0.00146).
 
 Decision unchanged until a rot4/turbo3 codec is measured the same way: **f16
 stays opt-in**, rot4 stays behind the same gate. A codec now has to beat 0.098
