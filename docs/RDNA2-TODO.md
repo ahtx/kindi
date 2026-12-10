@@ -53,19 +53,34 @@ Note the half layout: the first 16 values come from the low nibbles and the
 
 ---
 
-## P0-2 - Mailbox pass deadlocks at layer 38
+## P0-2 - Mailbox pass deadlocks at layer 38 - **NOT VIABLE on this host**
 
-- [x] The pass graph posts for every layer unconditionally, so the failure is
-      either an early-stopped replay or a missed post - indistinguishable from
-      outside. `KINDI_QXG_PASS_DEBUG=1` now dumps each layer's posted/done
-      mailbox words after the timeout (`bc2a82a`).
-- [ ] Next run with `KINDI_QXG_PASS=1 KINDI_QXG_PASS_DEBUG=1` names which layer
-      stopped posting and whether the words are stale or never written.
-- [ ] Gate: a decode step completes with `PASS=1`, and its tokens equal the
-      no-pass run.
-- [ ] Payoff: the CPU expert time (25-33 ms/token) is currently additive to the
-      device time; overlapping it is the remaining decode win
-      (`tools/kindi_trace.py`: 32.7 ms device + ~20 ms host + 27 ms CPU ≈ 76 ms).
+Evidence gathered (keep for anyone who tries again):
+
+- With `KINDI_QXG_PASS=1` the prompt pass works (128 tokens in 3.99 s = 32 tok/s)
+  but is **slower** than the normal path (46-48 tok/s): the card posts the
+  routing and then waits while the CPU serves the experts, so nothing overlaps
+  on a prompt of that size.
+- The first decode step deadlocks: `pass debug l38: posted 1 done 0`, l39 the
+  same, and `queue idle (graph blocked on a wait, no kernel error)`. So the card
+  posted and is waiting for the CPU, while the CPU's serve loop is waiting for a
+  post it never observes - a lost wake, not a slow layer.
+- Raising the deadline (`KINDI_QXG_PASS_TIMEOUT=300`, added in `bc2a82a`) does
+  not unblock it: the serving threads spin (947 s of CPU in ~2 min wall) until
+  the run is killed. The deadline is not the cause.
+- Even if fixed, the upside is bounded by `min(CPU experts, device time)`. Those
+  are 27 ms and 33 ms (`tools/kindi_trace.py`), so the ceiling is ~27 ms/token
+  against a 76 ms token - real, but not worth a path that can wedge.
+
+Decision: the mailbox pass stays **off** (it already defaults off). The plain
+CPU-expert decode (79 ms/token, 12-13 tok/s) is the fastest stable path here,
+and the prefill work (P0-3) is measured negative, so decode on this host is
+bounded by the CPU pool, not by a missing overlap.
+
+If it is ever revived: instrument the **card side** (per-layer global timer in
+the pass graph, like `KINDI_QXG_TIMELINE` does for the window pass) rather than
+the host, because the host view cannot distinguish "never posted" from
+"posted late" once the queue is idle.
 
 ---
 
