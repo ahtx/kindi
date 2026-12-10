@@ -64,6 +64,7 @@ class ResidentEngine(BaseEngine):
         # non-blocking: the H2D must overlap the kernels queued on the legacy null stream
         self.rt.check(self.rt.hip.hipStreamCreateWithFlags(ctypes.byref(sp), 1), "hipStreamCreate")
         self.cp_stream = sp
+        self._xc_init()
         self.m._attrs = self._attrs   # the GPU engine only needs the small per-layer tensors
         R.sparse_attn = CpuModel.sparse_attn_fast   # numpy BLAS head loop (same math)
         if verbose:
@@ -143,6 +144,31 @@ class ResidentEngine(BaseEngine):
             s = self.slab[key]
         return s
 
+    def _xc_init(self):
+        """VRAM expert cache: slots keyed by (layer, expert). A hit is a D2D copy."""
+        mb = float(os.environ.get("KINDI_EXPERT_CACHE_MB", "0"))
+        self._xcb = None
+        if mb <= 0:
+            return
+        from collections import OrderedDict
+        p = "blk.0."
+        ne, tyg, _ = self.W.t[p + "ffn_gate_exps.weight"]
+        rows, cols = int(ne[1]), int(ne[0])
+        ned, tyd, _ = self.W.t[p + "ffn_down_exps.weight"]
+        drows, dcols = int(ned[1]), int(ned[0])
+        rg = Q.nbytes(tyg, cols) * rows
+        rd = Q.nbytes(tyd, dcols) * drows
+        per = 2 * rg + rd
+        self._xcn = max(1, int(mb * 1e6) // per)
+        self._xcb = {"g": cp.zeros(self._xcn * rg, cp.uint8),
+                     "u": cp.zeros(self._xcn * rg, cp.uint8),
+                     "d": cp.zeros(self._xcn * rd, cp.uint8)}
+        self._xcrg, self._xcrd = rg, rd
+        self._xcm = OrderedDict()
+        self._xcslot = 0
+        self._xchit = self._xcmiss = 0
+        print("expert VRAM cache: %d slots (%.0f MB)" % (self._xcn, self._xcn * per / 1e6), flush=True)
+
     def _upload_experts(self, l, ids):
         """six experts (route order) -> gate/up/down device slabs: 3 parallel host copies
         + 3 async H2D (the per-expert upload_pinned path was 18 single-thread memcpys)."""
@@ -167,7 +193,47 @@ class ResidentEngine(BaseEngine):
         t_cp = t_h2d = t_sy = 0.0
         tot_g = rg * nt
         tot_d = rd * nt
-        if os.environ.get("KINDI_STAGE", "pinned") == "pageable":
+        if self._xcb is not None and nt <= self._xcn:
+            # VRAM expert cache: misses are read into their cache slot, every expert
+            # is then a device-to-device copy into the slab (a hit never touches PCIe)
+            slots, fresh = [], []
+            for eid in ids:
+                key = (l, eid)
+                s = self._xcm.get(key)
+                if s is None:
+                    if len(self._xcm) >= self._xcn:
+                        self._xcm.popitem(last=False)
+                    s = self._xcslot
+                    self._xcslot = (s + 1) % self._xcn
+                    self._xcm[key] = s
+                    self._xcmiss += 1
+                    fresh.append(True)
+                else:
+                    self._xcm.move_to_end(key)
+                    self._xchit += 1
+                    fresh.append(False)
+                slots.append(s)
+            pin, cap = self.K._pin(max(rg, rd))
+            for m, nb, nm in ((0, rg, "g"), (1, rg, "u"), (2, rd, "d")):
+                buf = self._xcb[nm]
+                for k in range(nt):
+                    if not fresh[k]:
+                        continue
+                    self.plib.dsv4_pcopy(ctypes.c_void_p(pin), ctypes.c_void_p(ptrs[3 * k + m]), nb)
+                    self.rt.hip.hipMemcpyAsync(
+                        ctypes.c_void_p(int(buf.data.ptr) + slots[k] * nb),
+                        ctypes.c_void_p(pin), ctypes.c_size_t(nb), self.memcpy_h2d, None)
+            t1 = time.perf_counter()
+            cp.cuda.Stream.null.synchronize()
+            t2 = time.perf_counter()
+            for m, (slab, nb) in enumerate(((wg, rg), (wu, rg), (wd, rd))):
+                nm = "gud"[m]
+                buf = self._xcb[nm]
+                for k in range(nt):
+                    slab[k * nb:(k + 1) * nb] = buf[slots[k] * nb:(slots[k] + 1) * nb]
+            t3 = time.perf_counter()
+            t_cp += t1 - t0; t_h2d += t2 - t1; t_sy += t3 - t2
+        elif os.environ.get("KINDI_STAGE", "pinned") == "pageable":
             # gather into a plain (pageable) host buffer, then let the driver's
             # bounce-buffer path do the H2D: measured 9-12 GB/s, where writing
             # our own pinned surface under GPU load runs at ~0.3 GB/s.

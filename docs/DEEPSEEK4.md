@@ -1114,3 +1114,20 @@ once, then run its token chunks), and a VRAM expert cache for decode.
 
 Token-major saturates at chunk ~256 because each layer's union is already the
 whole layer. Beyond that only layer-major ordering reduces traffic.
+
+## VRAM expert cache (scaffolding in, not yet correct)
+
+`KINDI_EXPERT_CACHE_MB=N` allocates an LRU cache of expert slabs keyed by
+(layer, expert): a miss is read into its cache slot, every expert is then a
+device-to-device copy into the per-layer slab, so a hit never touches PCIe.
+
+State: the plumbing runs (slots assigned, misses counted, host copies issued)
+but the model output is wrong (pos 0 argmax 62296 instead of 201), which looks
+like a slab filled with zeros. The same H2D-into-cache + D2D-to-slab sequence
+passes in isolation on the null stream, so the fault is in the wiring, not the
+primitive. Kept off by default (`KINDI_EXPERT_CACHE_MB` unset); the next step is
+to compare slab bytes against the host bytes after the fill.
+
+Why it is worth finishing: Moksha measured the equivalent pinning on the CPU
+tier at +7.7% decode with bit-identical logits, and a cache-only change cannot
+move the output by construction.
