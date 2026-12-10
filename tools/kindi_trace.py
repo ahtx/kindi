@@ -52,11 +52,33 @@ def main():
     print("loaded", flush=True)
 
     st = m.new_state()
+    from torch.profiler import profile, ProfilerActivity
+    act = [ProfilerActivity.CPU]
+    try:
+        act.append(ProfilerActivity.CUDA)
+    except Exception:
+        pass
+
     t0 = __import__("time").perf_counter()
-    nxt = int(m.logits(ids, last_n=1, state=st)[-1].argmax())
-    torch.cuda.synchronize()
+    if os.environ.get("KINDI_TRACE_PREFILL"):
+        with profile(activities=act, record_shapes=False) as prof:
+            nxt = int(m.logits(ids, last_n=1, state=st)[-1].argmax())
+            torch.cuda.synchronize()
+    else:
+        nxt = int(m.logits(ids, last_n=1, state=st)[-1].argmax())
+        torch.cuda.synchronize()
     t_pre = __import__("time").perf_counter() - t0
     print("prefill %d tok in %.2f s = %.1f tok/s" % (len(ids), t_pre, len(ids) / t_pre), flush=True)
+
+    if os.environ.get("KINDI_TRACE_PREFILL"):
+        ka = prof.key_averages()
+        try:
+            print("\n== PREFILL kernels by device time ==", flush=True)
+            print(ka.table(sort_by="self_cuda_time_total", row_limit=16), flush=True)
+        except Exception as e:
+            print("no device table: %s" % e, flush=True)
+        print("\n== PREFILL host ops by CPU time ==", flush=True)
+        print(ka.table(sort_by="self_cpu_time_total", row_limit=16), flush=True)
 
     dec = m.decoder()
     dec.load(st)

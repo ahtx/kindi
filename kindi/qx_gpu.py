@@ -781,9 +781,26 @@ class Kernels(object):
 
     def gemm16(self, st, x16, w16, y, T, rows, cols):
         """y [T, rows] fp32 = x16 [T, cols] fp16 . w16 [rows, cols] fp16 ^T, fp32 accumulation on tensor cores
-        (cublasGemmEx on PyTorch's handle of the current card, on stream st)"""
+        (cublasGemmEx on PyTorch's handle of the current card, on stream st)
+
+        On a ROCm build there is no cublas64_*.dll to dlopen, so the same
+        product is computed through the HIP BLAS the shim binds (hipblasGemmEx,
+        which torch's fp16 matmul already dispatches to). The accumulation is
+        fp32 on both paths: the operands are upcast before the product, which is
+        what CUBLAS_COMPUTE_32F means. Same bits within fp32 rounding, and it is
+        the only path the card has."""
         import torch
-        cb = self._cublas()
+        try:
+            cb = self._cublas()
+        except OSError:
+            from cupy.cuda import UnownedMemory, MemoryPointer
+            import cupy as cp
+            xa = cp.ndarray((T, cols), cp.float16, MemoryPointer(UnownedMemory(x16, T * cols * 2, None), 0))
+            wa = cp.ndarray((rows, cols), cp.float16, MemoryPointer(UnownedMemory(w16, rows * cols * 2, None), 0))
+            out = torch.as_tensor(xa, device="cuda").float() @ torch.as_tensor(wa, device="cuda").float().T
+            ya = cp.ndarray((T, rows), cp.float32, MemoryPointer(UnownedMemory(y, T * rows * 4, None), 0))
+            torch.as_tensor(ya).copy_(out)
+            return
         h = ctypes.c_void_p(torch.cuda.current_blas_handle())
         self._chk(cb.cublasSetStream_v2(h, ctypes.c_void_p(st)), "cublasSetStream")
         one, zero = ctypes.c_float(1.0), ctypes.c_float(0.0)
