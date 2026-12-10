@@ -1308,3 +1308,28 @@ also defers retention/hysteresis as a state machine that needs its own gate
 (our pinning lost to the LRU at the same size), and specifies the adjacent-layer
 gate predictor (layer l+1's gate on layer l's hidden, no training, ~82.5%
 coverage) as the correct prefetch signal instead of a learned JEPA predictor.
+
+## Host I/O paths measured (negative results kept)
+
+Isolated with the expert cache off (48 decode tokens, same prompt):
+
+| path | decode |
+|---|---|
+| mapped file + pinned gather -> H2D | **2.39 tok/s** (0.418 s/token) |
+| mapped file + direct `hipMemcpyAsync` from the mapping (no CPU copy) | 2.11 tok/s (0.474 s/token) |
+
+Direct HIP DMA from the mapped file is 13% slower: the driver's pageable
+pin/copy path costs more than the engine's own gather into pinned memory. The
+pinned staging path stays.
+
+Arena size, cache on: 0.25 GB = 2.34 tok/s, 1 GB = 2.74, mapped/no arena = 3.16,
+6 GB = 3.25, 28 GB = 3.52. A small explicit ring loses to the OS page cache,
+which is the best small-RAM holding because it is elastic and reclaimable.
+
+Why GPUDirect Storage is not the next step here: uGDS/GDS is NVMe -> VRAM
+peer-to-peer and is Linux (user-space NVMe + kernel module). The Windows path is
+DirectStorage (D3D12), which would require importing a D3D12 buffer into HIP via
+`hipImportExternalMemory`/shared fences (unproven on Windows HIP). The reported
+12x batch gain is for 4-8 KiB requests at batch 128; our reads are 2.16 MB per
+tensor, so it does not transfer, and the host copy it would remove is only about
+0.06 s/token.

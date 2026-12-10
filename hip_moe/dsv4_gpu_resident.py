@@ -346,6 +346,16 @@ class ResidentEngine(BaseEngine):
                         slab[k * nb:(k + 1) * nb] = buf[slots[k] * nb:(slots[k] + 1) * nb]
             t3 = time.perf_counter()
             t_cp += t1 - t0; t_h2d += t2 - t1; t_sy += t3 - t2
+        elif os.environ.get("KINDI_STAGE") == "direct" and getattr(self.xs, "mapped", False):
+            # DMA straight from the file mapping: no CPU gather, no pinned staging.
+            # The driver pins the touched page-cache pages for the copy.
+            for m, (slab, nb) in enumerate(((wg, rg), (wu, rg), (wd, rd))):
+                for k in range(nt):
+                    self.rt.hip.hipMemcpyAsync(
+                        ctypes.c_void_p(int(slab.data.ptr) + k * nb),
+                        ctypes.c_void_p(ptrs[3 * k + m]),
+                        ctypes.c_size_t(nb), self.memcpy_h2d, self.cp_stream)
+            self.rt.check(self.rt.hip.hipStreamSynchronize(self.cp_stream), "hipStreamSynchronize")
         elif os.environ.get("KINDI_STAGE", "pinned") == "pageable":
             # gather into a plain (pageable) host buffer, then let the driver's
             # bounce-buffer path do the H2D: measured 9-12 GB/s, where writing
