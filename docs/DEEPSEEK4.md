@@ -974,3 +974,26 @@ is the cost, so the trick only pays if the CPU path gets much faster (batched
 AVX2 across experts via `dsv4_mv_batch`, which measured 148 GMAC/s vs 42.8
 single) or if the threshold is kept low enough to be quality-neutral.
 Default is off (`KINDI_SKIP=0`), so the validated path is unchanged.
+
+## JEPA-style routing prediction: tested, does not beat the temporal baseline
+
+`KINDI_TRACE=1` dumps (router logits, pre-FFN x) per layer; `tools/jepa_route_predict.py`
+fits ridge predictors on half of a 128-token trace and evaluates on the other half,
+measuring how much of layer l+1's true top-6 is recovered:
+
+| predictor | recall@6 | coverage of true top-6 by top-12 |
+|---|---|---|
+| ridge from layer l's router logits | 0.478 | 0.622 |
+| ridge from a random projection of x_l | 0.435 | 0.571 |
+| temporal (same layer, previous token) | **0.596** | - |
+| cross-layer (layer l's top-6, same token) | **0.030** | 0.030 |
+
+- Cross-layer routing is essentially uncorrelated (3%): predicting layer l+1
+  from layer l is not viable on this model.
+- The learned predictors lose to the trivial temporal baseline.
+- The temporal signal is what `xs_prefetch` already uses, unioned over an
+  8-token chunk, which is why the measured hit rate is ~91%.
+
+Mixture-of-Recursions (arXiv 2507.10524) routes recursion depth per token with
+routers trained end-to-end, so it needs a retrained checkpoint; it cannot be
+applied to a frozen DeepSeek-V4.

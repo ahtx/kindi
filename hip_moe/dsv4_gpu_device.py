@@ -568,6 +568,11 @@ class DevEngine(ResidentEngine):
             K.gemmF16B(wgi, NE, H, v["xn"], v["router"], T, NE)
             lg = cp.asnumpy(v["router"]).reshape(T, NE)
             xn_host = cp.asnumpy(v["xn"]).reshape(T, H)   # batched with the router readback
+            if os.environ.get("KINDI_TRACE"):
+                tr = getattr(self, "_trace", None)
+                if tr is None:
+                    tr = self._trace = {}
+                tr.setdefault(l, []).append((lg.copy(), xn_host.copy()))
             pairs = []
             if a["tid2eid"] is None:
                 bias_np = a["gate_bias"].numpy()
@@ -799,6 +804,12 @@ def main():
                   % (st[3], st[11] / 1e6, st[15], st[5], st[10], sec[0], sec[1]), flush=True)
         print("indexer: %d selections of top-%d; light experts on CPU: %d"
               % (getattr(e, "idx_calls", 0), e.TOPK, getattr(e, "skipped", 0)), flush=True)
+        tr = getattr(e, "_trace", None)
+        if tr:
+            np.savez(os.path.join(os.environ.get("TEMP", "."), "opencode", "route_trace.npz"),
+                     **{"l%d_logits" % l: np.concatenate([a for a, _ in v]) for l, v in tr.items()},
+                     **{"l%d_x" % l: np.concatenate([b for _, b in v]) for l, v in tr.items()})
+            print("trace saved: %d layers" % len(tr), flush=True)
         e.close()
         return
     for step, tok in enumerate(ids[:a.max]):
