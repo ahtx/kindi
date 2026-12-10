@@ -92,6 +92,62 @@ reserve, at 1k-token prompts as well as 16k. The documented runners in
 warns that the kernels were compiled against `10.1.0a20260816` while the
 installed ROCm is `10.1.0a20260817`.
 
+## The card engine on gfx1031 (fixed)
+
+`kindi/qwen35moe_gpu.py` / `kindi/qwen4exp_gpu.py` - the batched prompt path
+behind `kindi bench`, `kindi serve` and `tools/qwen_bench.py` - could not run
+on this card at all before: it loaded, placed experts, then died with
+0xC0000005 inside torch's HIP runtime. Three separate causes, all measured:
+
+1. **Graph capture could not allocate its pool.** At capture begin torch asks
+   the driver for one ~1.48 GiB VA range (`0x5EE00000`) and PAL refuses it -
+   `failed to create a va range mem object` - with 4,896 / 6,336 / 7,756 MiB
+   free alike, so no `--reserve` value helped. Capping the caching allocator's
+   segment (`max_split_size_mb:64`, now the engine default; a caller's
+   `PYTORCH_*_ALLOC_CONF` or `KINDI_QXG_ALLOC_CONF` still wins) removes the
+   request and the capture succeeds.
+2. **The mixer allocated on every call**, which the capture then met: the
+   warm-up pass before capture cannot help when nothing is reused. It now
+   keeps one buffer per shape.
+3. **`qx_gpu.host_mapped` passed `c_uint64` where
+   `cuMemHostGetDevicePointer` wants `void**`**, so `KINDI_QXG_PASS=1` (the
+   mailbox overlap path) died before the first token with
+   `expected LP_c_void_p instance instead of pointer to c_ulonglong`.
+
+Measured on Unsloth-Ornith-1.5-35B-A3B Q4:
+
+| configuration | prefill | decode |
+|---|---:|---:|
+| graphs off, before the fixes | 45.5 tok/s | 4.9 tok/s (205 ms) |
+| graphs on, 512-token prompt, ctx 2K | **56.6 tok/s** | **13.0 tok/s (77 ms)** |
+| graphs on, 4,096-token prompt, ctx 16K | **69.4 tok/s** | 12.6 tok/s (79 ms) |
+
+The token chain (`13477, 37550, 33075, 888, 279, 15217, 5388, 13`) matches
+the `hip_moe` token engine and the reference chain.
+
+### Where the remaining decode time goes
+
+`tools/kindi_trace.py` (torch profiler over decode steps) on the same file:
+
+| | per step |
+|---|---:|
+| device kernels | 32.7 ms |
+| host (Python/launch) | ~20 ms, of which 10.1 ms is the argmax `.item()` sync |
+| CPU expert pool | 25-33 ms |
+
+They are **additive, not overlapped** (32.7 + 20 + ~27 ≈ the 76-79 ms wall),
+so the CPU expert pool is the next lever: overlapped it would be worth its own
+25-33 ms. `KINDI_QXG_PASS=1` is that overlap path and it now gets as far as
+`mailbox pass: layer 38 failed or timed out`. Residency is *not* the lever -
+raising the pool from 2,137 to 3,171 experts changed decode from 76.8 to
+76.2 ms/token while CPU time fell 32.8 -> 26.6 ms, i.e. the GPU side grew into
+the space.
+
+For reference on the same card and prompt: Kraken 103.5 tok/s prefill /
+15.1 tok/s decode; the `hip_moe` token engine 30.7 / 25.0. So the card engine
+now owns prefill (2.3x the token engine) and the token engine still owns
+decode - the gap is the missing overlap, not the kernels.
+
 ## Reproducing the matrix
 
 ```
