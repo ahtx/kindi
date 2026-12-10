@@ -1543,3 +1543,13 @@ f16 cache. Unresolved; f16 stays opt-in until it is explained.
 PARITY(k=4): EXACT (3/3 ids). Both arms run the corrected win+cidx row
 mapping (6601c1c); below 2048 tokens the indexer never engages, which is
 why the earlier 64-token parity could not see the bug.
+
+## LFU vs LRU on the real engine: inconclusive at 2 GB cache (recorded)
+
+128 prompt + 128 decode tokens, KINDI_EXPERT_CACHE_MB=2000 (282 slots, 6.5 per
+layer): both policies report 0 hits / 3671 misses, 0 fills, 3671 one-shot.
+With 6.5 slots per layer and 6 experts per token, no expert survives to a
+second selection, so admission never fires and eviction never chooses. At this
+residency the policy question is moot; the CPU policy test (e01cbf4) covers the
+mechanics, and a meaningful comparison needs a residency the 12 GB card cannot
+give (the dense trunk takes 8.77 GB). LFU stays opt-in and unclaimed.
