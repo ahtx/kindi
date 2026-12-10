@@ -207,15 +207,26 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
 
 ## House rules learned the hard way
 
+- **Check for stray GPU processes before any measurement.** Two "6-second"
+  matmul probes that had spun for 778 s and 561 s of CPU made a patched engine
+  run measure 3.1 tok/s against 20.0 tok/s, and sent the investigation after
+  the wrong change for one round. `Get-Process python,kraken` must be empty.
+- **Use >= 8 decode steps.** Three steps gave 9.7 vs 11.9 tok/s between
+  identical builds.
 - Never run two GPU engines at once. Kraken (ROCm in `C:\Rocm10`) and the Python
   stack (`rocm_sdk`) each hide their VRAM from the other's `mem_get_info`; that
   combination hung the card once.
 - Keep >= 2 GiB VRAM free. An allocation-to-failure test (allocating until OOM)
-  hung the display driver.
+  hung the display driver, and VRAM at 12/12 spills to shared memory, which is
+  what makes the desktop sluggish (3D shows copy/blit traffic, not our math).
 - Do not pin a second copy of the experts while the CPU pool holds its own; the
   two together exceed the RAM that Windows needs to stay responsive.
 - `torch.profiler` with CUDA activity corrupts the router output on this port
   (garbage expert ids). Profile CPU only, or use controlled A/B runs.
+- In `site-packages/rocm_sdk/_dist_info.py`, `__version__` may be aligned to the
+  installed payload (it only builds a pip requirement string), but the **nonce**
+  and the package names must not change - those select the modules. Torch 2.17
+  + the 10.4 payload now report 10.4 and the warning is gone (`56e0d8e`).
 
 ---
 
