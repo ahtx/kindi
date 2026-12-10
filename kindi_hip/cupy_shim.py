@@ -674,7 +674,40 @@ class Device:
 
     @property
     def attributes(self) -> Dict[str, Any]:
-        return get_runtime().query_device(self.id).to_cupy_props()
+        # Real CuPy's Device.attributes is keyed by cudaDevAttr ENUM names
+        # ("MultiProcessorCount", "MemoryClockRate", "GlobalMemoryBusWidth"),
+        # not by the getDeviceProperties field names ("multiProcessorCount",
+        # ...). kindi/nanbeige.py:302 and :357 read the enum form, so the shim
+        # must provide it - returning only the property dict made the dense kq
+        # engine die with KeyError: 'MemoryClockRate' before touching the GPU.
+        # Both spellings are returned: the enum names the engines use and the
+        # property names other callers may pass through.
+        info = get_runtime().query_device(self.id)
+        props = info.to_cupy_props()
+        props.update({
+            "MultiProcessorCount": info.multi_processor_count,
+            "PhysicalMultiProcessorCount": info.physical_mp_count,
+            "MemoryClockRate": info.mem_clock_rate_khz,
+            "GlobalMemoryBusWidth": info.mem_bus_width,
+            "ClockRate": info.clock_rate_khz,
+            "MemoryBusWidth": info.mem_bus_width,
+            "L2CacheSize": info.l2_cache_size,
+            "WarpSize": info.warp_size,
+            "MaxThreadsPerBlock": info.max_threads_per_block,
+            "MaxThreadsPerMultiProcessor": info.max_threads_per_mp,
+            "SharedMemPerBlock": info.max_shared_mem_per_block,
+            "SharedMemPerMultiprocessor": info.shared_mem_per_mp,
+            "RegsPerBlock": info.regs_per_block,
+            "Integrated": int(info.is_integrated),
+            "IsLargeBar": int(info.is_large_bar),
+            "CanMapHostMemory": int(info.can_map_host_memory),
+            "ConcurrentKernels": int(info.concurrent_kernels),
+            "CooperativeLaunch": int(info.cooperative_launch),
+            "AsyncEngineCount": int(info.async_engine_count),
+            "UnifiedAddressing": int(info.unified_addressing),
+            "MemoryPoolsSupported": int(info.memory_pools_supported),
+        })
+        return props
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, Device) and self.id == other.id
@@ -805,11 +838,11 @@ class Stream:
         rt = get_runtime()
         rt.check(rt.hip.hipStreamBeginCapture(ctypes.c_void_p(self.ptr), int(mode)), "hipStreamBeginCapture")
 
-    def end_capture(self) -> int:
+    def end_capture(self) -> "Graph":
         rt = get_runtime()
         g = ctypes.c_void_p()
         rt.check(rt.hip.hipStreamEndCapture(ctypes.c_void_p(self.ptr), ctypes.byref(g)), "hipStreamEndCapture")
-        return g.value or 0
+        return Graph(g.value or 0)
 
     def __del__(self):
         if getattr(self, "_owned", False) and getattr(self, "ptr", 0):
@@ -821,6 +854,59 @@ class Stream:
 
 
 Stream.null = Stream(null=True)
+
+
+class Graph:
+    """Drop-in for `cupy.cuda.Graph`: a captured stream graph, instantiated once
+    and launched as one call.
+
+    CuPy's `Stream.end_capture()` returns this object, not the raw hipGraph_t
+    handle. Kindi's nanbeige engine calls `graph.launch(stream)` on it
+    (kindi/nanbeige.py:797), and the shim used to return an int there - the
+    dense kq engine loaded 42 layers and then died with
+    `'int' object has no attribute 'launch'` before the first token.
+    """
+
+    def __init__(self, graph: int = 0):
+        self.graph = int(graph or 0)
+        self.exec = 0
+
+    def instantiate(self, flags: int = 0) -> int:
+        del flags
+        if not self.exec and self.graph:
+            rt = get_runtime()
+            ex = ctypes.c_void_p()
+            rt.check(
+                rt.hip.hipGraphInstantiate(ctypes.byref(ex), ctypes.c_void_p(self.graph), None, None, 0),
+                "hipGraphInstantiate",
+            )
+            self.exec = ex.value or 0
+        return self.exec
+
+    def launch(self, stream: Optional["Stream"] = None) -> None:
+        ex = self.instantiate()
+        rt = get_runtime()
+        st = stream.ptr if stream is not None else 0
+        rt.check(rt.hip.hipGraphLaunch(ctypes.c_void_p(ex), ctypes.c_void_p(st)), "hipGraphLaunch")
+
+    def __del__(self):
+        try:
+            rt = get_runtime()
+        except Exception:
+            return
+        if getattr(self, "exec", 0):
+            self.exec = 0
+            try:
+                rt.hip.hipGraphExecDestroy(ctypes.c_void_p(self.exec or 0))
+            except Exception:
+                pass
+        if getattr(self, "graph", 0):
+            g = self.graph
+            self.graph = 0
+            try:
+                rt.hip.hipGraphDestroy(ctypes.c_void_p(g))
+            except Exception:
+                pass
 
 
 def get_current_stream() -> Stream:
@@ -2434,6 +2520,7 @@ def install_cupy_shim(force: bool = False) -> types.ModuleType:
     cuda_mod.Device = Device  # type: ignore[attr-defined]
     cuda_mod.Stream = Stream  # type: ignore[attr-defined]
     cuda_mod.Event = Event  # type: ignore[attr-defined]
+    cuda_mod.Graph = Graph  # type: ignore[attr-defined]
     cuda_mod.get_current_stream = get_current_stream  # type: ignore[attr-defined]
     cuda_mod.get_elapsed_time = get_elapsed_time  # type: ignore[attr-defined]
     cuda_mod.MemoryPointer = MemoryPointer  # type: ignore[attr-defined]

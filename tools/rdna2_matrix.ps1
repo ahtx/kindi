@@ -86,6 +86,27 @@ Step "k2-horizon-36b" "hip_moe\test_k2horizon.py" @{
     KINDI_IDS = "760,6511,314"; KINDI_CTX = "1024"
 } "36B A4B MoVA (V is a routed expert set)"
 
+# ---- dense kq and ternary packs (through the CuPy shim) --------------------
+# Both engines need a pack (a manifest for the dense one, ~500 MB for ternary):
+#   python -m kindi convert E:\MiniCPM5-2B-Q4_K_M.gguf --out $TEMP\opencode\pack_minicpm5
+#   python -m kindi convert E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf --out $TEMP\opencode\pack_bonsai2b
+# They run through `python -m kindi_hip`, which installs the pure-Python CuPy
+# shim over HIP; the raw `kindi` CLI rejects them with "runs only on an NVIDIA
+# GPU" because CuPy is not installed (and does not have to be).
+$packs = Join-Path $env:TEMP "opencode"
+foreach ($pair in @(
+        @("dense-minicpm5-2b", "pack_minicpm5", "MiniCPM5-2B Q4_K_M, dense kq engine"),
+        @("ternary-bonsai-2b", "pack_bonsai2b", "Ternary-Bonsai-2 2B PTQ1_0, ternary engine"))) {
+    $pk = Join-Path $packs $pair[1]
+    if (Test-Path (Join-Path $pk "kindi_pack.json")) {
+        Step $pair[0] "-m kindi_hip --pack `"$pk`" --ctx 1024 bench" @{} $pair[2]
+    } else {
+        Write-Host ("=== {0} ({1}) ===`n  SKIP: no pack at {2} (see the convert lines above)" -f $pair[0], $pair[2], $pk)
+        Add-Content $summary ("=== {0} {1} ===`nSKIP: no pack at {2}" -f $pair[0], $pair[2], $pk)
+        Add-Content $summary ""
+    }
+}
+
 Write-Host ""
 Write-Host ("summary: " + $summary)
 Get-Content $summary

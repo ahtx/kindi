@@ -224,10 +224,19 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
       plus the 110.6 GB Engram table.
 - [ ] `qwen3moe` (Coder-53B): no file on this host - record as untested, or fetch
       one and smoke it.
-- [ ] Ternary Bonsai / Bitnet and dense `kq`: not smoked through the matrix yet
-      (`tools/rdna2_matrix.ps1` has no rows for them).
-- [ ] Gate: `docs/RDNA2-SUPPORT.md` shows a row per family with a status and a
-      command.
+- [x] Ternary Bonsai and dense `kq` are smoked through the matrix now, through
+      `python -m kindi_hip` (the pure-Python CuPy shim over HIP). Two shim bugs
+      had to be fixed first, both fatal before the first token:
+      `Device.attributes` returned `getDeviceProperties` field names where
+      `kindi/nanbeige.py:357` reads the `cudaDevAttr` enum form
+      (`KeyError: 'MemoryClockRate'`), and `Stream.end_capture()` returned the
+      raw `hipGraph_t` int where `kindi/nanbeige.py:797` calls
+      `graph.launch(stream)` (`AttributeError: 'int' object has no attribute
+      'launch'`). Measured, ctx 1024: MiniCPM5-2B (dense kq) 135.2 tok/s write /
+      520.5 tok/s read; Ternary-Bonsai-2 2B 248.1 tok/s write / 377.5 tok/s read
+      (exact head), 11,238 MiB free. Both rows are in `tools/rdna2_matrix.ps1`.
+- [x] Gate: `docs/RDNA2-SUPPORT.md` shows a row per family with a status and a
+      command; nine family rows load and decode on this card.
 
 ---
 

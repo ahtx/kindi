@@ -11,7 +11,7 @@ decode, does it exit clean. Throughput at depth lives in
 | card | AMD Radeon RX 6700 XT, gfx1031, 40 CU, 12 GiB, wave32, no WMMA |
 | runtime | HIP 7.16.26332, driver 71626332 |
 | host | Ryzen 5 5600X, 47.9 GiB RAM, Windows |
-| smokes | 3-token prompt, 2 generated tokens, ctx 1024, `KINDI_MODE=plan` |
+| smokes | 3-token prompt, 2 generated tokens, ctx 1024, `KINDI_MODE=plan` (MoE families); `kindi bench`, ctx 1024 (dense/ternary packs, through `kindi_hip`) |
 
 ## Status
 
@@ -26,13 +26,42 @@ decode, does it exit clean. Throughput at depth lives in
 | **k2-horizon** | `K2-Horizon-MoVA-36B-A4B-Q4_K_M` | **works** | top5 sane, 3/3 positions |
 | **deepseek4** | `DeepSeek-V4-Flash-0731-K160-IQ2XXS...` (53.5 GB) | **works** | 0.13 s/token prefill, 0.16-0.28 decode |
 | **inkling2_loop** | `Inkling-2-Mini-GSQ-RCO-IQ3_S` | **FAILS on GPU** | see below |
-| ternary Bonsai / Bitnet | packs under `~/.kindi` | not smoked here | documented in BENCHMARKS_AMD.md |
-| dense kq (MiniCPM5, Qwen2.5) | `MiniCPM5-2B-Q4_K_M` | not smoked here | dense `kq` engine |
+| **dense kq** | `MiniCPM5-2B-Q4_K_M` (1.45 GB) | **works** (`kindi_hip`) | 520.5 tok/s read (512-token prompt), 135.2 tok/s write |
+| **ternary Bonsai** | `Ternary-Bonsai-2-2B-PTQ1_0` (0.40 GB) | **works** (`kindi_hip`) | 377.5 tok/s read, 248.1 tok/s write (exact head), 11,238 MiB free |
+| ternary Bitnet | `Bitnet-SmolLM-135M`, `bitnet-b1.58-2B-4T` | not smoked | same pack engine as Bonsai |
 | qwen3moe (Coder53) | no file on disk | untested | needs a Coder53 GGUF |
 | **deepseek41** | `C:\models` shards | **builds + loads on Windows** | `windows_port.h` shims; running needs the 110 GB engram (untested) |
 
-Seven of eight families with weights on disk load and decode. The one GPU
-failure and the one blocked family are below, with what is known.
+Nine family rows now load and decode on this card; the one GPU failure and the
+one blocked family are below, with what is known.
+
+### The dense kq and ternary engines: run them through `kindi_hip`
+
+`python -m kindi bench` refuses with *"the Nanbeige backend runs only on an
+NVIDIA GPU (KINDI_DEVICE=cpu is set or CuPy is missing)"* because CuPy is not
+installed. It does not have to be: `kindi_hip.cupy_shim` is a pure-Python drop-in
+for `cupy`, `cupy.cuda.*` and `cupy_backends` backed directly by HIP, and
+`python -m kindi_hip <any kindi subcommand>` installs it and delegates. Two gaps
+in that shim blocked both engines, and both are fixed:
+
+| bug | symptom | fix |
+|---|---|---|
+| `Device.attributes` returned `getDeviceProperties` field names | `KeyError: 'MemoryClockRate'` in `kindi/nanbeige.py:357` | return the CuPy `cudaDevAttr` enum names (`MultiProcessorCount`, `MemoryClockRate`, `GlobalMemoryBusWidth`, ...) plus the field names |
+| `Stream.end_capture()` returned the raw `hipGraph_t` as an int | `AttributeError: 'int' object has no attribute 'launch'` at `kindi/nanbeige.py:797` | return a `cupy.cuda.Graph` object that instantiates on first `launch(stream)` and destroys in `__del__` |
+
+Both were real: the model loaded 42 layers and then failed before the first
+token. Measured after the fixes, `ctx 1024`, one card:
+
+```
+MiniCPM5-2B (dense kq)   loaded 42 layers 0.9 s   write 135.20 tok/s   read 520.5 tok/s (512-token prompt)
+Ternary-Bonsai-2 2B      pack 506 MB, 24.0 s      write 248.1 tok/s    read 377.5 tok/s (exact head)
+```
+
+These two engines are the *positive* control for the MoE port: at 0.41 GB of
+5-trit weights per token, 248 tok/s is about 99 GB/s effective against the
+measured 160 GB/s D2D ceiling, and the ternary read is ~150 GB/s. The dense and
+ternary paths already work near the card's limit; the MoE port (1-3%) is the
+outlier, not the hardware.
 
 ## deepseek41: builds on Windows now
 
@@ -224,6 +253,19 @@ One log per model under `%TEMP%\opencode\rdna2\`, the pass/fail summary in
 `matrix.txt`. Override a single step by running its script with the env it
 lists; the smoke is deliberately tiny (3 prompt tokens, 2 generated) so the
 whole matrix is minutes rather than an afternoon.
+
+The dense and ternary rows run through `kindi_hip` (the CuPy shim), not the raw
+`kindi` CLI, and need a pack first:
+
+```
+python -m kindi convert E:\MiniCPM5-2B-Q4_K_M.gguf          --out %TEMP%\opencode\pack_minicpm5
+python -m kindi convert E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf  --out %TEMP%\opencode\pack_bonsai2b
+python -m kindi_hip --pack %TEMP%\opencode\pack_minicpm5 --ctx 1024 bench
+python -m kindi_hip --pack %TEMP%\opencode\pack_bonsai2b --ctx 1024 bench
+```
+
+Both steps are in `tools/rdna2_matrix.ps1` and skip cleanly when the pack is
+absent.
 
 ## What a 6700 XT owner needs
 
