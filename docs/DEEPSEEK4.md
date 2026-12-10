@@ -1553,3 +1553,15 @@ second selection, so admission never fires and eviction never chooses. At this
 residency the policy question is moot; the CPU policy test (e01cbf4) covers the
 mechanics, and a meaningful comparison needs a residency the 12 GB card cannot
 give (the dense trunk takes 8.77 GB). LFU stays opt-in and unclaimed.
+
+## k staircase (code prompt, 16 tokens): k=2 is the efficient point
+
+k=2: 2.23 tok/s, 2 accepted (100% of drafts), verify 1.08 s
+k=4: 2.26 tok/s, 2 accepted (50%), verify 2.31 s
+k=8: 2.08 tok/s, 2 accepted (25%), verify 2.83 s
+
+The same 15 ids come out at every k (exactness holds), but the accepted
+count does not grow with k: the suffix drafter yields ~2 acceptable tokens
+on this prompt. Larger k is pure verify overhead - so tree verification is
+not worth building until the drafter improves (the HyperDFlash pre-collapse
+residual idea), and the default k should stay small.
