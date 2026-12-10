@@ -239,7 +239,12 @@ class Model(object):
         self.eps = g("attention.layer_norm_rms_epsilon")
         self.n_exp, self.n_used = g("expert_count"), g("expert_used_count")
         # Flash-Next's shipped routing counts are for its 512 experts; Qwen4-35B-A3B (256) has its own file, when made
-        self.usage_file = "qwen4exp-experts.json" if self.n_exp == 512 else "qwen4moe-experts.json"
+        # 256-expert qwen4exp (Qwen4-35B-A3B) ships qwen4-experts.json (40
+        # layers x 256); the qwen4moe-experts.json name this used to ask for
+        # never existed in the tree, so Usage.load found nothing and placement
+        # fell back to uniform -- which is the 3.9 tok/s cold path, not a
+        # kernel problem. 512 experts (qwen4exp-flash-next) keep their file.
+        self.usage_file = "qwen4exp-experts.json" if self.n_exp == 512 else "qwen4-experts.json"
         self.hc = g("hyper_connection.count")
         self.ssm_groups, self.ssm_state = g("ssm.group_count"), g("ssm.state_size")
         self.ssm_heads = g("ssm.time_step_rank")
