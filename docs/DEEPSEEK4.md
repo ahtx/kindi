@@ -915,3 +915,32 @@ Evidence (512 tokens, chunk 8, identical command twice):
 
 Both runs also reproduce the clean pre-indexer tail exactly, so the earlier
 74->73 / 71->1171 drift was this corruption, not the indexer.
+
+## Indexer active beyond ncomp=512 (4096 tokens, measured)
+
+4096 tokens, chunk 8, `--maxpos 65536`, deterministic xstore path:
+
+    indexer: 42945 selections of top-512        (tokens 2047..4095 x 21 ratio-4 layers)
+    rfail 0, fallbacks 0, miss 16396, bytes 116251 MB
+
+Attention seconds per 8-token chunk (nk = compressed slots on a ratio-4 layer):
+
+| pos | nk | attention/chunk | mode |
+|-----|----|-----------------|------|
+| 511 | 128 | 0.28 | full attention |
+| 1023 | 256 | 0.28 | full |
+| 2040 | 510 | 0.32 | full |
+| 2048 | 513 | 0.38 | **selection active** |
+| 2560 | 641 | 0.31 | selection |
+| 3071 | 768 | 0.40 | selection |
+| 4095 | 1024 | 0.30 | selection |
+
+Attention is now **bounded** (~0.30-0.40 s per chunk) while the compressed
+cache doubles from 512 to 1024 slots. The earlier 0.79-0.84 s figures were the
+host-side top-k readback, removed by `k160_topk` (device, bit-identical to the
+host path). At 64K (nk = 16384) the attended rows stay capped at 128 + 512
+instead of 128 + 16384 - a 25x reduction in attention work.
+
+Wall clock: 4096 tokens in ~18 min = **3.7 tok/s prefill**, still dominated by
+the expert path (upload 0.79 s + moe 1.84 s per 8-token chunk) rather than
+attention (0.30 s).
