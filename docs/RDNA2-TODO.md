@@ -55,12 +55,12 @@ Note the half layout: the first 16 values come from the low nibbles and the
 
 ## P0-2 - Mailbox pass deadlocks at layer 38
 
-- [ ] `KINDI_QXG_PASS=1` runs 38 of 40 layers, then
-      `mailbox pass: layer 38 failed or timed out` (the worker waits for a
-      `posted == seq` that the card never writes; `ma_box_serve_pass(... 60.0)`).
-- [ ] Find why the card stops posting at layer 38: dump `posted`/`done` per layer
-      for one step, or run with 39 layers to see whether it is index- or
-      content-dependent.
+- [x] The pass graph posts for every layer unconditionally, so the failure is
+      either an early-stopped replay or a missed post - indistinguishable from
+      outside. `KINDI_QXG_PASS_DEBUG=1` now dumps each layer's posted/done
+      mailbox words after the timeout (`bc2a82a`).
+- [ ] Next run with `KINDI_QXG_PASS=1 KINDI_QXG_PASS_DEBUG=1` names which layer
+      stopped posting and whether the words are stale or never written.
 - [ ] Gate: a decode step completes with `PASS=1`, and its tokens equal the
       no-pass run.
 - [ ] Payoff: the CPU expert time (25-33 ms/token) is currently additive to the
