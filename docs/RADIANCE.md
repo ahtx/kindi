@@ -41,6 +41,43 @@ seen with an explicit RDNA2 kernel library.
   host-streamed KV (`KV-STREAMING.md`) and YaRN. Their int8-KV KL above is the
   number our f16 gate should be compared with.
 
+## Name collision: `ucb-bar/radiance` is a chip-design platform
+
+There is a second project called Radiance:
+[ucb-bar/radiance](https://github.com/ucb-bar/radiance), Apache-2.0/Berkeley
+licenses, 1,937 commits. It is **not** an inference engine. It is a Chipyard-based
+SoC for GPU/NPU research:
+
+- **Muon**, a clean-slate SIMT core: 16-wide warp, 8 warp slots, 128
+  architectural registers per thread (ISA allows 256), 4 source operands per
+  instruction, predication; 4 KiB L0I, 16 KiB L0D per core, 64 KiB L1 per
+  cluster, 512 KiB L2, 128 KiB SMEM per cluster; 1 warp-inst/cycle and
+  0.5 FP32 FLOP/thread/cycle.
+- **Neutrino**, task-orchestration instructions in the ISA (`nu.invoke`,
+  `nu.payload`, `nu.complete`) with dependency counters - a hardware work queue.
+- Chipyard/Chisel RTL, simulated with VCS and the Cyclotron memory model,
+  targeting FPGA prototyping or an ASIC shuttle.
+
+What that means:
+
+- It **can** host an NPU: Chipyard is designed for adding accelerators (RoCC
+  coprocessors or TileLink peripherals with DMA), and Radiance supplies the SoC,
+  memory hierarchy and orchestration around them. That is a legitimate
+  months-long hardware project: Linux + Chisel/Verilator/VCS, an FPGA with HBM
+  (or a shuttle), plus a compiler/runtime for the Muon ISA.
+- It **cannot** make this card faster or run our GGUF models. At ~1 GHz and
+  0.5 FP32 FLOP/thread/cycle the core is orders of magnitude below the 6700 XT,
+  and there is no ROCm, HIP or Windows path.
+- What is borrowable **today** is the reasoning, not the code: 256 registers and
+  4-operand instructions exist to hold large per-thread GEMM tiles (the same
+  trade the Codeberg `libr2d` makes with 32 accumulators per lane), and the
+  Neutrino task model is the hardware version of batching many expert copies per
+  submission instead of one launch each.
+
+Do not confuse the two when reading links: the Codeberg engine (`libr2d`,
+`rad-kbench`, `.rad` containers) is the one that runs on gfx1031.
+
+
 ## What to borrow, in order
 
 1. **The metric** (analysis only, no code): report median, tail, top-1 and

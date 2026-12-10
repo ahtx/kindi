@@ -202,6 +202,18 @@ extern "C" __global__ void k160_row_write(void* dst, const float* src, int row, 
     else ((float*)dst)[o] = src[i];
 }
 
+/* src[t][8][4096] -> dst[8][T][4096]: the batched o-projection reads one contiguous
+   4096-wide slab per wo_a group (k160_attn writes one 32768-wide row per token). */
+extern "C" __global__ void k160_repack_o(const float* src, float* dst, int T) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long per = (long long)T * 4096;
+    if (i >= per * 8) return;
+    const long long gi = i / per;
+    const long long rem = i - gi * per;
+    const long long t = rem / 4096;
+    dst[i] = src[t * 32768 + gi * 4096 + (rem & 4095)];
+}
+
 /* compressor slot update: score[slot] = cg + ape; kv[slot] = ck */
 extern "C" __global__ void k160_comp_write(float* kv, float* score, const float* ck,
                                            const float* cg, const float* ape, int slot, int w) {

@@ -729,18 +729,51 @@ class DevEngine(ResidentEngine):
                 # one T-row GEMM per wo_a group and one for wo_b. hc_post stays
                 # per token, after y exists for every token.
                 to = time.perf_counter()
-                v["og"][:] = v["o"].reshape(T, 8, 4096).transpose(1, 0, 2).reshape(-1)
+                OD = os.environ.get("KINDI_DSV4_O_DEBUG") == "1"
+                if os.environ.get("KINDI_DSV4_O_SYNC") == "1":
+                    cp.cuda.Stream.null.synchronize()
+                _n = T * NH * HD
+                L.fn("k160_repack_o")(((_n + 255) // 256,), (256,), A(v["o"], v["og"], np.int32(T)))
+                if os.environ.get("KINDI_DSV4_O_DUMP") == "1" and l == 0:
+                    dd = os.path.join(os.environ.get("TEMP", "."), "opencode")
+                    np.save(os.path.join(dd, "dbg_o.npy"), cp.asnumpy(v["o"]))
+                    np.save(os.path.join(dd, "dbg_og.npy"), cp.asnumpy(v["og"]))
+                    print("o dump T=%d o %s og %s ptr %d/%d" % (T, v["o"].shape, v["og"].shape,
+                          v["o"].data.ptr, v["og"].data.ptr), flush=True)
+                if os.environ.get("KINDI_DSV4_O_SYNC") == "2":
+                    cp.cuda.Stream.null.synchronize()
+                t_rp = time.perf_counter()
+                if OD:
+                    cp.cuda.Stream.null.synchronize()
                 K.q8_into(v["og"], T * NH * HD, v["qo"], v["so"], v["ao"])
+                t_q8 = time.perf_counter()
+                if OD:
+                    cp.cuda.Stream.null.synchronize()
                 for gi in range(8):
                     K.gemmT8B(wo_a[gi * 1024 * rb:], 1024, 4096,
                               v["qo"][gi * T * 4096:], v["so"][gi * T * 128:],
                               v["oa"][gi * 1024:], T, 8192)
+                t_ga = time.perf_counter()
+                if OD:
+                    cp.cuda.Stream.null.synchronize()
                 K.q8_into(v["oa"], T * 8192, v["qoa"], v["soa"], v["aoa"])
+                t_qb = time.perf_counter()
+                if OD:
+                    cp.cuda.Stream.null.synchronize()
                 K.gemmT8B(wo_b, 4096, 8192, v["qoa"], v["soa"], v["y"], T, 4096)
+                t_wb = time.perf_counter()
+                if OD:
+                    cp.cuda.Stream.null.synchronize()
                 for t in range(T):
                     L.fn("k160_hc_post")(((HC * H + 255) // 256,), (256,), A(
                         v["y"][t * H:], Dh[t * HC * H:], v["post"][t * HC:],
                         v["comb"][t * HC * HC:], Dh2[t * HC * H:], H, HC))
+                if OD:
+                    cp.cuda.Stream.null.synchronize()
+                    print("o parts L%d: repack %.2f q8 %.2f gemm %.2f q8b %.2f wo_b %.2f hc %.2f ms"
+                          % (l, 1e3 * (t_rp - to), 1e3 * (t_q8 - t_rp), 1e3 * (t_ga - t_q8),
+                             1e3 * (t_qb - t_ga), 1e3 * (t_wb - t_qb),
+                             1e3 * (time.perf_counter() - t_wb)), flush=True)
                 lap("o", to)
             # ---- FFN: batched across the chunk
             # PROMPT_SKIP: past layer L only the last 128 rows need the experts (older

@@ -314,13 +314,30 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
       3.05 GB per token at T=1, read once per 160 tokens when batched.
       Submission is 10.0 ms of the 11.7 - the launch count (387/token) dominates
       at T=1, and batching drops it to 19 launches per chunk/layer.
-- [ ] Implement: attention keeps writing `v["o"]` per token, then a repack to
-      group-major, one `q8_into` per group over T rows, 8 `gemmT8B` with T,
-      `wo_b` with T, and `hc_post` per token afterwards (same arithmetic order).
+- [x] In-situ split, 160-token chunk, `--chunk 160` (ids 100..259, xs 4):
+      baseline `attn 11.53 s [q 1.24 kv 0.51 comp 0.50 idx 0.40 core 0.33 o 2.06]`,
+      i.e. **12.9 ms/token in the o-projection**, matching the isolated 11.7 ms.
+      Total was I/O-bound on the cold run (`read_s 15.9`, 15,525 failed reads).
+- [x] Batched implementation (`KINDI_DSV4_O_BATCH=1`): group-major repack, one
+      q8 pass over T rows, 8 T-row `gemmT8B`, one `wo_b`, `hc_post` per token.
+      With the CuPy repack the logits are **bit-identical to the baseline**
+      (`array_equal` true, max|diff| 0.0, 160/160 positions).
+- [x] Per-part breakdown at T=16 (`KINDI_DSV4_O_DEBUG=1`), per layer:
+      repack 8.0 ms with the CuPy transpose, q8 0.12, gemm 0.31, q8b 0.40,
+      wo_b 0.09, hc_post 0.93. The GEMMs are as cheap as predicted; the CuPy
+      repack was 26x them.
+- [x] A HIP repack kernel (`k160_repack_o` in `dsv4_layer.cu`) replaces the CuPy
+      transpose: the `o` split falls from 2.06 s to 0.20-0.25 s per chunk
+      (12.9 -> ~1.5 ms/token). Its output buffer is exact (verified against the
+      transpose at T=16 and T=160).
+- [ ] **Open**: with the HIP repack the T=160 logits differ from the baseline
+      (159/160 positions, max|diff| 4.96) even though the repacked buffer is
+      exact; the CuPy-repack version is bit-identical. A pre-repack and a
+      post-repack `Stream.null.synchronize()` do not change it, so it is not a
+      simple host-visible race. Suspect the two kernel modules launch on
+      different streams; `KINDI_DSV4_O_BATCH` stays off until it is settled.
 - [ ] Gate: bit-identical logits against `%TEMP%\opencode\obase.npy`
-      (160 positions, already dumped), then tok/s. `gemmT8B` is documented as
-      bit-equal to `gemmT8`, and the quantization blocks (32) never cross the
-      4096 group boundary, so a bit-identical result is expected.
+      (160 positions) with the HIP repack, then tok/s.
 
 ---
 
