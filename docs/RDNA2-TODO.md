@@ -120,7 +120,17 @@ chunk instead of 11.9 s of CPU.
 
 ---
 
-## P1-3 - Host-RAM guard (the machine-hygiene fix)
+## P1-3 - Host-RAM guard (the machine-hygiene fix) - code landed, gate open
+
+- [x] `KINDI_HOST_GB` caps the CPU pool's resident expert bytes, computed from
+      the plan (host experts per layer × bytes per expert), a warning by default
+      and a refusal with `KINDI_HOST_STRICT=1`; the message names the knobs
+      (`KINDI_QXG_RESERVE_GB`, the context, the cap). `391eced`.
+- [ ] Gate: a run with `KINDI_HOST_GB=8 KINDI_HOST_STRICT=1` refuses with the
+      reason on a 21 GB model, and a run with a large cap reports the number
+      instead of the machine going sluggish.
+- [ ] Optional next: make the *default* the installed RAM minus a 16 GB
+      headroom, so no one has to know the variable exists.
 
 - [ ] Bound the engine's host memory, not a lock call: a load parks ~20.1 GB in
       the CPU expert pool ("RAM 51.5 GB, 20.1 GB page-locked (experts + tables)")
@@ -144,11 +154,16 @@ affinity, used by `moe_cpu.c`, `qx_cpu.c`, `xstore.c`, `fncpu.c`,
 
 ## P1-4 - Support-matrix gaps
 
+- [x] `deepseek41`: **builds and loads on Windows now** (`391eced`). Added the
+      dlfcn/dirent/mincore/SCHED_IDLE shims to `kindi/windows_port.h`, the
+      Windows include branch in `dsv41_cpu.c`, and the Driver build in
+      `dsv41.py` (no `-fPIC`/`-ldl`, `-static`). All four translation units
+      compile, the DLL links with no missing symbols, and
+      `kindi.dsv41.lib()` loads it.
+- [ ] `deepseek41` **running** is still untested: needs the 40 GB Coder shards
+      plus the 110.6 GB Engram table.
 - [ ] `qwen3moe` (Coder-53B): no file on this host - record as untested, or fetch
       one and smoke it.
-- [ ] `deepseek41`: blocked by the POSIX-only engine (`kindi/dsv41_cpu.c` needs
-      `sys/mman.h`/pthread). Needs a Windows shim (mmap/madvise/pread through
-      `CreateFileMapping`) or a Linux host.
 - [ ] Ternary Bonsai / Bitnet and dense `kq`: not smoked through the matrix yet
       (`tools/rdna2_matrix.ps1` has no rows for them).
 - [ ] Gate: `docs/RDNA2-SUPPORT.md` shows a row per family with a status and a
