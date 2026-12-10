@@ -175,15 +175,21 @@ class ResidentEngine(BaseEngine):
             except Exception:
                 dense += n * 4
         _, total = cp.cuda.runtime.memGetInfo()
-        reserve = int(float(os.environ.get("KINDI_EXPERT_CACHE_RESERVE_MB", "0")) * 1e6)
-        if reserve <= 0:
-            reserve = dense + 1024 * 10 ** 6
-        cap = max(per, int(total) - reserve)
+        budget = int(float(os.environ.get("KINDI_VRAM_BUDGET_MB", "0")) * 1e6)
+        if budget > 0:
+            # keep the whole process under a total VRAM target: the dense trunk is
+            # fixed, 512 MB covers KV + workspaces, everything else is the cache
+            cap = max(per, budget - dense - 512 * 10 ** 6)
+            print("expert VRAM cache: total budget %d MB -> cache %d MB (dense %.2f GB)"
+                  % (budget // 10 ** 6, cap // 10 ** 6, dense / 1e9), flush=True)
+        else:
+            reserve = int(float(os.environ.get("KINDI_EXPERT_CACHE_RESERVE_MB", "0")) * 1e6)
+            if reserve <= 0:
+                reserve = dense + 1536 * 10 ** 6
+            cap = max(per, int(total) - reserve)
         if want > cap:
-            print("expert VRAM cache: capping %d MB -> %d MB (%.1f GB card, %.2f GB dense, "
-                  "%.2f GB reserved)"
-                  % (want // 10 ** 6, cap // 10 ** 6, total / 1e9, dense / 1e9,
-                     reserve / 1e9), flush=True)
+            print("expert VRAM cache: capping %d MB -> %d MB (%.1f GB card, %.2f GB dense)"
+                  % (want // 10 ** 6, cap // 10 ** 6, total / 1e9, dense / 1e9), flush=True)
             want = cap
         self._xcn = max(1, want // per)
         self._xcb = {"g": cp.zeros(self._xcn * rg, cp.uint8),
@@ -196,7 +202,29 @@ class ResidentEngine(BaseEngine):
         self._xcfill = 0
         self._xcnoadmit = 0
         self._xchit = self._xcmiss = 0
+        # per-layer frequency pinning (KINDI_HOT=1): count real decode selections,
+        # then keep each layer's top-N resident for the rest of the run
+        self._xpin = {}
+        self._xpres = set()
+        self._xtok = 0
+        self._xrepin = int(os.environ.get("KINDI_HOT_REPIN", "32"))
+        self._xhot = os.environ.get("KINDI_HOT", "0") == "1"
         print("expert VRAM cache: %d slots (%.0f MB)" % (self._xcn, self._xcn * per / 1e6), flush=True)
+
+    def _xpin_build(self):
+        """Pin each layer's most-selected experts to its own slot block."""
+        n = self.c["n_layer"]
+        per = max(1, self._xcn // n)
+        pin = {}
+        for l in range(n):
+            rows = [(c, e) for (ll, e), c in self._xccnt.items() if ll == l]
+            rows.sort(reverse=True)
+            for rank, (c, e) in enumerate(rows[:per]):
+                pin[(l, e)] = l * per + rank
+        self._xpin = pin
+        self._xpres = set()
+        print("hot set: pinned %d experts (%d/layer) after %d decode steps"
+              % (len(pin), per, self._xtok), flush=True)
 
     def _upload_experts(self, l, ids):
         """six experts (route order) -> gate/up/down device slabs: 3 parallel host copies
@@ -223,11 +251,40 @@ class ResidentEngine(BaseEngine):
         tot_g = rg * nt
         tot_d = rd * nt
         if self._xcb is not None and nt <= self._xcn:
-            # VRAM expert cache: an expert enters VRAM only on its second selection
-            # (one-shot experts go straight into the slab), a hit is a D2D copy, and
-            # an eviction reuses the evicted key's own slot.
             slots, state = [], []          # state: "hit" | "fill" | "slab"
-            for eid in ids:
+            if self._xhot:
+                # hot set: count the real decode selections, pin the top-N per
+                # layer once, then keep them resident (no cross-layer eviction)
+                if l == 0:
+                    self._xtok += 1
+                if nt <= self.c["topk"]:
+                    if len(self._xccnt) > 200000:
+                        self._xccnt.clear()
+                    for eid in ids:
+                        key = (l, eid)
+                        self._xccnt[key] = self._xccnt.get(key, 0) + 1
+                if not self._xpin and self._xtok >= self._xrepin:
+                    self._xpin_build()
+                for eid in ids:
+                    key = (l, eid)
+                    s = self._xpin.get(key)
+                    if s is None:
+                        slots.append(-1)
+                        state.append("slab")
+                    elif key in self._xpres:
+                        self._xchit += 1
+                        slots.append(s)
+                        state.append("hit")
+                    else:
+                        self._xpres.add(key)
+                        self._xcfill += 1
+                        slots.append(s)
+                        state.append("fill")
+            else:
+              # VRAM expert cache: an expert enters VRAM only on its second selection
+              # (one-shot experts go straight into the slab), a hit is a D2D copy, and
+              # an eviction reuses the evicted key's own slot.
+              for eid in ids:
                 key = (l, eid)
                 s = self._xcm.get(key)
                 if s is not None:

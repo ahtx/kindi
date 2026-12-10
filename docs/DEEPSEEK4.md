@@ -1245,3 +1245,41 @@ state) is what any speculative loop here must implement.
 The 1.22 GB `DeepSeek-V4-Flash-0731-K160-REAP-MTP-...gguf` is a plain MTP block
 (32 tensors, `dspark.stage_count 1`, no markov/selector tensors), so there is no
 extra DSpark head to enable; the 50% top-1 is the file's ceiling.
+
+## Memory split and the 31-experts/layer plan (measured)
+
+Exact bytes from the GGUF: one expert = **7.08 MB** (gate 2.16 + up 2.16 + down
+2.75), 160 experts/layer x 43 = **48.70 GB** of experts; one token's route is
+6 x 7.08 x 43 = **1.83 GB** of expert bytes. Dense trunk 8.77 GB, of which the
+F16 token embedding (1.06 GB) is already host-side (only a row is read per
+token) and the Q8 attention + output head (7.2 GB) is what actually sits in VRAM.
+
+That is why the current engine is at ~11.9 GB: 7.2 GB dense + 2.6 GB cache +
+overhead. The repo's own 31-experts/layer plan (commit dd2011b) reaches 9.5 GB of
+experts on the card only by putting the **dense trunk in RAM** - the opposite of
+what this engine does. With 12 GB there are two honest splits:
+
+| split | dense | expert cache | decode |
+|---|---|---|---|
+| dense on card (today) | 7.2 GB | 2.6-4 GB (~10-14/layer) | 3.5 tok/s |
+| dense on CPU, experts on card | 0 GB | ~9.5 GB (31/layer) | ~3 tok/s (CPU dense ~0.2-0.3 s/token) |
+| Q6 dense on card | ~5.0 GB | ~4.5 GB (~16/layer) | ~3.5 tok/s, quality gate |
+
+## Per-layer hot set (implemented, measured)
+
+`KINDI_HOT=1` counts real decode selections for `KINDI_HOT_REPIN` steps, then
+pins each layer's top-N to its own slot block. At 1.2 GB it rescues the cache
+(2.02 -> 2.50 tok/s, 100% of pinned selections hit); at 2.56 GB it loses to the
+adaptive LRU (3.17 vs 3.52) because 8/layer only covers ~48% of selections and
+the rest take the direct path. A predictor is not needed: the router output is
+already exact and free.
+
+## Speculative decode (suffix/trie)
+
+`speculate()` implements the DRAFTER-SPEC contract: suffix proposals over
+committed ids, one `verify` block, compare each draft with the preceding input
+position, checkpoint/restore the window ring + compressor/indexer rings on
+rejection, replay the accepted prefix. A 12-token run is token-exact (11/11);
+a 64-token run still diverges at id 49 (49/63), which is either the compressor
+ring rollback or batched-vs-serial logits and is under investigation. Speed is
+not yet a win: the proposer fires on 6 of 54 rounds on that prompt.

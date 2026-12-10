@@ -46,6 +46,24 @@ FD = 2048
 NE = 160
 
 
+def suffix_propose(history, k):
+    """Longest available suffix (4, 3, 2 ids) seen earlier; copy its continuation.
+
+    Newest occurrence first, per DRAFTER-SPEC's suffix mode. Rejected proposals
+    never enter `history`; the target remains the only authority."""
+    n = len(history)
+    for L in (4, 3, 2):
+        if n < L + 1:
+            continue
+        key = history[-L:]
+        for j in range(n - L - 1, -1, -1):
+            if history[j:j + L] == key:
+                cont = history[j + L:j + L + k]
+                if cont:
+                    return list(cont)
+    return []
+
+
 class DevEngine(ResidentEngine):
     def __init__(self, path, xstore_gb=28.0, maxpos=4096, verbose=True):
         super().__init__(path, xstore_gb=xstore_gb, verbose=verbose)
@@ -83,6 +101,9 @@ class DevEngine(ResidentEngine):
             self.row0.append(nrows)
             nrows += 128 + self.cap[l]
         self.Dcache = D(nrows * HD)
+        kv_mb = nrows * HD * 4 / 1e6
+        print("KV cache: %.1f MB fp32 at maxpos %d (f16 %.1f MB, rot4 ~%.1f MB), %d rows"
+              % (kv_mb, maxpos, kv_mb / 2, kv_mb / 9.14, nrows), flush=True)
         self._cs = {}
         self._ncomp = [0] * self.c["n_layer"]
         self.Dck = D(1024)
@@ -704,6 +725,103 @@ class DevEngine(ResidentEngine):
             return lgs, cp.asnumpy(Dh[:T * HC * H]).reshape(T, HC, H).copy()
         return lgs
 
+    def reset(self):
+        """Clear every piece of sequence state (KV, compressor, indexer)."""
+        self.Dcache[:] = 0
+        self._ncomp = [0] * self.c["n_layer"]
+        self._lid = {}
+        self._cs = {}
+        self.pos = 0
+
+    # ------------------------------------------------------- speculation ---
+    def _spec_snapshot(self):
+        """Checkpoint the state a rejected block must undo: the 128-row window
+        ring of every layer (a plain pos rewind leaves stale slots that later
+        tokens would read as older positions), the compressor ring, the indexer
+        ring, and the append counters."""
+        n = self.c["n_layer"]
+        if getattr(self, "_wsnap", None) is None:
+            self._wsnap = cp.empty(n * 128 * HD, cp.float32)
+        for l in range(n):
+            r0 = self.row0[l] * HD
+            self._wsnap[l * 128 * HD:(l + 1) * 128 * HD] = self.Dcache[r0:r0 + 128 * HD]
+        cs = {}
+        for l, st in self._cs.items():
+            a = self.attrs_d(l)
+            m = a["cn"] * a["cw"]          # cn = (1+ov)*ratio: the whole ring
+            cs[l] = (m, st["kv"][:m].copy(), st["score"][:m].copy())
+        lid = {l: (d["n"], d["kv"].copy(), d["score"].copy())
+               for l, d in self._lid.items()}
+        return dict(ncomp=list(self._ncomp), cs=cs, lid=lid)
+
+    def _spec_restore(self, s):
+        self._ncomp = list(s["ncomp"])
+        for l, (m, kv, sc) in s["cs"].items():
+            self._cs[l]["kv"][:m] = kv
+            self._cs[l]["score"][:m] = sc
+        for l, (n, kv, sc) in s["lid"].items():
+            d = self._lid[l]
+            d["n"] = n
+            d["kv"][:] = kv
+            d["score"][:] = sc
+        for l in range(self.c["n_layer"]):
+            r0 = self.row0[l] * HD
+            self.Dcache[r0:r0 + 128 * HD] = self._wsnap[l * 128 * HD:(l + 1) * 128 * HD]
+
+    def speculate(self, history, n_new, k, next_tok, pos0):
+        """Suffix-proposed speculative decode, target-verified.
+
+        history ends with the committed token at pos0-1 (next_tok is appended by
+        the caller before the first round). A block is [next_tok] + drafts; each
+        draft is compared with the target's argmax at the preceding input
+        position. On full acceptance the state is kept; otherwise it is restored
+        and the accepted prefix is replayed, so KV/compressor/indexer state is
+        exactly what a target-only run would have written.
+        """
+        out = []
+        stats = dict(rounds=0, drafts=0, accepted=0, replays=0, t_ver=0.0, t_prop=0.0,
+                     proposed=0)
+        while len(out) < n_new:
+            t0 = time.perf_counter()
+            drafts = suffix_propose(history, k)
+            stats["t_prop"] += time.perf_counter() - t0
+            if not drafts:
+                self.pos = pos0
+                t = int(torch.argmax(self.forward(next_tok)))
+                out.append(t)
+                history.append(t)
+                next_tok = t
+                pos0 += 1
+                stats["rounds"] += 1
+                continue
+            snap = self._spec_snapshot()
+            self.pos = pos0
+            stats["proposed"] += 1
+            t1 = time.perf_counter()
+            logits = self.verify([next_tok] + drafts)
+            a = 0
+            while a < len(drafts) and int(torch.argmax(logits[a])) == drafts[a]:
+                a += 1
+            extra = int(torch.argmax(logits[a]))
+            if a < len(drafts):
+                # checkpoint-replay: undo the block, write only the accepted prefix
+                self._spec_restore(snap)
+                self.pos = pos0
+                lg2 = self.verify([next_tok] + drafts[:a])
+                extra = int(torch.argmax(lg2[a]))
+                stats["replays"] += 1
+            stats["t_ver"] += time.perf_counter() - t1
+            out.extend(drafts[:a])
+            history.extend(drafts[:a])
+            out.append(extra)
+            history.append(extra)
+            next_tok = extra
+            pos0 += a + 1
+            stats["rounds"] += 1
+            stats["drafts"] += len(drafts)
+            stats["accepted"] += a
+        return out[:n_new], stats
+
     @staticmethod
     def _route_np(lg, bias, topk, route_scale):
         """R.route over T rows at once in numpy (softplus -> sqrt -> +bias -> top-k ->
@@ -816,7 +934,7 @@ def main():
         r"E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf"))
     ap.add_argument("--ids", default="100")
     ap.add_argument("--max", type=int, default=2)
-    ap.add_argument("--xs", type=float, default=28.0)
+    ap.add_argument("--xs", type=float, default=6.0)
     ap.add_argument("--maxpos", type=int, default=4096)
     ap.add_argument("--chunk", type=int, default=0)
     ap.add_argument("--dump", default="", help="save the per-position logits to this .npy")
