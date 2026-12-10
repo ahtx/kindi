@@ -390,6 +390,10 @@ class CardCache(object):
                         if copies is None:
                             copies = self._pinned_copies = []
                         copies.append(p)                      # keep the block alive for the run
+                        spans = getattr(self, "_copy_spans", None)
+                        if spans is None:
+                            spans = self._copy_spans = {}
+                        spans[a + lo] = (p, d.value, hi - lo)  # (host, device, bytes) of the copy
                         self._addr[a + lo] = (hi - lo, d.value)
                     continue
                 d = ctypes.c_void_p()
@@ -413,6 +417,19 @@ class CardCache(object):
             out.append(hit[0][1] + (h - hit[0][0]))
             nb.append(n)
         return out, nb
+
+    def pinned_span(self, h, nbytes):
+        """(host_ptr, device_ptr) for [h, h+nbytes) inside the pinned copy, or None.
+
+        The streaming path needs to read the bytes from PAGE-LOCKED memory. The
+        mapping itself cannot be pinned on this driver, so _pin keeps a pinned
+        copy of the same layout; this finds the copy that covers a byte range and
+        returns both addresses (host for a CPU read, device for a DMA source)."""
+        for lo, (p, d, sz) in getattr(self, "_copy_spans", {}).items():
+            if lo <= h and h + nbytes <= lo + sz:
+                off = h - lo
+                return int(p.value) + off, int(d) + off
+        return None
 
     def note(self, l, ids):
         """the picks of layer l in this step (int32 array); the mailbox pass notes them in C instead"""

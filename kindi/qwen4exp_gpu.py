@@ -54,6 +54,13 @@ CARDGRAPH = os.environ.get("KINDI_QXG_CARDGRAPH", "1") != "0"
 # Per-layer host-stall instrumentation (KINDI_QXG_TIMING=1): the synchronous copies in the expert
 # path are the decode bottleneck on WDDM; these counters make the cost visible in Model.times.
 _TIMING = os.environ.get("KINDI_QXG_TIMING", "0") == "1"
+# KINDI_QXG_STAGE=1: stream a layer's non-resident experts into one reusable
+# staging buffer and run them through the SAME grouped kernels as the resident
+# ones, instead of computing them on the CPU. The bytes come from the pinned
+# copy (qwen4exp_cache._pin); nothing is allocated in the layer loop after the
+# first size, which is what the driver refused when the old ring asked for
+# 151 MB mid-run.
+STAGE = os.environ.get("KINDI_QXG_STAGE", "0") == "1"
 # KINDI_PF_MOE (P4 of the 1.0 engine, q4perf; default on, 0 off): a layer whose experts are all on an sm_80+ card
 # groups its prompt's routed pairs on the card (k_moe_sort) and runs the tiled int8 expert GEMMs over a padded tile
 # list: no host round trip a layer. The same rows as the host-grouped path.
@@ -1625,6 +1632,87 @@ class Model(object):
         self.times["stream_experts"] = self.times.get("stream_experts", 0) + len(misses)
         self.times["stream_copies"] = self.times.get("stream_copies", 0) + copy_ops
 
+    def _stage_layer(self, l, idx_h, hot):
+        """Copy layer l's non-resident experts into one reusable buffer.
+
+        Returns (slotv, stage_base, n_hot) or None. slotv is the cache's slot
+        array with one extra, temporary entry per staged expert: slot n_hot+i
+        points into the staging buffer at i*3*gb, in the same gate|up|down
+        layout the resident buffer uses. The caller's grouping then does not
+        know the difference - same kernels, same bits."""
+        dbg = os.environ.get("KINDI_QXG_STAGE_DEBUG")
+        m = self.ref
+        cc = self.cache_of.get(l)
+        if cc is None or not hasattr(cc, "pinned_span"):
+            if dbg: print("stage l%d: no cache (%r)" % (l, type(cc).__name__), flush=True)
+            return None
+        # NOTE: no separate page-locked copy here. qx_cpu already locks ~20 GB for
+        # the CPU expert pool, and a second 19.7 GB copy poisoned the next
+        # allocation (CUDA error 1 / hipErrorInvalidValue right after pinning,
+        # measured). The mapping's pages are in the OS page cache after the first
+        # read, so the copies below use them directly.
+        cold = ~hot
+        if not cold.any():
+            if dbg: print("stage l%d: no cold picks" % l, flush=True)
+            return None
+        parts = cc.src[l]
+        if len(parts) != 3:
+            if dbg: print("stage l%d: %d source parts, need 3" % (l, len(parts)), flush=True)
+            return None
+        gb = int(self._nbytes("blk.%d.ffn_gate_exps.weight" % l) // m.n_exp)
+        # gate and up share a size; down is a different (K x Fd) matrix. The slot
+        # layout is [gate | up | down] with the offsets 0, gb, 2*gb and the slot
+        # STRIDE the sum of the three - exactly what _load_hot builds for the
+        # resident buffer, which is why the grouped kernels work on it.
+        if int(parts[0][2]) != gb or int(parts[1][2]) != gb:
+            if dbg: print("stage l%d: gate/up sizes %s vs gb %d"
+                          % (l, [int(p[2]) for p in parts], gb), flush=True)
+            return None
+        slot_b = sum(int(p[2]) for p in parts)
+        e_cold = idx_h.reshape(-1)[cold.reshape(-1)]
+        uq, fi = np.unique(e_cold, return_index=True)
+        uexp = uq[np.argsort(fi)]
+        need = len(uexp) * slot_b
+        dev = self.hot[l].device
+        if dbg:
+            print("stage l%d: %d cold experts, slot %.0f KB, need %.0f MB, free %.0f MB"
+                  % (l, len(uexp), slot_b / 1024.0, need / 2**20,
+                     torch.cuda.mem_get_info(dev)[0] / 2**20), flush=True)
+        buf = getattr(self, "_stage_buf", None)
+        if buf is None or buf.numel() < need or buf.device != dev:
+            buf = self._stage_buf = torch.empty(need, dtype=torch.uint8, device=dev)
+        # One gather + ONE asynchronous transfer per layer. Copying expert by
+        # expert with non_blocking=False made the card idle on every copy (visible
+        # as stutter) and cost the whole win. The host side is a small reusable
+        # page-locked buffer - a few tens of MB, not the 19.7 GB copy that made
+        # the driver refuse the next allocation.
+        hb = getattr(self, "_stage_host", None)
+        if hb is None or hb.numel() < need:
+            hb = self._stage_host = torch.empty(need, dtype=torch.uint8, pin_memory=True)
+            self._stage_ev = torch.cuda.Event()
+        # the previous layer's transfer reads this buffer: wait for it before the
+        # next gather overwrites it (one short wait a layer, not one a copy)
+        if getattr(self, "_stage_live", False):
+            self._stage_ev.synchronize()
+        hb_ptr = hb.data_ptr()
+        for i, e in enumerate(uexp):
+            for j, (mm, b, n) in enumerate(parts):
+                h = np.frombuffer(mm, np.uint8).ctypes.data + b + int(e) * int(n)
+                span = cc.pinned_span(h, int(n))
+                src_addr = span[0] if span is not None else h   # pinned copy when it exists, else the mapping
+                off = i * slot_b + j * gb
+                ctypes.memmove(hb_ptr + off, src_addr, int(n))
+        buf[:need].copy_(hb[:need], non_blocking=True)
+        self._stage_ev.record()
+        self._stage_live = True
+        slotv = self.slot[l].copy()
+        n_hot = int(self.hot_count[l])
+        for i, e in enumerate(uexp):
+            slotv[e] = n_hot + i
+        self.times["staged_experts"] = self.times.get("staged_experts", 0) + len(uexp)
+        self.times["staged_bytes"] = self.times.get("staged_bytes", 0) + len(uexp) * slot_b
+        return slotv, buf.data_ptr(), n_hot, slot_b
+
     def experts(self, l, x, idx, top, idx_h=None):
         """the routed experts: the card's hot experts here, the others on the CPU, combined in slot order"""
         m = self.ref
@@ -1649,6 +1737,15 @@ class Model(object):
         if _TIMING:
             self.times["tm_idx_cpu"] = self.times.get("tm_idx_cpu", 0.0) + time.perf_counter() - _t0
         hot = self.slot[l][idx_h] >= 0                         # [T, n]
+        slotv = self.slot[l]
+        stage_base = None
+        stage_slot_b = 0
+        n_hot = int(self.hot_count[l])
+        if STAGE and not hot.all():
+            staged = self._stage_layer(l, idx_h, hot)
+            if staged is not None:
+                slotv, stage_base, n_hot, stage_slot_b = staged
+                hot = slotv[idx_h] >= 0                        # the staged experts are now card work too
         parts = torch.empty((T, n, K), dtype=torch.float32, device=dv)
         L = lib()
         if hot.any():
@@ -1671,7 +1768,12 @@ class Model(object):
             rowb = buf.shape[1]
             mats = np.empty(3 * len(uexp), np.int64)
             for u, e in enumerate(uexp):
-                a = base + int(self.slot[l][e]) * rowb
+                s = int(slotv[e])
+                if stage_base is not None and s >= n_hot:
+                    # a staged expert: [gate | up | down] at 0, gb, 2*gb inside one slot
+                    a = stage_base + (s - n_hot) * stage_slot_b
+                else:
+                    a = base + s * rowb
                 mats[3 * u], mats[3 * u + 1], mats[3 * u + 2] = a, a + gb, a + 2 * gb
             _cc = getattr(self, '_dev_cc', None)
             if _cc is None:
