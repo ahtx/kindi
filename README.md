@@ -54,12 +54,15 @@ now **runs end-to-end**:
 
 ```
 python -m kindi.dsv41 generate C:\models\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf --prompt "Hello" -n 2
-  -> TOKENS 38 29; prefill 1.70 s; 2 tokens in 2.25 s
+  -> TOKENS 43862 100652; load 0.7 s; prefill 1.66 s; 2 tokens in 3.00 s
 
-The Q5_K dense matrices are requantized to Q8 at load (the int8 kernels are
-4x faster and use a quarter of the memory; the expert blocks themselves stay
-in IQ1_M/IQ2_XXS/IQ2_XS and are decoded per block). The earlier f32 expansion
-ran the same token stream at 6.68 s prefill / 1.59 s per token.
+The Q5_K dense matrices stay in their 176-byte blocks and are read by a
+direct Q5_K-by-Q8 kernel (`k_q5k`): `sum(q*x)` and `sum(x)` in int32, one f32
+step per sub-block. There is no tensor dequant and no Q8 requant of the dense
+weights; the 0.7 s load is the mapped file's headers. The expert blocks stay
+IQ1_M/IQ2_XXS/IQ2_XS. The earlier f32 expansion ran 6.68 s prefill / 1.59 s per
+token; the Q8 requant arm ran 1.70 s / 1.12 s per token but is no longer the
+dense path.
 ```
 
 Its routed experts are **mixed IQ1_M (29), IQ2_XXS (16) and IQ2_XS (17)**

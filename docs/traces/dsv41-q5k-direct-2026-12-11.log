@@ -1,0 +1,7 @@
+dsv41: 0 expert workers at SCHED_IDLE
+dsv41: dense weights copied in 0.6 s
+dsv41: loaded in 0.7 s (dense cores [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] / [], expert cores [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] / [], experts in place)
+拍了 sucking
+TOKENS 43862 100652
+
+[1 prompt tokens: prefill 1.66 s (0.6 tok/s); 2 tokens in 3.00 s (0.33 tok/s); 12 CPU cores; load ?]

@@ -166,8 +166,9 @@ static struct {
     Layer L[NL];
     Mat out;
     const float* out_norm;
-    const uint8_t* tok_embd;      /* Q8_0 [VOCAB][D] (mapped file) */
-    const float* tok_embd_f32;    /* Q5_K source expanded to f32 [VOCAB][D] */
+    const uint8_t* tok_embd;      /* Q8_0 or Q5_K [VOCAB][D] (mapped file) */
+    const float* tok_embd_f32;    /* optional f32 [VOCAB][D] */
+    int tok_embd_q5k;             /* tok_embd is Q5_K; decode the gathered row */
     const uint8_t* eng_tab;       /* engram table [rows][256]: MXFP8 or IQ4_NL (mapped file) */
     int eng_iq4;                 /* 1: the engram table is IQ4_NL (18-byte blocks), 0: MXFP8 (33) */
     int32_t tokmap[VOCAB];
@@ -571,6 +572,71 @@ static void k_f32x4(const float* w, size_t rf, int K, int T, const float* x, int
     }
 }
 
+static inline void dsv_get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m);
+
+/* Q5_K rows x Q8 activations, direct from the stored blocks: two exact
+   integer sums per 32-value group, one float step per sub-block. No tensor
+   dequantization, no Q8 requantization of the weights. */
+static void k_q5k(const uint8_t* w, size_t rb, int cols, int T,
+                  const int8_t* xq, const float* xd, int xs, float* y, int ys) {
+    const int nb = cols / 256;
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i zero = _mm256_setzero_si256();
+    for (int t = 0; t < T; t++) {
+        const int8_t* x = xq + (size_t)t * xs;
+        const float* dx = xd + (size_t)t * (xs / QK);
+        for (int r = 0; r < 4; r++) {
+            const uint8_t* row = w + (size_t)r * rb;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t* blk = row + (size_t)b * 176;
+                const float d = iq1m_half((uint16_t)(blk[0] | (blk[1] << 8)));
+                const float dmin = iq1m_half((uint16_t)(blk[2] | (blk[3] << 8)));
+                const uint8_t* qs = blk + 48;
+                const uint8_t* qh = blk + 16;
+                for (int jg = 0; jg < 4; jg++) {
+                    uint8_t s1, m1, s2, m2;
+                    dsv_get_scale_min_k4(jg * 2 + 0, blk + 4, &s1, &m1);
+                    dsv_get_scale_min_k4(jg * 2 + 1, blk + 4, &s2, &m2);
+                    const uint8_t u1 = (uint8_t)(1u << (2 * jg));
+                    const uint8_t u2 = (uint8_t)(2u << (2 * jg));
+                    for (int half = 0; half < 2; half++) {
+                        const __m256i qb = _mm256_loadu_si256(
+                            (const __m256i*)(qs));
+                        __m256i q = half == 0
+                                        ? _mm256_and_si256(qb, _mm256_set1_epi8(15))
+                                        : _mm256_and_si256(_mm256_srli_epi16(qb, 4),
+                                                           _mm256_set1_epi8(15));
+                        const __m256i hb = _mm256_loadu_si256(
+                            (const __m256i*)qh);
+                        const __m256i hm = _mm256_and_si256(
+                            hb, _mm256_set1_epi8(half == 0 ? u1 : u2));
+                        const __m256i z = _mm256_cmpeq_epi8(hm, zero);
+                        q = _mm256_or_si256(
+                            q, _mm256_andnot_si256(z, _mm256_set1_epi8(16)));
+                        const int8_t* xb = x + (size_t)b * 256 + jg * 64 + half * 32;
+                        const __m256i xv = _mm256_loadu_si256(
+                            (const __m256i*)xb);
+                        const __m256i iv = _mm256_madd_epi16(
+                            _mm256_maddubs_epi16(q, xv), ones16);
+                        const __m256i sv = _mm256_madd_epi16(
+                            _mm256_maddubs_epi16(ones8, xv), ones16);
+                        const float scale =
+                            d * (float)(half == 0 ? s1 : s2);
+                        const float mn =
+                            dmin * (float)(half == 0 ? m1 : m2);
+                        acc += scale * hsum8(_mm256_cvtepi32_ps(iv)) -
+                               mn * hsum8(_mm256_cvtepi32_ps(sv));
+                    }
+                    qs += 32;
+                }
+            }
+            y[(size_t)t * ys + r] = acc;
+        }
+    }
+}
+
 static void run_group(int nd, long it) {
     int o = 0;
     while (it >= G.first[nd][o + 1]) o++;
@@ -582,6 +648,9 @@ static void run_group(int nd, long it) {
     int xoff = m->seg_rows ? (r / m->seg_rows) * m->seg_cols : 0;
     if (m->type == TY_Q8)
         k_q8g(w, m->cols / QK, G.T, op->xq + xoff, op->xd + xoff / QK, op->xs, op->y + r, op->ys);
+    else if (m->type == TY_Q5_K)
+        k_q5k(w, m->rb, m->cols, G.T, op->xq + xoff,
+              op->xd + xoff / QK, op->xs, op->y + r, op->ys);
     else
         k_f32x4((const float*)w, m->rb / 4, m->cols, G.T, op->xf + xoff, op->xs, op->y + r, op->ys);
 }
@@ -942,9 +1011,12 @@ static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) 
         fprintf(stderr, "dsv41: %s has type %d\n", t->name, t->type);
         exit(1);
     }
-    m->type = (f8 || bf16) ? TY_F32 : (q5k ? TY_Q8 : t->type);
+    m->type = (f8 || bf16) ? TY_F32 : t->type;
     m->cols = (int)t->ne0; m->rows = (int)t->ne1;
-    m->rb = m->type == TY_Q8 ? (size_t)m->cols / QK * BQ8 : (size_t)m->cols * 4;
+    m->rb = m->type == TY_Q8 ? (size_t)m->cols / QK * BQ8
+                             : m->type == TY_Q5_K
+                                   ? (size_t)(m->cols / 256) * 176
+                                   : (size_t)m->cols * 4;
     if (seg_rows) { m->seg_rows = seg_rows; m->seg_cols = m->cols; }
     m->split = (int)lroundf(m->rows / 4 * KP.share0) * 4;
     if (m->split > m->rows) m->split = m->rows;
@@ -974,16 +1046,7 @@ static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) 
         return 1;
     }
     void* owned = NULL;
-    if (q5k) {
-        uint8_t* conv = (uint8_t*)malloc((size_t)m->rows * m->rb);
-        if (!conv) { fprintf(stderr, "dsv41: %s out of memory\n", t->name); exit(1); }
-        const size_t rb5 = (size_t)(m->cols / 256) * 176;
-        for (int r = 0; r < m->rows; r++)
-            q5k_row_to_q8(src + (size_t)r * rb5, m->cols,
-                          conv + (size_t)r * m->rb);
-        src = conv;
-        owned = conv;
-    } else if (f8 || bf16) {
+    if (f8 || bf16) {
         const size_t nval = (size_t)m->rows * (size_t)m->cols;
         float* conv = (float*)malloc(nval * sizeof(float));
         if (!conv) { fprintf(stderr, "dsv41: %s out of memory\n", t->name); exit(1); }
@@ -1563,15 +1626,7 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
     if (!te || !pe) return -4;
     M.tok_embd = te->p; M.eng_tab = pe->p;
     if (te->type == TY_Q5_K) {
-        const int rows = (int)te->ne1;
-        const size_t rb8 = (size_t)(D / QK) * BQ8;
-        uint8_t* conv = (uint8_t*)malloc((size_t)rows * rb8);
-        if (!conv) { fprintf(stderr, "dsv41: token_embd out of memory\n"); return -4; }
-        const size_t rb5 = (size_t)(D / 256) * 176;
-        for (int r = 0; r < rows; r++)
-            q5k_row_to_q8((const uint8_t*)te->p + (size_t)r * rb5, D,
-                          conv + (size_t)r * rb8);
-        M.tok_embd = conv;
+        M.tok_embd_q5k = 1;
     } else if (te->type != TY_Q8) {
         fprintf(stderr, "dsv41: token_embd has type %d; need Q8_0 or Q5_K\n", te->type);
         return -4;
@@ -2927,7 +2982,11 @@ static int forward_gpu(const int32_t* tok, int T, float* logits, int all_logits,
         rope_cs(cs + (size_t)t * 2 * RD, M.pos + t, M.freq_win);
         rope_cs(cs + (size_t)t * 2 * RD + RD, M.pos + t, M.freq_cmp);
         float* e = emb + (size_t)t * D;
-        if (M.tok_embd_f32) {
+        if (M.tok_embd_q5k) {
+            q5k_row_to_f32(M.tok_embd +
+                               (size_t)tok[t] * (D / 256) * 176,
+                           D, e);
+        } else if (M.tok_embd_f32) {
             memcpy(e, M.tok_embd_f32 + (size_t)tok[t] * D, (size_t)D * sizeof(float));
         } else {
             const uint8_t* r = M.tok_embd + (size_t)tok[t] * (D / QK) * BQ8;
@@ -3071,7 +3130,11 @@ int dsv_forward(const int32_t* tok, int T, float* logits, int all_logits) {
     /* embeddings, 4 copies */
     for (int t = 0; t < T; t++) {
         float* h = M.h + (size_t)t * HC * D;
-        if (M.tok_embd_f32) {
+        if (M.tok_embd_q5k) {
+            q5k_row_to_f32(M.tok_embd +
+                               (size_t)tok[t] * (D / 256) * 176,
+                           D, h);
+        } else if (M.tok_embd_f32) {
             memcpy(h, M.tok_embd_f32 + (size_t)tok[t] * D, (size_t)D * sizeof(float));
         } else {
             const uint8_t* r = M.tok_embd + (size_t)tok[t] * (D / QK) * BQ8;
