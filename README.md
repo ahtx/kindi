@@ -79,9 +79,11 @@ are CPU-only. The 54.8 GB V4-Flash `deepseek4` file also runs
 539], 43.5 s). qwen3moe now runs too: the Qwen3-Coder-53B-A3B Q4_K_M in
 `C:\models` gives `' fib_sequence = [0,'` at **53.5 ms/token (18.7 tok/s)** on
 the calibrated plan, against 2.4 s/token round-robin, with byte-identical
-tokens; the usage file is `kindi/qwen3moe-coder53-experts.json`. The plan
-needs its picks covered (the 8 GB run, 87.9%, produced wrong text); the default
-is the 10.8 GB set on the 12 GiB card. The V4.1/Qwen4 CPU prefill still has the
+tokens; the usage file is `kindi/qwen3moe-coder53-experts.json`. llama.cpp
+`c81901a57` on the same file and card measures **tg16 7.36 tok/s** (pp64
+80.02), so the plan's decode is **2.54x llama**; round-robin is 3x slower.
+The plan needs its picks covered (the 8 GB run, 87.9%, produced wrong text);
+the default is the 10.8 GB set on the 12 GiB card. The V4.1/Qwen4 CPU prefill still has the
 f32-expensive path; its Q5_K dense is now requantized to Q8 for the int8 kernels
 (prefill 1.70 s, 1.12 s/token).
 
