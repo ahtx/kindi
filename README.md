@@ -51,10 +51,13 @@ engine runs on CPUs without AVX. See the [CHANGELOG](CHANGELOG.md) and the [0.9 
 
 Still open: the card Q5_0 decoder (`qx_gpu.cu`) has no direct GPU test yet; the
 CPU decoder that shares its formula is bit-exact on real PLE rows. MXFP4 experts
-are CPU-only. The local DeepSeek V4.1 file carries IQ1_M experts (type 29), not
-MXFP4, and `moe_cpu.c` still refuses IQ1_M; qwen3moe still needs a GGUF to run.
-The calibration fix is static-only: a default-config production run has not
-been re-measured since the profile name was corrected.
+are CPU-only. The V4.1 `moe_cpu.c` pool is MXFP4-layout-specific and has no
+IQ1_M (type 29) block path; the V4-Flash `deepseek4` schema does run on the card
+(`hip_moe/test_deepseek4.py --ids 100` -> argmax 201, top5 [201, 271, 20, 12403,
+539], 43.5 s on the 54.8 GB IQ2_XXS file). qwen3moe has no GGUF on this box;
+`hip_moe/test_coder53.py` and `kindi/qwen3moe_ref.py` are the harness. The
+calibration fix is static-only: a default-config production run has not been
+re-measured since the profile name was corrected.
 
 
 ### Measured speed
