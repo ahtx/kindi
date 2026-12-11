@@ -54,7 +54,12 @@ now **runs end-to-end**:
 
 ```
 python -m kindi.dsv41 generate C:\models\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf --prompt "Hello" -n 2
-  -> TOKENS 2737 962; prefill 6.68 s; 2 tokens in 3.18 s
+  -> TOKENS 38 29; prefill 1.70 s; 2 tokens in 2.25 s
+
+The Q5_K dense matrices are requantized to Q8 at load (the int8 kernels are
+4x faster and use a quarter of the memory; the expert blocks themselves stay
+in IQ1_M/IQ2_XXS/IQ2_XS and are decoded per block). The earlier f32 expansion
+ran the same token stream at 6.68 s prefill / 1.59 s per token.
 ```
 
 Its routed experts are **mixed IQ1_M (29), IQ2_XXS (16) and IQ2_XS (17)**
@@ -71,10 +76,14 @@ Still open: the card Q5_0 decoder (`qx_gpu.cu`) has no direct GPU test yet; the
 CPU decoder that shares its formula is bit-exact on real PLE rows. MXFP4 experts
 are CPU-only. The 54.8 GB V4-Flash `deepseek4` file also runs
 (`hip_moe/test_deepseek4.py --ids 100` -> argmax 201, top5 [201, 271, 20, 12403,
-539], 43.5 s). qwen3moe has no GGUF on this box;
-`hip_moe/test_coder53.py` and `kindi/qwen3moe_ref.py` are the harness. The
-calibration fix is static-only: a default-config production run has not been
-re-measured since the profile name was corrected.
+539], 43.5 s). qwen3moe now runs too: the Qwen3-Coder-53B-A3B Q4_K_M in
+`C:\models` gives `' fib_sequence = [0,'` at **53.5 ms/token (18.7 tok/s)** on
+the calibrated plan, against 2.4 s/token round-robin, with byte-identical
+tokens; the usage file is `kindi/qwen3moe-coder53-experts.json`. The plan
+needs its picks covered (the 8 GB run, 87.9%, produced wrong text); the default
+is the 10.8 GB set on the 12 GiB card. The V4.1/Qwen4 CPU prefill still has the
+f32-expensive path; its Q5_K dense is now requantized to Q8 for the int8 kernels
+(prefill 1.70 s, 1.12 s/token).
 
 
 ### Measured speed

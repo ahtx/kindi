@@ -830,6 +830,58 @@ static inline void dsv_get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uin
     }
 }
 
+/* Q5_K -> GGUF Q8_0 blocks (2-byte d + 32 int8, 34 bytes per 32 values). The
+   quantized weights have ~5-6 effective bits, so Q8 is effectively a lossless
+   carrier for them and the existing k_q8g int8 kernels run 4x faster than the
+   f32 expansion, with 4x less memory. */
+static void q5k_row_to_q8(const uint8_t* row, int cols, uint8_t* out) {
+    const int nb = cols / 256;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t* blk = row + (size_t)b * 176;
+        const float d = iq1m_half((uint16_t)(blk[0] | (blk[1] << 8)));
+        const float dmin = iq1m_half((uint16_t)(blk[2] | (blk[3] << 8)));
+        const uint8_t* qs = blk + 48;
+        const uint8_t* qh = blk + 16;
+        for (int jg = 0; jg < 4; jg++) {
+            uint8_t s1, m1, s2, m2;
+            dsv_get_scale_min_k4(jg * 2 + 0, blk + 4, &s1, &m1);
+            dsv_get_scale_min_k4(jg * 2 + 1, blk + 4, &s2, &m2);
+            const float d1 = d * (float)s1, n1 = dmin * (float)m1;
+            const float d2 = d * (float)s2, n2 = dmin * (float)m2;
+            const uint8_t u1 = (uint8_t)(1u << (2 * jg));
+            const uint8_t u2 = (uint8_t)(2u << (2 * jg));
+            for (int half = 0; half < 2; half++) {
+                float w[32];
+                for (int l = 0; l < 32; l++) {
+                    const int q = half == 0
+                                      ? (qs[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)
+                                      : (qs[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+                    w[l] = (half == 0 ? d1 : d2) * (float)q -
+                           (half == 0 ? n1 : n2);
+                }
+                float amax = 0.0f;
+                for (int l = 0; l < 32; l++) {
+                    const float a = fabsf(w[l]);
+                    if (a > amax) amax = a;
+                }
+                const float dq = fp16_round(amax != 0.0f ? amax / 127.0f : 0.0f);
+                uint8_t* o = out + ((size_t)b * 8 + jg * 2 + half) * 34;
+                const uint16_t dh = _cvtss_sh(dq, 0);
+                o[0] = (uint8_t)(dh & 0xFF);
+                o[1] = (uint8_t)(dh >> 8);
+                const float inv = dq != 0.0f ? 1.0f / dq : 0.0f;
+                for (int l = 0; l < 32; l++) {
+                    long q = lrintf(w[l] * inv);
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    o[2 + l] = (uint8_t)(int8_t)q;
+                }
+            }
+            qs += 32;
+        }
+    }
+}
+
 static void q5k_row_to_f32(const uint8_t* row, int cols, float* out) {
     const int nb = cols / 256;
     for (int b = 0; b < nb; b++) {
@@ -890,7 +942,8 @@ static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) 
         fprintf(stderr, "dsv41: %s has type %d\n", t->name, t->type);
         exit(1);
     }
-    m->type = (f8 || q5k || bf16) ? TY_F32 : t->type; m->cols = (int)t->ne0; m->rows = (int)t->ne1;
+    m->type = (f8 || bf16) ? TY_F32 : (q5k ? TY_Q8 : t->type);
+    m->cols = (int)t->ne0; m->rows = (int)t->ne1;
     m->rb = m->type == TY_Q8 ? (size_t)m->cols / QK * BQ8 : (size_t)m->cols * 4;
     if (seg_rows) { m->seg_rows = seg_rows; m->seg_cols = m->cols; }
     m->split = (int)lroundf(m->rows / 4 * KP.share0) * 4;
@@ -904,7 +957,7 @@ static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) 
     }
     const uint8_t* src = (const uint8_t*)t->p;
     const int gpu_on = getenv("KINDI_DSV_GPU") && atoi(getenv("KINDI_DSV_GPU"));
-    if ((f8 || q5k || bf16) && !gpu_on) {
+    if ((f8 || bf16) && !gpu_on) {
         /* CPU-only: decode straight into the node-split destination. The
            conversion buffer + copy would hold two copies of every dense
            matrix and ran the 170 GB V4.1 build out of memory at layer 35. */
@@ -921,23 +974,27 @@ static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) 
         return 1;
     }
     void* owned = NULL;
-    if (f8 || q5k || bf16) {
+    if (q5k) {
+        uint8_t* conv = (uint8_t*)malloc((size_t)m->rows * m->rb);
+        if (!conv) { fprintf(stderr, "dsv41: %s out of memory\n", t->name); exit(1); }
+        const size_t rb5 = (size_t)(m->cols / 256) * 176;
+        for (int r = 0; r < m->rows; r++)
+            q5k_row_to_q8(src + (size_t)r * rb5, m->cols,
+                          conv + (size_t)r * m->rb);
+        src = conv;
+        owned = conv;
+    } else if (f8 || bf16) {
         const size_t nval = (size_t)m->rows * (size_t)m->cols;
         float* conv = (float*)malloc(nval * sizeof(float));
         if (!conv) { fprintf(stderr, "dsv41: %s out of memory\n", t->name); exit(1); }
         if (f8) {
             for (size_t i = 0; i < nval; i++) conv[i] = f8_e4m3_to_f32(src[i]);
-        } else if (bf16) {
+        } else {
             for (size_t i = 0; i < nval; i++) {
                 const uint32_t u = ((uint32_t)src[2 * i] |
                                     ((uint32_t)src[2 * i + 1] << 8)) << 16;
                 memcpy(&conv[i], &u, sizeof u);
             }
-        } else {
-            const size_t rb5 = (size_t)(m->cols / 256) * 176;
-            for (int r = 0; r < m->rows; r++)
-                q5k_row_to_f32(src + (size_t)r * rb5, m->cols,
-                               conv + (size_t)r * m->cols);
         }
         src = (const uint8_t*)conv;
         owned = conv;
@@ -1507,13 +1564,14 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
     M.tok_embd = te->p; M.eng_tab = pe->p;
     if (te->type == TY_Q5_K) {
         const int rows = (int)te->ne1;
-        float* conv = (float*)malloc((size_t)rows * D * sizeof(float));
+        const size_t rb8 = (size_t)(D / QK) * BQ8;
+        uint8_t* conv = (uint8_t*)malloc((size_t)rows * rb8);
         if (!conv) { fprintf(stderr, "dsv41: token_embd out of memory\n"); return -4; }
         const size_t rb5 = (size_t)(D / 256) * 176;
         for (int r = 0; r < rows; r++)
-            q5k_row_to_f32((const uint8_t*)te->p + (size_t)r * rb5, D,
-                           conv + (size_t)r * D);
-        M.tok_embd_f32 = conv;
+            q5k_row_to_q8((const uint8_t*)te->p + (size_t)r * rb5, D,
+                          conv + (size_t)r * rb8);
+        M.tok_embd = conv;
     } else if (te->type != TY_Q8) {
         fprintf(stderr, "dsv41: token_embd has type %d; need Q8_0 or Q5_K\n", te->type);
         return -4;

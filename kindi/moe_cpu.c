@@ -393,10 +393,16 @@ static inline void quant_rowsN(const grp* G, int r0, int nr, int nb8,
             const int8_t* xb = xq + (size_t)b * 256;
             const float* db = xd + (size_t)b * 8;
             for (int s = 0; s < 8; s++) {
-                float t = 0.0f;
-                for (int j = 0; j < 32; j++)
-                    t += w[s * 32 + j] * (float)xb[s * 32 + j];
-                acc += t * db[s];
+                __m256 sum = _mm256_setzero_ps();
+                for (int j = 0; j < 32; j += 8) {
+                    const __m256 wv = _mm256_loadu_ps(w + s * 32 + j);
+                    const __m128i x8 = _mm_loadl_epi64(
+                        (const __m128i*)(xb + s * 32 + j));
+                    const __m256 xf =
+                        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(x8));
+                    sum = _mm256_fmadd_ps(wv, xf, sum);
+                }
+                acc += hsum8(sum) * db[s];
             }
         }
         res[i] = acc;

@@ -36,9 +36,12 @@ H, L, nh, nkv, hd = m.H, m.L, m.nh, m.nkv, m.hd
 n_exp, nused, fd, eps = m.n_exp, m.n_used, m.fd, m.eps
 CTX = int(os.environ.get("KINDI_CTX", "256"))
 SLOTS = int(os.environ.get("KINDI_SLOTS", "16"))
-MODE = os.environ.get("KINDI_MODE", "rr")            # rr | calib | plan
 USAGE = os.environ.get("KINDI_USAGE", os.path.join(ROOT, "kindi", "qwen3moe-coder53-experts.json"))
-BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "8.0")) * 1e9)
+# The calibrated resident plan is 14.4-27 tok/s against 0.42 tok/s round-robin
+# on the 12 GiB card, with the same generated tokens when the picks are covered.
+# `KINDI_MODE=rr` is the exact fallback; `calib` rebuilds the usage file.
+MODE = os.environ.get("KINDI_MODE", "plan" if os.path.exists(USAGE) else "rr")
+BUDGET = int(float(os.environ.get("KINDI_CARD_GB", "10.0")) * 1e9)
 TRACE = None
 GRAPH = int(os.environ.get("KINDI_GRAPH", "0"))
 # NB: stage-skipping probes are not used here - removing a stage changes the chosen tokens, hence the
