@@ -153,7 +153,8 @@ def lib():
         srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in ("dsv41_cpu.c", "moe_cpu.c", "xstore.c", "moeaccel.c", "moeaccel.h")]
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
-        tag = hashlib.sha1(("fpc1" + "".join(srcs)).encode()).hexdigest()[:12]
+        ne = os.environ.get("KINDI_DSV_NE", "384")
+        tag = hashlib.sha1(("fpc2" + ne + "".join(srcs)).encode()).hexdigest()[:12]
         win = os.name == "nt"
         so = os.path.join(cache, ("dsv41_cpu_%s.dll" if win else "dsv41_cpu_%s.so") % tag)
         if not os.path.exists(so):
@@ -164,7 +165,7 @@ def lib():
                 # no implicit FMA contraction, so a code change does not move results by an ulp.
                 # MinGW has no -fPIC (it is the default for shared objects) and no -ldl: the
                 # dlfcn surface comes from kindi/windows_port.h instead.
-                flags = ["-O3", "-march=native", "-pthread", "-ffp-contract=off", "-I", HERE, "-c"]
+                flags = ["-O3", "-march=native", "-pthread", "-ffp-contract=off", "-DNE=" + ne, "-I", HERE, "-c"]
                 if not win:
                     flags.insert(3, "-fPIC")
                 subprocess.check_call(["gcc"] + flags + ["-o", c + ".o", c])
@@ -207,9 +208,9 @@ def lib():
         L.dsv_dump_open.argtypes = [ctypes.c_char_p]
         L.dsv_times.argtypes = [V]
         L.dsv_bench_dense.argtypes = [I, I]
-        L.dsv_map_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(Lo)]
+        L.dsv_map_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_longlong)]
         L.dsv_map_file.restype = V
-        L.dsv_drop_file.argtypes = [V, Lo, ctypes.c_char_p]
+        L.dsv_drop_file.argtypes = [V, ctypes.c_longlong, ctypes.c_char_p]
         L.dsv_drop_file.restype = I
         L.dsv_drop_cache.argtypes = [ctypes.c_char_p]
         L.dsv_drop_cache.restype = I
@@ -389,19 +390,30 @@ _EXPERT_SHAPES = {
 def _expert_shards(path):
     """Read and validate every expert header before native initialization or NUMA placement."""
     headers = [GGUF(f) for f in shards(path)]
+    # The GSQ-RCO-Coder release has 192 experts; the UD-Q4_K_XL catalog row is
+    # 384. The file is the authority, and the native NE has to match it (the
+    # library is built per NE, see lib()).
+    ne = int(headers[0].kv.get("deepseek41.expert_count", 384))
+    os.environ["KINDI_DSV_NE"] = str(ne)
     seen = set()
     for header in headers:
         end = os.path.getsize(header.path) - header.data_start
         for name, dims, codec, offset in sorted(header.tensors, key=lambda t: t[3], reverse=True):
             if name.endswith("_exps.weight"):
-                if codec != 39:
+                if codec not in (16, 17, 29, 39):
                     raise ValueError(f"{header.path}: {name} uses GGUF type {codec}, "
-                                     "but the DeepSeek expert kernels require MXFP4 (39)")
-                if name in seen or _EXPERT_SHAPES.get(name) != tuple(dims):
+                                     "but the DeepSeek expert kernels require MXFP4 (39), "
+                                     "IQ1_M (29), IQ2_XXS (16) or IQ2_XS (17)")
+                shape = _EXPERT_SHAPES.get(name)
+                if (name in seen or shape is None or shape[:2] != tuple(dims[:2])
+                        or int(dims[2]) != ne):
                     raise ValueError(f"{header.path}: duplicate or unexpected expert tensor {name} {dims}")
                 cols, rows, experts = dims
-                if end - offset < (cols // 32 * 17) * rows * experts:
-                    raise ValueError(f"{header.path}: truncated or overlapping MXFP4 expert tensor {name}")
+                per, bpb = ((256, 66) if codec == 16 else
+                            (256, 74) if codec == 17 else
+                            (256, 56) if codec == 29 else (32, 17))
+                if end - offset < (cols // per * bpb) * rows * experts:
+                    raise ValueError(f"{header.path}: truncated or overlapping expert tensor {name}")
                 seen.add(name)
             end = min(offset, end)
     missing = _EXPERT_SHAPES.keys() - seen
@@ -422,7 +434,7 @@ class Model(object):
         t0 = time.time()
         for g in headers:
             f = g.path
-            size = ctypes.c_long(0)
+            size = ctypes.c_longlong(0)
             p = L.dsv_map_file(f.encode(), ctypes.byref(size))
             if not p:
                 raise RuntimeError("dsv41: cannot map %s" % f)
@@ -752,7 +764,7 @@ class Model(object):
         """the DSpark drafter converted by kindi.dsv41_dspark (d/kindi-dspark.bin + .json); needs KINDI_DSV_GPU=2"""
         L = lib()
         idx = json.load(open(os.path.join(d, "kindi-dspark.bin.json")))
-        size = ctypes.c_long(0)
+        size = ctypes.c_longlong(0)
         p = L.dsv_map_file(os.path.join(d, "kindi-dspark.bin").encode(), ctypes.byref(size))
         if not p:
             raise RuntimeError("dsv41: cannot map the DSpark file")

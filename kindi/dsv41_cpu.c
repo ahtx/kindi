@@ -48,6 +48,8 @@ typedef struct moe_layer_opaque moe_layer;
 int moe_pool_init(const int* cpus, int n0, int n1, float share0);
 moe_layer* moe_layer_new(int K, int F, int E, float clamp);
 moe_layer* moe_layer_direct(int K, int F, int E, float clamp, const uint8_t* gate, const uint8_t* up, const uint8_t* down);
+void moe_layer_set_quant(moe_layer* L, int ty);
+void moe_layer_set_quant2(moe_layer* L, int ty_gu, int ty_dn);
 void moe_layer_set_expert(moe_layer* L, int e, const uint8_t* gate, const uint8_t* up, const uint8_t* down);
 int moe_layer_prepare_pack(moe_layer* L, const int* ids, int count);
 void moe_layer_pack_expert(moe_layer* L, int e);
@@ -82,6 +84,8 @@ int xs_on(void);
 void xs_thread_cpus(cpu_set_t* cs);
 int xs_file_range(const void* p, const void** base, long* size);
 #include "moeaccel.h"
+#include "f8_e4m3.h"
+#include "iq1m.h"
 
 /* ---------------------------------------------------------------- model shape */
 #define D 5120
@@ -92,7 +96,9 @@ int xs_file_range(const void* p, const void** base, long* size);
 #define QR 1280
 #define OR 1024
 #define OG 8
+#ifndef NE
 #define NE 384
+#endif
 #define NS 6
 #define FF 2304
 #define WIN 128
@@ -130,7 +136,7 @@ enum { F_FP8_KV = 1, F_FP8_O = 2, F_FP4_IDX = 4, F_FP4_CKV = 8, F_BF16_ENG = 16,
        F_LLAMA_FA = 128 };
 
 /* ---------------------------------------------------------------- matrices */
-enum { TY_F32 = 0, TY_Q8 = 8, TY_MXFP4 = 39 };
+enum { TY_F32 = 0, TY_Q8 = 8, TY_Q5_K = 13, TY_IQ1M = 29, TY_BF16 = 30, TY_MXFP4 = 39, TY_F8_E4M3 = 43 };
 typedef struct {
     int type, rows, cols;         /* rows = outputs, cols = inputs */
     int seg_rows, seg_cols;       /* block-diagonal: row r reads input [(r / seg_rows) * seg_cols, + cols) */
@@ -161,6 +167,7 @@ static struct {
     Mat out;
     const float* out_norm;
     const uint8_t* tok_embd;      /* Q8_0 [VOCAB][D] (mapped file) */
+    const float* tok_embd_f32;    /* Q5_K source expanded to f32 [VOCAB][D] */
     const uint8_t* eng_tab;       /* engram table [rows][256]: MXFP8 or IQ4_NL (mapped file) */
     int eng_iq4;                 /* 1: the engram table is IQ4_NL (18-byte blocks), 0: MXFP8 (33) */
     int32_t tokmap[VOCAB];
@@ -757,7 +764,25 @@ static void gemv_run(const Op* ops, int nop, int T) {
         }
     }
     memcpy(G.op, ops, sizeof(Op) * nop);
+    /* F32 weights (the Q5_K/Q8 matrices expanded at load) need f32
+       activations; opq carries the Q8 pair, so expand it once per op. The Q8
+       weight path already reads xq/xd directly. */
+    float* fx[MAXOP] = {0};
+    for (int o = 0; o < nop; o++) {
+        if (G.op[o].m->type == TY_Q8 || G.op[o].xf) continue;
+        const int xs = G.op[o].xs;
+        float* f = (float*)malloc((size_t)G.T * (size_t)xs * sizeof(float));
+        if (!f) { fprintf(stderr, "dsv41: gemv activation out of memory\n"); exit(1); }
+        for (int t = 0; t < G.T; t++)
+            for (int i = 0; i < xs; i++)
+                f[(size_t)t * xs + i] =
+                    (float)G.op[o].xq[(size_t)t * xs + i] *
+                    G.op[o].xd[(size_t)t * (xs / QK) + i / QK];
+        fx[o] = f;
+        G.op[o].xf = f;
+    }
     kp_run(gemv_job, NULL);
+    for (int o = 0; o < nop; o++) free(fx[o]);
     M.t_dense += now() - t0;
 }
 
@@ -792,9 +817,65 @@ static const float* vecf(const char* fmt, int l) {
     return (const float*)t->p;
 }
 
+/* Q5_K (type 13): 176-byte blocks, 256 values. The dense V4.1 release puts
+   its shared experts and some projections in this format; decode a row to f32
+   at load so the existing f32 path handles it. */
+static inline void dsv_get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+    if (j < 4) {
+        *d = (uint8_t)(q[j] & 63);
+        *m = (uint8_t)(q[j + 4] & 63);
+    } else {
+        *d = (uint8_t)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+static void q5k_row_to_f32(const uint8_t* row, int cols, float* out) {
+    const int nb = cols / 256;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t* blk = row + (size_t)b * 176;
+        const float d = iq1m_half((uint16_t)(blk[0] | (blk[1] << 8)));
+        const float dmin = iq1m_half((uint16_t)(blk[2] | (blk[3] << 8)));
+        const uint8_t* qs = blk + 48;
+        const uint8_t* qh = blk + 16;
+        for (int jg = 0; jg < 4; jg++) {
+            uint8_t s1, m1, s2, m2;
+            dsv_get_scale_min_k4(jg * 2 + 0, blk + 4, &s1, &m1);
+            dsv_get_scale_min_k4(jg * 2 + 1, blk + 4, &s2, &m2);
+            const float d1 = d * (float)s1, n1 = dmin * (float)m1;
+            const float d2 = d * (float)s2, n2 = dmin * (float)m2;
+            const uint8_t u1 = (uint8_t)(1u << (2 * jg));
+            const uint8_t u2 = (uint8_t)(2u << (2 * jg));
+            for (int l = 0; l < 32; l++) {
+                const int q1 = (qs[l] & 0xF) + ((qh[l] & u1) ? 16 : 0);
+                const int q2 = (qs[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+                out[jg * 64 + l] = d1 * (float)q1 - n1;
+                out[jg * 64 + 32 + l] = d2 * (float)q2 - n2;
+            }
+            qs += 32;
+        }
+        out += 256;
+    }
+}
+
+static void decode_row_f32(int type, const uint8_t* src, int cols, float* dst) {
+    if (type == TY_F8_E4M3) {
+        for (int i = 0; i < cols; i++) dst[i] = f8_e4m3_to_f32(src[i]);
+    } else if (type == TY_Q5_K) {
+        q5k_row_to_f32(src, cols, dst);
+    } else if (type == TY_BF16) {
+        for (int i = 0; i < cols; i++) {
+            const uint32_t u = ((uint32_t)src[2 * i] |
+                                ((uint32_t)src[2 * i + 1] << 8)) << 16;
+            memcpy(&dst[i], &u, sizeof u);
+        }
+    }
+}
+
 /* copy a GGUF matrix into node-split memory */
-typedef struct { Mat* m; const uint8_t* src; int nocopy; } CopyJob;
+typedef struct { Mat* m; const uint8_t* src; int nocopy; void* owned; } CopyJob;
 static CopyJob CJ[1024]; static int nCJ;
+static int has_iq1m;
 static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) {
     memset(m, 0, sizeof *m);
     const Tensor* t = find(fmt, l);
@@ -802,15 +883,66 @@ static int load_mat(Mat* m, const char* fmt, int l, int seg_rows, int optional) 
         if (optional) return 0;
         fprintf(stderr, "dsv41: missing "); fprintf(stderr, fmt, l); fprintf(stderr, "\n"); exit(1);
     }
-    if (t->type != TY_Q8 && t->type != TY_F32) { fprintf(stderr, "dsv41: %s has type %d\n", t->name, t->type); exit(1); }
-    m->type = t->type; m->cols = (int)t->ne0; m->rows = (int)t->ne1;
-    m->rb = t->type == TY_Q8 ? (size_t)m->cols / QK * BQ8 : (size_t)m->cols * 4;
+    const int f8 = t->type == TY_F8_E4M3;
+    const int q5k = t->type == TY_Q5_K;
+    const int bf16 = t->type == TY_BF16;
+    if (t->type != TY_Q8 && t->type != TY_F32 && !f8 && !q5k && !bf16) {
+        fprintf(stderr, "dsv41: %s has type %d\n", t->name, t->type);
+        exit(1);
+    }
+    m->type = (f8 || q5k || bf16) ? TY_F32 : t->type; m->cols = (int)t->ne0; m->rows = (int)t->ne1;
+    m->rb = m->type == TY_Q8 ? (size_t)m->cols / QK * BQ8 : (size_t)m->cols * 4;
     if (seg_rows) { m->seg_rows = seg_rows; m->seg_cols = m->cols; }
     m->split = (int)lroundf(m->rows / 4 * KP.share0) * 4;
     if (m->split > m->rows) m->split = m->rows;
     m->p[0] = node_alloc((size_t)m->split * m->rb, 0);
     m->p[1] = node_alloc((size_t)(m->rows - m->split) * m->rb, 1);
-    CJ[nCJ].m = m; CJ[nCJ].src = (const uint8_t*)t->p; nCJ++;
+    if (!m->p[0] || ((m->rows - m->split) > 0 && !m->p[1])) {
+        fprintf(stderr, "dsv41: %s allocation failed (%d x %d)\n", t->name,
+                m->rows, m->cols);
+        exit(1);
+    }
+    const uint8_t* src = (const uint8_t*)t->p;
+    const int gpu_on = getenv("KINDI_DSV_GPU") && atoi(getenv("KINDI_DSV_GPU"));
+    if ((f8 || q5k || bf16) && !gpu_on) {
+        /* CPU-only: decode straight into the node-split destination. The
+           conversion buffer + copy would hold two copies of every dense
+           matrix and ran the 170 GB V4.1 build out of memory at layer 35. */
+        const size_t srb = f8 ? (size_t)m->cols
+                              : q5k ? (size_t)(m->cols / 256) * 176
+                                    : (size_t)m->cols * 2;
+        const size_t orow = (size_t)m->cols * sizeof(float);
+        for (int r = 0; r < m->rows; r++) {
+            const int nd = r >= m->split;
+            float* dst = (float*)(m->p[nd] +
+                                  (size_t)(r - (nd ? m->split : 0)) * orow);
+            decode_row_f32(t->type, src + (size_t)r * srb, m->cols, dst);
+        }
+        return 1;
+    }
+    void* owned = NULL;
+    if (f8 || q5k || bf16) {
+        const size_t nval = (size_t)m->rows * (size_t)m->cols;
+        float* conv = (float*)malloc(nval * sizeof(float));
+        if (!conv) { fprintf(stderr, "dsv41: %s out of memory\n", t->name); exit(1); }
+        if (f8) {
+            for (size_t i = 0; i < nval; i++) conv[i] = f8_e4m3_to_f32(src[i]);
+        } else if (bf16) {
+            for (size_t i = 0; i < nval; i++) {
+                const uint32_t u = ((uint32_t)src[2 * i] |
+                                    ((uint32_t)src[2 * i + 1] << 8)) << 16;
+                memcpy(&conv[i], &u, sizeof u);
+            }
+        } else {
+            const size_t rb5 = (size_t)(m->cols / 256) * 176;
+            for (int r = 0; r < m->rows; r++)
+                q5k_row_to_f32(src + (size_t)r * rb5, m->cols,
+                               conv + (size_t)r * m->cols);
+        }
+        src = (const uint8_t*)conv;
+        owned = conv;
+    }
+    CJ[nCJ].m = m; CJ[nCJ].src = src; CJ[nCJ].owned = owned; nCJ++;
     return 1;
 }
 /* with whole layers on the GPU (KINDI_DSV_GPU>=2), serving never reads the host copies of the matrices the GPU holds
@@ -1342,18 +1474,25 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
         const Tensor *g = find("blk.%d.ffn_gate_exps.weight", l), *u = find("blk.%d.ffn_up_exps.weight", l),
                      *d = find("blk.%d.ffn_down_exps.weight", l);
         if (!g || !u || !d) { fprintf(stderr, "dsv41: missing experts of layer %d\n", l); return -3; }
-        if (g->type != TY_MXFP4 || u->type != TY_MXFP4 || d->type != TY_MXFP4) {
-            fprintf(stderr, "dsv41: layer %d requires MXFP4 experts; got GGUF types %d/%d/%d\n",
+        const int packed_gu = g->type == u->type &&
+                              (g->type == 16 || g->type == 17 || g->type == TY_IQ1M);
+        const int packed_dn = d->type == 16 || d->type == 17 || d->type == TY_IQ1M;
+        const int packed_exp = packed_gu && packed_dn;
+        const int mxfp4 = g->type == TY_MXFP4 && u->type == TY_MXFP4 && d->type == TY_MXFP4;
+        if (packed_exp) has_iq1m = 1;
+        if (!packed_exp && !mxfp4) {
+            fprintf(stderr, "dsv41: layer %d requires MXFP4, IQ1_M, IQ2_XXS or IQ2_XS experts; got GGUF types %d/%d/%d\n",
                     l, g->type, u->type, d->type);
             return -3;
         }
-        if (expert_copy) {
+        if (expert_copy && !packed_exp) {
             L->moe = moe_layer_new(D, FF, NE, 10.f);
             if (!L->moe) return -3;
             EX[l][0] = g->p; EX[l][1] = u->p; EX[l][2] = d->p;
         } else {
             L->moe = moe_layer_direct(D, FF, NE, 10.f, g->p, u->p, d->p);
-            if (stream) {
+            if (packed_exp) moe_layer_set_quant2(L->moe, g->type, d->type);
+            if (stream && !packed_exp) {
                 const long gb = (long)FF * (D / 32) * 17, db = (long)D * (FF / 32) * 17;
                 if (xs_add_layer(NE, g->p, u->p, d->p, gb, db) != l) return -8;
                 moe_layer_set_stream(L->moe, xs_acquire, xs_release, l);
@@ -1366,6 +1505,19 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
     const Tensor* pe = find("per_layer_token_embd.weight", 0);
     if (!te || !pe) return -4;
     M.tok_embd = te->p; M.eng_tab = pe->p;
+    if (te->type == TY_Q5_K) {
+        const int rows = (int)te->ne1;
+        float* conv = (float*)malloc((size_t)rows * D * sizeof(float));
+        if (!conv) { fprintf(stderr, "dsv41: token_embd out of memory\n"); return -4; }
+        const size_t rb5 = (size_t)(D / 256) * 176;
+        for (int r = 0; r < rows; r++)
+            q5k_row_to_f32((const uint8_t*)te->p + (size_t)r * rb5, D,
+                           conv + (size_t)r * D);
+        M.tok_embd_f32 = conv;
+    } else if (te->type != TY_Q8) {
+        fprintf(stderr, "dsv41: token_embd has type %d; need Q8_0 or Q5_K\n", te->type);
+        return -4;
+    }
     M.eng_iq4 = pe->type == 20;   /* IQ4_NL (ISTA's GSQ-RCO engram) vs MXFP8 */
     if (stream && !(getenv("KINDI_DSV_READAHEAD") && atoi(getenv("KINDI_DSV_READAHEAD")))) {
         /* the engram table is read a row (264 bytes) at a time at random: no read-ahead, which filled the page cache
@@ -1492,7 +1644,7 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
         kp_run(expert_job, NULL);
         fprintf(stderr, "dsv41: experts copied in %.1f s\n", now() - t1);
     }
-    if (!expert_copy && !stream && pack_hot_experts()) return -10;
+    if (!expert_copy && !stream && !has_iq1m && pack_hot_experts()) return -10;
     if (stream && xs_stream_start()) return -9;
     /* scratch */
     size_t T = tmax;
@@ -1521,6 +1673,10 @@ int dsv_init(int cap, int tmax, const int* cpus, int n0, int n1, float share0, c
     M.hcp = zalloc(T * HKC * MIX * 4);
     M.lat = zalloc(T * HD * 4); M.latk = zalloc(T * IHD * 4); M.latq = zalloc(T * HD); M.latd = zalloc(T * HD / QK * 4);
     M.latg = zalloc(T * 4);
+    /* F8_E4M3 matrices were expanded to f32 for the copy/upload; those
+       consumers are done, so the conversion buffers can go. */
+    for (int j = 0; j < nCJ; j++)
+        if (CJ[j].owned) { free(CJ[j].owned); CJ[j].owned = NULL; }
     M.pos = 0;
     return 0;
 }
@@ -2214,6 +2370,7 @@ static void oaquant_tok(int t, void* a) {
 
 static void attention(int l, int T) {
     Layer* L = &M.L[l];
+    const int dbg = getenv("KINDI_DSV_TRACE") != NULL;
     /* x (normed) is in M.x, quantized in M.xq */
     Op ops[MAXOP]; int no = 0;
     ops[no++] = opq(&L->q_a, M.xq, M.xd, D, M.qa, QR);
@@ -2223,15 +2380,15 @@ static void attention(int l, int T) {
         if (L->ratio > 1) ops[no++] = opq(&L->cmp_gate, M.xq, M.xd, D, M.cg, HD);
     }
     if (is_idx_src(l)) ops[no++] = opq(&L->idx_proj, M.xq, M.xd, D, M.iw, IH);
-    gemv_run(ops, no, T);
-    TIMED(4, kp_for(T, qa_tok, L));
+    if (dbg) fprintf(stderr, "  attn gemv\n");
+    if (dbg) fprintf(stderr, "  attn qa\n"); TIMED(4, kp_for(T, qa_tok, L));
     dump("qr", l, T, QR, M.qa, QR);
     no = 0;
     ops[no++] = opq(&L->q_b, M.qaq, M.qad, QR, M.q, NH * HD);
     if (is_idx_src(l)) ops[no++] = opq(&L->idx_qb, M.qaq, M.qad, QR, M.iq, IH * IHD);
-    gemv_run(ops, no, T);
+    if (dbg) fprintf(stderr, "  attn gemv\n");
     AttnArg A = {L, NULL, NULL, l, T};
-    TIMED(4, kp_for(T, qkv_tok, &A));
+    if (dbg) fprintf(stderr, "  attn qkv\n"); TIMED(4, kp_for(T, qkv_tok, &A));
     dump("q", l, T, NH * HD, M.q, NH * HD);
     dump("kv", l, T, HD, M.kvw, HD);
     if (L->ratio) {
@@ -2251,7 +2408,7 @@ static void attention(int l, int T) {
             M.anch[t] = (attn_entries(&A, t, ent) + ACS - 1) / ACS;
             S.first[t + 1] = S.first[t] + M.anch[t] * (NH / AGH);
         }
-        kp_for(S.first[T], attn_split_item, &S);
+        if (dbg) fprintf(stderr, "  attn split\n"); kp_for(S.first[T], attn_split_item, &S);
         if (M.dump) kp_for(T * OG, combine_item, &A);
     }
     M.t_attn += now() - t0;
@@ -2261,13 +2418,13 @@ static void attention(int l, int T) {
         dump("attn_derope", l, T, NH * HD, M.o, NH * HD);
         kp_for(T * OG, oquant_item, NULL);
     } else {
-        TIMED(5, kp_for(T * OG, derope_quant_item, &A));
+        if (dbg) fprintf(stderr, "  attn derope\n"); TIMED(5, kp_for(T * OG, derope_quant_item, &A));
     }
-    Op oa = opq(&L->o_a, M.oq, M.od, NH * HD, M.oa, OG * OR);
+    if (dbg) fprintf(stderr, "  attn oa\n"); Op oa = opq(&L->o_a, M.oq, M.od, NH * HD, M.oa, OG * OR);
     gemv_run(&oa, 1, T);
     dump("attn_wo_a", l, T, OG * OR, M.oa, OG * OR);
     TIMED(5, kp_for(T, oaquant_tok, NULL));
-    Op ob = opq(&L->o_b, M.oaq, M.oad, OG * OR, M.ao, D);
+    if (dbg) fprintf(stderr, "  attn ob\n"); Op ob = opq(&L->o_b, M.oaq, M.oad, OG * OR, M.ao, D);
     gemv_run(&ob, 1, T);
 }
 
@@ -2711,11 +2868,15 @@ static int forward_gpu(const int32_t* tok, int T, float* logits, int all_logits,
         M.ctok[M.pos + t] = M.tokmap[tok[t]];
         rope_cs(cs + (size_t)t * 2 * RD, M.pos + t, M.freq_win);
         rope_cs(cs + (size_t)t * 2 * RD + RD, M.pos + t, M.freq_cmp);
-        const uint8_t* r = M.tok_embd + (size_t)tok[t] * (D / QK) * BQ8;
         float* e = emb + (size_t)t * D;
-        for (int b = 0; b < D / QK; b++) {
-            float d = h2f(r + b * BQ8);
-            for (int j = 0; j < QK; j++) e[b * QK + j] = d * (int8_t)r[b * BQ8 + 2 + j];
+        if (M.tok_embd_f32) {
+            memcpy(e, M.tok_embd_f32 + (size_t)tok[t] * D, (size_t)D * sizeof(float));
+        } else {
+            const uint8_t* r = M.tok_embd + (size_t)tok[t] * (D / QK) * BQ8;
+            for (int b = 0; b < D / QK; b++) {
+                float d = h2f(r + b * BQ8);
+                for (int j = 0; j < QK; j++) e[b * QK + j] = d * (int8_t)r[b * BQ8 + 2 + j];
+            }
         }
     }
     eng_prefetch(T);
@@ -2851,11 +3012,15 @@ int dsv_forward(const int32_t* tok, int T, float* logits, int all_logits) {
     }
     /* embeddings, 4 copies */
     for (int t = 0; t < T; t++) {
-        const uint8_t* r = M.tok_embd + (size_t)tok[t] * (D / QK) * BQ8;
         float* h = M.h + (size_t)t * HC * D;
-        for (int b = 0; b < D / QK; b++) {
-            float d = h2f(r + b * BQ8);
-            for (int j = 0; j < QK; j++) h[b * QK + j] = d * (int8_t)r[b * BQ8 + 2 + j];
+        if (M.tok_embd_f32) {
+            memcpy(h, M.tok_embd_f32 + (size_t)tok[t] * D, (size_t)D * sizeof(float));
+        } else {
+            const uint8_t* r = M.tok_embd + (size_t)tok[t] * (D / QK) * BQ8;
+            for (int b = 0; b < D / QK; b++) {
+                float d = h2f(r + b * BQ8);
+                for (int j = 0; j < QK; j++) h[b * QK + j] = d * (int8_t)r[b * BQ8 + 2 + j];
+            }
         }
         for (int c = 1; c < HC; c++) memcpy(h + c * D, h, D * 4);
         for (int c = 0; c < HC; c++) M.pre[t * HC + c] = c == 0;
@@ -2863,16 +3028,22 @@ int dsv_forward(const int32_t* tok, int T, float* logits, int all_logits) {
     dump("embd", -1, T, D, M.h, HC * D);
     for (int l = 0; l < NL; l++) {
         Layer* L = &M.L[l];
-        if (L->eng >= 0) { engram(L, T); dump("engram_h", l, T, HC * D, M.h, HC * D); }
+        const int dbg_layer = getenv("KINDI_DSV_TRACE") != NULL;
+        if (dbg_layer) fprintf(stderr, "dsv cpu layer %d\n", l);
+        if (L->eng >= 0) { if (dbg_layer) fprintf(stderr, "  engram\n"); engram(L, T); dump("engram_h", l, T, HC * D, M.h, HC * D); }
         /* attention sub-layer: its input collapses the stream with the previous FFN's pre-mix (M.pre) */
+        if (dbg_layer) fprintf(stderr, "  hc_in attn\n");
         hc_in(&L->hc_attn_fn, L->hc_attn_scale, L->hc_attn_base, M.pre, L->attn_norm, M.apre, M.post, M.comb, T);
         dump("attn_norm", l, T, D, M.x, D);
+        if (dbg_layer) fprintf(stderr, "  attention\n");
         attention(l, T);
         dump("attn_out", l, T, D, M.ao, D);
         hc_post(M.ao, T);
         /* FFN sub-layer: its input uses the attention's pre-mix; its own pre-mix goes to the next attention */
+        if (dbg_layer) fprintf(stderr, "  hc_in ffn\n");
         hc_in(&L->hc_ffn_fn, L->hc_ffn_scale, L->hc_ffn_base, M.apre, L->ffn_norm, M.pre, M.post, M.comb, T);
         dump("ffn_norm", l, T, D, M.x, D);
+        if (dbg_layer) fprintf(stderr, "  ffn\n");
         ffn(l, T);
         dump("ffn_out", l, T, D, M.fo, D);
         hc_post(M.fo, T);
@@ -3117,12 +3288,18 @@ double dsv_bench_dense(int iters, int T) {
 
 /* ---------------------------------------------------------------- model files */
 /* map a model file read-only (shared page cache); *size receives its length */
-void* dsv_map_file(const char* path, long* size) {
+void* dsv_map_file(const char* path, long long* size) {
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
+#ifdef _WIN32
+    _fseeki64(f, 0, SEEK_END);
+    const long long n = _ftelli64(f);
+#else
     fseek(f, 0, SEEK_END);
-    long n = ftell(f);
+    const long long n = (long long)ftell(f);
+#endif
     fclose(f);
+    if (n <= 0) return NULL;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
     void* p = mmap(NULL, (size_t)n, PROT_READ, MAP_SHARED, fd, 0);
@@ -3163,7 +3340,7 @@ int dsv_release_pages(void* p, long size, const char* path) {
     return r;
 }
 /* unmap a file and drop its page cache (for shards whose tensors were all copied) */
-int dsv_drop_file(void* p, long size, const char* path) {
+int dsv_drop_file(void* p, long long size, const char* path) {
     munmap(p, (size_t)size);
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
@@ -3203,7 +3380,7 @@ double dsv_bench_attn(int l, int iters) {
    page cache holds the whole model; when it fills a node, the node-bound dense weights would push model pages
    out of the cache, so the warm-up step can make room this way. Returns the bytes moved. */
 long dsv_move_file_pages(const char* path, int from, int to, long max_bytes) {
-    long size = 0;
+    long long size = 0;
     uint8_t* p = dsv_map_file(path, &size);
     if (!p) return -1;
     const long pg = 4096, batch = 65536;
@@ -3235,7 +3412,7 @@ long dsv_move_file_pages(const char* path, int from, int to, long max_bytes) {
    in place by threads of both nodes, so both memory controllers then serve every layer. Returns the bytes moved. */
 /* move the cached pages of byte ranges of a file to the given nodes (no disk reads); returns the bytes moved */
 long dsv_place_ranges(const char* path, int n, const long* off, const long* len, const int* node) {
-    long size = 0;
+    long long size = 0;
     uint8_t* p = dsv_map_file(path, &size);
     if (!p) return -1;
     const long pg = 4096, batch = 65536;
@@ -3269,7 +3446,7 @@ long dsv_place_ranges(const char* path, int n, const long* off, const long* len,
 }
 
 long dsv_interleave_file_pages(const char* path, int period, int n1) {
-    long size = 0;
+    long long size = 0;
     uint8_t* p = dsv_map_file(path, &size);
     if (!p) return -1;
     const long pg = 4096, batch = 65536;

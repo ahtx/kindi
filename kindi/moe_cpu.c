@@ -52,6 +52,10 @@
 #include <linux/futex.h>
 #endif
 
+#include "iq1m.h"
+#include "iq2xxs.h"
+#include "iq2xs.h"
+
 #define MOE_MAXNODE 2
 #define MOE_MAXTHR 128
 #define MOE_MAXSEL 16
@@ -148,6 +152,8 @@ typedef struct moe_layer_opaque {
     uint8_t* dn[MOE_MAXNODE];
     float clamp;                 /* swiglu limit (0 = none) */
     int direct;                  /* 1: the experts are read in place from the GGUF tensors (no copy, no node split) */
+    int ty_gu, ty_dn;            /* 39 MXFP4; 29 IQ1_M; 16 IQ2_XXS; 17 IQ2_XS. Per side: the
+                                    GSQ-RCO release mixes IQ1_M gate/up with IQ2_XXS down. */
     const uint8_t *dgate, *dup, *ddown;  /* direct: [E][rows][blocks] of 17 bytes */
     struct moe_layer_opaque* packed;     /* a compact, node-local copy of selected in-place experts */
     int* pack_slot;                     /* original expert id -> packed slot, or -1 */
@@ -282,12 +288,25 @@ static inline float silu(float g) { return g / (1.f + expf(-g)); }
 
 /* A row group as 8 (or 4) row pointers into blocks of `bs` bytes: the scale byte at so, the 16 code bytes at co.
    Copied layout: bs 136 (68), so = i, co = 8 + 16 i (4 + 16 i). GGUF layout: bs 17, so 0, co 1, a pointer per row. */
-typedef struct { const uint8_t* r[8]; int bs; int so[8]; int co[8]; } grp;
+typedef struct { const uint8_t* r[8]; int bs; int so[8]; int co[8]; int ty; } grp;
 
 static inline grp gu_grp(const moe_layer* L, int e, int g) {
     if (L->packed && L->pack_slot[e] >= 0) { e = L->pack_slot[e]; L = L->packed; }
     grp G;
+    G.ty = L->ty_gu;
     if (L->direct) {
+        if (L->ty_gu == 29 || L->ty_gu == 16 || L->ty_gu == 17) {
+            const int bs = L->ty_gu == 29 ? KRK_IQ1M_BLOCK : (L->ty_gu == 17 ? KRK_IQ2XS_BLOCK : KRK_IQ2XXS_BLOCK);
+            const size_t rb = (size_t)(L->nbk / 8) * bs;
+            for (int i = 0; i < 8; i++) {
+                const uint8_t* m = L->xp ? L->xp[e * 3 + (i < 4 ? 0 : 1)]
+                                         : (i < 4 ? L->dgate : L->dup) + (size_t)e * L->F * rb;
+                G.r[i] = m + ((size_t)g * GU_ROWS + (i & 3)) * rb;
+                G.so[i] = 0; G.co[i] = 0;
+            }
+            G.bs = bs;
+            return G;
+        }
         size_t rb = (size_t)L->nbk * 17;
         for (int i = 0; i < 8; i++) {
             const uint8_t* m = L->xp ? L->xp[e * 3 + (i < 4 ? 0 : 1)] : (i < 4 ? L->dgate : L->dup) + (size_t)e * L->F * rb;
@@ -306,7 +325,20 @@ static inline grp gu_grp(const moe_layer* L, int e, int g) {
 static inline grp dn_grp(const moe_layer* L, int e, int g) {
     if (L->packed && L->pack_slot[e] >= 0) { e = L->pack_slot[e]; L = L->packed; }
     grp G;
+    G.ty = L->ty_dn;
     if (L->direct) {
+        if (L->ty_dn == 29 || L->ty_dn == 16 || L->ty_dn == 17) {
+            const int bs = L->ty_dn == 29 ? KRK_IQ1M_BLOCK : (L->ty_dn == 17 ? KRK_IQ2XS_BLOCK : KRK_IQ2XXS_BLOCK);
+            const size_t rb = (size_t)(L->nbf / 8) * bs;
+            const uint8_t* m = L->xp ? L->xp[e * 3 + 2]
+                                     : L->ddown + (size_t)e * L->K * rb;
+            for (int i = 0; i < 4; i++) {
+                G.r[i] = m + ((size_t)g * DN_ROWS + i) * rb;
+                G.so[i] = 0; G.co[i] = 0;
+            }
+            G.bs = bs;
+            return G;
+        }
         size_t rb = (size_t)L->nbf * 17;
         const uint8_t* m = L->xp ? L->xp[e * 3 + 2] : L->ddown + (size_t)e * L->K * rb;
         for (int i = 0; i < 4; i++) { G.r[i] = m + ((size_t)g * DN_ROWS + i) * rb; G.so[i] = 0; G.co[i] = 1; }
@@ -340,7 +372,39 @@ static __thread int tl_pfrows;
 #define W_DOT(i, x, dx, acc) acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(                       \
                    _mm256_maddubs_epi16(a##i, _mm256_sign_epi8(x, w##i)), ones)), _mm256_set1_ps(s##i * dx), acc)
 
+/* IQ1_M: one 56-byte block is 256 values. Decode it on the stack, then dot
+   each 32-value sub-block with the Q8 activation and its per-32 scale. The
+   integer/token order is the MXFP4 kernels' order (row, block, sub-block), so
+   a token's result does not depend on the batch. */
+static inline void quant_rowsN(const grp* G, int r0, int nr, int nb8,
+                               const int8_t* xq, const float* xd, float* res) {
+    const int bs = G->bs;
+    for (int i = 0; i < nr; i++) {
+        const uint8_t* row = G->r[r0 + i];
+        float acc = 0.0f;
+        for (int b = 0; b < nb8; b++) {
+            float w[256];
+            if (G->ty == 29)
+                iq1m_block_to_f32(row + (size_t)b * bs, w);
+            else if (G->ty == 17)
+                iq2xs_block_to_f32(row + (size_t)b * bs, w);
+            else
+                iq2xxs_block_to_f32(row + (size_t)b * bs, w);
+            const int8_t* xb = xq + (size_t)b * 256;
+            const float* db = xd + (size_t)b * 8;
+            for (int s = 0; s < 8; s++) {
+                float t = 0.0f;
+                for (int j = 0; j < 32; j++)
+                    t += w[s * 32 + j] * (float)xb[s * 32 + j];
+                acc += t * db[s];
+            }
+        }
+        res[i] = acc;
+    }
+}
+
 static inline void rows4_tok1(const grp* G, int r0, int nb, const int8_t* xq, const float* xd, float res[4]) {
+    if (G->ty) { quant_rowsN(G, r0, 4, nb / 8, xq, xd, res); return; }
     const __m256i tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)fp4x2));
     const __m256i m4 = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
     __m256 c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
@@ -359,6 +423,11 @@ static inline void rows4_tok1(const grp* G, int r0, int nb, const int8_t* xq, co
 
 static inline void rows4_tok2(const grp* G, int r0, int nb, const int8_t* xq, const float* xd, const int8_t* yq,
                               const float* yd, float res[8]) {
+    if (G->ty) {
+        quant_rowsN(G, r0, 4, nb / 8, xq, xd, res);
+        quant_rowsN(G, r0, 4, nb / 8, yq, yd, res + 4);
+        return;
+    }
     const __m256i tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)fp4x2));
     const __m256i m4 = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
     __m256 c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0, e0 = c0, e1 = c0, e2 = c0, e3 = c0;
@@ -383,6 +452,11 @@ static inline void rows4_tok2(const grp* G, int r0, int nb, const int8_t* xq, co
    operations are those of rows4_tok1. res[tok * 2 + i]. */
 static inline void rows2_tok4(const grp* G, int r0, int nb, const int8_t* const xq[4], const float* const xd[4],
                               float res[8]) {
+    if (G->ty) {
+        for (int t = 0; t < 4; t++)
+            quant_rowsN(G, r0, 2, nb / 8, xq[t], xd[t], res + 2 * t);
+        return;
+    }
     const __m256i tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)fp4x2));
     const __m256i m4 = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
     __m256 c00 = _mm256_setzero_ps(), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00, c30 = c00, c31 = c00;
@@ -943,6 +1017,7 @@ void moe_pool_stop(void) {
 moe_layer* moe_layer_new(int K, int F, int E, float clamp) {
     moe_layer* L = calloc(1, sizeof(*L));
     if (!L) return NULL;
+    L->ty_gu = L->ty_dn = 39;
     L->K = K; L->F = F; L->E = E; L->clamp = clamp;
     L->nbk = K / QK; L->nbf = F / QK; L->ngu = F / GU_ROWS; L->ndn = K / DN_ROWS;
     int n1 = P.nthr_node[1] > 0;
@@ -971,6 +1046,7 @@ moe_layer* moe_layer_new(int K, int F, int E, float clamp) {
    blocks, down: [E][K][F/32] blocks. */
 moe_layer* moe_layer_direct(int K, int F, int E, float clamp, const uint8_t* gate, const uint8_t* up, const uint8_t* down) {
     moe_layer* L = calloc(1, sizeof(*L));
+    L->ty_gu = L->ty_dn = 39;
     L->K = K; L->F = F; L->E = E; L->clamp = clamp; L->direct = 1;
     L->nbk = K / QK; L->nbf = F / QK; L->ngu = F / GU_ROWS; L->ndn = K / DN_ROWS;
     int n1 = P.nthr_node[1] > 0;
@@ -980,6 +1056,11 @@ moe_layer* moe_layer_direct(int K, int F, int E, float clamp, const uint8_t* gat
     L->dgate = gate; L->dup = up; L->ddown = down;
     return L;
 }
+
+/* The expert block format. 39 (default) is the MXFP4 17-byte block; 29 is
+   IQ1_M, whose 56-byte block is decoded by iq1m_rows* below. */
+void moe_layer_set_quant(moe_layer* L, int ty) { L->ty_gu = L->ty_dn = ty; }
+void moe_layer_set_quant2(moe_layer* L, int ty_gu, int ty_dn) { L->ty_gu = ty_gu; L->ty_dn = ty_dn; }
 
 /* stream an in-place layer's experts through a store (xstore.c xs_acquire / xs_release, store layer sid) */
 static void xp_reset(moe_layer* L, int e) {

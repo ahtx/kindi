@@ -49,12 +49,29 @@ engine runs on CPUs without AVX. See the [CHANGELOG](CHANGELOG.md) and the [0.9 
   `qwen4moe-experts.json` never existed, so placement fell back to uniform --
   the cold 3.9 tok/s path, not a kernel limit.
 
+DeepSeek V4.1-Flash-1017 GSQ-RCO (the local 170 GB six-shard IQ2_XXS release)
+now **runs end-to-end**:
+
+```
+python -m kindi.dsv41 generate C:\models\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf --prompt "Hello" -n 2
+  -> TOKENS 2737 962; prefill 6.68 s; 2 tokens in 3.18 s
+```
+
+Its routed experts are **mixed IQ1_M (29), IQ2_XXS (16) and IQ2_XS (17)**
+across layers, and all three block decoders are bit-exact against
+`gguf.quants.dequantize` on real file blocks (0/256 differ; see
+`tools/test_iq1m.c`, `test_iq2xxs.c`, `test_iq2xs.c`). The dense side adds
+Q5_K, BF16 and F8_E4M3 decode; `token_embd` and `output.weight` are Q5_K and
+are expanded to f32. The file has **192 experts** (the catalog row is 384);
+`KINDI_DSV_NE` is read from the file and the native library is built for it.
+The expert pool decodes a block into f32 registers and never materializes a
+tensor.
+
 Still open: the card Q5_0 decoder (`qx_gpu.cu`) has no direct GPU test yet; the
 CPU decoder that shares its formula is bit-exact on real PLE rows. MXFP4 experts
-are CPU-only. The V4.1 `moe_cpu.c` pool is MXFP4-layout-specific and has no
-IQ1_M (type 29) block path; the V4-Flash `deepseek4` schema does run on the card
+are CPU-only. The 54.8 GB V4-Flash `deepseek4` file also runs
 (`hip_moe/test_deepseek4.py --ids 100` -> argmax 201, top5 [201, 271, 20, 12403,
-539], 43.5 s on the 54.8 GB IQ2_XXS file). qwen3moe has no GGUF on this box;
+539], 43.5 s). qwen3moe has no GGUF on this box;
 `hip_moe/test_coder53.py` and `kindi/qwen3moe_ref.py` are the harness. The
 calibration fix is static-only: a default-config production run has not been
 re-measured since the profile name was corrected.
