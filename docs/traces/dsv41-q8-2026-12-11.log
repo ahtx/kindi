@@ -1,0 +1,11 @@
+C:\Users\rr\.cache\kindi\dsv41_cpu_0b7ab3c960ec.c: In function 'dsv_place_ranges':
+C:\Users\rr\.cache\kindi\dsv41_cpu_0b7ab3c960ec.c:3484:49: warning: integer overflow in expression '1048576 * (long int)pg' of type 'long int' results in '0' [-Woverflow]
+ 3484 |         for (long c = a; c < b; c += (1L << 20) * pg) {
+      |                                      ~~~~~~~~~~~^~~~
+dsv41: 0 expert workers at SCHED_IDLE
+dsv41: dense weights copied in 39.6 s
+dsv41: loaded in 40.1 s (dense cores [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] / [], expert cores [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] / [], experts in place)
+D;
+TOKENS 38 29
+
+[1 prompt tokens: prefill 1.70 s (0.6 tok/s); 2 tokens in 2.25 s (0.44 tok/s); 12 CPU cores; load ?]

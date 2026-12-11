@@ -1,0 +1,8 @@
+H=2048 L=84 nh=32 nkv=4 hd=128 nexp=128 nused=10 fd=768 ctx=256 slots=16
+dense uploaded in 1.0 s
+plan: 24 to 77 of 128 experts per layer on the card (95.1% of the measured picks)
+resident: 3529 experts, 10.80 GB, uploaded in 8.0 s
+prompt 5 tokens in 0.28 s (57.0 ms/token), 0 expert uploads
+card top5 [15801, 75698, 42464, 421, 264]
+generated 6 tokens in 0.32 s (53.5 ms/token) -> [15801, 23735, 284, 508, 15, 11]
+text: ' fib_sequence = [0,'

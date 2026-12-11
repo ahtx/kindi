@@ -1,0 +1,6 @@
+H=2048 L=84 nh=32 nkv=4 hd=128 nexp=128 nused=10 fd=768 ctx=256 slots=16
+dense uploaded in 2.6 s
+prompt 5 tokens in 21.63 s (4326.1 ms/token), 2945 expert uploads
+card top5 [15801, 75698, 421, 42464, 264]
+generated 6 tokens in 14.40 s (2399.3 ms/token) -> [15801, 23735, 284, 508, 15, 11]
+text: ' fib_sequence = [0,'
