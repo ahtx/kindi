@@ -35,6 +35,10 @@ def run(cfg, log=print):
     from .engine import make_engine
     pack = cfg["pack"]
     mp = os.path.join(pack, "kindi_pack.json")
+    if not os.path.exists(mp):
+        log("kindi bench: no pack at %s (kindi_pack.json is missing). Run kindi convert MODEL.gguf first, or select an "
+            "installed model with kindi use" % pack)
+        return 2
     man = __import__("json").load(open(mp)) if os.path.exists(mp) else {}
     if man.get("backend") in ("kindi_nanbeige", "kindi_kq"):
         if cp is None:

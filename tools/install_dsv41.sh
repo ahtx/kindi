@@ -7,7 +7,7 @@
 #   --plan: the cards come from this plan file (kindi plan; install.sh writes it): the main card, the expert cards
 #           and the hot-expert budget of the DeepSeek server in it, and its port. Without --plan the script makes a
 #           one-server plan: card 0 main, every other card an expert card, the hot experts on all spare VRAM
-#           (the main card's too). docs/dev/F6-PLACEMENT.md
+#           (the main card's too). docs/DEEPSEEK.md
 #
 # What it does:
 #   1. checks the host: Linux x86-64 with AVX2, an NVIDIA card (sm_50 or newer, 12 GB+ recommended) with nvcc,

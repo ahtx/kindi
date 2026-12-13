@@ -1,0 +1,12 @@
+/* swiglu.comp - out[e] = silu(gu[e]) * gu[F + e], e < F. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer GU { float gu[]; };
+layout(std430, binding = 1) buffer OB { float o[]; };
+layout(push_constant) uniform P { int F; } p;
+void main() {
+    const int e = int(gl_GlobalInvocationID.x);
+    if (e < p.F) o[e] = silu(gu[e]) * gu[p.F + e];
+}

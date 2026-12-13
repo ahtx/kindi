@@ -207,7 +207,8 @@ class Engine(object):
         self.log = log
         self.st, self.pos, self.dec, self.live = None, 0, None, False
         self.row = None                 # the logits of the last position (prompt or step), on the card
-        self._snap = None
+        self.prompt_logits = None
+        self._snap = self._edited_snap = None
         self.devices = devs
         log("Flash-Next engine ready on cards %s (%.0f s; context %d, MTP head %s)" % (
             devs, time.time() - t0, self.ctx, "loaded" if self.gm.mtp else "off"))
@@ -215,7 +216,8 @@ class Engine(object):
     # ---- the state
     def reset(self):
         self.st, self.pos, self.live = self.gm.new_state(), 0, False
-        self._snap = None                             # the kept K/V rows are gone
+        self.prompt_logits = None
+        self._snap = self._edited_snap = None          # the kept K/V rows are gone
         if self.draft_prompt_cache is not None:
             self.draft_prompt_cache.clear()
 
@@ -223,49 +225,65 @@ class Engine(object):
     # keeps the rows before), so a snapshot needs only their lengths
     _ROWS = ("k", "v", "ik")
 
-    def snapshot(self):
+    def snapshot(self, edited=False, state=None):
         """the state at the last assistant header: the small states copied, the K/V (and index keys) as their row
         counts. The rows below the snapshot are never changed later (reads and the reply append after them), so a
         restore takes them from the live state. Copying the K/V (0.9 rc4) kept two to three copies of a long prompt's
         K/V on the card per turn: multi-turn serving ran out of memory on small cards."""
         snap = {}
-        for key, val in self.st.items():
+        source = self.st if state is None else state
+        for key, val in source.items():
             if key in self._ROWS and isinstance(val, dict):
                 snap[key] = {l: int(t.shape[0]) for l, t in val.items()}
             else:
-                snap[key] = _clone({key: val})[key]
-        self._snap = snap
+                snap[key] = _clone({key: val})[key] if state is None else val
+        if edited:
+            self._edited_snap = snap
+        else:
+            self._snap = snap
 
-    def restore(self):
+    def restore(self, edited=False):
         """the snapshot's state; False (nothing changed) when the live state no longer holds its rows"""
         live = self.st
-        if self._snap is None or live is None:
+        snap = self._edited_snap if edited else self._snap
+        if snap is None or live is None:
             return False
         for key in self._ROWS:
-            for l, n in (self._snap.get(key) or {}).items():
+            for l, n in (snap.get(key) or {}).items():
                 t = (live.get(key) or {}).get(l)
                 if t is None or t.shape[0] < n:
                     return False
         st = {}
-        for key, val in self._snap.items():
+        for key, val in snap.items():
             if key in self._ROWS and isinstance(val, dict):
                 st[key] = {l: live[key][l][:n] for l, n in val.items()}
             else:
                 st[key] = _clone({key: val})[key]
         self.st, self.live = st, False
         self.pos = self.st["pos"]
+        self.prompt_logits = None
         return True
 
+    def replay_prompt(self, pos):
+        """Reuse the retained prompt state after the backend matches the complete token sequence."""
+        if self.prompt_logits is None or self.st is None or self.st["pos"] != pos:
+            return None
+        greedy, self.row = self.prompt_logits
+        self.pos, self.live = pos, False
+        return greedy
+
     # ---- reading and writing
-    def prefill(self, ids, start):
+    def prefill(self, ids, start, *, checkpoints=()):
         """read ids at positions start ..; returns the greedy next token"""
+        self.prompt_logits = None
         if self.st is None or start == 0:
             self.reset()
         if start != self.st["pos"]:
             raise RuntimeError("Flash-Next: prefill at %d, the kept state is at %d" % (start, self.st["pos"]))
         if self.st["pos"] + len(ids) >= self.ctx:
             raise OverflowError("the prompt has %d tokens; context is %d" % (self.st["pos"] + len(ids), self.ctx))
-        lg = self.gm.logits(list(ids), last_n=1, state=self.st)
+        options = {"_prompt_checkpoints": checkpoints} if checkpoints else {}
+        lg = self.gm.logits(list(ids), last_n=1, state=self.st, **options)
         self.row = lg[-1].float()
         self.pos, self.live = self.st["pos"], False
         return int(self.row.argmax())
@@ -564,6 +582,7 @@ class FlashNextBackend(LightningBackend):
         if self.lora.activate(name, scale):
             self.cached, self.snap, self._prompt = [], [], []
             self.eng.st = None
+            self.eng.prompt_logits = None
             if getattr(self.eng, "draft_prompt_cache", None) is not None:
                 self.eng.draft_prompt_cache.clear()
             self.log("LoRA: %s (scale %s)" % (name or "base", self.lora.active_scale))
@@ -614,12 +633,17 @@ class FlashNextBackend(LightningBackend):
     def drop_state(self):
         """after an engine error (a CUDA out-of-memory): forget the kept prompt, its snapshot and the decoder's live
         state, and give PyTorch's cached blocks back, so the next request starts from a clean card"""
+        import gc
         import torch
         self._prompt, self.snap, self.cached = [], [], []
         eng = self.eng
         if not self.cpu:
             eng.reset()
             eng.live = False
+            dec = getattr(eng, "dec", None)
+            if dec is not None and hasattr(dec, "free_windows"):
+                dec.free_windows()            # (captured again at the next window)
+            gc.collect()                      # (tensors of the failed read still held by reference cycles)
             for d in getattr(eng.gm, "devices", []):
                 with torch.cuda.device(d):
                     torch.cuda.empty_cache()
@@ -637,14 +661,17 @@ class FlashNextBackend(LightningBackend):
                      "it again from a clean card" % (len(ids), str(e).splitlines()[0][:160] if str(e) else ""))
         self.drop_state()
         try:
-            return self._read_once(ids)
+            return self._read_once(ids, joint_checkpoints=False)
         except torch.cuda.OutOfMemoryError as e:
             self.log(self.name + ": CUDA out of memory again for the %d-token prompt: %s" % (len(ids), e))
-            self.drop_state()
-            raise RuntimeError("kindi: the card has no room for this %d-token prompt now (out of memory after "
-                               "freeing the kept state); retry, or lower the context" % len(ids))
+        # (outside the except block: an error raised inside it would carry the out-of-memory error and its frames,
+        # whose tensors then stayed allocated while the server kept the error: the next request, even 512 tokens,
+        # found 0.08 GB free on the 3090)
+        self.drop_state()
+        raise RuntimeError("kindi: the card has no room for this %d-token prompt now (out of memory after "
+                           "freeing the kept state); retry, or lower the context" % len(ids))
 
-    def _read_once(self, ids):
+    def _read_once(self, ids, *, joint_checkpoints=True):
         """the kept state holds the last prompt (not its reply): reuse it when ids continues that prompt, or the copy
         at its last assistant header; else read from the start"""
         eng = self.eng
@@ -676,26 +703,69 @@ class FlashNextBackend(LightningBackend):
             self.cached = list(ids)
             return greedy, reused
         prev = getattr(self, "_prompt", [])
+        replay_mode = os.environ.get("KINDI_FN_REPEAT_LOGITS", "auto")
+        replay = ((replay_mode == "1" or replay_mode == "auto" and getattr(eng.gm, "flash_stream", False))
+                  and getattr(eng.gm.ref, "arch", "qwen4exp") == "qwen4exp")
+        if replay and prev == ids:
+            greedy = eng.replay_prompt(len(ids))
+            if greedy is not None:
+                return greedy, len(ids)
+        eng.prompt_logits = None
+        edited = getattr(self, "_edited_prefix", ())
+        edit_policy = os.environ.get("KINDI_QXG_EDIT_PREFIX", "0")
+        chunk = getattr(eng.gm, "prompt_chunk", 0) if edit_policy in ("1", "layer-major") else 0
         if prev and _lg._lcp(prev, ids) == len(prev) and len(prev) < len(ids) and eng.st is not None \
                 and eng.st["pos"] == len(prev):
             start = len(prev)
-        elif self.snap and _lg._lcp(self.snap, ids) == len(self.snap) and len(self.snap) < len(ids):
-            if eng.restore():
-                start = len(self.snap)
-            else:
-                eng.reset()
-                start = 0
+        elif self.snap and _lg._lcp(self.snap, ids) == len(self.snap) and len(self.snap) < len(ids) and eng.restore():
+            start = len(self.snap)
+        elif chunk and edited and len(edited) < len(ids) and _lg._lcp(edited, ids) == len(edited) \
+                and eng.restore(edited=True):
+            start = len(edited)
+            self.snap = []
         else:
             eng.reset()
             start = 0
+            self.snap = []
+            if chunk:
+                self._edited_prefix = ()
         reused = start
         mark = max((i for i, t in enumerate(ids) if t == self.im_start), default=-1)
-        if start < mark:
+        checkpointed = (joint_checkpoints and edit_policy == "layer-major" and chunk and start < mark < len(ids)
+                        and chunk < len(ids) - start <= getattr(eng.gm, "lm_cap", 1 << 30)
+                        and (mark - start) // chunk == (len(ids) - start - 1) // chunk
+                        and getattr(eng.gm, "layer_major", False) and len(eng.gm.devices) == 1)
+        if checkpointed:
+            edit_mark = start + (mark - start - 1) // chunk * chunk
+            header_state = eng.gm.new_state()
+            header_state["pos"] = mark
+            checkpoints = [header_state]
+            if edit_mark >= 2 * chunk and edit_mark > start:
+                edit_state = eng.gm.new_state()
+                edit_state["pos"] = edit_mark
+                checkpoints.append(edit_state)
+            greedy = eng.prefill(ids[start:], start, checkpoints=checkpoints)
+            eng.snapshot(state=header_state)
+            self.snap = list(ids[:mark])
+            if len(checkpoints) == 2:
+                eng.snapshot(edited=True, state=edit_state)
+                self._edited_prefix = list(ids[:edit_mark])
+        elif start < mark:
+            if chunk:
+                edit_mark = start + (mark - start - 1) // chunk * chunk
+                if edit_mark >= 2 * chunk and edit_mark > start:
+                    eng.prefill(ids[start:edit_mark], start)
+                    eng.snapshot(edited=True)
+                    self._edited_prefix = list(ids[:edit_mark])
+                    start = edit_mark
             eng.prefill(ids[start:mark], start)
             eng.snapshot()
             self.snap = list(ids[:mark])
             start = mark
-        greedy = eng.prefill(ids[start:], start)
+        if not checkpointed:
+            greedy = eng.prefill(ids[start:], start)
+        if replay:
+            eng.prompt_logits = greedy, eng.row.clone()
         self._prompt = list(ids)
         self.cached = list(ids)
         return greedy, reused
@@ -710,6 +780,8 @@ class FlashNextBackend(LightningBackend):
         kw = {}
         if self.cpu:
             kw["mark"] = max((i for i, t in enumerate(ids) if t == self.im_start), default=None)
+        else:
+            self.eng.prompt_logits = None
         greedy = self.eng.start_drafted(ids, d["n"], cancel=d["cancel"], stop=sorted(self.stop_ids), sampler=sampler,
                                         **kw)
         self._prompt, self.cached, self.snap = (list(ids) if self.eng.draft_prompt_cache is not None else []), [], []

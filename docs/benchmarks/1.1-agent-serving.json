@@ -1,0 +1,158 @@
+{
+  "release": "1.1",
+  "output_tokens": 128,
+  "definitions": {
+    "native_read_tok_s": "New prompt tokens divided by engine-reported prompt processing time.",
+    "effective_read_tok_s": "New prompt tokens divided by client time to first text.",
+    "streamed_write_tok_s": "Generation throughput measured from the streamed reply after prompt ingestion.",
+    "range": "Inclusive minimum and maximum across the two scored prompts, where a metric is an array."
+  },
+  "serving": [
+    {
+      "id": "b70-qwen4-default",
+      "gpu": "Intel Arc Pro B70 32 GB",
+      "model": "Qwen4-35B-A3B",
+      "quantization": "Q4_K_M",
+      "prompt_tokens": 8192,
+      "context_tokens": 12288,
+      "native_read_tok_s": 2946.8,
+      "streamed_write_tok_s": 75.415,
+      "fresh_completion_s": 4.5305,
+      "exact_repeat_s": 1.767,
+      "edit_completion_s": 2.525,
+      "profile": "Packaged default, query packing override unset, compilation disabled",
+      "evidence": "k11-b70-qsa-split-default-rows.jsonl"
+    },
+    {
+      "id": "b70-qwen4-tuned",
+      "gpu": "Intel Arc Pro B70 32 GB",
+      "model": "Qwen4-35B-A3B",
+      "quantization": "Q4_K_M",
+      "prompt_tokens": 8192,
+      "native_read_tok_s": 2957,
+      "streamed_write_tok_s": 75.82,
+      "fresh_completion_s": 4.512,
+      "exact_repeat_s": 1.766,
+      "edit_completion_s": 2.543,
+      "profile": "Matched tuned settings and vector residual writes",
+      "evidence": "../dev/PERF-1.1.md"
+    },
+    {
+      "id": "b70-inkling",
+      "gpu": "Intel Arc Pro B70 32 GB",
+      "model": "Inkling 2 Mini",
+      "quantization": "UD-Q4_K_M",
+      "prompt_tokens": 7887,
+      "native_read_tok_s": 1799,
+      "streamed_write_tok_s": 51.56,
+      "fresh_completion_s": 6.897,
+      "exact_repeat_s": 2.536,
+      "edit_completion_s": 2.814,
+      "profile": "Packaged 48-key default, compilation disabled"
+    },
+    {
+      "id": "rtx3090-qwen4",
+      "gpu": "GeForce RTX 3090 24 GB",
+      "power_limit_w": 180,
+      "model": "Qwen4-35B-A3B",
+      "quantization": "Q4_K_M",
+      "prompt_tokens": 8192,
+      "native_read_tok_s": 1338,
+      "streamed_write_tok_s": 58.17,
+      "fresh_completion_s": 8.429,
+      "exact_repeat_s": 2.410,
+      "edit_completion_s": 4.422,
+      "profile": "Measured CUDA serving profile"
+    },
+    {
+      "id": "rtx3090-inkling",
+      "gpu": "GeForce RTX 3090 24 GB",
+      "power_limit_w": 180,
+      "model": "Inkling 2 Mini",
+      "quantization": "UD-Q4_K_M",
+      "prompt_tokens": 8192,
+      "context_tokens": 12288,
+      "native_read_tok_s": 985,
+      "streamed_write_tok_s": 43.75,
+      "fresh_completion_s": 11.273,
+      "edit_completion_s": 11.624,
+      "profile": "Opt-in byte permutation and exact-prompt checkpoint, drafting off"
+    },
+    {
+      "id": "rtx3090-flash-next",
+      "gpu": "GeForce RTX 3090 24 GB",
+      "model": "Qwen3.8 Flash-Next",
+      "quantization": "IQ3_S",
+      "prompt_tokens": 8593,
+      "native_read_tok_s": 355.4,
+      "streamed_write_tok_s": 21.39,
+      "fresh_completion_s": 30.437,
+      "profile": "Staged experts, two host buffers and matched long warm-up"
+    },
+    {
+      "id": "rtx3060-flash-next",
+      "gpu": "GeForce RTX 3060 12 GB",
+      "model": "Qwen3.8 Flash-Next",
+      "quantization": "IQ3_S",
+      "prompt_tokens": 8192,
+      "context_tokens": 12288,
+      "effective_read_tok_s": [577.43, 588.25],
+      "streamed_write_tok_s": [25.18, 32.04],
+      "fresh_completion_s": [17.891, 19.231],
+      "profile": "Two prompts, matched drafting width of two",
+      "evidence": "flash-8192-direct-ple-report.py"
+    },
+    {
+      "id": "rtx3060-m4000-deepseek",
+      "gpu": "GeForce RTX 3060 12 GB and Quadro M4000 8 GB",
+      "model": "DeepSeek V4.1 Flash 1017",
+      "quantization": "UD-Q4_K_XL",
+      "prompt_tokens": 8192,
+      "context_tokens": 81920,
+      "effective_read_tok_s": [205.9, 207.5],
+      "streamed_write_tok_s": [12.48, 12.85],
+      "first_text_s": [39.487, 39.794],
+      "profile": "DSpark, 32 streamed experts, fused relayout, device-side expert sum",
+      "evidence": "prefill-stream-qualified-card32.jsonl"
+    },
+    {
+      "id": "dual-k6000-inkling",
+      "gpu": "Two Quadro K6000 12 GB cards",
+      "model": "Inkling 2 Mini",
+      "quantization": "UD-Q4_K_M",
+      "prompt_tokens": 8192,
+      "context_tokens": 65536,
+      "native_read_tok_s": 191.2,
+      "streamed_write_tok_s": 20.32,
+      "profile": "Wavefront prefill and direct Q8 byte conversion"
+    }
+  ],
+  "exact_repeats": [
+    {
+      "serving_id": "b70-inkling",
+      "completion_s": 2.536,
+      "reference_engine": "Strata",
+      "reference_completion_s": 7.203
+    },
+    {
+      "serving_id": "rtx3090-inkling",
+      "completion_s": 3.215,
+      "reference_profile": "Prompt checkpoint disabled",
+      "reference_completion_s": 3.796
+    },
+    {
+      "serving_id": "rtx3060-m4000-deepseek",
+      "completion_s": 9.925,
+      "reference_profile": "Production replay controls",
+      "reference_completion_s": [13.809, 13.887]
+    },
+    {
+      "serving_id": "dual-k6000-inkling",
+      "completion_s": 6.413,
+      "reference_profile": "Pre-last checkpoint controls",
+      "reference_completion_s": [7.141, 7.152],
+      "cached_tokens": 8192,
+      "profile": "Exact device checkpoint enabled"
+    }
+  ]
+}

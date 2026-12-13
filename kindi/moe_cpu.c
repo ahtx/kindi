@@ -32,6 +32,8 @@
 #define _GNU_SOURCE
 #include <immintrin.h>
 #include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
+#include "avx2_compat.h"                /* AVX2, FMA and F16C built from AVX on CPUs that lack them */
+#include "avx2_compat.h"                /* AVX2, FMA and F16C built from AVX on CPUs that lack them */
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>

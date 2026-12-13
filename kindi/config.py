@@ -40,6 +40,8 @@ DEFAULTS = {
     "repeat_stop": "0",                 # 1: stop a reply caught in a repeating loop (close it while thinking)
     "lookup": "5",                      # Nanbeige: prompt-lookup drafting, up to this many tokens per check (0: off)
     "mtp_head": "",                     # Nanbeige: an MTP head file, a second draft source (empty: none)
+    "draft_model": "",                  # dense Llama-family files: a smaller GGUF of the same vocabulary for lossless speculative decoding (empty: off)
+    "draft_k": "4",                     # dense speculative decoding: drafted tokens per round
     "kv_cache": "auto",                 # Nanbeige: the K/V cache, auto, f16 or q8_0 (auto: f16 when it fits, else q8_0)
     "turbo": "0",                       # 1: the faster settings with slightly different output (kindi turbo lists them)
     "reasoning_effort": "",             # 27B template: xhigh | medium | low (empty: the template default, xhigh)
@@ -53,7 +55,7 @@ DEFAULTS = {
     "repeat_last_n": "64",              # the tokens that repeat_penalty looks at (-1: the whole context)
 }
 
-INT_KEYS = {"queue_max", "max_body_mb", "rate_limit_per_min", "repeat_stop", "lookup", "port", "ctx", "slots", "fast_clusters", "checkpoint_every", "checkpoint_budget_mb", "prefix_max", "prefix_min", "park_max",
+INT_KEYS = {"queue_max", "max_body_mb", "rate_limit_per_min", "repeat_stop", "lookup", "draft_k", "port", "ctx", "slots", "fast_clusters", "checkpoint_every", "checkpoint_budget_mb", "prefix_max", "prefix_min", "park_max",
             "turn_save", "turn_keep", "turn_disk_mb", "turn_min",
             "max_tokens", "top_k", "repeat_last_n"}
 FLOAT_KEYS = {"temperature", "top_p", "min_p", "repeat_penalty"}

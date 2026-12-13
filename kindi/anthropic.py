@@ -22,6 +22,8 @@ No FastAPI import; standard library only."""
 import json
 import uuid
 
+from .api.responses import one_system
+
 ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
                404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 500: "api_error",
                529: "overloaded_error"}
@@ -80,8 +82,11 @@ def to_chat(body):
     for i, m in enumerate(msgs):
         w = "messages[%d]" % i
         role = m.get("role") if isinstance(m, dict) else None
+        if role == "system":       # Claude Code sends its environment notes as a system turn after the first user turn
+            out.append({"role": "system", "content": _text(m.get("content") or "", w + ".content")})
+            continue
         if role not in ("user", "assistant"):
-            raise BadRequest("%s.role must be user or assistant" % w)
+            raise BadRequest("%s.role must be user, assistant or system" % w)
         c = m.get("content")
         if isinstance(c, str):
             out.append({"role": role, "content": c})
@@ -118,7 +123,7 @@ def to_chat(body):
             out.append(mm)
     if not any(m["role"] != "system" for m in out):
         raise BadRequest("messages: at least one user or assistant turn with content is required")
-    req = {"messages": out, "max_tokens": mt, "stream": True, "stream_options": {"include_usage": True}}
+    req = {"messages": one_system(out), "max_tokens": mt, "stream": True, "stream_options": {"include_usage": True}}
     for k in ("temperature", "top_p", "top_k"):
         if body.get(k) is not None:
             req[k] = body[k]

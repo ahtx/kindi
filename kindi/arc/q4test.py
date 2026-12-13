@@ -305,7 +305,7 @@ def card():
     ctx = 4096
     rt = rope_table(ctx, RD, base)
     ropd = up(rt)
-    for (p0, T) in ((0, 5), (2045, 5), (3000, 1), (2600, 64), (3900, 5), (1000, 300), (2100, 300)):
+    for (p0, T) in ((0, 5), (2045, 5), (2049, 5), (3000, 1), (2600, 64), (3900, 5), (1000, 300), (2100, 300)):
         PS = 9856
         qoff, koff = NH * 2 * HD + 2 * NKV * HD, NH * 2 * HD + 2 * NKV * HD + NI * DI
         Pall = rng.standard_normal((p0 + T, PS)).astype(f32)
@@ -317,9 +317,9 @@ def card():
         prm = dev.alloc(4 * 8)
         qi, iqnd, iknd = dev.alloc(4 * 300 * NI * DI), up(iqn), up(ikn)
 
-        def keys(cl, Pd, Tc):
+        def keys(cl, Pd, Tc, cutoff=0):
             k4.k_qsa_prep.append(cl, ((Tc * (NI + 1) + 3) // 4,), (64,), [Pd, PS, qoff, koff, NI, Tc, iqnd, eps, RD,
-                                                                          ropd, prm, qi, RK])
+                                                                          ropd, prm, qi, RK, cutoff])
             nbt = (Tc + RA - 1) // RA + 1
             k4.k_qsa_bkey.append(cl, ((nbt + 3) // 4,), (64,), [RK, iknd, eps, RD, ropd, prm, Tc, RA, BK])
         for c0 in range(0, p0, 256):
@@ -339,9 +339,9 @@ def card():
         ns = 16 if T <= 5 else 4
         part, o = dev.alloc(4 * T * NH * ns * (HD + 2)), dev.alloc(4 * T * NH * HD)
 
-        def call(cl, a8=False, prog=None, name=None):
-            keys(cl, Pd, T)
-            k4.k_qsa_score.append(cl, (64 if T <= 5 else 4, T), (64, 1), [qi, BK, NI, T, RA, prm, sc, scs])
+        def call(cl, a8=False, prog=None, name=None, cutoff=0):
+            keys(cl, Pd, T, cutoff)
+            k4.k_qsa_score.append(cl, (64 if T <= 5 else 4, T), (64, 1), [qi, BK, NI, T, RA, prm, sc, scs, cutoff])
             k4.k_qsa_topk.append(cl, (T,), (256,), [sc, scs, T, RA, KB, prm, sel])
             getattr(prog or (k4l if a8 else k4), name or ("k_qsa_attn8" if a8 else "k_qsa_attn")).append(cl, (ns, NKV if a8 else NH, T), (16, 1, 1), [
                 Qrd, Kcd, Vcd, sel, NH, NKV, T, RA, KB, ns, prm, 1.0 / math.sqrt(HD), part])
@@ -366,7 +366,7 @@ def card():
         same("qsa_score_p%d_T%d" % (p0, T), ok_sc)
         sc8 = dev.alloc(4 * T * scs)
         go(lambda cl: k4.k_qsa_score8.append(cl, (16 if T <= 5 else 8, (T + 1) // 2), (16, 1), [
-            qi, BK, NI, T, RA, prm, sc8, scs]))
+            qi, BK, NI, T, RA, prm, sc8, scs, 0]))
         g8 = dn(sc8, T * scs).reshape(T, scs)
         e8 = max([float(np.abs(g8[t, :nvis[t]] - scr[t, :nvis[t]]).max() / (np.abs(scr[t, :nvis[t]]).max() + 1e-30))
                   for t in range(T) if nvis[t] > 0] or [0.0])
@@ -404,6 +404,14 @@ def card():
               us=round(us, 1))
         check("qsa_attn8_p%d_T%d" % (p0, T), o8, att * sig(gate), 4e-3, us=round(us8, 1))
         check("qsa_attn8p_p%d_T%d" % (p0, T), o8p, att * sig(gate), 2e-5, us=round(us8p, 1))
+        cutoff = (KB + 1) * RA - 1
+        if p0 < cutoff <= p0 + T - 1:
+            ordinary = dn(o, T * NH * HD, np.uint32)
+            dev.fill(qi, 255)
+            dev.fill(sc, 255)
+            go(lambda cl: call(cl, cutoff=cutoff))
+            same("qsa_skip_crossing_positions", np.array_equal(ordinary, dn(o, T * NH * HD, np.uint32))
+                 and np.array_equal(gsel, dn(sel, T * KB, np.int32).reshape(T, KB)))
 
     # top-k with ties and zeros (scores written directly)
     T, n = 3, 2000
@@ -416,6 +424,8 @@ def card():
     scd, sel, prm = up(scv), dev.alloc(4 * T * KB), up(np.asarray([p0 - 2], np.int32))
     go(lambda cl: k4.k_qsa_topk.append(cl, (T,), (256,), [scd, scs, T, RA, KB, prm, sel]))
     gsel = dn(sel, T * KB, np.int32).reshape(T, KB)
+    go(lambda cl: k4.k_qsa_topk_split.append(cl, (T,), (256,), [scd, scs, T, RA, KB, prm, sel]))
+    same("qsa_split_histogram_order", np.array_equal(gsel, dn(sel, T * KB, np.int32).reshape(T, KB)))
     ok = True
     for t in range(T):
         nv = (p0 - 2 + t + 1) // RA
@@ -457,16 +467,16 @@ def qsaprof():
         part, o = dev.alloc(4 * T * NH * ns * (HD + 2)), dev.alloc(4 * T * NH * HD)
         ks = {
             "prep": lambda cl: k4.k_qsa_prep.append(cl, ((T * (NI + 1) + 3) // 4,), (64,), [
-                P, PS, qoff, qoff + NI * DI, NI, T, iqn, 1e-6, RD, rope, prm, qi, RK]),
+                P, PS, qoff, qoff + NI * DI, NI, T, iqn, 1e-6, RD, rope, prm, qi, RK, 0]),
             "bkey": lambda cl: k4.k_qsa_bkey.append(cl, (((T + 3) // 4 + 1 + 3) // 4,), (64,), [
                 RK, iqn, 1e-6, RD, rope, prm, T, RA, BK]),
             "score": lambda cl: k4.k_qsa_score.append(cl, (64 if T <= 5 else 4, T), (64, 1), [
-                qi, BK, NI, T, RA, prm, sc, scs]),
+                qi, BK, NI, T, RA, prm, sc, scs, 0]),
             "topk": lambda cl: k4.k_qsa_topk.append(cl, (T,), (256,), [sc, scs, T, RA, KB, prm, sel]),
             "attn": lambda cl: k4.k_qsa_attn.append(cl, (ns, NH, T), (16, 1, 1), [
                 Qr, Kc, Vc, sel, NH, NKV, T, RA, KB, ns, prm, 1 / 16.0, part]),
             "score8": lambda cl: k4.k_qsa_score8.append(cl, (16 if T <= 5 else 8, (T + 1) // 2), (16, 1), [
-                qi, BK, NI, T, RA, prm, sc, scs]),
+                qi, BK, NI, T, RA, prm, sc, scs, 0]),
             "attn8p": lambda cl: kp.k_qsa_attn8p.append(cl, (ns, NKV, T), (16, 1, 1), [
                 Qr, Kc, Vc, sel, NH, NKV, T, RA, KB, ns, prm, 1 / 16.0, part]),
             "attn8": lambda cl: k4l.k_qsa_attn8.append(cl, (ns, NKV, T), (16, 1, 1), [

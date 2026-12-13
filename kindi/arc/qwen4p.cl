@@ -52,6 +52,36 @@ inline void hsplit(float x, ushort* h, ushort* lo) {
 }
 GVF8(1) GVF8(2) GVF8(3) GVF8(4) GVF8(5)
 
+/* The single-token path can reuse the activation fragment for two output rows.
+   Each row keeps the same per-lane accumulation and subgroup reduction as GVF8(1). */
+REQ kernel void gemvf_q80_dual(global const char* QS, global const ushort* D, int R, int K,
+                               global const float* x, global float* y, int ystride, int acc) {
+    const int row = 2 * (get_group_id(0) * (get_local_size(0) / SGS) + get_sub_group_id());
+    if (row >= R) return;
+    const int l = get_sub_group_local_id(), nb = K >> 8, scales = K >> 5;
+    const global char* weights = QS + (long)row * K + 16 * l;
+    const global ushort* scales0 = D + (long)row * scales + (l >> 1);
+    float a0 = 0.f, a1 = 0.f;
+    for (int sb = 0; sb < nb; sb++) {
+        const char16 q0 = vload16(0, weights + 256 * sb);
+        const char16 q1 = vload16(0, weights + 256 * sb + K);
+        const float16 xv = vload16(0, x + 256 * sb + 16 * l);
+        const float d0 = h2f(scales0[8 * sb]), d1 = h2f(scales0[8 * sb + scales]);
+        float s0 = 0.f, s1 = 0.f;
+        for (int i = 0; i < 16; i++) {
+            s0 += (float)q0[i] * xv[i];
+            s1 += (float)q1[i] * xv[i];
+        }
+        a0 += d0 * s0;
+        a1 += d1 * s1;
+    }
+    const float s0 = sub_group_reduce_add(a0), s1 = sub_group_reduce_add(a1);
+    if (l == 0) {
+        y[row] = acc ? y[row] + s0 : s0;
+        y[row + 1] = acc ? y[row + 1] + s1 : s1;
+    }
+}
+
 /* gemvf_bf16p_NC: the bf16 matrix in gemm_bf16's [K / 2][R] word layout, fp32 activations; 16 rows a work-group
    (lane = row), K split over BSGF sub-groups, partial sums met in local memory. Launch (R + 15) / 16, local 128. */
 #define BSGF 8
@@ -255,23 +285,37 @@ kernel void moe_gemmp_q4k(global const uchar* QS0, global const uchar* HD0, int 
    cache, exact): the scores and the weighted sums to about fp32 accuracy (the decode calls' k_qsa_attn is fp32).
    Built with the large register file. NH / NKV = 8, HD 256. Writes k_qsa_attn's partials. */
 #define PHD 256
-REQ __attribute__((reqd_work_group_size(16, 1, 1)))
-kernel void k_qsa_attn8p(global const float* Qr, global const half* Kc, global const half* Vc,
-                         global const int* sel, int NH, int NKV, int T, int RA, int KB, int NS,
-                         global const int* prm, float scale, global float* part) {
-    local ushort qh[16 * 128], ql[16 * 128];
+kernel void k_qsa_split_q(global const float* qr, int count, float scale, global ushort* hi, global ushort* lo) {
+    const int i = get_global_id(0);
+    if (i >= count) return;
+    const int group = i / (8 * PHD), block = (i / 128) % (PHD / 16);
+    const int head = (i / 16) % 8, dim = 16 * block + (i % 16);
+    ushort h, l;
+    hsplit(qr[((long)group * 8 + head) * PHD + dim] * scale, &h, &l);
+    hi[i] = h;
+    lo[i] = l;
+}
+
+inline void qsa_attn8p(global const float* Qr, global const half* Kc, global const half* Vc,
+                       global const int* sel, int NH, int NKV, int T, int RA, int KB, int NS,
+                       global const int* prm, float scale, global float* part,
+                       local ushort* qh, local ushort* ql, global const ushort* hi, global const ushort* lo,
+                       int split_queries) {
     const int s = get_group_id(0), g = get_group_id(1), t = get_group_id(2), l = get_sub_group_local_id();
     if (t >= T) return;
     const int p = prm[0] + t, nvis = (p + 1) / RA;
-    for (int ks = 0; ks < 16; ks++)
-        for (int m = 0; m < 8; m++) {
-            const float x = Qr[((long)t * NH + g * 8 + m) * PHD + 16 * ks + l] * scale;
-            ushort a, b;
-            hsplit(x, &a, &b);
-            qh[128 * ks + 16 * m + l] = a;
-            ql[128 * ks + 16 * m + l] = b;
-        }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!split_queries) {
+        for (int ks = 0; ks < 16; ks++)
+            for (int m = 0; m < 8; m++) {
+                const float x = Qr[((long)t * NH + g * 8 + m) * PHD + 16 * ks + l] * scale;
+                ushort a, b;
+                hsplit(x, &a, &b);
+                qh[128 * ks + 16 * m + l] = a;
+                ql[128 * ks + 16 * m + l] = b;
+            }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const long qbase = ((long)t * NKV + g) * (8 * PHD);
     float8 O[16];
     for (int i = 0; i < 16; i++) O[i] = (float8)0.f;
     float8 mrow = (float8)(-INFINITY), lrow = (float8)0.f;
@@ -293,8 +337,12 @@ kernel void k_qsa_attn8p(global const float* Qr, global const half* Kc, global c
         float8 S = (float8)0.f;
         for (int ks = 0; ks < 16; ks++) {
             const int8 kb = as_int8(vload8(0, kr + 8 * ks));
-            S = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(intel_sub_group_block_read_us8(qh + 128 * ks)), kb, S);
-            S = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(intel_sub_group_block_read_us8(ql + 128 * ks)), kb, S);
+            const ushort8 a = split_queries ? intel_sub_group_block_read_us8(hi + qbase + 128 * ks)
+                                             : intel_sub_group_block_read_us8(qh + 128 * ks);
+            const ushort8 b = split_queries ? intel_sub_group_block_read_us8(lo + qbase + 128 * ks)
+                                             : intel_sub_group_block_read_us8(ql + 128 * ks);
+            S = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a), kb, S);
+            S = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(b), kb, S);
         }
         short8 ph, pl;
         float8 c;
@@ -330,4 +378,20 @@ kernel void k_qsa_attn8p(global const float* Qr, global const half* Kc, global c
         for (int i = 0; i < 16; i++) o[16 * i + l] = O[i][m];
         if (l == 0) { o[PHD] = mrow[m]; o[PHD + 1] = lrow[m]; }
     }
+}
+
+REQ __attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void k_qsa_attn8p(global const float* Qr, global const half* Kc, global const half* Vc,
+                         global const int* sel, int NH, int NKV, int T, int RA, int KB, int NS,
+                         global const int* prm, float scale, global float* part) {
+    local ushort qh[16 * 128], ql[16 * 128];
+    qsa_attn8p(Qr, Kc, Vc, sel, NH, NKV, T, RA, KB, NS, prm, scale, part, qh, ql, 0, 0, 0);
+}
+
+REQ __attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void k_qsa_attn8p_split(global const ushort* hi, global const ushort* lo,
+                               global const half* Kc, global const half* Vc, global const int* sel,
+                               int NH, int NKV, int T, int RA, int KB, int NS, global const int* prm,
+                               global float* part) {
+    qsa_attn8p(0, Kc, Vc, sel, NH, NKV, T, RA, KB, NS, prm, 0.f, part, 0, 0, hi, lo, 1);
 }

@@ -668,9 +668,21 @@ def tc_hp_for(man):
 def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
     """Engine on one GPU, or the two-card tensor parallel engine (kindi.tp) when the weights do not fit one card and
     two GPUs are present. KINDI_TP=1 / 0 forces the choice."""
+    if os.environ.get("KINDI_DEVICE", "gpu") == "intel":
+        # KINDI_DEVICE=intel names no engine. Intel Arc runs through its own command (kindi arc, install.sh --gpu arc);
+        # refuse loudly instead of silently running the CPU engine under an Intel name.
+        raise SystemExit("kindi: KINDI_DEVICE=intel does not select an engine. Intel Arc cards run with "
+                         "`install.sh --gpu arc` and `kindi arc`. Use KINDI_DEVICE=cpu for the CPU engine or the "
+                         "default for an NVIDIA or AMD card.")
+
     from .packcheck import check, PackError
+    if int(ctx or 0) <= 0:
+        # issue #106: ctx 0 ("the largest context that fits") is sized by the Lightning and Nanbeige engines only;
+        # here it reached the prompt cache as a zero divisor
+        raise SystemExit("kindi: KINDI_CTX=%s (the largest context that fits) is not available for %s yet. "
+                         "Set a context size instead, for example KINDI_CTX=65536" % (ctx, os.path.basename(pack.rstrip("/\\"))))
     try:
-        check(pack, "size")                 # B16: a pack file that changed size after kindi convert stops here
+        check(pack, "size")                # B16: a pack file that changed size after kindi convert stops here
     except PackError as e:
         raise SystemExit("kindi: %s" % e)
     if os.environ.get("KINDI_DEVICE", "gpu") == "cpu" or cp is None:

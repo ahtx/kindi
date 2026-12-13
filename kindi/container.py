@@ -252,8 +252,8 @@ def _opt(args, name):
 
 
 def qwen_target(args, spec, data):
-    """the command runs a qwen-family model (the PyTorch engines): a qwen GGUF (KINDI_MODEL or kindi convert) or a pack
-    with the kindi_qwen4exp backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
+    """the command runs a model of the PyTorch engines (qwen family, or the dense families of kindi_dense): such a GGUF
+    (KINDI_MODEL or kindi convert) or a pack with the kindi_qwen4exp / kindi_dense backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
     reports its own error."""
     try:
         from .gguf import GGUF
@@ -264,9 +264,15 @@ def qwen_target(args, spec, data):
         elif spec and "--pack" not in args:
             gguf = resolve(spec, data)[1]
         if gguf:
-            return os.path.isfile(gguf) and is_qwen4exp(GGUF(gguf))
+            if not os.path.isfile(gguf):
+                return False
+            g = GGUF(gguf)
+            if is_qwen4exp(g):
+                return True
+            from .convert import choose_backend        # the dense-family engine (kindi_dense) runs on PyTorch too
+            return choose_backend(g) == "dense"
         man = _manifest(_opt(args, "--pack") or os.environ.get("KINDI_PACK", "/data/pack")) or {}
-        return man.get("backend") == "kindi_qwen4exp"
+        return man.get("backend") in ("kindi_qwen4exp", "kindi_dense")
     except Exception:                             # noqa: BLE001
         return False
 

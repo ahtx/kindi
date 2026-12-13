@@ -1,0 +1,23 @@
+/* rms.comp - x = h * rsqrt(mean(h^2) + eps) * w for one row of H values. One work-group.
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer HB_ { float h[]; };
+layout(std430, binding = 1) readonly buffer WB { float w[]; };
+layout(std430, binding = 2) buffer XB { float x[]; };
+layout(push_constant) uniform P { int H; float eps; } p;
+shared float red[256];
+
+void main() {
+    const int i = int(gl_LocalInvocationID.x);
+    float ss = 0.0;
+    for (int e = i; e < p.H; e += 256) ss += h[e] * h[e];
+    red[i] = ss;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (i < s) red[i] += red[i + s];
+        barrier();
+    }
+    const float sc = inversesqrt(red[0] / float(p.H) + p.eps);
+    for (int e = i; e < p.H; e += 256) x[e] = h[e] * sc * w[e];
+}

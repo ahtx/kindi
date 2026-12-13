@@ -1,0 +1,28 @@
+/* had.comp - the Hadamard rotation of the activations (Prism's folded rotation), per block of HB values (HB a power of
+   2 <= 4096): y = H (s . x) / sqrt(HB) (post = 0) or y = s . (H x) / sqrt(HB) (post = 1, the embedding rows); H the
+   Sylvester matrix (butterflies h = 1, 2, 4, ..). One work-group per block; x and y are different buffers.
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) buffer YB { float y[]; };
+layout(std430, binding = 2) readonly buffer SB { float sg[]; };
+layout(push_constant) uniform P { int HB; int post; } p;
+shared float v[4096];
+
+void main() {
+    const int blk = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x), HB = p.HB, base = blk * HB;
+    for (int e = i; e < HB; e += 256) v[e] = p.post != 0 ? x[base + e] : x[base + e] * sg[base + e];
+    barrier();
+    for (int h = 1; h < HB; h <<= 1) {
+        for (int q = i; q < HB / 2; q += 256) {
+            const int a = (q / h) * 2 * h + (q % h), b = a + h;
+            const float va = v[a], vb = v[b];
+            v[a] = va + vb;
+            v[b] = va - vb;
+        }
+        barrier();
+    }
+    const float sc = inversesqrt(float(HB));
+    for (int e = i; e < HB; e += 256) y[base + e] = v[e] * sc * (p.post != 0 ? sg[base + e] : 1.0);
+}

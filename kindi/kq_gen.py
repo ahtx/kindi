@@ -131,22 +131,30 @@ class KQBackend(LightningBackend):
 
     def __init__(self, man, cfg, log=print):
         from .gguf import GGUF
-        from .bpe_tok import BPETokenizer
+        from .nanbeige_cli import tokenizer
         self.log = log
         self.path = man["model_path"]
         kv = GGUF(self.path).kv
-        self.tok = BPETokenizer(kv)
-        self.tok.tokens = self.tok.vocab
+        self.tok = tokenizer(kv)                   # byte-level BPE (MiniCPM5, LFM3, Llama 3, Qwen) or SentencePiece (Mistral)
+        if not hasattr(self.tok, "sid"):           # (SentencePiece: the names of the BPE class)
+            self.tok.sid, self.tok.decode_bytes = self.tok.index, self.tok.piece
+        else:
+            self.tok.tokens = self.tok.vocab
+        self.tok.add_bos = False                   # the chat templates write the BOS token themselves
+        self.tok.eos = int(self.tok.eos)
         self.name = man.get("model_id") or "Kindi"
         # a turn ends at the end-of-text tokens and at <|im_start|> (a new turn); the other control tokens are the
         # models' own tags (MiniCPM5's <function, <param, ...)
-        stops = {self.tok.eos} | {self.tok.sid[s] for s in ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "</s>")
-                                  if s in self.tok.sid}
-        self.stop_ids = stops
-        self.im_start = self.tok.sid["<|im_start|>"]
+        # (Llama 3 turns end at <|eot_id|> and start at <|start_header_id|>, Gemma at <end_of_turn>: the dense engine's lists)
+        from .dense_cli import TURN_ENDS, TURN_STARTS
+        starts = [self.tok.sid[s] for s in TURN_STARTS if s in self.tok.sid]
+        self.stop_ids = {self.tok.eos} | {self.tok.sid[s] for s in TURN_ENDS if s in self.tok.sid} | set(starts)
+        self.im_start = starts[0] if starts else -1
         self.render_kw = {"special": True}
-        self.minicalls = MiniCalls(self.tok) if man.get("arch") == "llama" else None
+        self.minicalls = MiniCalls(self.tok) if man.get("arch") == "llama" and kv.get("tokenizer.ggml.pre") == "minicpm5" else None
         self.translate = self.minicalls
+        from .native_calls import Tools
+        self.tools = Tools(self, kv) if self.minicalls is None else None       # the native call formats of the other families
         self.eng = KQEngine(man, int(cfg["ctx"]), log)
         self.cached = []
         self.snap = []
@@ -175,4 +183,6 @@ class KQBackend(LightningBackend):
     def generate(self, K, req, cancel=None):
         if self.minicalls is not None:
             self.minicalls.reset()
+        if self.tools is not None:
+            req = self.tools.request(self, req)
         return LightningBackend.generate(self, K, req, cancel)

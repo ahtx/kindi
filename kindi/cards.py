@@ -4,7 +4,7 @@ modules: the installers run it on the host before any image exists (python3 kind
 the image as `kindi cards`.
 
 Each NVIDIA card is asked on its own (nvidia-smi -i N): a card whose query fails (a corrupt infoROM: exit 14) loses
-only the fields that failed, never the other cards (the B2 rule of install.sh). docs/dev/F6-PLACEMENT.md section 2.
+only the fields that failed, never the other cards (the B2 rule of install.sh). See docs/INSTALL.md.
 
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
 """
@@ -213,17 +213,27 @@ def nvidia_cards(runner=None, driver_bw=None):
     return cards
 
 
-# a card whose memory is more than this share in use by other programs is left out of placements by default
-# (kindi plan --use / --place still take it): a display, another model server, a training job
-BUSY_SHARE = float(os.environ.get("KINDI_BUSY_SHARE", "0.25"))
+# A card whose memory another program mostly holds (a display, another model server, a training job) is left out of
+# placements by default (kindi plan --use / --place still take it): more than BUSY_SHARE of its memory in use, or less
+# than BUSY_FREE_MIB free. The Vulkan device choice uses the same rule (kindi/vk/vkc.py). The free-memory part counts
+# only on cards larger than SMALL_CARD_MIB: an idle 1 or 2 GB card (Quadro K420) has less than 1 GB free by itself.
+BUSY_SHARE = float(os.environ.get("KINDI_BUSY_SHARE", "0.5"))
+BUSY_FREE_MIB = 1024
+SMALL_CARD_MIB = 2048
 
 
 def busy(c):
-    """{'busy': True, 'busy_why': ...} when other programs use more than BUSY_SHARE of the card's memory, else {}"""
+    """{'busy': True, 'busy_why': ...} when another program holds the card's memory (BUSY_SHARE, BUSY_FREE_MIB), else {}"""
     used, vram = c.get("used_mib"), c.get("vram_mib")
-    if used is None or not vram or used <= BUSY_SHARE * vram:
+    if used is None or not vram:
         return {}
-    return {"busy": True, "busy_why": "in use by another program: %d MiB" % used}
+    if used > BUSY_SHARE * vram:
+        why = "more than %d%%" % round(BUSY_SHARE * 100)
+    elif vram > SMALL_CARD_MIB and vram - used < BUSY_FREE_MIB:
+        why = "less than %d MiB free" % BUSY_FREE_MIB
+    else:
+        return {}
+    return {"busy": True, "busy_why": "in use by another program: %d of %d MiB (%s)" % (used, vram, why)}
 
 
 def verdict(c):

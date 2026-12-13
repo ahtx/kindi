@@ -381,6 +381,10 @@ class Engine(object):
         self._experts = None
         self.reqdir = os.path.join(a.cache_dir, "last-requests") if a.cache_dir else None
         self._turn_file = None                          # (tokens, path, key) of the last turn saved (after_turn)
+        self._repeat_dspark = bool(a.dspark and os.environ.get("KINDI_DSV_REPEAT_DSPARK", "1") == "1")
+        self._repeat_logits = (os.environ.get("KINDI_DSV_REPEAT_LOGITS", "1") == "1"
+                               and not a.no_prompt_cache and (not a.dspark or self._repeat_dspark))
+        self._prompt_logits = None
 
     def experts_info(self):
         """for /health: where the routed experts are (mmap: the page cache; stream: the RAM cache of KINDI_XS_GB),
@@ -441,9 +445,9 @@ class Engine(object):
         """requests waiting for the engine (a warm-up and a turn save yield to them)"""
         return self.lock.waiting()
 
-    def tokens(self, req):
+    def tokens(self, req, prepared=None):
         """the prompt ids of a request; also sets the shared-prefix marks that prefill() uses (engine lock held)"""
-        ids, think, self.pre, self.stable, head = self._render(req, meta=True)
+        ids, think, self.pre, self.stable, head = self._render(req, meta=True) if prepared is None else prepared
         if head is not None:
             self.head = head
         return ids, think
@@ -545,6 +549,28 @@ class Engine(object):
         return n
 
     def prefill(self, ids, think=False):
+        """For an exact repeat, reuse the live prompt's logits and rewind its intact KV rows."""
+        if not self._repeat_logits:
+            return self._read_prompt(ids, think)
+        M, n = self.model, len(ids)
+        saved = self._prompt_logits
+        repeat_dspark = getattr(self, "_repeat_dspark", False)
+        if saved is not None and saved[0] == ids and saved[1] == think and M.hist[:n] == ids:
+            if repeat_dspark:
+                M.restore_ring(n, saved[3])
+                return saved[2].copy(), 0
+            if M.can_rewind(n):
+                M.rewind(n)
+                return saved[2].copy(), 0
+        self._prompt_logits = None
+        logits, computed = self._read_prompt(ids, think)
+        if n and n % 2 == 0:
+            ring = M.capture_ring() if repeat_dspark else None
+            if ring is not None or not repeat_dspark:
+                self._prompt_logits = list(ids), think, logits.copy(), ring
+        return logits, computed
+
+    def _read_prompt(self, ids, think=False):
         """prompt cache + disk checkpoint; returns (logits of the last token, tokens computed)"""
         M, cd = self.model, self.a.cache_dir
         if self.a.no_prompt_cache:
@@ -729,7 +755,7 @@ class Engine(object):
         _log(json.dumps(r))
         return r
 
-    def run(self, req, emit, gone=None, preempt=None):
+    def run(self, req, emit, gone=None, preempt=None, prepared=None):
         """one completion; emit(kind, data) gets ("reasoning"|"content", text) while it runs and returns True when
         the client is gone; gone() says whether the client disconnected (checked between prompt chunks and decode
         steps: the work stops, the state is saved and the slot is free). preempt(): a background request stops
@@ -742,7 +768,7 @@ class Engine(object):
             with open(os.path.join(self.a.dump, "%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:6])), "w") as f:
                 json.dump(req, f)
         self._store(req)
-        ids, think = self.tokens(req)
+        ids, think = self.tokens(req, prepared)
         self._last_think = think
         M, enc = self.model, self.enc
         room = M.ctx - len(ids) - RESERVE
@@ -1095,12 +1121,14 @@ def make_handler(E):
             usage_in_stream = bool((req.get("stream_options") or {}).get("include_usage"))
             # every request is counted before it waits for the engine: a prompt that does not fit gets its HTTP 400
             # at once, and a dry run (dry_run: true) ends here with the exact prompt_tokens
+            dry_run = req.get("dry_run") or req.get("kindi_dry_run")
             try:
-                n = len(E.count(req))
+                prepared = None if dry_run else E._render(req, meta=True)
+                n = len(E.count(req) if dry_run else prepared[0])
             except Exception as e:
                 return self._err(400, "the request cannot be rendered: %s" % e)
             fits = n + RESERVE <= E.model.ctx
-            if req.get("dry_run") or req.get("kindi_dry_run"):
+            if dry_run:
                 return self._json(200, {"object": "kindi.prompt_count", "model": MODEL_ID, "fits": fits,
                                         "max_model_len": E.model.ctx,
                                         "usage": {"prompt_tokens": n, "completion_tokens": 0, "total_tokens": n}})
@@ -1183,7 +1211,7 @@ def make_handler(E):
                     try:
                         try:
                             r = E.run(req, emit, gone=client_gone,
-                                      preempt=E.lock.chat_waiting if prio > PRIO_CHAT else None)
+                                      preempt=E.lock.chat_waiting if prio > PRIO_CHAT else None, prepared=prepared)
                         except dsv41.Cancelled:
                             if prio > PRIO_CHAT and not client_gone():
                                 # a background request yields to a chat request while it reads its prompt: its state is

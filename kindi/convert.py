@@ -63,7 +63,18 @@ def selftest():
     assert np.array_equal(back, tr), "trit/byte round trip failed"
 
 
+_SHA = {}
+
+
 def sha256(path, bufsize=1 << 22):
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    if key not in _SHA:
+        _SHA[key] = _sha256(path, bufsize)
+    return _SHA[key]
+
+
+def _sha256(path, bufsize=1 << 22):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -74,13 +85,68 @@ def sha256(path, bufsize=1 << 22):
     return h.hexdigest()
 
 
-def convert(gguf_path, out_dir, log=print):
+BACKENDS = ("gemma4", "inkling", "qwen4exp", "lightning", "nanbeige", "ternary", "dense")
+
+
+# Measured on an RTX 3080 (10 GB), greedy, same file and context: (read tokens/s at 2048, write tokens/s). Where a specialized
+# engine and the dense-family engine can both load a file, the faster one is the route (choose_backend asks FASTEST).
+MEASURED = {
+    "llama-8b-q4_k_m": {"nanbeige": (4088, 131.2), "dense": (2576, 108.7)},      # Llama 3.1 8B Instruct Q4_K_M
+}
+FASTEST = {name: max(engines, key=lambda e: engines[e][0] * engines[e][1]) for name, engines in MEASURED.items()}
+
+
+def both_accept(g):
+    """a file that the K / I-quant engine and the dense engine can each load and serve (a llama-architecture K-quant file
+    with its own output head)"""
+    from . import dense_cli, nanbeige_cli
+    return nanbeige_cli.is_llama_iq(g) and dense_cli.is_dense(g)
+
+
+def choose_backend(g, gguf_path=None, force=None):
+    """The engine that runs this GGUF. In this order: (1) a catalog model, found by the sha256 of its file, goes to its
+    engine whatever its metadata says; (2) the specialized engines by architecture (Gemma 4, Inkling, the Qwen
+    Flash-Next family, Nemotron-H Lightning, the llama K / I-quant engines of Nanbeige, MiniCPM5 and LFM3, the ternary
+    Bonsai files); (3) the dense-family engine, only for a file no specialized engine accepts. force: a name from
+    BACKENDS (kindi convert --backend). A file that no engine takes raises SystemExit."""
+    from . import dense_cli, inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
+    if force:
+        if force not in BACKENDS:
+            raise SystemExit("kindi convert: --backend is one of %s" % ", ".join(BACKENDS))
+        return force
+    if gguf_path and os.path.isfile(gguf_path):
+        from .catalog import engine_for_sha
+        hit = engine_for_sha(sha256(gguf_path))
+        if hit:
+            return hit[1]
+    arch = g.kv.get("general.architecture")
+    if arch == "gemma4":
+        return "gemma4"
+    if inkling2_cli.is_inkling(g):
+        return "inkling"
+    if qwen4exp_cli.is_qwen4exp(g):
+        return "qwen4exp"
+    if lightning_cli.is_lightning(g):
+        return "lightning"
+    if nanbeige_cli.is_llama_iq(g):
+        if dense_cli.is_dense(g) and FASTEST["llama-8b-q4_k_m"] == "dense":
+            return "dense"
+        return "nanbeige"        # (measured faster where both load the file: Llama 3 and Mistral K-quants)
+    if arch == "qwen35":
+        return "ternary"
+    if dense_cli.is_dense(g):
+        return "dense"
+    raise SystemExit("kindi convert: expected a qwen35, Gemma 4, llama (K / I-quant), nemotron_h_moe or dense-family "
+                     "(Llama, Mistral, Qwen2, Qwen3, Gemma 2/3, Phi-3) GGUF")
+
+
+def convert(gguf_path, out_dir, log=print, force=None):
     t0 = time.time()
     selftest()
     g = GGUF(gguf_path)
     from .fingerprint import check_convert
     check_convert(gguf_path, log=log)         # the family and the kernel check: a missing kernel stops here
-    if g.kv.get("general.architecture") == "gemma4":
+    if choose_backend(g, gguf_path, force) == "gemma4":
         from .gemma4 import inspect_model
         info = inspect_model(gguf_path)
         os.makedirs(out_dir, exist_ok=True)
@@ -97,17 +163,20 @@ def convert(gguf_path, out_dir, log=print):
         log("recognized Gemma 4 GGUF: %d tensors, %s quantization; Kindi native CUDA decoder" %
             (info["tensor_count"], info["tensor_types"]))
         return manifest
-    from . import inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
-    if inkling2_cli.is_inkling(g):            # Inkling 2 Mini: the weights stay in the GGUF file
+    from . import dense_cli, inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
+    which = choose_backend(g, gguf_path, force)
+    if which == "inkling":                    # Inkling 2 Mini: the weights stay in the GGUF file
         return inkling2_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
-    if qwen4exp_cli.is_qwen4exp(g):           # Qwen3.8-Flash-Next: the weights stay in the GGUF shards
+    if which == "qwen4exp":                   # Qwen3.8-Flash-Next: the weights stay in the GGUF shards
         return qwen4exp_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, log=log)
-    if lightning_cli.is_lightning(g):
+    if which == "lightning":
         return lightning_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
-    if nanbeige_cli.is_llama_iq(g):
+    if which == "nanbeige":
         return nanbeige_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
-    if g.kv.get("general.architecture") != "qwen35":
-        raise SystemExit("kindi convert: expected a qwen35, Gemma 4, llama (K / I-quant) or nemotron_h_moe GGUF")
+    if which == "dense":                      # Llama, Mistral, Qwen2, Qwen3, Gemma 2/3, Phi-3: the weights stay in the GGUF file
+        return dense_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
+    if which != "ternary":
+        raise SystemExit("kindi convert: --backend %s does not apply to this file" % which)
     profile = (g.kv.get("qwen35.block_count"), g.kv.get("qwen35.embedding_length"),
                g.kv.get("qwen35.feed_forward_length"), g.kv.get("qwen35.attention.head_count"),
                g.kv.get("qwen35.attention.head_count_kv"), g.kv.get("qwen35.ssm.group_count"))

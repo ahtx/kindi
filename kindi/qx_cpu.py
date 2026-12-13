@@ -91,6 +91,13 @@ def lib():
         ctypes.c_int.in_dll(L, "qx_fact").value = int(os.environ.get("KINDI_QXG_FACT_CPU", "0") == "1")
         if os.environ.get("KINDI_QX_ONE"):            # 0: no one-vector kernels (qx_one, A/B)
             ctypes.c_int.in_dll(L, "qx_one").value = int(os.environ["KINDI_QX_ONE"])
+        if os.environ.get("KINDI_QX_DIRECT_PARTS") == "1":
+            ctypes.c_int.in_dll(L, "qx_direct_parts").value = 1
+        if os.environ.get("KINDI_QX_FUSE_GATE_QUANT") == "1":
+            ctypes.c_int.in_dll(L, "qx_fuse_gate_quant").value = 1
+        pipeline = os.environ.get("KINDI_QX_VERIFY_EXPERT_PIPELINE", "auto")
+        if os.environ.get("KINDI_QXG_TIMELINE") != "1":
+            ctypes.c_int.in_dll(L, "qx_verify_expert_pipeline").value = {"1": 1, "auto": -1}.get(pipeline, 0)
         if os.environ.get("KINDI_QX_VDEC"):
             ctypes.c_int.in_dll(L, "qx_vdec").value = int(os.environ["KINDI_QX_VDEC"])
         L.fc_repack.argtypes = [I, V, I, I, I]

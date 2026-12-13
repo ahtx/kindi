@@ -206,7 +206,19 @@ kind of difference as between a prompt read and token-by-token decoding. `KINDI_
 read restart at a multiple of the full read's chunk span (K x tmax), so it gives the full read's bits, at the cost
 of reading up to that many tokens again on every turn.
 
-## Measured speeds
+## Kindi 1.1 agent-prompt speeds
+
+On one RTX 3060 12 GB and one Quadro M4000 8 GB, the DSpark profile with
+32 streamed experts, fused relayout and device-side expert summation measured
+**205.9–207.5 effective read tok/s** and **12.48–12.85 streamed write tok/s**.
+It used two 8,192-token prompts, 128 output tokens per request and an
+81,920-token context limit. Effective read counts all input tokens through
+the first streamed text. First text took 39.5–39.8 seconds versus 46.0–47.7
+seconds in the 24-expert controls. All six replies and all 128 checked
+reference token choices matched. The general engine default remains 24
+streamed experts. See [the 1.1 benchmark records](SPEED-1.1.md).
+
+## Kindi 0.6.0 measured speeds
 
 The test host: one GeForce RTX 3060 12 GB (PCIe 3.0 x16), a Quadro M4000 8 GB as the expert card, and two Xeon
 E5-2673 v4 CPUs (AVX2) with all memory channels in use. The ram profile, with the model in the page cache, a context

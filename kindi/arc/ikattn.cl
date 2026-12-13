@@ -25,6 +25,24 @@
 
 inline float h2f(ushort h) { return vload_half(0, (const half*)&h); }
 
+inline float8 ik_value(global const ushort* value, int lane) {
+#if IK_BLOCK_VALUES
+    return convert_float8(as_half8(intel_sub_group_block_read_us8(value)));
+#else
+    return vload_half8(0, (global const half*)(value + 8 * lane));
+#endif
+}
+
+#if IK_BLOCK_KEYS
+inline float16 ik_read_key_tile(global const ushort* cache, int cap, int kv, int slot, int dim) {
+    const int pitch = 2 * NKV * HD;
+    uint8 words;
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)cache, pitch, cap, pitch,
+        (int2)((kv * HD + dim) / 2, slot), (private uint*)&words);
+    return convert_float16(as_half16(words));
+}
+#endif
+
 REQ kernel void ik_prep(global float* Q, global const float* Kx, int kst, global const float* Vx, int vst,
                         global float* R, global const float* qclip, global const float* rclip, int full,
                         global const int* prm, int cap, global ushort* Kc, global ushort* Vc) {
@@ -51,7 +69,13 @@ REQ kernel void ik_prep(global float* Q, global const float* Kx, int kst, global
         vstore_half_rte(fk < 1.f ? k * fk : k, 0, (global half*)(Kc + ((long)slot * NKV + h) * HD + i));
         const float v = Vx[(long)t * vst + h * HD + i];
         const float r = 1.f / sqrt(work_group_reduce_add(v * v) / (float)HD + 1e-6f);
-        vstore_half_rte(v * r, 0, (global half*)(Vc + ((long)slot * NKV + h) * HD + i));
+#if IK_BLOCK_VALUES
+        // Store each lane's eight values in the planes used by the subgroup block read.
+        const int vi = (i % 8) * SGS + i / 8;
+#else
+        const int vi = i;
+#endif
+        vstore_half_rte(v * r, 0, (global half*)(Vc + ((long)slot * NKV + h) * HD + vi));
     } else {
         const int sg = i / SGS, l = i % SGS;
         for (int h0 = 0; h0 < NH; h0 += HD / SGS) {
@@ -89,11 +113,23 @@ REQ kernel void ik_attn(global const float* Q, global const float* R, global con
     for (int p0 = a; p0 <= b; p0 += SGS) {
         const int pk = p0 + l, ok = pk <= b;
         float s = -INFINITY;
+        float8 d8 = (float8)0.f;
+#if IK_BLOCK_KEYS
+        const int first_slot = swa ? p0 % cap : p0;
+        if (p0 + SGS - 1 <= b && first_slot + SGS <= cap) {
+            for (int k = 0; k < HD; k += 16) {
+                const float16 kv16 = ik_read_key_tile(Kc, cap, kv, first_slot, k);
+                d8 += vload8(k / 8, q) * kv16.lo;
+                d8 += vload8(k / 8 + 1, q) * kv16.hi;
+            }
+        } else
+#endif
         if (ok) {
             const int slot = swa ? pk % cap : pk;
             global const ushort* kr = Kc + ((long)slot * NKV + kv) * HD;
-            float8 d8 = (float8)0.f;
             for (int k = 0; k < HD / 8; k++) d8 += vload8(k, q) * vload_half8(k, (global const half*)kr);
+        }
+        if (ok) {
             const float d = ((d8.s0 + d8.s1) + (d8.s2 + d8.s3)) + ((d8.s4 + d8.s5) + (d8.s6 + d8.s7));
             const int dist = min(pq - pk, RELEXT);
             float rb = 0.f;
@@ -112,7 +148,7 @@ REQ kernel void ik_attn(global const float* Q, global const float* R, global con
             const int pk2 = p0 + j;
             if (pk2 > b) break;
             const int slot = swa ? pk2 % cap : pk2;
-            const float8 vv = vload_half8(0, (global const half*)(Vc + ((long)slot * NKV + kv) * HD + 8 * l));
+            const float8 vv = ik_value(Vc + ((long)slot * NKV + kv) * HD, l);
             acc[0] += wj * vv.s0; acc[1] += wj * vv.s1; acc[2] += wj * vv.s2; acc[3] += wj * vv.s3;
             acc[4] += wj * vv.s4; acc[5] += wj * vv.s5; acc[6] += wj * vv.s6; acc[7] += wj * vv.s7;
         }
@@ -136,16 +172,37 @@ REQ kernel void ik_attn_pf(global const float* Q, global const float* R, global 
     const int a = ks0 + sp * SPL, b = min(pqmax, a + SPL - 1);
     const float isd = 1.f / sqrt((float)HD);
     float acc[QB][8], m[QB], sum[QB], sink[QB];
+#if IK_PF_REL_VECTOR
+    float16 relative[QB];
+#endif
     for (int j = 0; j < QB; j++) {
         m[j] = -INFINITY; sum[j] = 0.f;
         for (int k = 0; k < 8; k++) acc[j][k] = 0.f;
         sink[j] = j < nq ? sinks[(t0 + j) * NH + h] : 0.f;
+#if IK_PF_REL_VECTOR
+        if (j < nq) relative[j] = vload16(0, R + ((long)(t0 + j) * NH + h) * NREL);
+#endif
     }
     for (int p0 = a; p0 <= b; p0 += SGS) {
         const int pk = p0 + l, ok = pk <= b;
         const int slot = swa ? pk % cap : pk;
         float8 d8[QB];
         for (int j = 0; j < QB; j++) d8[j] = (float8)0.f;
+#if IK_BLOCK_KEYS
+        const int first_slot = swa ? p0 % cap : p0;
+        if (p0 + SGS - 1 <= b && first_slot + SGS <= cap) {
+            for (int k = 0; k < HD; k += 16) {
+                const float16 kv16 = ik_read_key_tile(Kc, cap, kv, first_slot, k);
+                for (int j = 0; j < QB; j++) {
+                    if (j < nq) {
+                        global const float* q = Q + ((long)(t0 + j) * NH + h) * HD + k;
+                        d8[j] += vload8(0, q) * kv16.lo;
+                        d8[j] += vload8(1, q) * kv16.hi;
+                    }
+                }
+            }
+        } else
+#endif
         if (ok)
             for (int k = 0; k < HD / 8; k++) {                 /* each K piece read once, used by the 8 queries */
                 const float8 kk = vload_half8(k, (global const half*)(Kc + ((long)slot * NKV + kv) * HD));
@@ -163,8 +220,13 @@ REQ kernel void ik_attn_pf(global const float* Q, global const float* R, global 
                 const int dist = min(pq - pk, RELEXT);
                 float rb = 0.f;
                 if (dist < RELEXT) {
+#if IK_PF_REL_VECTOR
+                    const float16 bias = vload16(0, relb + dist * NREL);
+                    for (int k = 0; k < NREL; k++) rb += bias[k] * relative[j][k];
+#else
                     global const float* r = R + ((long)(t0 + j) * NH + h) * NREL;
                     for (int k = 0; k < NREL; k++) rb += relb[dist * NREL + k] * r[k];
+#endif
                 }
                 s[j] = d * isd + rb - sink[j];
             }
@@ -183,7 +245,7 @@ REQ kernel void ik_attn_pf(global const float* Q, global const float* R, global 
             const int pk2 = p0 + i;
             if (pk2 > b) break;
             const int slot2 = swa ? pk2 % cap : pk2;
-            const float8 vv = vload_half8(0, (global const half*)(Vc + ((long)slot2 * NKV + kv) * HD + 8 * l));
+            const float8 vv = ik_value(Vc + ((long)slot2 * NKV + kv) * HD, l);
             for (int j = 0; j < QB; j++) {
                 const float wj = sub_group_broadcast(w[j], i);
                 acc[j][0] += wj * vv.s0; acc[j][1] += wj * vv.s1; acc[j][2] += wj * vv.s2; acc[j][3] += wj * vv.s3;

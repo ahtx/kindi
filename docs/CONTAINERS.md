@@ -116,6 +116,9 @@ docker run -d --name kindi --restart unless-stopped --device /dev/kfd --device /
     -e KINDI_MODEL=bonsai-4b ghcr.io/ahtx/kindi:rocm6
 ```
 
+On SELinux hosts (Fedora, RHEL), add `:z` to a folder mount, for example `-v $HOME/.kindi:/data:z`. `install.sh`
+does this for you. A named volume such as `kindi-data` needs no label.
+
 The other commands work in the same image: `docker run --rm --gpus all -v kindi-data:/data -e KINDI_MODEL=bonsai-9b
 ghcr.io/ahtx/kindi:cuda verify` (or `bench`, `info`, `models`).
 

@@ -1,0 +1,56 @@
+/* attn_prep.comp - one token of the gated attention's Q / K / V rows. Work-group u (128 lanes, two dims each):
+   u < NH: Q head u of the projection row (per head [q (HD) | gate (HD)] at 0), u < NH + NKV: K head (row at koff),
+   else V head (row at voff). Q and K: rms norm with qn / kn, rotary on the first RD dims (NeoX halves, cos / sin
+   from the table rope [pos][RD / 2][2]); q -> Qr [NH][HD] fp32, k -> Kc[pos] (fp16), v -> Vc[pos] (fp16); the caches
+   are [ctx][NKV][HD] fp16 packed in words. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#define HD 256
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer QB { float Q[]; };
+layout(std430, binding = 1) readonly buffer QN { float qn[]; };
+layout(std430, binding = 2) readonly buffer KN { float kn[]; };
+layout(std430, binding = 3) readonly buffer RB { float rope[]; };
+layout(std430, binding = 4) readonly buffer PRM { int prm[]; };
+layout(std430, binding = 5) buffer QR { float Qr[]; };
+layout(std430, binding = 6) buffer KC { uint Kc[]; };
+layout(std430, binding = 7) buffer VC { uint Vc[]; };
+layout(push_constant) uniform P { int koff; int voff; int NH; int NKV; int RD; float eps; } p;
+shared float vv[HD], red[128];
+
+void main() {
+    const int u = int(gl_WorkGroupID.x), l = int(gl_LocalInvocationID.x), pos = prm[0];
+    if (u >= p.NH + p.NKV) {
+        const int g = u - p.NH - p.NKV;
+        const float a = Q[p.voff + g * HD + 2 * l], b = Q[p.voff + g * HD + 2 * l + 1];
+        Vc[((pos * p.NKV + g) * HD) / 2 + l] = packHalf2x16(vec2(a, b));
+        return;
+    }
+    const bool isk = u >= p.NH;
+    const int g = isk ? u - p.NH : u;
+    const int src = isk ? p.koff + g * HD : g * 2 * HD;
+    const float x0 = Q[src + 2 * l], x1 = Q[src + 2 * l + 1];
+    red[l] = x0 * x0 + x1 * x1;
+    barrier();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (l < s) red[l] += red[l + s];
+        barrier();
+    }
+    const float sc = inversesqrt(red[0] / float(HD) + p.eps);
+    vv[2 * l] = x0 * sc * (isk ? kn[2 * l] : qn[2 * l]);
+    vv[2 * l + 1] = x1 * sc * (isk ? kn[2 * l + 1] : qn[2 * l + 1]);
+    barrier();
+    const int hr = p.RD / 2;
+    float o[2];
+    for (int k = 0; k < 2; k++) {
+        const int d = 2 * l + k;
+        o[k] = vv[d];
+        if (d < p.RD) {
+            const int f = d < hr ? d : d - hr;
+            const float c = rope[(pos * hr + f) * 2], s = rope[(pos * hr + f) * 2 + 1];
+            const float other = d < hr ? vv[d + hr] : vv[d - hr];
+            o[k] = d < hr ? vv[d] * c - other * s : vv[d] * c + other * s;
+        }
+    }
+    if (isk) Kc[((pos * p.NKV + g) * HD) / 2 + l] = packHalf2x16(vec2(o[0], o[1]));
+    else { Qr[g * HD + 2 * l] = o[0]; Qr[g * HD + 2 * l + 1] = o[1]; }
+}

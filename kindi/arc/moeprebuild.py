@@ -12,7 +12,13 @@ _base = prebuild.modules
 
 
 def modules(maxq):
-    return _base(maxq) + [("moe.cl", ""), ("moe.cl", prebuild.LRF), ("inkling.cl", ""), ("ikattn.cl", prebuild.LRF)]
+    return _base(maxq) + [
+        ("moe.cl", ""), ("moe.cl", prebuild.LRF),
+        ("moe.cl", "-DBTE=64"), ("moe.cl", prebuild.LRF + " -DBTE=64"),
+        ("inkling.cl", ""), ("inkling.cl", "-DBTE=64"), ("ink_nvprompt.cl", "-DBTE=64"),
+        ("ikattn.cl", prebuild.LRF), ("ikattn.cl", prebuild.LRF + " -DIK_BLOCK_KEYS=1"),
+        ("ikattn.cl", prebuild.LRF + " -DIK_BLOCK_KEYS=1 -DIK_PF_REL_VECTOR=1"),
+    ]
 
 
 prebuild.modules = modules

@@ -15,45 +15,54 @@ HF = "https://huggingface.co"
 # id: file, download URL (None: give the file with --gguf), sha256, size in bytes, card memory in MiB for one card
 # (and for each of two cards in tensor parallel, 0 when the model does not split), and a short description
 MODELS = {
-    "bonsai-2b": dict(file="Ternary-Bonsai-2-2B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-2B-gguf",
+    "bonsai-2b": dict(engine="ternary", file="Ternary-Bonsai-2-2B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-2B-gguf",
                       sha="36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa", size=429183456,
                       one=900, two=0, what="Ternary-Bonsai-2 2B (ternary weights)"),
-    "bonsai-4b": dict(file="Ternary-Bonsai-2-4B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-4B-gguf",
+    "bonsai-4b": dict(engine="ternary", file="Ternary-Bonsai-2-4B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-4B-gguf",
                       sha="56711263ec9a9ffeaa74a3a0e58dece8127cf9268404746c721113ca76994d60", size=949549920,
                       one=1900, two=0, what="Ternary-Bonsai-2 4B (ternary weights)"),
-    "bonsai-9b": dict(file="Ternary-Bonsai-2-9B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-9B-gguf",
+    "bonsai-9b": dict(engine="ternary", file="Ternary-Bonsai-2-9B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-9B-gguf",
                       sha="3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b", size=1997486976,
                       one=3800, two=0, what="Ternary-Bonsai-2 9B (ternary weights)"),
-    "bonsai-27b": dict(file="Ternary-Bonsai-2-27B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-27B-gguf",
+    "bonsai-27b": dict(engine="ternary", file="Ternary-Bonsai-2-27B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-27B-gguf",
                        sha="53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3", size=5946648928,
                        one=7600, two=3800, what="Ternary-Bonsai-2 27B (ternary weights)"),
-    "bonsai25-27b": dict(file="Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+    "bonsai25-27b": dict(engine="ternary", file="Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
                          sha="929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe", size=5993834848,
                          one=7800, two=4000, what="Ternary-Bonsai-2.5 27B (ternary text model)"),
-    "nemotron-e4b": dict(file="NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf", repo="unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+    "nemotron-e4b": dict(engine="gemma4", file="NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf", repo="unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
                          sha="3f8032b9d2c18536c4ac51b97959a563cc27434de99823640c98147edc62ce9b", size=4219133120,
                          one=3300, two=2400, what="NVIDIA Nemotron 3.5 Bolt E4B (Gemma 4), UD-Q3_K_XL"),
-    "nanbeige-33b": dict(file="AH-Nanbeige4.3-33B-IQ3_XXS.gguf", repo="ahtx/AH-Nanbeige4.3-33B-IQ3_XXS-GGUF",
+    "nanbeige-33b": dict(engine="nanbeige", file="AH-Nanbeige4.3-33B-IQ3_XXS.gguf", repo="ahtx/AH-Nanbeige4.3-33B-IQ3_XXS-GGUF",
                          sha="9d4f18e8a22573c94b18a455147e807a8b9d2cd4b30302f2a4639c2db0a6c239", size=13108685952,
                          one=16200, two=0, split=(15500, 700), what="AH-Nanbeige4.3-33B, IQ3_XXS",
                          card="https://huggingface.co/ahtx/AH-Nanbeige4.3-33B-IQ3_XXS-GGUF"),
     # Nota AI's ternary Nemotron 3.5 Lightning 30B-A3B, GGUF by boro64; licence: OpenMDW 1.1 (openmdw.ai/license/1-1)
     # One card of 10 GB holds all of it; on 6 to 8 GB cards the least used experts stay in host memory.
-    "lightning-30b": dict(file="Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF.gguf",
+    "lightning-30b": dict(engine="lightning", file="Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF.gguf",
                           repo="boro64/Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF",
                           sha="38854de649212dc2761006b75afbc41412e7531f763c3ff965bd31f969bb14f3", size=9472656320,
                           one=5800, two=0, what="Nemotron 3.5 Lightning 30B-A3B, ternary (Nota AI), Q2_0",
                           card="https://huggingface.co/boro64/Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF"),
     # k09 models (0.9): the publishers' own Q4_K_M GGUFs
-    "minicpm5-2b": dict(file="MiniCPM5-2B-Q4_K_M.gguf", repo="openbmb/MiniCPM5-2B-GGUF",
+    "minicpm5-2b": dict(engine="nanbeige", file="MiniCPM5-2B-Q4_K_M.gguf", repo="openbmb/MiniCPM5-2B-GGUF",
                         sha="ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd", size=1561318368,
                         one=2400, two=0, what="OpenBMB MiniCPM5-2B, Q4_K_M (Apache-2.0)",
                         card="https://huggingface.co/openbmb/MiniCPM5-2B"),
-    "lfm3-1.7b": dict(file="LFM3-1.7B-Q4_K_M.gguf", repo="LiquidAI/LFM3-1.7B-GGUF",
+    "lfm3-1.7b": dict(engine="nanbeige", file="LFM3-1.7B-Q4_K_M.gguf", repo="LiquidAI/LFM3-1.7B-GGUF",
                       sha="3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", size=1099627808,
                       one=1500, two=0, what="Liquid AI LFM3-1.7B, Q4_K_M (LFM Open License v1.0)",
                       card="https://huggingface.co/LiquidAI/LFM3-1.7B"),
 }
+
+
+def engine_for_sha(sha):
+    """(catalog id, engine) of the pinned file with this sha256, else None. The engine names are those of
+    kindi.convert.choose_backend: a pinned model goes to its engine whatever its metadata says."""
+    for mid, m in MODELS.items():
+        if m["sha"] == sha:
+            return mid, m["engine"]
+    return None
 
 
 def _cards():

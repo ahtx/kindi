@@ -42,7 +42,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
 
-#define APP_VERSION L"1.0.0"
+#define APP_VERSION L"1.1.0"
 
 /* ------------------------------------------------------------------ GDI+ flat API (C has no gdiplus.h) */
 typedef struct { UINT32 version; ULONG_PTR callback; BOOL suppress_bg, suppress_codecs; } GdiStartup;

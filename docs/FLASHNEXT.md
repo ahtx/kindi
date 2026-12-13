@@ -5,6 +5,15 @@ Kindi runs ISTA-DASLab's GSQ-RCO IQ3_S file of it (two GGUF shards, 83.6 GB) wit
 the output head and the most used experts. The CPU runs the other experts from host RAM. The
 card's and the CPU's expert kernels give the same bits, so where an expert runs changes the speed, not the output.
 
+## Kindi 1.1 agent-prompt speeds
+
+With the installed IQ3_S weights, an RTX 3090 measured **355.4 read and
+21.39 streamed write tok/s** on about 8,600 input tokens with staged experts
+and a matched warm-up. An RTX 3060 measured **577–588 effective read and
+25.18–32.04 streamed write tok/s** over two 8,192-token requests, using
+time to first text for the effective read rate. Both tests wrote 128 tokens.
+See [the 1.1 benchmark records](SPEED-1.1.md) for the serving conditions.
+
 ## Requirements
 
 | Part | Requirement |

@@ -1,0 +1,99 @@
+/* ptq_gemv.comp - Kindi Vulkan path: PTQ1_0 (Ternary-Bonsai) matrix-vector products for decode / verify.
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
+
+   Original Kindi code, written from Kindi's own format notes (kindi/arc/ternary.cl header, kindi/convert.py) and the
+   Vulkan / GLSL specifications. Same arithmetic as the Arc kernel gemv_ptq2: int8 activations (one fp32 scale per
+   256 values), exact integer dot products per 128-value block, fp32 accumulation.
+
+   PTQ1_0 block: 128 weights in 28 bytes: qs[24] (5 trits per byte) | qh[2] (4 trits per byte) | fp16 d; weight (t - 1) d.
+   Trit n of byte b: ((b * 3^n) & 255) * 3 >> 8. Element order:
+     qs[i], i < 16, digit n < 5: element 16 n + i;  qs[16 + i], i < 8, digit n < 5: element 80 + 8 n + i;
+     qh[i], i < 2, digit n < 4: element 120 + 2 n + i.
+   Work-group 64 = 4 rows x 16 lanes; lane i takes the blocks i, i + 16, ... of its row and the row is reduced through
+   shared memory (no subgroup extension needed). Build with -DDOT for VK_KHR_shader_integer_dot_product (Vulkan 1.3).
+   Activations: xq [nc][K / 4] uint (4 packed int8), xs [nc][K / 256] fp32 scales, xsum [nc][K / 128] int (the sum of each
+   block's 128 int8 values); y[c * ystride + r] (+)= W[r] . x[c], nc = NC (specialization constant) <= 8.
+   Decode: the trits of four bytes at one digit come out of one word with 16-bit-lane arithmetic (even and odd bytes
+   apart, so the products b * 3^n do not carry across lanes); the block dot product is sum(t x) - sum(x) with t in
+   {0, 1, 2}, exact in int32. */
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#ifdef DOT
+#extension GL_EXT_integer_dot_product : require
+#endif
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WB { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(std430, binding = 2) readonly buffer XS { float xs[]; };
+layout(std430, binding = 3) readonly buffer XM { int xm[]; };
+layout(std430, binding = 4) buffer YB { float y[]; };
+layout(push_constant) uniform P { int R; int K; int nc; int ystride; int acc; int yoff; } p;
+
+layout(constant_id = 0) const int NC = 1;      /* columns per product, 1 .. 8 (a pipeline per value) */
+shared float red[4][16][NC];
+
+uint trit(uint b, uint n) {
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    return (((b * pw) & 255u) * 3u) >> 8;
+}
+uint q[7];
+/* digit n of the four bytes of word v, as four bytes with values 0 .. 2 */
+uint digits4(uint v, uint n) {
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    const uint e = (((v & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    const uint o = ((((v >> 8) & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    return ((e >> 8) & 0x00030003u) | (((o >> 8) & 0x00030003u) << 8);
+}
+int dot4(uint a, uint b) {
+#ifdef DOT
+    return dotPacked4x8EXT(int(a), int(b));
+#else   /* a holds values 0 .. 2 in its bytes; b holds signed bytes */
+    const int x0 = int(b << 24) >> 24, x1 = int(b << 16) >> 24, x2 = int(b << 8) >> 24, x3 = int(b) >> 24;
+    return int(a & 255u) * x0 + int((a >> 8) & 255u) * x1 + int((a >> 16) & 255u) * x2 + int(a >> 24) * x3;
+#endif
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x, rl = lid >> 4, i = lid & 15u;
+    const int r = int(gl_WorkGroupID.x) * 4 + int(rl), rr = min(r, p.R - 1);
+    const int nb = p.K / 128, kw = p.K / 4, ks = p.K / 256;
+    float a[NC];
+    [[unroll]] for (int c = 0; c < NC; c++) a[c] = 0.0;
+    for (int b = int(i); b < nb; b += 16) {
+        const uint wb = uint((rr * nb + b) * 7);
+        for (int k = 0; k < 7; k++) q[k] = w[wb + k];
+        const float d = unpackHalf2x16(q[6]).y;
+        int sm[NC];
+        [[unroll]] for (int c = 0; c < NC; c++) sm[c] = 0;
+        const int xo = b * 32;
+        [[unroll]] for (uint n = 0u; n < 5u; n++) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uint t = digits4(q[j], n);
+                [[unroll]] for (int c = 0; c < NC; c++) sm[c] += dot4(t, xq[c * kw + xo + int(4u * n + j)]);
+            }
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                const uint t = digits4(q[4u + j], n);
+                [[unroll]] for (int c = 0; c < NC; c++) sm[c] += dot4(t, xq[c * kw + xo + int(20u + 2u * n + j)]);
+            }
+        }
+        {
+            const uint h0 = q[6] & 255u, h1 = (q[6] >> 8) & 255u;
+            const uint t30 = trit(h0, 0u) | (trit(h1, 0u) << 8) | (trit(h0, 1u) << 16) | (trit(h1, 1u) << 24);
+            const uint t31 = trit(h0, 2u) | (trit(h1, 2u) << 8) | (trit(h0, 3u) << 16) | (trit(h1, 3u) << 24);
+            [[unroll]] for (int c = 0; c < NC; c++) sm[c] += dot4(t30, xq[c * kw + xo + 30]) + dot4(t31, xq[c * kw + xo + 31]);
+        }
+        [[unroll]] for (int c = 0; c < NC; c++)
+            a[c] += d * xs[c * ks + (b >> 1)] * float(sm[c] - xm[c * nb + b]);
+    }
+    [[unroll]] for (int c = 0; c < NC; c++) red[rl][i][c] = a[c];
+    barrier();
+    for (uint h = 8u; h > 0u; h >>= 1) {
+        if (i < h) { [[unroll]] for (int c = 0; c < NC; c++) red[rl][i][c] += red[rl][i + h][c]; }
+        barrier();
+    }
+    if (i == 0u && r < p.R)
+        [[unroll]] for (int c = 0; c < NC; c++) {
+            const int o = p.yoff + c * p.ystride + r;
+            y[o] = p.acc != 0 ? y[o] + red[rl][0][c] : red[rl][0][c];
+        }
+}

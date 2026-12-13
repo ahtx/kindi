@@ -72,7 +72,7 @@ class Lookup(object):
                 best, kb = v, k
         return kb
 
-    def draft(self, kmax):
+    def draft(self, kmax, *, repeat=False):
         """up to kmax tokens that followed the longest earlier match of the text's end; [] when there is none or a
         draft is expected to lose time. A 4-token match gives a 1-token draft even then, so the acceptance is
         measured again when copying starts."""
@@ -87,7 +87,11 @@ class Lookup(object):
                     k = 1
                 if k and n == self.nmax and self.older is not None:
                     j = self._context_match(j)
-                return h[j + 1:j + 1 + k]
+                continuation = h[j + 1:j + 1 + k]
+                period = len(continuation)
+                if repeat and 0 < period < k and 2 * period <= n:
+                    continuation = (continuation * ((k + period - 1) // period))[:k]
+                return continuation
         return []
 
     def kept(self, j, n):

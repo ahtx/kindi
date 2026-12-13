@@ -121,7 +121,7 @@ def _cpu_has_i8mm():
     """the CPU has the AArch64 int8 matrix multiply (SMMLA): macOS sysctl, else /proc/cpuinfo"""
     if sys.platform == "darwin":
         try:
-            return subprocess.run(["sysctl", "-n", "hw.optional.arm.FEAT_I8MM"], capture_output=True, text=True,
+            return subprocess.run(["sysctl", "-n", "hw.optional.arm.FEAT_I8MM"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                                   timeout=5).stdout.strip() == "1"
         except Exception:  # noqa: BLE001
             return False
@@ -138,7 +138,7 @@ def _extra_flags(cc, arch):
     if arch != "-mcpu=native" or os.environ.get("KINDI_NO_I8MM") == "1" or not _cpu_has_i8mm():
         return []
     try:
-        macros = subprocess.run([cc, arch, "-dM", "-E", "-x", "c", os.devnull], capture_output=True, text=True,
+        macros = subprocess.run([cc, arch, "-dM", "-E", "-x", "c", os.devnull], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                                 timeout=30).stdout
     except Exception:  # noqa: BLE001
         return []
@@ -399,7 +399,8 @@ class Engine(object):
         self.n_threads = n_threads
 
         # the whole-GPU modes: tokens per prompt chunk sized to the card's free memory (and the context clamped to it)
-        self.maxb_plan = self._plan_chunk(vram_mb) if self.mode in ("gpu_full", "gpu_full_multi") else None
+        plan_pinned = self.mode == "gpu_pinned" and bool(os.environ.get("KINDI_INKLING_CHUNK"))
+        self.maxb_plan = self._plan_chunk(vram_mb) if self.mode in ("gpu_full", "gpu_full_multi") or plan_pinned else None
         self.lib = _compile_cpu(self.maxb_plan)
         self.on_gpu = np.zeros((IK_NL_PHYS, IK_NE), dtype=np.uint8)
         self.gpu_ctx = None
@@ -472,6 +473,13 @@ class Engine(object):
         self._dspark_feat_buf = None
         self._embd_buf = (ctypes.c_float * IK_D)()
         self._is_full_gpu = (self.gpu_ctx is not None and self.mode not in ("cpu", "hetero_k420"))
+        self._prompt_window_state = None
+        prompt_window = os.environ.get("KINDI_INKLING_PRELAST_WINDOW", "auto")
+        auto_window = self.mode == "gpu_full" and len(self.gpus) == 1 and self.gpus[0][2] == 86
+        if self._is_full_gpu and (prompt_window == "1" or prompt_window == "auto" and auto_window):
+            self._prompt_window_state = getattr(self.gpu_ctx.lib, "ik_gpu_prompt_window_state", None)
+            if self._prompt_window_state is not None and log:
+                log("Inkling: pre-last prompt checkpoint saves live sliding-window rows")
         self.log("loaded Inkling-2-Mini (%s, %d CPU threads, ctx %d) in %.1f s" % (
             self.mode, self.lib.ik_n_threads(), self.ctx, time.time() - t0))
 
@@ -530,12 +538,40 @@ class Engine(object):
         self.lib.ik_reset()
         self.pos = 0
 
-    def snapshot(self):
+    @property
+    def edit_prefix(self):
+        if not self._plain_kepler_pair():
+            return False
+        mode = os.environ.get("KINDI_INKLING_EDIT_PREFIX", "auto")
+        return mode == "1" or (mode == "auto" and self._edit_wavefront_available())
+
+    def _plain_kepler_pair(self):
+        return (self._is_full_gpu and self.mode == "gpu_full_multi" and self.ds_gpu is None
+                and len(self.gpus) == 2 and all(g[2] == 35 for g in self.gpus))
+
+    def _wavefront_tail_enabled(self):
+        mode = os.environ.get("KINDI_INKLING_PREFILL_PIPE_TAIL", "auto")
+        return mode == "1" or (mode == "auto" and self._plain_kepler_pair())
+
+    def _edit_wavefront_available(self):
+        return (os.environ.get("KINDI_INKLING_EDIT_WAVEFRONT", "1") == "1"
+                and os.environ.get("KINDI_INKLING_PREFILL_WAVEFRONT") == "1"
+                and self._wavefront_tail_enabled()
+                and getattr(self.gpu_ctx.lib, "ik_gpu_prefill_wavefront_checkpoint", None) is not None)
+
+    def snapshot(self, slot=None):
         """the state at the current position that the positions alone do not give back (the short-conv history and
         the sliding-window KV rings); restore() goes back to it after later tokens. On a card that runs the whole
         forward pass the copy is kept by the GPU library (one copy: a new snapshot replaces it)."""
+        if slot == "early" and self.edit_prefix:
+            return self.park(rings_only=True), self.pos
         if self._is_full_gpu:
-            if self.gpu_ctx.lib.ik_gpu_save_state(self.gpu_ctx.ctx_ptr) != 0:
+            gpu = self.gpu_ctx
+            if self._prompt_window_state is not None:
+                status = self._prompt_window_state(gpu.ctx_ptr, self.pos, 1)
+            else:
+                status = gpu.lib.ik_gpu_save_state(gpu.ctx_ptr)
+            if status != 0:
                 raise RuntimeError("Inkling-2: the state copy failed")
             if getattr(self, "ds_gpu", None) is not None:
                 self.gpu_ctx.lib.ik_gpu_ds_state(self.gpu_ctx.ctx_ptr, 1)   # (the draft head's rings too)
@@ -546,8 +582,15 @@ class Engine(object):
 
     def restore(self, snap):
         state, pos = snap
-        if self._is_full_gpu:
-            if self.gpu_ctx.lib.ik_gpu_load_state(self.gpu_ctx.ctx_ptr) != 0:
+        if isinstance(state, np.ndarray):
+            self.unpark(state, pos, rings_only=True)
+        elif self._is_full_gpu:
+            gpu = self.gpu_ctx
+            if self._prompt_window_state is not None:
+                status = self._prompt_window_state(gpu.ctx_ptr, int(pos), 0)
+            else:
+                status = gpu.lib.ik_gpu_load_state(gpu.ctx_ptr)
+            if status != 0:
                 raise RuntimeError("Inkling-2: no state copy to restore")
             if getattr(self, "ds_gpu", None) is not None:
                 self.gpu_ctx.lib.ik_gpu_ds_state(self.gpu_ctx.ctx_ptr, 0)
@@ -555,6 +598,22 @@ class Engine(object):
             buf = ctypes.create_string_buffer(state, self._state_sz)
             self.lib.ik_restore(buf, ctypes.c_int(pos))
         self.pos = int(pos)
+
+    def repeat_checkpoint_available(self, *, automatic=False):
+        from . import inkling2_hip
+        if inkling2_hip.enabled() or not self._is_full_gpu or not hasattr(self.gpu_ctx.lib, "ik_gpu_repeat_state"):
+            return False
+        single_cuda = len(self.gpus) == 1 and self.gpus[0][2] >= 80
+        if automatic:
+            return (single_cuda and self.gpus[0][2] == 86 and self.mode == "gpu_full" and self.ctx <= 12288)
+        return single_cuda or self._plain_kepler_pair()
+
+    def repeat_checkpoint(self, pos, save):
+        if self.gpu_ctx.lib.ik_gpu_repeat_state(self.gpu_ctx.ctx_ptr, pos, int(save)) != 0:
+            return False
+        if not save:
+            self.pos = pos
+        return True
 
     # ---- parked conversations (inkling2_gen.InklingBackend keeps several): the state in a host buffer, and back
     def can_park(self):
@@ -578,7 +637,42 @@ class Engine(object):
             raise RuntimeError("Inkling-2: the state could not be copied back to the card")
         self.pos = int(pos)
 
-    def prefill(self, ids, pos=None, return_gap=False, progress=None):
+    def prepare_decode_peer(self):
+        """Stage the stable KV prefix for two-card decode when enabled."""
+        if not self._is_full_gpu or self.pos < 49152:
+            return 0
+        return self.gpu_ctx.lib.ik_gpu_prepare_decode_peer(self.gpu_ctx.ctx_ptr, self.pos)
+
+    def prefill_checkpoint(self, ids, pos=None, progress=None):
+        """Advance to a complete prompt chunk boundary before saving an editing checkpoint."""
+        self.prefill(ids, pos, progress=progress, _prefix_only=True)
+
+    def prefill_with_checkpoint(self, ids, start, prefix, progress=None):
+        """Read the prompt and return its earlier edit snapshot, using one wavefront when supported."""
+        if start == 0 and self.edit_prefix and self._edit_wavefront_available():
+            self.reset()
+            state = np.empty(self.park_bytes(prefix, rings_only=True), dtype=np.uint8)
+            try:
+                count = self.gpu_ctx.prefill_wavefront(ids, self.maxb, progress,
+                                                       checkpoint=state, checkpoint_pos=prefix)
+            except BaseException:
+                self.reset()
+                raise
+            if count:
+                self.pos = count
+                self.prepare_decode_peer()
+                self.log("Inkling: saved the %d-token edit checkpoint during wavefront prefill" % prefix)
+                return state, prefix
+        if os.environ.get("KINDI_INKLING_EDIT_PREFIX", "auto") != "1":
+            self.prefill(ids, start, progress=progress)
+            return None
+        self.prefill_checkpoint(ids[:prefix], start, progress)
+        state = self.snapshot("early")
+        tail_progress = (lambda n: progress(prefix + n)) if progress is not None else None
+        self.prefill(ids[prefix:], start + prefix, progress=tail_progress)
+        return state
+
+    def prefill(self, ids, pos=None, return_gap=False, progress=None, *, _prefix_only=False):
         if pos is not None and pos != self.pos:
             self.pos = int(pos)
         n = len(ids)
@@ -586,12 +680,33 @@ class Engine(object):
         out_tok = ctypes.c_int()
         out_gap = ctypes.c_float()
         c0 = 0
+        if self.pos == 0 and self.mode == "gpu_full_multi" and os.environ.get("KINDI_INKLING_PREFILL_WAVEFRONT") == "1":
+            wavefront = getattr(self.gpu_ctx, "prefill_wavefront", None)
+            if wavefront is not None and (n > 3 * self.maxb or _prefix_only and n == 3 * self.maxb):
+                self.reset()
+
+                def report(done):
+                    self.pos = done
+                    progress(done)
+
+                try:
+                    callback = report if progress is not None else None
+                    if _prefix_only:
+                        c0 = wavefront(ids, self.maxb, callback, full_blocks=True)
+                    elif self._wavefront_tail_enabled():
+                        c0 = wavefront(ids, self.maxb, callback, out_tok, out_gap)
+                    else:
+                        c0 = wavefront(ids, self.maxb, callback)
+                except BaseException:
+                    self.reset()
+                    raise
+                self.pos = c0
         while c0 < n:
             part = ids[c0:c0 + self.maxb]
             T = len(part)
             arr = (ctypes.c_int * T)(*[int(x) for x in part])
             last = (c0 + T == n)
-            if last:
+            if last and not _prefix_only:
                 rc = self.lib.ik_forward_greedy(arr, T, self.pos, ctypes.byref(out_tok), ctypes.byref(out_gap))
             else:
                 rc = self.lib.ik_forward(arr, T, self.pos, None, 0)
@@ -601,6 +716,7 @@ class Engine(object):
             c0 += T
             if progress is not None:
                 progress(c0)                       # tokens of ids read so far (/health)
+        self.prepare_decode_peer()
         if return_gap:
             return int(out_tok.value), float(out_gap.value)
         return int(out_tok.value)
@@ -822,13 +938,13 @@ class Engine(object):
         return self._mm
 
     def attach_dspark_gpu(self, gguf_path):
-        """load a drafter onto the card that runs the whole forward pass (mode gpu_full, one card): the DSpark head
-        (dflash GGUF; about 0.55 GB plus 2 KB per context position) or, for a folder with config.json and
-        model.safetensors, the DFlash 2 draft model (about 0.85 GB plus 42 MB of rings)."""
+        """Load a GGUF DSpark head for whole-GPU execution, including layer splits."""
         from .inkling2_dspark import DSparkDrafter
-        if self.mode != "gpu_full" or self.gpu_ctx is None:
-            raise RuntimeError("the GPU drafter needs mode gpu_full (got %s)" % self.mode)
+        if self.mode not in ("gpu_full", "gpu_full_multi") or self.gpu_ctx is None:
+            raise RuntimeError("the GPU drafter needs whole-GPU execution (got %s)" % self.mode)
         if os.path.isdir(gguf_path):
+            if self.mode != "gpu_full":
+                raise RuntimeError("the DFlash 2 drafter needs mode gpu_full")
             return self._attach_df2(gguf_path)
         dr = DSparkDrafter(gguf_path, max_ctx=self.ctx + 16, cpu=False)
         try:
@@ -916,6 +1032,7 @@ class Engine(object):
                     progress(c0)
         finally:
             self._ds_taps(False)
+        self.prepare_decode_peer()
         return int(out_tok.value)
 
     def ds_tokens(self, anchor, max_new, k=7, stats=None, fed=None):

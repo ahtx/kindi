@@ -10,7 +10,7 @@ experts, of which the router picks 8, and one shared expert. Kindi runs the text
 is not supported.
 
 Cards that pass the gate and the server test for this model: NVIDIA Pascal, Turing, Ampere, Ada and Blackwell cards, and
-x86-64 CPUs with AVX2 (CPU only). Ornith-1.5-35B-A3B (below) uses the same engine; its gate passes on Pascal, Turing,
+x86-64 CPUs with AVX2 or with AVX alone (CPU only). Ornith-1.5-35B-A3B (below) uses the same engine; its gate passes on Pascal, Turing,
 Ampere, Ada and Blackwell cards and on AVX2 CPUs.
 
 ## Requirements
@@ -88,8 +88,19 @@ Fast mode is on by default (see [FLASHNEXT.md](FLASHNEXT.md)). `KINDI_FAST=0` gi
 ## CPU only (no graphics card)
 
 Kindi 0.9 runs the model on the CPU alone. The CPU engine reads the experts in place from the GGUF file. It drafts with
-the MTP head on the CPU. The CPU must support AVX2. Use 32 GB of RAM or more. `kindi verify` passes with 191 of 194
-reference tokens, the same as on a card.
+the MTP head on the CPU. The CPU must support AVX2, or AVX alone. Use 32 GB of RAM or more. `kindi verify` passes with
+191 of 194 reference tokens, the same as on a card.
+
+On a CPU with AVX but not AVX2, FMA or F16C (Sandy Bridge and Ivy Bridge, such as the Xeon E5-4640), the same kernels
+are built from AVX and SSE4.1 (`kindi/avx2_compat.h`). The integer products are the same; a multiply-add is a multiply,
+then an add, so the floats can differ in the last bit. `KINDI_CPU_ISA=avx-only` builds that form on any x86-64 CPU.
+
+| Xeon E5-4640, 4 cores of a VM with 40 GB, CPU only, `kindi bench` | Reading (tok/s) | Writing (tok/s) |
+|---|---|---|
+| Context 512 | 13.1 | 2.42 |
+| Context 4,096 | 12.9 | 1.88 |
+
+`kindi verify` there: 191 of 194, the 3 misses at near-ties.
 
 ## Ornith-1.5-35B-A3B
 

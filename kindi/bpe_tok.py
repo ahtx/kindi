@@ -127,7 +127,7 @@ def _digit_split(text):
 class BPETokenizer(object):
     def __init__(self, kv):
         self.pre = kv.get("tokenizer.ggml.pre", "")
-        if self.pre not in ("minicpm5", "lfm2"):
+        if self.pre not in ("minicpm5", "lfm2", "llama-bpe", "qwen2"):
             raise ValueError("no Kindi tokenizer for the GGUF pre-tokenizer %r" % self.pre)
         self.vocab = kv["tokenizer.ggml.tokens"]
         self.types = kv["tokenizer.ggml.token_type"]
@@ -136,7 +136,7 @@ class BPETokenizer(object):
         for r, m in enumerate(kv["tokenizer.ggml.merges"]):
             a, _, b = m.partition(" ")
             self.ranks[(a, b)] = r
-        self.ignore_merges = self.pre == "lfm2"
+        self.ignore_merges = self.pre in ("lfm2", "llama-bpe")
         self.bos = kv.get("tokenizer.ggml.bos_token_id")
         self.eos = int(kv.get("tokenizer.ggml.eos_token_id", 2))
         self.add_bos = bool(kv.get("tokenizer.ggml.add_bos_token", False))
@@ -149,7 +149,7 @@ class BPETokenizer(object):
     def pieces(self, text):
         if self.pre == "minicpm5":
             return [p for part in _digit_split(text) for p in pretoken(part, 0)]
-        return pretoken(text, 3)
+        return pretoken(text, 1 if self.pre == "qwen2" else 3)   # Qwen2/3 split digits one by one, Llama 3 in threes
 
     def _plain(self, text):
         out = []

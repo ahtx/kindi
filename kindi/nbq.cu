@@ -14,13 +14,15 @@
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 11     /* NVRTC 10.2 (the release image) */
 static __device__ __forceinline__ unsigned long long __cvta_generic_to_shared(const void* p) {
     unsigned long long r; asm("cvta.to.shared.u64 %0, %1;" : "=l"(r) : "l"(p)); return r; }
-/* NVRTC 10.2 does not define the __dp4a intrinsic (sm_61_intrinsics are not included): the same instruction
-   (cards before sm_61: the byte products below) */
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610
+#endif
+/* NVRTC without the toolkit's headers (10.2 in the release image; the pip NVRTC 11.x / 12.x of PyTorch) declares the
+   __dp4a intrinsic but does not define it (sm_61_intrinsics.hpp is not included: "Unresolved extern function
+   __dp4a" at link time): the same instruction (cards before sm_61: the byte products below) */
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610) && !defined(NBQ_DP4A_ASM)
+#define NBQ_DP4A_ASM
 static __device__ __forceinline__ int nbq_dp4a(int a, int b, int c) {
     int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 #define __dp4a nbq_dp4a
-#endif
 #endif
 #ifndef NBQ_TC                /* 0 before sm_80: no tensor-core kernels (the prompt then goes through Engine.check) */
 #define NBQ_TC 1

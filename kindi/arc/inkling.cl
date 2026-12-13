@@ -443,12 +443,30 @@ kernel void ik_route(global const float* lg, global const float* bias, int E, in
 }
 
 /* SiTU of gate | up rows [P][2F] -> h [P][F] (then quantized by ik_quant32) */
+inline float ik_situ_value(float g, float u) {
+    return 4.f * tanh(g / 4.f) / (1.f + exp(-g)) * (25.f * tanh(u / 25.f));
+}
+
 kernel void ik_situ(global const float* gu, int F, int P, global float* h) {
     const long gi = get_global_id(0);
     if (gi >= (long)P * F) return;
     const long p = gi / F, i = gi % F;
     const float g = gu[p * 2 * F + i], u = gu[p * 2 * F + F + i];
-    h[gi] = 4.f * tanh(g / 4.f) / (1.f + exp(-g)) * (25.f * tanh(u / 25.f));
+    h[gi] = ik_situ_value(g, u);
+}
+
+/* Gather in expert-tile order and write BF16 directly to the down-product input. */
+kernel void ik_situ_bf16_gather(global const float* gu, int F, global const int* plist, global ushort* xg) {
+    const int dst = get_group_id(0);
+    global const float* row = gu + (long)plist[dst] * 2 * F;
+    for (int i = get_local_id(0); i < F / 4; i += get_local_size(0)) {
+        const float4 gate = vload4(i, row), up = vload4(i, row + F);
+        ushort4 out;
+        __attribute__((opencl_unroll_hint))
+        for (int j = 0; j < 4; j++)
+            out[j] = intel_convert_bfloat16_as_ushort(ik_situ_value(gate[j], up[j]));
+        vstore4(out, i, xg + (long)dst * F);
+    }
 }
 
 /* y [T][D] = sum_s wts[t][s] Ye [t * NU + s][D] */

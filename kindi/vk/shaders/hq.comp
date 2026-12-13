@@ -1,0 +1,56 @@
+/* hq.comp - the rotation of had.comp (post = 0) and the quantization of quant.comp in one pass: per work-group one
+   block of HB values (a power of 2, 256 <= HB <= 4096) of the row x -> xq / xs / xm of its HB / 256 quantization blocks.
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) readonly buffer SB { float sg[]; };
+layout(std430, binding = 2) buffer XQ { uint xq[]; };
+layout(std430, binding = 3) buffer XS { float xs[]; };
+layout(std430, binding = 4) buffer XM { int xm[]; };
+layout(push_constant) uniform P { int HB; } p;
+shared float v[4096];
+shared float red[256];
+shared int sq[256];
+
+void main() {
+    const int blk = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x), HB = p.HB, base = blk * HB;
+    for (int e = i; e < HB; e += 256) v[e] = x[base + e] * sg[base + e];
+    barrier();
+    for (int h = 1; h < HB; h <<= 1) {
+        for (int q = i; q < HB / 2; q += 256) {
+            const int a = (q / h) * 2 * h + (q % h), b = a + h;
+            const float va = v[a], vb = v[b];
+            v[a] = va + vb;
+            v[b] = va - vb;
+        }
+        barrier();
+    }
+    const float sc = inversesqrt(float(HB));
+    for (int qb = 0; qb < HB / 256; qb++) {
+        const int b = (base >> 8) + qb;
+        const float val = v[256 * qb + i] * sc;
+        red[i] = abs(val);
+        barrier();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (i < s) red[i] = max(red[i], red[i + s]);
+            barrier();
+        }
+        const float amax = red[0];
+        const float id = amax != 0.0 ? 127.0 / amax : 0.0;
+        sq[i] = clamp(int(roundEven(val * id)), -127, 127);
+        if (i == 0) xs[b] = f2h2f(amax / 127.0);
+        barrier();
+        if (i < 64)
+            xq[64 * b + i] = uint(sq[4 * i] & 255) | (uint(sq[4 * i + 1] & 255) << 8) | (uint(sq[4 * i + 2] & 255) << 16) |
+                             (uint(sq[4 * i + 3] & 255) << 24);
+        if (i < 2) {
+            int s = 0;
+            for (int k = 0; k < 128; k++) s += sq[128 * i + k];
+            xm[2 * b + i] = s;
+        }
+        barrier();
+    }
+}

@@ -12,13 +12,23 @@ def is_llama_iq(g):
     """a GGUF that the nanbeige engine runs: llama architecture (Nanbeige, MiniCPM5) or LFM3, K/I-quants"""
     if g.kv.get("general.architecture") not in ("llama", "lfm3"):
         return False
-    return {t for _, _, t, _ in g.tensors} <= SUPPORTED_TYPES
+    if not {t for _, _, t, _ in g.tensors} <= SUPPORTED_TYPES:
+        return False
+    if g.kv.get("general.architecture") == "llama":              # the engine loads output.weight: a tied head has none
+        return any(n == "output.weight" for n, _, _, _ in g.tensors)
+    return True
+
+
+def serves(g):
+    """the server layer of these engines (kindi/kq_gen.py, kindi/nanbeige_gen.py) writes ChatML turns: a vocabulary
+    without <|im_start|> (Llama 3, Mistral) can be loaded and run here but not served"""
+    return "<|im_start|>" in (g.kv.get("tokenizer.ggml.tokens") or ())
 
 
 def backend_of(g):
     """kindi_nanbeige (SentencePiece: Nanbeige) or kindi_kq (byte-level BPE models on the same kernels: MiniCPM5,
     LFM3; their server backend is kindi/kq_gen.py)"""
-    if g.kv.get("general.architecture") == "lfm3" or g.kv.get("tokenizer.ggml.model") == "gpt2":
+    if g.kv.get("general.architecture") == "lfm3" or g.kv.get("tokenizer.ggml.model") == "gpt2" or not serves(g):
         return "kindi_kq"
     return "kindi_nanbeige"
 
@@ -28,7 +38,9 @@ def model_id(g):
     name = (g.kv.get("general.basename") or g.kv.get("general.name") or "llama").lower().replace(" ", "")
     size = (g.kv.get("general.size_label") or "").lower()
     if "." in name:
-        name = name.split(".")[0].rstrip("0123456789")
+        short = name.split(".")[0].rstrip("0123456789")
+        if short and short[-1] not in "-_":      # a version glued to the name (Nanbeige4.3); Meta-Llama-3.1 keeps it
+            name = short
     return "%s-%s" % (name, size) if size else name
 
 

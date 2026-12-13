@@ -51,7 +51,7 @@ class ArcEngine(object):
         self.out = []                 # drafted tokens not yet handed out
         self.expect = None            # the token handed out last (the server feeds it back next)
         self.vbase = None             # (position of the last verify batch, its length): the roll-back range
-        self._snap = None
+        self._snap = self._edited_snap = None
 
     # ---------------------------------------------------------------- the model's own position
     def _sync(self):
@@ -81,12 +81,8 @@ class ArcEngine(object):
         self.pos, self.out, self.expect, self.vbase, self._lg = 0, [], None, None, None
 
     def prefill(self, ids, start):
-        """read ids at position start; returns the greedy next token"""
-        if start == 0:
-            self.reset()
-        self._sync()
-        if self.m.pos != start:
-            raise RuntimeError("arc: prefill at %d, the engine is at %d" % (start, self.m.pos))
+        """Read ids at position start and return the greedy next token."""
+        self._begin_prefill(start)
         kd = KD if (self.spec and self.m.mtp) else 0
         out = self.m.prefill(list(ids), kd=kd)
         self.pos = self.m.pos
@@ -94,6 +90,24 @@ class ArcEngine(object):
         self._lg = None
         self.expect = int(out[-1])
         return self.expect
+
+    def _begin_prefill(self, start):
+        if start == 0:
+            self.reset()
+        self._sync()
+        if self.m.pos != start:
+            raise RuntimeError("arc: prefill at %d, the engine is at %d" % (start, self.m.pos))
+
+    def prefill_body(self, ids, start):
+        """Advance Qwen4 before a prompt snapshot without its unused output head."""
+        read_body = getattr(self.m, "prefill_body", None)
+        if read_body is None:
+            self.prefill(ids, start)
+            return
+        self._begin_prefill(start)
+        read_body(list(ids))
+        self.pos = self.m.pos
+        self.row, self.out, self.expect, self.vbase, self._lg = 0, [], None, None, None
 
     def step(self, tok=None):
         tok = self.expect if tok is None else int(tok)
@@ -121,15 +135,19 @@ class ArcEngine(object):
         self.expect, self.out = new[0], new[1:]
         return self.expect
 
-    def snapshot(self):
+    def snapshot(self, edited=False):
         """a copy of the Gated DeltaNet and conv states at self.pos (the backend's copy at the last assistant
         header)"""
         self._sync()
-        prev = self._snap[0] if self._snap else None
-        self._snap = (self.m.save_states(prev), self.pos)
+        old = self._edited_snap if edited else self._snap
+        snap = (self.m.save_states(old[0] if old else None), self.pos)
+        if edited:
+            self._edited_snap = snap
+        else:
+            self._snap = snap
 
-    def restore(self):
-        snap, pos = self._snap
+    def restore(self, edited=False):
+        snap, pos = self._edited_snap if edited else self._snap
         m = self.m
         m.load_states(snap)
         m.pos = self.pos = pos
@@ -175,6 +193,17 @@ class ArcBackend(LightningBackend):
         self.eng = engine or ArcEngine(self.path, int(cfg["ctx"]), log)
         self.cached = []
         self.snap = []
+        if self.qwen4:
+            edit = os.environ.get("KINDI_ARC_EDIT_PREFIX", "auto")
+            model = self.eng.m
+            dev = getattr(model, "dev", None)
+            if edit == "auto" and getattr(dev, "device_id", None) == 0xe223:
+                from .fitctx import has_memory_headroom
+                snapshots = 2 * sum(buf.nbytes for buf in model.S + model.cs)
+                edit = "1" if has_memory_headroom(dev, snapshots) else "0"
+            if edit == "1":
+                self._edited_prefix_chunk = model.prompt_chunk
+                self._edited_prefix_tokens = max(0, int(os.environ.get("KINDI_ARC_EDIT_PREFIX_TOKENS", "0")))
         log("%s on the Intel Arc engine: ctx %d, MTP drafts %d for greedy requests" % (self.name, self.eng.ctx, KD))
 
     def generate(self, K, req, cancel=None):

@@ -1,0 +1,37 @@
+/* quant.comp - int8 activations of n values: per 256 values an fp16-rounded scale amax / 127 (xs), the values
+   round(v 127 / amax) packed four to a word (xq), and the sum of each 128 values (xm, for the ternary products).
+   One work-group per 256-value block. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) buffer XQ { uint xq[]; };
+layout(std430, binding = 2) buffer XS { float xs[]; };
+layout(std430, binding = 3) buffer XM { int xm[]; };
+shared float red[256];
+shared int sq[256];
+
+void main() {
+    const int b = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x);
+    const float v = x[256 * b + i];
+    red[i] = abs(v);
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (i < s) red[i] = max(red[i], red[i + s]);
+        barrier();
+    }
+    const float amax = red[0];
+    const float id = amax != 0.0 ? 127.0 / amax : 0.0;
+    sq[i] = clamp(int(roundEven(v * id)), -127, 127);
+    if (i == 0) xs[b] = f2h2f(amax / 127.0);
+    barrier();
+    if (i < 64)
+        xq[64 * b + i] = uint(sq[4 * i] & 255) | (uint(sq[4 * i + 1] & 255) << 8) | (uint(sq[4 * i + 2] & 255) << 16) |
+                         (uint(sq[4 * i + 3] & 255) << 24);
+    if (i < 2) {
+        int s = 0;
+        for (int k = 0; k < 128; k++) s += sq[128 * i + k];
+        xm[2 * b + i] = s;
+    }
+}

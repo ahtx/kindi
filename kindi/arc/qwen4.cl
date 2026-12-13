@@ -227,7 +227,7 @@ BFP(1) BFP(2) BFP(3) BFP(4) BFP(5)
    token's position -> QI [T][NI][DI]); unit NI the raw key (-> RK[pos]). 8 values per lane. */
 REQ kernel void k_qsa_prep(global const float* P, int PS, int qoff, int koff, int NI, int T, global const float* qnw,
                            float eps, int RD, global const float* rope, global const int* prm, global float* QI,
-                           global float* RK) {
+                           global float* RK, int first_scored_pos) {
     const int u = get_group_id(0) * (get_local_size(0) / SGS) + get_sub_group_id();
     if (u >= T * (NI + 1)) return;
     const int t = u / (NI + 1), h = u % (NI + 1), l = get_sub_group_local_id();
@@ -238,6 +238,7 @@ REQ kernel void k_qsa_prep(global const float* P, int PS, int qoff, int koff, in
         for (int k = 0; k < 8; k++) RK[(long)pos * DI + 8 * l + k] = row[koff + 8 * l + k];
         return;
     }
+    if (pos < first_scored_pos) return;
     float ss = 0.f;
     for (int k = 0; k < 8; k++) { v[k] = row[qoff + h * DI + 8 * l + k]; ss += v[k] * v[k]; }
     ss = sub_group_reduce_add(ss);
@@ -294,12 +295,13 @@ REQ kernel void k_qsa_bkey(global const float* RK, global const float* knw, floa
    token at p = pos + t. Grid (G, T) of sub-groups: sub-group g of token t takes blocks g, g + G, ... (G = the
    launch's x groups times its sub-groups per group). NI <= 8. */
 REQ kernel void k_qsa_score(global const float* QI, global const float* BK, int NI, int T, int RA,
-                            global const int* prm, global float* sc, int scs) {
+                            global const int* prm, global float* sc, int scs, int first_scored_pos) {
     const int nsg = get_local_size(0) / SGS;
     const int g = get_group_id(0) * nsg + get_sub_group_id(), G = get_num_groups(0) * nsg;
     const int t = get_group_id(1), l = get_sub_group_local_id();
-    if (t >= T) return;
-    const int nvis = (prm[0] + t + 1) / RA;
+    const int pos = prm[0] + t;
+    if (t >= T || pos < first_scored_pos) return;
+    const int nvis = (pos + 1) / RA;
     float q[8][8];
     for (int h = 0; h < 8; h++)
         for (int k = 0; k < 8; k++) q[h][k] = h < NI ? QI[((long)t * NI + h) * DI + 8 * l + k] : 0.f;
@@ -324,10 +326,8 @@ REQ kernel void k_qsa_score(global const float* QI, global const float* BK, int 
    v are kept, and of those equal to v the lowest-numbered ones (as many as are missing). The order inside sel is by
    block number within each of the two groups (attention does not depend on the order). */
 #define TK 256
-__attribute__((reqd_work_group_size(TK, 1, 1)))
-kernel void k_qsa_topk(global const float* sc, int scs, int T, int RA, int KB, global const int* prm, global int* sel) {
-    local int hist[256];
-    local uint pre_l, need_l;
+inline void qsa_topk(global const float* sc, int scs, int T, int RA, int KB, global const int* prm,
+                     global int* sel, local int* hist, local uint* selected, int slices) {
     const int t = get_group_id(0), i = get_local_id(0);
     if (t >= T) return;
     const int nvis = (prm[0] + t + 1) / RA;
@@ -338,27 +338,38 @@ kernel void k_qsa_topk(global const float* sc, int scs, int T, int RA, int KB, g
         return;
     }
     uint prefix = 0, mask = 0, need = KB;
+    const int slice = i / (TK / slices);
     for (int sh = 24; sh >= 0; sh -= 8) {
-        hist[i] = 0;
+        for (int s = 0; s < slices; s++) hist[s * 256 + i] = 0;
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int b = i; b < nvis; b += TK) {
             const uint k = key[b];
-            if ((k & mask) == prefix) atomic_inc(&hist[(k >> sh) & 255]);
+            if ((k & mask) == prefix) atomic_inc(&hist[slice * 256 + ((k >> sh) & 255)]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (i == 0) {
+        if (slices > 1) {
+            // Scan from the highest bucket so each lane knows how many keys outrank its digit.
+            const uint digit = 255 - i;
+            uint count = 0;
+            for (int s = 0; s < slices; s++) count += hist[s * 256 + digit];
+            const uint above = work_group_scan_exclusive_add(count);
+            if (above < need && above + count >= need) {
+                selected[0] = need - above;
+                selected[1] = prefix | (digit << sh);
+            }
+        } else if (i == 0) {
             uint above = 0;
             int d = 255;
             for (; d > 0; d--) {
                 if (above + (uint)hist[d] >= need) break;
                 above += (uint)hist[d];
             }
-            need_l = need - above;
-            pre_l = prefix | ((uint)d << sh);
+            selected[0] = need - above;
+            selected[1] = prefix | ((uint)d << sh);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        need = need_l;
-        prefix = pre_l;
+        need = selected[0];
+        prefix = selected[1];
         mask |= 255u << sh;
     }
     /* prefix = the KB-th largest key; need = how many keys equal to it are kept. Lane i takes a contiguous run of
@@ -374,6 +385,20 @@ kernel void k_qsa_topk(global const float* sc, int scs, int T, int RA, int KB, g
         if (k > prefix) out[jg++] = b;
         else if (k == prefix) { if (je < (int)need) out[totgt + je] = b; je++; }
     }
+}
+
+__attribute__((reqd_work_group_size(TK, 1, 1)))
+kernel void k_qsa_topk(global const float* sc, int scs, int T, int RA, int KB, global const int* prm, global int* sel) {
+    local int hist[256];
+    local uint selected[2];
+    qsa_topk(sc, scs, T, RA, KB, prm, sel, hist, selected, 1);
+}
+
+__attribute__((reqd_work_group_size(TK, 1, 1)))
+kernel void k_qsa_topk_split(global const float* sc, int scs, int T, int RA, int KB, global const int* prm, global int* sel) {
+    local int hist[4 * 256];
+    local uint selected[2];
+    qsa_topk(sc, scs, T, RA, KB, prm, sel, hist, selected, 4);
 }
 
 /* k_qsa_attn: the attention of query head h of token t (position p) over its selected positions: the blocks of
@@ -495,15 +520,19 @@ kernel void k_qsa_attn8(global const float* Qr, global const half* Kc, global co
    batches of 16 blocks (lane = block): S = QI . BK^T over DI = 128 (8 DPAS), relu, the sum of each token's 4 rows.
    Grid (G, (T + 1) / 2): sub-group gx takes block batches gx, gx + G, ... NI = 4. */
 REQ kernel void k_qsa_score8(global const float* QI, global const float* BK, int NI, int T, int RA,
-                             global const int* prm, global float* sc, int scs) {
+                             global const int* prm, global float* sc, int scs, int first_scored_pos) {
     const int G = get_num_groups(0), gx = get_group_id(0), t0 = 2 * get_group_id(1), l = get_sub_group_local_id();
     if (t0 >= T) return;
     const int t1 = min(t0 + 1, T - 1);
-    const int nv0 = (prm[0] + t0 + 1) / RA, nv1 = (prm[0] + t1 + 1) / RA, nmax = max(nv0, nv1);
+    const int p0 = prm[0] + t0, p1 = prm[0] + t1;
+    if (p1 < first_scored_pos) return;
+    const int nv0 = p0 < first_scored_pos ? 0 : (p0 + 1) / RA, nv1 = (p1 + 1) / RA;
+    const int nmax = max(nv0, nv1);
     short8 qa[8];                                     /* A: row m = (token m / 4, head m % 4), lane = dim 16 ks + l */
     for (int ks = 0; ks < 8; ks++)
         for (int m = 0; m < 8; m++)
-            qa[ks][m] = as_short(convert_half(QI[((long)(m < 4 ? t0 : t1) * NI + (m & 3)) * DI + 16 * ks + l]));
+            qa[ks][m] = (m < 4 && !nv0) ? 0 : as_short(convert_half(
+                QI[((long)(m < 4 ? t0 : t1) * NI + (m & 3)) * DI + 16 * ks + l]));
     const float isq = rsqrt((float)DI);
     for (int b0 = 16 * gx; b0 < nmax; b0 += 16 * G) {
         const int b = b0 + l;

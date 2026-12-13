@@ -333,7 +333,24 @@ kernel void k_moe_gather(global const int* plist, int P, int XR, global const us
     const int r = rb + l, rr = min(r, R - 1), nb = K >> 8, nm = (n + 7) >> 3;                                      \
     float8 C[BTE / 8];                                                                                             \
     for (int i = 0; i < BTE / 8; i++) C[i] = (float8)0.f;
-/* one K step of 16 values: the 32-row A block (rows t0 .. t0 + 31 of xg, 0 past t0 + n) and up to 4 DPAS */
+/* A 64-pair tile shares the weight fragment across two 32-row activation blocks. */
+#if BTE == 64
+#define MG_STEP(B, k0)                                                                                             \
+    {                                                                                                              \
+        for (int block = 0; block < 2; block++) {                                                                    \
+            if (32 * block >= n) break;                                                                             \
+            ushort a32[32];                                                                                        \
+            intel_sub_group_2d_block_read_16b_32r16x1c((global void*)xg, 2 * K, t0 + n, 2 * K,                      \
+                (int2)((k0), t0 + 32 * block), a32);                                                                \
+            for (int q = 0; q < 4; q++) {                                                                           \
+                const int part = 4 * block + q;                                                                    \
+                if (part >= nm) break;                                                                             \
+                C[part] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(q, a32)), B, C[part]);            \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+#else
+/* One K step of 16 values from the tile's up to 32 activation rows. */
 #define MG_STEP(B, k0)                                                                                             \
     {                                                                                                              \
         ushort a32[32];                                                                                            \
@@ -345,6 +362,7 @@ kernel void k_moe_gather(global const int* plist, int P, int XR, global const us
             C[q4] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[q4]);                                         \
         }                                                                                                          \
     }
+#endif
 #define MG_STORE                                                                                                   \
     if (r < R)                                                                                                     \
         for (int i = 0; i < BTE / 8; i++)                                                                          \

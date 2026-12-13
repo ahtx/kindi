@@ -1583,6 +1583,52 @@ __global__ void k_relayout_mx(const uint8_t* raw, int rows, int cols, uint8_t* o
     }
 }
 
+/* A streamed expert has three equal-size matrices. The grid keeps each matrix's
+   block stride constant so the row/column split needs no runtime division. */
+__global__ void k_relayout_mx_expert(const uint8_t* raw, uint8_t* oq, uint8_t* os) {
+    constexpr int matrix_blocks = FF * (D / QK);
+    const int matrix = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = matrix == 2 ? i / (FF / QK) : i / (D / QK);
+    const int block = matrix == 2 ? i % (FF / QK) : i % (D / QK);
+    const int blocks_per_row = matrix == 2 ? FF / QK : D / QK;
+    const int output = matrix * matrix_blocks + ((row / 16) * blocks_per_row + block) * 16 + row % 16;
+    const int input = 17 * (matrix * matrix_blocks + i);
+    const int code = input + 1;
+    const int shift = (code & 3) * 8;
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(raw + (code & ~3));
+    uint4 packed = make_uint4(words[0], words[1], words[2], words[3]);
+    if (shift) {
+        packed.x = __funnelshift_r(packed.x, packed.y, shift);
+        packed.y = __funnelshift_r(packed.y, packed.z, shift);
+        packed.z = __funnelshift_r(packed.z, packed.w, shift);
+        packed.w = __funnelshift_r(packed.w, words[4], shift);
+    }
+    os[output] = raw[input];
+    reinterpret_cast<uint4*>(oq)[output] = packed;
+}
+
+static void relayout_streamed_expert(cudaStream_t stream, const uint8_t* raw, uint8_t* oq, uint8_t* os) {
+    constexpr int matrix_blocks = FF * (D / QK);
+    constexpr int threads = 256;
+    static_assert(matrix_blocks % threads == 0, "the layout grid covers whole thread blocks");
+    static const bool fused = [] {
+        const char* setting = getenv("KINDI_DSV_FUSED_EXPERT_LAYOUT");
+        const bool enabled = setting ? !strcmp(setting, "1") : p5_sm80();
+        if (enabled) fprintf(stderr, "dsv41_gpu: fused streamed expert relayout\n");
+        return enabled;
+    }();
+    if (fused) {
+        k_relayout_mx_expert<<<dim3(matrix_blocks / threads, 3), threads, 0, stream>>>(raw, oq, os);
+        return;
+    }
+    k_relayout_mx<<<matrix_blocks / threads, threads, 0, stream>>>(raw, FF, D, oq, os);
+    k_relayout_mx<<<matrix_blocks / threads, threads, 0, stream>>>(
+        raw + matrix_blocks * 17, FF, D, oq + matrix_blocks * 16, os + matrix_blocks);
+    k_relayout_mx<<<matrix_blocks / threads, threads, 0, stream>>>(
+        raw + matrix_blocks * 34, D, FF, oq + matrix_blocks * 32, os + matrix_blocks * 2);
+}
+
 #include "dsv41_mx_mma.cuh"           /* fp4_word, k_mx_mma, k_mx_mma2 */
 
 /* one expert matrix's pairs: k_mx_mma2 (staged inputs, permute decode; the same bits), KINDI_DSV_MX2=0: k_mx_mma */
@@ -2266,9 +2312,11 @@ static int layer_a(int l, int T, int pos, int flags, size_t o_eq, size_t o_ed, s
     return 0;
 }
 /* the end of layer l: the host's routed-expert output back, added, hyper-connection post */
-static int layer_b(int l, int T, float* dbg) {
+static int layer_b(int l, int T, float* dbg, const float* expert_rows = NULL) {
     PMARK(l, 10);
-    if (G.nhot && T <= HOTT) {               /* cached slots on the card + the host's values (mapped), in slot order */
+    if (expert_rows) {
+        k_add<<<ew_grid((size_t)T * D), 256, 0, st>>>(G.fo, expert_rows, (size_t)T * D);
+    } else if (G.nhot && T <= HOTT) {        /* cached slots on the card + the host's values (mapped), in slot order */
         k_moe_combine<<<dim3(D / 256, T), 256, 0, st>>>(G.hotmap_d + (size_t)l * NE, G.sel, G.wsel, G.vg, G.dhparts, G.mo);
         k_add<<<ew_grid((size_t)T * D), 256, 0, st>>>(G.fo, G.mo, (size_t)T * D);
     } else if (T <= HOTT) {                  /* the host's sum read from mapped memory */
@@ -2336,9 +2384,7 @@ static void* copier(void* a) {
             memcpy(G.raw_h[k] + 2 * gb, G.src_d[l] + e * db, db);
             cudaMemcpyAsync(G.raw_d[k], G.raw_h[k], 2 * gb + db, cudaMemcpyHostToDevice, sx);
             cudaEventRecord(G.raw_ev[k], sx);
-            k_relayout_mx<<<1440, 256, 0, sx>>>(G.raw_d[k], FF, D, q0, s0);
-            k_relayout_mx<<<1440, 256, 0, sx>>>(G.raw_d[k] + gb, FF, D, q0 + gq, s0 + gs);
-            k_relayout_mx<<<1440, 256, 0, sx>>>(G.raw_d[k] + 2 * gb, D, FF, q0 + 2 * gq, s0 + 2 * gs);
+            relayout_streamed_expert(sx, G.raw_d[k], q0, s0);
         }
         mx_gemm(sx, q0, s0, FF, D, G.xq, G.xd, D, G.xrow_d + o, n, G.gup + (size_t)o * 2 * FF, 2 * FF, 0);
         mx_gemm(sx, q0 + gq, s0 + gs, FF, D, G.xq, G.xd, D, G.xrow_d + o, n, G.gup + (size_t)o * 2 * FF, 2 * FF, FF);
@@ -2384,7 +2430,6 @@ static void* pf_thread(void* a) {
     (void)a;
     pin_copy_thread(58);
     const size_t gb = (size_t)FF * (D / QK) * 17, db = (size_t)D * (FF / QK) * 17;
-    const size_t gq = (size_t)FF * (D / QK) * 16, gs = (size_t)FF * (D / QK);
     int kk = 0;
     for (;;) {
         int s = -1, l = -1;
@@ -2406,9 +2451,7 @@ static void* pf_thread(void* a) {
             cudaMemcpyAsync(PF.raw_d[k], PF.raw_h[k], 2 * gb + db, cudaMemcpyHostToDevice, PF.st3);
             cudaEventRecord(PF.raw_ev[k], PF.st3);
             uint8_t *q0 = PF.q[s][i], *s0 = PF.sc[s][i];
-            k_relayout_mx<<<1440, 256, 0, PF.st3>>>(PF.raw_d[k], FF, D, q0, s0);
-            k_relayout_mx<<<1440, 256, 0, PF.st3>>>(PF.raw_d[k] + gb, FF, D, q0 + gq, s0 + gs);
-            k_relayout_mx<<<1440, 256, 0, PF.st3>>>(PF.raw_d[k] + 2 * gb, D, FF, q0 + 2 * gq, s0 + 2 * gs);
+            relayout_streamed_expert(PF.st3, PF.raw_d[k], q0, s0);
         }
         cudaEventRecord(PF.ready[s], PF.st3);
         pthread_mutex_lock(&PF.mu);
@@ -2471,7 +2514,31 @@ static int pf_init(void) {
 /* the experts of a prompt chunk, split: the card takes the hot experts, the prefetched experts its tokens use, and
    the nstream most used other experts of this layer (streamed now), the host the rest (moe_forward_parts); the host
    adds all row values in slot order (combine) */
-static int host_experts_split(int l, int T, bool paired_second) {
+struct GroupExpertOutput {
+    int* host_rows;
+    const float* cpu_parts;
+    int* device_rows;
+    float* weights;
+    float* output;
+    cudaEvent_t consumed;
+};
+
+__global__ void k_group_expert_output(const int* rows, const float* weights, const float* cpu_parts,
+                                      const float* gpu_parts, float* output) {
+    const int token = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < NS; ++slot) {
+        const int pair = token * NS + slot;
+        const int row = rows[pair];
+        const float* src = row < 0 ? cpu_parts + (size_t)pair * D : gpu_parts + (size_t)row * D;
+        sum = __fadd_rn(sum, __fmul_rn(weights[pair], src[col]));
+    }
+    output[(size_t)token * D + col] = sum;
+}
+
+static int host_experts_split(int l, int T, bool paired_second, const GroupExpertOutput* group_output) {
     pf_init();
     const double t0 = wall();
     const int np_all = T * NS;
@@ -2611,7 +2678,7 @@ static int host_experts_split(int l, int T, bool paired_second) {
         CJ2.e[i] = e; CJ2.slot[i] = slot; CJ2.already_loaded[i] = loaded;
         reused += loaded;
     }
-    if (pairs && G.d2h_early) {                      /* the D2H goes on st2 after the card's last expert */
+    if (!group_output && pairs && G.d2h_early) {     /* the D2H goes on st2 after the card's last expert */
         if (nst) {
             if (!CJ2.hot_ev) CK(cudaEventCreateWithFlags(&CJ2.hot_ev, cudaEventDisableTiming));
             cudaEventRecord(CJ2.hot_ev, st);
@@ -2646,7 +2713,7 @@ static int host_experts_split(int l, int T, bool paired_second) {
     cudaEvent_t e2; cudaEventCreateWithFlags(&e2, cudaEventDisableTiming);
     cudaEventRecord(e2, G.st2);
     cudaStreamWaitEvent(st, e2, 0);
-    if (pairs) {
+    if (!group_output && pairs) {
         if (G.d2h_early) CK(cudaStreamSynchronize(G.st2));
         else {
             CK(cudaMemcpyAsync(G.vp_h, G.vp, (size_t)pairs * D * 4, cudaMemcpyDeviceToHost, st));
@@ -2656,14 +2723,27 @@ static int host_experts_split(int l, int T, bool paired_second) {
             for (int p = 0; p < pairs; p++) memcpy(G.hpart_big + (size_t)pts[p] * D, G.vp_h + (size_t)p * D, D * 4);
     }
     static int crow[SPLIT_PAIRS_MAX];         /* (token, slot) -> card row, or -1 */
-    if (G.combine_alt) {
-        for (int i = 0; i < np_all; i++) crow[i] = -1;
-        for (int p = 0; p < pairs; p++) crow[pts[p]] = p;
+    /* Each group has its own pinned row map. Its next layer flag arrives
+       after this kernel has read both the map and the CPU expert rows. */
+    int* rows = group_output ? group_output->host_rows : crow;
+    if (group_output || G.combine_alt) {
+        for (int i = 0; i < np_all; i++) rows[i] = -1;
+        for (int p = 0; p < pairs; p++) rows[pts[p]] = p;
     }
     cudaEventDestroy(e2); cudaEventDestroy(xr_ev);
     const double t3 = wall();
-    if (!r) r = G.combine_alt ? G.combine_alt(T, G.hwsel, G.hpart_big, crow, G.vp_h, G.hmo)
-                              : G.combine(T, G.hwsel, G.hpart_big, G.hmo);
+    if (!r && group_output) {
+        CK(cudaMemcpyAsync(group_output->device_rows, rows, (size_t)np_all * sizeof(*rows), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(group_output->weights, G.hwsel, (size_t)np_all * sizeof(float), cudaMemcpyHostToDevice, st));
+        k_group_expert_output<<<dim3(D / 256, T), 256, 0, st>>>(group_output->device_rows, group_output->weights,
+                        group_output->cpu_parts, G.vp, group_output->output);
+        CK(cudaGetLastError());
+        CK(cudaEventRecord(group_output->consumed, st));
+        CK(cudaStreamWaitEvent(G.st2, group_output->consumed, 0));  /* wait before reusing G.vp */
+    } else if (!r) {
+        r = G.combine_alt ? G.combine_alt(T, G.hwsel, G.hpart_big, crow, G.vp_h, G.hmo)
+                          : G.combine(T, G.hwsel, G.hpart_big, G.hmo);
+    }
     G.sp_cpu += t2 - t1; G.sp_wait += t3 - t2; G.sp_gpu += t1 - t0; G.sp_n++; G.sp_gpairs += pairs; G.sp_pairs += np_all;
     G.sp_prefetched += npf; G.sp_streamed += nst - reused; G.sp_reused += reused;
     if (getenv("KINDI_SPLIT_LOG") && G.sp_n % 40 == 0)
@@ -2674,8 +2754,9 @@ static int host_experts_split(int l, int T, bool paired_second) {
 }
 
 /* the host's part of layer l's routed experts: all of them, or the uncached slots when the hot path is on */
-static int host_experts(int l, int T, dg_moe_fn moe, bool paired_second = false) {
-    if (G.split && T > HOTT && G.combine) return host_experts_split(l, T, paired_second);
+static int host_experts(int l, int T, dg_moe_fn moe, bool paired_second = false,
+                        const GroupExpertOutput* group_output = NULL) {
+    if (G.split && T > HOTT && G.combine) return host_experts_split(l, T, paired_second, group_output);
     if (G.nhot && T <= HOTT) {
         int any = 0;
         for (int i = 0; i < T * NS; i++) { G.hskip[i] = G.hotmap_h[l][G.hsel[i]] >= 0; any |= !G.hskip[i]; G.hhit += G.hskip[i]; }
@@ -3077,8 +3158,49 @@ static struct {
     int pmax, shared, *xrow_d, *ident_d, *xrow_h;
     float *gup, *vp, *hdp, *vp_h;
     int8_t* hqp;
+    GroupExpertOutput combine[2];
 } GK;
+static void gk_combine_free(void) {
+    if (GK.combine[0].device_rows) cudaFree(GK.combine[0].device_rows);
+    if (GK.combine[0].weights) cudaFree(GK.combine[0].weights);
+    if (GK.combine[0].output) cudaFree(GK.combine[0].output);
+    if (GK.combine[0].consumed) cudaEventDestroy(GK.combine[0].consumed);
+    for (auto& group : GK.combine) {
+        if (group.host_rows) cudaFreeHost(group.host_rows);
+        group = {};
+    }
+}
+static void gk_combine_init(int gt) {
+    const char* setting = getenv("KINDI_DSV_GROUP_EXPERT_GPU_SUM");
+    if (!G.split || !G.combine || !setting || strcmp(setting, "1")) return;
+    const size_t entries = (size_t)gt * NS;
+    auto& first = GK.combine[0];
+    auto& second = GK.combine[1];
+    float* mapped_parts[2] = {};
+    first.device_rows = (int*)dz(entries * sizeof(int));
+    first.weights = (float*)dz(entries * sizeof(float));
+    first.output = (float*)dz((size_t)gt * D * sizeof(float));
+    if (!first.device_rows || !first.weights || !first.output ||
+        cudaEventCreateWithFlags(&first.consumed, cudaEventDisableTiming) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**)&mapped_parts[0], GK.hpart[0], 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**)&mapped_parts[1], GK.hpart[1], 0) != cudaSuccess ||
+        cudaMallocHost(&first.host_rows, entries * sizeof(int)) != cudaSuccess ||
+        cudaMallocHost(&second.host_rows, entries * sizeof(int)) != cudaSuccess) {
+        gk_combine_free();
+        cudaGetLastError();
+        fprintf(stderr, "dsv41_gpu: using host expert sum, GPU group buffers unavailable\n");
+        return;
+    }
+    first.cpu_parts = mapped_parts[0];
+    second.cpu_parts = mapped_parts[1];
+    second.device_rows = first.device_rows;
+    second.weights = first.weights;
+    second.output = first.output;
+    second.consumed = first.consumed;
+    fprintf(stderr, "dsv41_gpu: layer-major expert sums on GPU\n");
+}
 static void gk_free(void) {                  /* a failed gk_init gives back what it took (the card stays usable) */
+    gk_combine_free();
     for (int g = 0; g < 2; g++) {
         if (GK.hx[g]) cudaFreeHost(GK.hx[g]);
         if (GK.hmo[g]) cudaFreeHost(GK.hmo[g]);
@@ -3143,6 +3265,7 @@ static int gk_init(int K, int T) {
         }
     }
 #undef GK_TRY
+    gk_combine_init(gt);
     GK.k = K; GK.gt = gt;
     failed = 0;
     return 0;
@@ -3230,13 +3353,15 @@ int dg_forwardK(int pos, int T, int K, int flags, const DgIn* in, dg_moe_fn moe,
             pc_use(kctx(g * H, K));                /* the group's first chunk: its slices start the group buffers */
             G.pf_hold = g == 0;
             const double th = PP.on == 1 ? wall() : 0;
-            if (host_experts(l, H * T, moe, g == 1)) r = -2;
+            const GroupExpertOutput* output = GK.combine[g].output ? &GK.combine[g] : NULL;
+            if (host_experts(l, H * T, moe, g == 1, output)) r = -2;
             if (PP.on == 1) PP.host += wall() - th;
             G.pf_hold = 0;
             for (int i = g * H; i < g * H + H && !r; i++) {
                 pc_use(kctx(i, K));
                 if (i == g * H) pp_mark(g, l + 1, 0);
-                if (layer_b(l, T, NULL)) r = -3;
+                const float* experts = output ? output->output + (size_t)(i - g * H) * T * D : NULL;
+                if (layer_b(l, T, NULL, experts)) r = -3;
                 else if (l + 1 < NL && layer_a(l + 1, T, pos + i * T, flags, oo[i][0], oo[i][1], oo[i][2], oo[i][3], in[i].nlat[l + 1])) r = -3;
                 if (i == g * H + H - 1) pp_mark(g, l + 1, 1);
             }

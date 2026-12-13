@@ -1,5 +1,10 @@
 # Benchmarks
 
+The [Kindi 1.1 agent-prompt results](SPEED-1.1.md) cover Qwen4, Inkling,
+Flash-Next and DeepSeek at about 8K. They define both native read and
+effective read through first text and include exact-repeat measurements.
+The tables below preserve the conditions of the earlier releases.
+
 Each table compares Kindi and llama.cpp on the same card, with the same model file and the same context. "Read" is
 the prompt reading speed: an N-token prompt divided by its read time. "Write" is the generation speed at that depth.
 All figures are tokens per second, from one stream, greedy, with Kindi's exact head. When only one engine runs at a

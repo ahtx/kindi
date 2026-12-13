@@ -1,0 +1,22 @@
+/* mmf32.comp - small fp32 product y[yoff + r] = W[r] . x for R rows of K values (the GDN beta / alpha projections).
+   One work-group per row. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WB { float w[]; };
+layout(std430, binding = 1) readonly buffer XB { float x[]; };
+layout(std430, binding = 2) buffer YB { float y[]; };
+layout(push_constant) uniform P { int K; int yoff; } p;
+shared float red[64];
+
+void main() {
+    const int r = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x);
+    float s = 0.0;
+    for (int k = i; k < p.K; k += 64) s += w[r * p.K + k] * x[k];
+    red[i] = s;
+    barrier();
+    for (int h = 32; h > 0; h >>= 1) {
+        if (i < h) red[i] += red[i + h];
+        barrier();
+    }
+    if (i == 0) y[p.yoff + r] = red[0];
+}

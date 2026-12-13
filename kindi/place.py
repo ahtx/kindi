@@ -1,5 +1,5 @@
 """kindi plan: place models on the cards of this machine and write the plan file that the installers and the services
-read (docs/dev/F6-PLACEMENT.md sections 3 to 5). Plain Python 3.6+, no third-party modules.
+read (docs/INSTALL.md describes kindi plan). Plain Python 3.6+, no third-party modules.
 
   kindi plan                                   proposals for this machine, the best first
   kindi plan --model 27b,2b                    proposals for these models
@@ -204,11 +204,8 @@ def search(inv, models, ram_gb=None, keep=5):
     return out
 
 
-def auto(inv, ram_gb=None):
-    """the 'every card' proposal: the largest model each free card holds, one server per card (a model that needs
-    two cards takes a pair only when no single card holds anything better); then the single best server"""
-    cards = sorted([c for c in inv["nvidia"] if _avail(c)], key=lambda c: -(c.get("bandwidth_gbs") or 0))
-    dense = list(AUTO_ORDER)
+def _per_card(cards, dense):
+    """one server per card: the largest model each card holds; a card that holds nothing alone takes a pair"""
     servers, free = [], list(cards)
     for c in cards:
         if c not in free:
@@ -223,9 +220,38 @@ def auto(inv, ram_gb=None):
             continue
         servers.append({"model": best, "cards": [c]})
         free.remove(c)
-    out = [(score(servers), servers)] if servers else []
-    if len(servers) > 1:
-        out.append((score(servers[:1]), servers[:1]))
+    return servers
+
+
+def auto(inv, ram_gb=None):
+    """the 'every card' proposals: the largest model each free card holds, one server per card; and, when two cards
+    of the same name run a larger model together (the 27B on two Quadro K1200s or M4000s), that pair plus one server
+    on each other card. The higher score first (as install.sh, which recommends the pair); KINDI_NO_PAIR=1 leaves the
+    pair out. Then the single best server."""
+    cards = sorted([c for c in inv["nvidia"] if _avail(c)], key=lambda c: -(c.get("bandwidth_gbs") or 0))
+    dense = list(AUTO_ORDER)
+    plans = []
+    single = _per_card(cards, dense)
+    if single:
+        plans.append(single)
+    if os.environ.get("KINDI_NO_PAIR", "0") != "1":
+        for a, b in itertools.combinations(cards, 2):
+            if a.get("name") != b.get("name"):
+                continue
+            m = next((m for m in dense if MODELS[m]["two"] and fits(m, [a, b])[0]), None)
+            if m is None:
+                continue
+            # the pair is worth it only for a larger model than either card holds alone
+            alone = [x for x in (next((x for x in dense if fits(x, [c])[0]), None) for c in (a, b)) if x]
+            if alone and max(MODELS[x]["size"] for x in alone) >= MODELS[m]["size"]:
+                continue
+            rest = [c for c in cards if c is not a and c is not b]
+            plans.append([{"model": m, "cards": [a, b]}] + _per_card(rest, dense))
+            break
+    out = sorted(((score(p), p) for p in plans), key=lambda x: -x[0])
+    best = out[0][1] if out else []
+    if len(best) > 1:
+        out.append((score(best[:1]), best[:1]))
     return out
 
 
@@ -445,6 +471,12 @@ def main(argv=None):
         probs = check(json.load(open(a.check)), inv)
         print("\n".join(probs) if probs else "the plan fits the cards in this machine")
         return 1 if probs else 0
+    if not a.place:
+        for c in inv["nvidia"]:
+            if c.get("busy") and _ok(c):           # say which card the proposals leave out and why (kindi.cards.busy)
+                print("kindi plan: card %d (%s) left out: %s (--use %d takes it)" % (
+                    c["index"], c.get("name", "?"), c.get("busy_why", "in use by another program"), c["index"]),
+                    file=sys.stderr)
     try:
         if a.place:
             props = [(None, parse_place(a.place, inv))]

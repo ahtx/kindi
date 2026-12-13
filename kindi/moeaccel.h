@@ -32,6 +32,8 @@ void ma_cache_free(ma_cache* c);
 /* seed: the usage order (layer, expert pairs, most used first); fills the slots in order, skipping excluded keys.
    Returns the slots filled; the engine loads them (they are admitted at once: the load is before serving). */
 int ma_cache_seed(ma_cache* c, const int* layer, const int* expert, int n);
+/* Seed an empty slot at its existing device address. Returns 1 when the key and slot were both available. */
+int ma_cache_seed_at(ma_cache* c, int slot, int layer, int expert);
 /* keys the cache must never take (an expert held elsewhere, e.g. on another card) */
 void ma_cache_exclude(ma_cache* c, int layer, int expert);
 /* a whole layer that the cache never takes (all its experts resident elsewhere, e.g. a drafter's own layer) */

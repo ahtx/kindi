@@ -1,0 +1,18 @@
+/* conv.comp - the Gated DeltaNet causal conv of one token: out[c] = silu(w . [kept 3 inputs, x]) over C channels;
+   cs [3][C] is the kept window (updated). Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer PB { float P[]; };
+layout(std430, binding = 1) buffer CS { float cs[]; };
+layout(std430, binding = 2) readonly buffer CW { float cw[]; };
+layout(std430, binding = 3) buffer OB { float o[]; };
+layout(push_constant) uniform Q { int C; } p;
+void main() {
+    const int c = int(gl_GlobalInvocationID.x), C = p.C;
+    if (c >= C) return;
+    const float a = cs[c], b = cs[C + c], d = cs[2 * C + c], x = P[c];
+    o[c] = silu(cw[4 * c] * a + cw[4 * c + 1] * b + cw[4 * c + 2] * d + cw[4 * c + 3] * x);
+    cs[c] = b; cs[C + c] = d; cs[2 * C + c] = x;
+}

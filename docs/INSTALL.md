@@ -29,17 +29,17 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "eac15111bf573fdfb4a6158c5e5cb473087f9378f70856a4db200705dbea2e1d  install.sh" | sha256sum -c -
+echo "47d23061f800ca480fbe94f3d5c29d5c2f03a9559d6981034fd35c4b008142c4  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 1.0.0) | `eac15111bf573fdfb4a6158c5e5cb473087f9378f70856a4db200705dbea2e1d` |
+| `install.sh` (Kindi 1.1.0) | `47d23061f800ca480fbe94f3d5c29d5c2f03a9559d6981034fd35c4b008142c4` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
-and in the 0.6.0 release.
+and in the source archive of the release.
 
 ## What it does
 
@@ -88,7 +88,10 @@ To select without questions, add `--auto`: the installer takes the recommended s
 
 `kindi cards` lists every card: its name, compute capability, memory and free memory, PCIe link, memory bandwidth,
 driver, and whether Kindi can use it (or why not). `kindi plan` proposes where each model runs, the best first; with
-`--model 27b,2b` it places those models. A card that is too full, or that another program uses, is left out.
+`--model 27b,2b` it places those models. A card that is too full, or whose memory another program mostly holds
+(more than half in use, or less than 1 GB free on a card over 2 GB), is left out, and `kindi plan` and the installer
+name it and say why. `kindi plan --use N` and `install.sh --gpu N` still take it. `KINDI_BUSY_SHARE` sets the share
+(default 0.5).
 
 To choose yourself, give one `--place` argument for each server, `MODEL:CARDS`:
 
@@ -292,6 +295,32 @@ request.
   memory, so the same card gets a smaller context than on Linux.
 - The CPU engine needs gcc with OpenMP and does not build on Windows: use WSL2 for it.
 - Kindi Bridge, the installer and the Docker images are Linux only.
+
+## macOS (Apple silicon, CPU engine)
+
+The CPU engine runs on Apple silicon with Bonsai 2B, 4B and 9B, and `kindi verify` passes for all three (M1 Pro, 16 GB,
+macOS 27). There is no engine for Apple GPUs. The installer and the Docker images are Linux only.
+
+1. Install the Command Line Tools (`xcode-select --install`) and libomp (`brew install libomp`). Apple clang has no
+   OpenMP of its own, so Kindi links the Homebrew one in `/opt/homebrew/opt/libomp` (`KINDI_LIBOMP` names another
+   prefix).
+2. From a clone of this repository, make a virtual environment:
+
+   ```sh
+   python3 -m venv ~/kindi-venv
+   ~/kindi-venv/bin/pip install numpy fastapi uvicorn
+   ```
+
+3. Build the pack, check it and serve:
+
+   ```sh
+   ~/kindi-venv/bin/python -m kindi convert Ternary-Bonsai-2-2B-PTQ1_0.gguf
+   KINDI_DEVICE=cpu ~/kindi-venv/bin/python -m kindi verify
+   KINDI_DEVICE=cpu ~/kindi-venv/bin/python -m kindi serve --port 8093
+   ```
+
+- The first start builds the CPU library, which takes about 10 seconds.
+- The default thread count is the number of performance cores (8 on an M1 Pro).
 
 ## Tested
 

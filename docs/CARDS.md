@@ -95,6 +95,12 @@ The families on which each model passed its token gate and server test in 0.9.
 | prompt reading | 20.9 tokens/s at 512 tokens, 18.4 at 22K (dev code of 10-21, the chunk-path copy) |
 
 - The K/V cache is q8_0. The output matches llama.cpp with `-ctk q8_0 -ctv q8_0`.
+- 1.1.0 install check (12-11, driver 580.196, `install.sh --auto --model 27b`): the installer and `kindi plan` find
+  the two matching cards and recommend the split; `kindi verify` passes 4 of 4 prompts token for token. Write 13.0
+  tokens/s at position 100 and 10.6 at 24,000; reading 16 tokens/s for a 402-token prompt and 18.5 for 3,000 tokens.
+  llama.cpp (the Prism ML build with CUDA for sm_50, `-ngl 99 -sm layer -fa 1 -ctk q8_0 -ctv q8_0`, the same file):
+  write 1.77 tokens/s, reading 14.5 tokens/s at 512 tokens; `-sm row` does not load the file.
+- `--no-pair` (or `KINDI_NO_PAIR=1`, also for `kindi plan`) keeps one server per card.
 - Set the host to text mode. A desktop session turns on the CUDA watchdog, and the watchdog stops the exchange
   kernels.
 

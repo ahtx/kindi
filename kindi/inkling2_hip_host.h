@@ -17,6 +17,7 @@
 
 #define IK_DEVPROP hipDeviceProp_t
 #define cudaError_t hipError_t
+#define cudaErrorUnknown hipErrorUnknown
 #define cudaSuccess hipSuccess
 #define cudaStream_t hipStream_t
 #define cudaEvent_t hipEvent_t
@@ -26,6 +27,8 @@
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
 #define cudaEventDisableTiming hipEventDisableTiming
+#define cudaEventDestroy hipEventDestroy
+#define cudaEventRecord hipEventRecord
 #define cudaFree hipFree
 #define cudaFreeHost hipHostFree
 #define cudaGetDeviceProperties hipGetDeviceProperties
@@ -40,6 +43,7 @@
 #define cudaHostAlloc hipHostMalloc
 #define cudaHostAllocDefault hipHostMallocDefault
 #define cudaHostAllocMapped hipHostMallocMapped
+#define cudaHostAllocPortable hipHostMallocPortable
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaMalloc hipMalloc
 #define cudaMemGetInfo hipMemGetInfo
@@ -58,4 +62,5 @@
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamSynchronize hipStreamSynchronize
+#define cudaStreamWaitEvent hipStreamWaitEvent
 #endif

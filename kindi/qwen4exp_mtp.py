@@ -15,6 +15,8 @@ import time
 
 import torch
 
+_PROMPT_ROWS = ("k", "v", "ik")
+
 
 def _clone(st):
     out = {}
@@ -36,6 +38,20 @@ def _trim_attn(st, keep):
         for l in list(st[d]):
             st[d][l] = st[d][l][:keep]
     st["pos"] = keep
+
+
+def _prompt_mark(st):
+    state = _clone({k: v for k, v in st.items() if k not in _PROMPT_ROWS})
+    lengths = {k: {l: t.shape[0] for l, t in st[k].items()} for k in _PROMPT_ROWS}
+    return state, lengths
+
+
+def _prompt_prefix(mark, full):
+    state, lengths = mark
+    # Both prompt engines append these rows with torch.cat. The prefix and whole-prompt cache can share them.
+    for name, layers in lengths.items():
+        state[name] = {layer: full[name][layer][:length] for layer, length in layers.items()}
+    return state
 
 
 class Drafter(object):
@@ -149,6 +165,12 @@ class GraphDrafter(Drafter):
         """Extend both prompt states at a complete chunk boundary."""
         g = self.g
         saved = cache.pop("prompt", None) if cache is not None else None
+        exact = cache.pop("exact", None) if cache is not None else None
+        replay = cache is not None and os.environ.get("KINDI_FN_DRAFT_REPEAT", "1") == "1"
+        if replay and exact is not None and exact[0] == ids:
+            _, st, hst, carry, logits = exact
+            return logits, st, hst, carry, len(ids), saved, exact
+        exact = None
         carry, start = None, 0
         if saved is not None:
             prefix, st, hst, carry = saved
@@ -173,16 +195,26 @@ class GraphDrafter(Drafter):
         # a long prompt goes through the layer-major path when the model has it and the chunks are the model's own:
         # its logits and streams have the chunked path's bits, chunk by chunk, and the head's rows are made from each
         # chunk's streams as the chunked loop below would (rc5b: the drafted reads were chunked, layer-major unused)
-        def read(end):
+        def layer_major(end, pos):
+            return (getattr(g, "layer_major", False) is True and end - pos > chunk
+                    and chunk == getattr(g, "prompt_chunk", 0) and len(g.devices) == 1
+                    and os.environ.get("KINDI_MTP_LM_PROMPT", "1") == "1")
+
+        head_mark = None
+        def read(end, prefix_state=None):
+            nonlocal head_mark
             pos = cur["off"]
-            pc = getattr(g, "prompt_chunk", 0)
-            if (getattr(g, "layer_major", False) is True and end - pos > chunk and chunk == pc and len(g.devices) == 1
-                    and os.environ.get("KINDI_MTP_LM_PROMPT", "1") == "1"):
+            if layer_major(end, pos):
                 def tap(l, h):
+                    nonlocal head_mark
                     if l == g.L:
                         n_ = h.shape[0]
                         head_rows(ids[cur["off"]:cur["off"] + n_], h)
                         cur["off"] += n_
+                        if prefix_state is not None and cur["off"] == prefix_state["pos"]:
+                            head_mark = _prompt_mark(hst), cur["carry"]
+                if prefix_state is not None:
+                    return g.logits(ids[pos:end], state=st, tap=tap, last_n=1, _draft_prefix=prefix_state)
                 if retry:
                     return g.logits(ids[pos:end], state=st, tap=tap, last_n=1, draft_prefill_retry=True)
                 return g.logits(ids[pos:end], state=st, tap=tap, last_n=1)
@@ -193,18 +225,38 @@ class GraphDrafter(Drafter):
                 cur["off"] += len(c)
             return lg
 
-        boundary = len(ids) // chunk * chunk if cache is not None else 0
+        boundary = max(start, len(ids) // chunk * chunk) if cache is not None else 0
+        edit_prefix = os.environ.get("KINDI_FN_DRAFT_EDIT_PREFIX", "1")
+        if (replay and not retry and boundary == len(ids) and getattr(g, "flash_stream", False)
+                and edit_prefix in ("1", "tail")
+                and start % chunk == 0 and layer_major(len(ids), start)
+                and len(ids) - start <= getattr(g, "lm_cap", 1 << 30)):
+            # Keep a checkpoint before the final attention chunk or split off its last 64 tokens.
+            boundary -= min(64, chunk) if edit_prefix == "tail" else chunk
+            prefix_state = g.new_state()
+            prefix_state["pos"] = boundary
+            lg = read(len(ids), prefix_state)
+            hst_mark, prefix_carry = head_mark
+            checkpoint = (ids[:boundary], prefix_state, _prompt_prefix(hst_mark, hst), prefix_carry)
+            exact = (ids, st, hst, cur["carry"], lg[-1:].clone())
+            return lg, st, hst, cur["carry"], start, checkpoint, exact
         checkpoint = None
         if 0 < boundary < len(ids):
             if boundary > start:
                 read(boundary)
             # Recompute the short final chunk on the next turn. Its shape can
             # change when the reply and next user message extend this prompt.
-            checkpoint = (ids[:boundary], _clone(st), _clone(hst), cur["carry"])
+            mark = _prompt_mark if replay else _clone
+            checkpoint = (ids[:boundary], mark(st), mark(hst), cur["carry"])
         lg = read(len(ids))
         if boundary == len(ids):
             checkpoint = (ids, st, hst, cur["carry"])
-        return lg, st, hst, cur["carry"], start, checkpoint
+        elif replay and checkpoint is not None:
+            prefix, st_mark, hst_mark, prefix_carry = checkpoint
+            checkpoint = (prefix, _prompt_prefix(st_mark, st), _prompt_prefix(hst_mark, hst), prefix_carry)
+        if replay:
+            exact = (ids, st, hst, cur["carry"], lg[-1:].clone())
+        return lg, st, hst, cur["carry"], start, checkpoint, exact
 
     def _passes(self, ids, n, log=None, chunk=None, stats=None, sampler=None, prompt_cache=None):
         """the drafted decode as a generator: yields the first token as [tok], then each pass's new tokens.
@@ -228,13 +280,20 @@ class GraphDrafter(Drafter):
             # The failed read may have extended both states. Rebuild them from the prompt using smaller batches.
             torch.cuda.empty_cache()
             prompt = self._prompt(ids, chunk, prompt_cache, retry=True)
-        lg, st, hst, carry, reused, checkpoint = prompt
+        lg, st, hst, carry, reused, checkpoint, exact = prompt
         nxt = int(lg[-1].argmax()) if sampler is None else int(sampler.first(lg[-1], ids))
         torch.cuda.synchronize()
         dec = g.decoder()
         dec.win_max = k + 1                           # window buffers for the longest chain
-        dec.load(st)
-        dec.load_head(hst)
+        prefix_key = exact[4] if exact is not None and os.environ.get("KINDI_FN_DRAFT_REUSE_KV", "0") == "1" else None
+        if prefix_key is None:
+            dec.load(st)
+            dec.load_head(hst)
+            kv_reused = False
+        else:
+            main_reused = dec.load(st, prefix_key=prefix_key)
+            head_reused = dec.load_head(hst, prefix_key=prefix_key)
+            kv_reused = main_reused and head_reused
         dec.step_log()                                # the head's cache into its one-token graphs
         # a window of 1 when passes may check no drafts
         lo = 0 if (self.p_first > 0 or self.a_min > 0 or self.auto) else 1
@@ -244,11 +303,14 @@ class GraphDrafter(Drafter):
         if checkpoint is not None:
             # The graph decoder copied both states into its own buffers. Decode cannot modify this prefix.
             prompt_cache["prompt"] = checkpoint
-        del st, hst, prompt
+        if exact is not None:
+            prompt_cache["exact"] = exact
+        del st, hst, prompt, exact
         h_last, out = carry, [nxt]
         stats = {} if stats is None else stats
         stats.update({"passes": 0, "drafted": 0, "accepted": 0, "prompt_s": time.time() - t0, "head_s": 0.0,
-                 "window_s": 0.0, "judge_s": 0.0, "reused": reused, "prefill_retried": retried})
+                 "window_s": 0.0, "judge_s": 0.0, "reused": reused, "prefill_retried": retried,
+                 "kv_prefix_reused": kv_reused})
         yield [nxt]
         dec.t_prep = dec.t_run = 0.0
         dec.t_cache = 0.0                             # the per-pass split (drafter log): head, window, cache, judge
@@ -362,11 +424,16 @@ class GraphDrafter(Drafter):
             if log:
                 log("pass %d: %d of %d drafts accepted" % (stats["passes"], j, k))
         stats["decode_s"] = time.time() - t1
-        stats["cache_s"] = dec.t_cache                # inside window_s
-        stats["prep_s"], stats["run_s"] = dec.t_prep, dec.t_run   # inside window_s: before the replay, replay + serve
-        stats["steps"] = dec.step_summary()
+        self._record_window_stats(stats, dec)
         stats["tokens"] = len(out)
         return
+
+    @staticmethod
+    def _record_window_stats(stats, decoder):
+        # These are parts of window_s, including on a stream closed after its final emitted token.
+        stats["cache_s"] = decoder.t_cache
+        stats["prep_s"], stats["run_s"] = decoder.t_prep, decoder.t_run
+        stats["steps"] = decoder.step_summary()
 
     def generate(self, ids, n, log=None, chunk=None):
         stats, out = {}, []
@@ -392,4 +459,6 @@ class GraphDrafter(Drafter):
                     return
         finally:
             gen.close()
+            if stats is not None and stats.get("passes") and "steps" not in stats:
+                self._record_window_stats(stats, self.g.decoder())
 

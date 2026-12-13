@@ -37,7 +37,7 @@ def smi(runner=None):
     try:
         if runner is not None:
             return parse(runner(["nvidia-smi", QUERY, "--format=csv,noheader,nounits"]))
-        r = subprocess.run(["nvidia-smi", QUERY, "--format=csv,noheader,nounits"], capture_output=True, text=True,
+        r = subprocess.run(["nvidia-smi", QUERY, "--format=csv,noheader,nounits"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                            timeout=5)
         return parse(r.stdout) if r.returncode == 0 else {}
     except (OSError, ValueError, subprocess.SubprocessError):

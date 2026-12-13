@@ -52,8 +52,16 @@ class PF(object):
         self.fail = {}                            # card -> the build error: raised again, never rebuilt
 
     def _compile(self, major, minor, dev=0):
-        N = self.qx.nvrtc
+        """the module's bytes, kept in the kernel cache on disk (kindi.qx_gpu.kernel_cache)"""
+        from kindi.qx_gpu import kernel_cache, _gfx
         src = open(os.path.join(HERE, "pf_core.cu"), encoding="utf-8").read().encode()
+        arch = _gfx(dev) if is_hip() else "sm_%d%d" % (major, minor)
+        key = [src, arch, self.qx.nvrtc_version, is_hip(), sorted(HIP_BK.items()) if is_hip() else "",
+               os.environ.get("KINDI_QXG_CFLAGS", "") if is_hip() else ""]
+        return kernel_cache("pf_core-" + arch, key, lambda: self._build_nvrtc(major, minor, dev, src))
+
+    def _build_nvrtc(self, major, minor, dev, src):
+        N = self.qx.nvrtc
         prog = ctypes.c_void_p()
         if N.nvrtcCreateProgram(ctypes.byref(prog), src, b"pf_core.cu", 0, None, None):
             raise RuntimeError("nvrtcCreateProgram failed")

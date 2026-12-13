@@ -138,6 +138,9 @@ static inline __attribute__((always_inline)) __m256i qx_apply(__m256i mag, __m25
 /* the code decodes (item 8): bit 0 = Q2_0 by vector unpacking instead of a byte table, bit 1 = the i-quant grid
    rows by AVX2 gathers instead of scalar loads; the codes are the same bytes either way (qx_cpu_test.py) */
 int qx_vdec = 3;
+int qx_direct_parts = 0;
+int qx_fuse_gate_quant = 0;
+int qx_verify_expert_pipeline = 0;
 
 /* Q2_0, 32 values from 8 bytes: each byte goes to the 4 bytes of its dword, each of those keeps its own 2-bit field
    (two masked compares), code - 1 = -1 - lo - 2 hi with lo, hi = 0 or -1 */
@@ -515,6 +518,7 @@ static inline __attribute__((always_inline)) void qx_r256_k(const int ty, const 
 }
 #define QX_TYPES(F) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_Q2_0) F(QX_Q6_K) F(QX_Q3_K) \
                     F(QX_N_IQ3_XXS) F(QX_N_IQ3_S) F(QX_N_IQ2_S)
+
 /* nr rows (rb bytes apart) with np <= QX_NPMAX vectors: out[r * os + i]; returns 0 if the type or np has no copy
    here (the caller then takes the general kernels) */
 static int qx_rows32_k(int ty, int np, const uint8_t* row, long rb, int nr, int ncols, const int8_t* const* xq,
@@ -1013,8 +1017,10 @@ static struct {
     int* pstart; int* ptok;               /* pairs of union expert u: [pstart[u], pstart[u + 1]) */
     float* h; int8_t* hq; float* hd;      /* [pairs][F] */
     float* val;                           /* [pairs][K] down values */
+    float** down_rows;                    /* output row for each pair in expert order */
     int* tpair; const float* w; float* out;
     float* parts;                         /* not NULL: [T][nsel][K] value rows of the computed slots, no combine */
+    int direct_parts, fuse_gate_quant;
     int gr, dr;                           /* rows per work item */
     _Atomic long next[4];
     long items[4];
@@ -1024,9 +1030,12 @@ static struct {
     int sgu, sdn;
     _Atomic long next1[2], next3[2];
     long items1[2], items3[2];
+    /* Only short verifier calls use per-expert readiness instead of phase barriers. */
+    struct { _Alignas(64) _Atomic int gate_left, down_next; } pending[5 * QX_MAXSEL];
+    _Atomic int ready_experts[5 * QX_MAXSEL], next_ready;
 } C;
 static struct { float* xsum; float* hsum; int8_t* xq; float* xd; int* tpair; int* pstart; int* ptok; int* cnt; int* umap; int* uexp;
-                float *h, *hd, *val; int8_t* hq; size_t tcap, pcap, ecap; } B;
+                float *h, *hd, *val, **down_rows; int8_t* hq; size_t tcap, pcap, ecap; } B;
 static struct { long long calls, experts, pairs, bytes; double sec; } QST;
 /* the last call's phases per layer handle (KINDI_QXG_TIMELINE; CLOCK_MONOTONIC ns, thread 0's view): enter, pool
    start, step 1 done, step 2 done, step 3 done, step 4 done, all threads done; then union experts and pairs */
@@ -1058,6 +1067,176 @@ float qx_expf(float x) {
 }
 static inline float qx_silu(float g) { return g / (1.f + qx_expf(-g)); }
 
+static inline __attribute__((always_inline)) void qx_gate_rows(const qx_layer* L, int nd, int lo, int u, int r0, int r1) {
+    if (C.pstart[u + 1] - C.pstart[u] >= qx_predec && L->K <= 32 * QX_MAXSB && !qx_kq(L->tgu)) {
+        static __thread qx_drow DG, DU;      /* many pairs: decode each row once, then all its pairs */
+        for (int r = r0; r < r1; r++) {
+            qx_row_decode(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, &DG);
+            qx_row_decode(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, &DU);
+            for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
+                const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
+                const int8_t* q[QX_PB]; const float* d[QX_PB];
+                for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
+                float g[QX_PB], v[QX_PB];
+                qx_row_dot256_d(L->tgu, &DG, L->K, np, q, d, g, 256);
+                qx_row_dot256_d(L->tgu, &DU, L->K, np, q, d, v, 256);
+                for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
+            }
+        }
+        return;
+    }
+    if (qx_one && !qx_fact_on(L->tgu) && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {   /* few pairs: the constant-np kernels */
+        const int p0 = C.pstart[u], np = C.pstart[u + 1] - p0;
+        const int8_t* q[QX_NPMAX]; const float* d[QX_NPMAX];
+        for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
+        int done = 1;
+        for (int ra = r0; ra < r1 && done; ra += 64) {
+            const int nr = r1 - ra < 64 ? r1 - ra : 64;
+            float g[64 * QX_NPMAX], v[64 * QX_NPMAX];
+            done = qx_rows256_k(L->tgu, np, C.mgn[nd][u] + (size_t)(ra - lo) * L->rgu, L->rgu, nr, L->K, q, d, g, np, 256) &&
+                   qx_rows256_k(L->tgu, np, C.mun[nd][u] + (size_t)(ra - lo) * L->rgu, L->rgu, nr, L->K, q, d, v, np, 256);
+            for (int r = 0; r < nr && done; r++)
+                for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + ra + r] = qx_silu(g[r * np + i]) * v[r * np + i];
+        }
+        if (done) return;
+    }
+    for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
+        const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
+        const int8_t* q[QX_PB]; const float* d[QX_PB];
+        for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
+        if (qx_fact_on(L->tgu)) {
+            const float* xf[QX_PB]; const float* xs[QX_PB];
+            for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; xf[i] = C.xf + (size_t)tk * L->K; xs[i] = C.xsum + (size_t)tk * (L->K / 32); }
+            for (int r = r0; r < r1; r++) {
+                float g[QX_PB], v[QX_PB];
+                qx_row_dotf_kq(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, xf, xs, g);
+                qx_row_dotf_kq(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, xf, xs, v);
+                for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
+            }
+            continue;
+        }
+        for (int r = r0; r < r1; r++) {
+            float g[QX_PB], v[QX_PB];
+            qx_row_dot256_n(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, q, d, g, 256);
+            qx_row_dot256_n(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, q, d, v, 256);
+            for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) void qx_quantize_down_input(const qx_layer* L, int pair) {
+    const size_t row = (size_t)pair * L->F;
+    const float* h = C.h + row;
+    int8_t* q = C.hq + row;
+    float* scale = C.hd + row / 32;
+    if (qx_fact_on(L->tdn)) qx_sums32(h, L->F, C.hsum + row / 32);
+    else if (qx_dn == 256) qx_quant256(h, L->F, q, scale);
+    else if (qx_dn == 64) qx_quant_ab(h, L->F, q, scale, 64);
+    else qx_quant(h, L->F, q, scale);
+}
+
+static inline __attribute__((always_inline)) void qx_down_rows(const qx_layer* L, int nd, int lo, int u, int r0, int r1) {
+    if (C.pstart[u + 1] - C.pstart[u] >= qx_predec && L->F <= 32 * QX_MAXSB && !qx_kq(L->tdn)) {
+        static __thread qx_drow DD;
+        for (int r = r0; r < r1; r++) {
+            qx_row_decode(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, &DD);
+            /* qx_dn 64 or 256 (one activation scale per 64 / 256 values): the block form. qx_dn 256 is the
+               qwen35moe default; its Q6_K down matrices (Ornith-1.5) took the 32-value form here before 0.9 and
+               read scales qx_quant256 never wrote */
+            if (qx_dn >= 64) {
+                for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
+                    const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
+                    const int8_t* q[QX_PB]; const float* d[QX_PB];
+                    for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
+                    float v[QX_PB];
+                    qx_row_dot256_d(L->tdn, &DD, L->F, np, q, d, v, qx_dn);
+                    for (int i = 0; i < np; i++) C.down_rows[p0 + i][r] = v[i];
+                }
+                continue;
+            }
+            for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
+                const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
+                const int8_t* q[QX_PB]; const float* d[QX_PB];
+                for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
+                float v[QX_PB];
+                qx_row_dot_d(&DD, L->F, np, q, d, v);
+                for (int i = 0; i < np; i++) C.down_rows[p0 + i][r] = v[i];
+            }
+        }
+        return;
+    }
+    if (qx_one && !qx_fact_on(L->tdn) && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {
+        const int p0 = C.pstart[u], np = C.pstart[u + 1] - p0;
+        const int8_t* q[QX_NPMAX]; const float* d[QX_NPMAX];
+        for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
+        int done = 1;
+        for (int ra = r0; ra < r1 && done; ra += 64) {
+            const int nr = r1 - ra < 64 ? r1 - ra : 64;
+            float v[64 * QX_NPMAX];
+            done = qx_dn >= 64 ? qx_rows256_k(L->tdn, np, C.mdn[nd][u] + (size_t)(ra - lo) * L->rdn, L->rdn, nr, L->F, q, d, v, np, qx_dn)
+                               : qx_rows32_k(L->tdn, np, C.mdn[nd][u] + (size_t)(ra - lo) * L->rdn, L->rdn, nr, L->F, q, d, v, np);
+            for (int r = 0; r < nr && done; r++)
+                for (int i = 0; i < np; i++) C.down_rows[p0 + i][ra + r] = v[r * np + i];
+        }
+        if (done) return;
+    }
+    for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
+        const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
+        const int8_t* q[QX_PB]; const float* d[QX_PB];
+        for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
+        if (qx_fact_on(L->tdn)) {
+            const float* hf[QX_PB]; const float* hs[QX_PB];
+            for (int i = 0; i < np; i++) { hf[i] = C.h + (size_t)(p0 + i) * L->F; hs[i] = C.hsum + (size_t)(p0 + i) * (L->F / 32); }
+            for (int r = r0; r < r1; r++) {
+                float v[QX_PB];
+                qx_row_dotf_kq(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, hf, hs, v);
+                for (int i = 0; i < np; i++) C.down_rows[p0 + i][r] = v[i];
+            }
+            continue;
+        }
+        for (int r = r0; r < r1; r++) {
+            float v[QX_PB];
+            if (qx_dn >= 64) qx_row_dot256_n(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, q, d, v, qx_dn);
+            else qx_row_dot_n(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, q, d, v);
+            for (int i = 0; i < np; i++) C.down_rows[p0 + i][r] = v[i];
+        }
+    }
+}
+
+static void qx_verify_pipeline_job(int t, int nact, void* arg) {
+    (void)nact; (void)arg;
+    const qx_layer* L = C.L;
+    const int gate_groups = (L->F + C.gr - 1) / C.gr;
+    const int down_groups = (L->K + C.dr - 1) / C.dr;
+    long item;
+    while ((item = atomic_fetch_add_explicit(&C.next1[0], 1, memory_order_relaxed)) < C.items1[0]) {
+        const int u = (int)(item / gate_groups), r0 = (int)(item % gate_groups) * C.gr;
+        qx_gate_rows(L, 0, 0, u, r0, r0 + C.gr < L->F ? r0 + C.gr : L->F);
+        /* The last gate worker acquires the completed rows before converting this expert's activations. */
+        if (atomic_fetch_sub_explicit(&C.pending[u].gate_left, 1, memory_order_acq_rel) == 1) {
+            for (int pair = C.pstart[u]; pair < C.pstart[u + 1]; pair++) qx_quantize_down_input(L, pair);
+            const int index = atomic_fetch_add_explicit(&C.next_ready, 1, memory_order_relaxed);
+            atomic_store_explicit(&C.ready_experts[index], u + 1, memory_order_release);
+        }
+    }
+    QX_PH(2);
+    QX_PH(3);
+    for (int index = 0; index < C.nu; index++) {
+        int ready;
+        while (!(ready = atomic_load_explicit(&C.ready_experts[index], memory_order_acquire))) _mm_pause();
+        const int u = ready - 1;
+        _Atomic int* next = &C.pending[u].down_next;
+        while (atomic_load_explicit(next, memory_order_relaxed) < down_groups) {
+            const int group = atomic_fetch_add_explicit(next, 1, memory_order_relaxed);
+            if (group >= down_groups) break;
+            const int r0 = group * C.dr;
+            qx_down_rows(L, 0, 0, u, r0, r0 + C.dr < L->K ? r0 + C.dr : L->K);
+        }
+    }
+    QX_PH(4);
+    QX_PH(5);
+}
+
 static void qx_job(int t, int nact, void* arg) {
     (void)nact; (void)arg;
     const qx_layer* L = C.L;
@@ -1071,58 +1250,14 @@ static void qx_job(int t, int nact, void* arg) {
     while ((a = atomic_fetch_add_explicit(&C.next1[nd], 1, memory_order_relaxed)) < C.items1[nd]) {
         const int u = (int)(a / per_e), r0 = lo + (int)(a % per_e) * C.gr;
         const int r1 = r0 + C.gr < hi ? r0 + C.gr : hi;
-        if (C.pstart[u + 1] - C.pstart[u] >= qx_predec && L->K <= 32 * QX_MAXSB && !qx_kq(L->tgu)) {
-            static __thread qx_drow DG, DU;      /* many pairs: decode each row once, then all its pairs */
-            for (int r = r0; r < r1; r++) {
-                qx_row_decode(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, &DG);
-                qx_row_decode(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, &DU);
-                for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
-                    const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
-                    const int8_t* q[QX_PB]; const float* d[QX_PB];
-                    for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
-                    float g[QX_PB], v[QX_PB];
-                    qx_row_dot256_d(L->tgu, &DG, L->K, np, q, d, g, 256);
-                    qx_row_dot256_d(L->tgu, &DU, L->K, np, q, d, v, 256);
-                    for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
-                }
-            }
-            continue;
-        }
-        if (qx_one && !qx_fact_on(L->tgu) && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {   /* few pairs: the constant-np kernels */
-            const int p0 = C.pstart[u], np = C.pstart[u + 1] - p0;
-            const int8_t* q[QX_NPMAX]; const float* d[QX_NPMAX];
-            for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
-            int done = 1;
-            for (int ra = r0; ra < r1 && done; ra += 64) {
-                const int nr = r1 - ra < 64 ? r1 - ra : 64;
-                float g[64 * QX_NPMAX], v[64 * QX_NPMAX];
-                done = qx_rows256_k(L->tgu, np, C.mgn[nd][u] + (size_t)(ra - lo) * L->rgu, L->rgu, nr, L->K, q, d, g, np, 256) &&
-                       qx_rows256_k(L->tgu, np, C.mun[nd][u] + (size_t)(ra - lo) * L->rgu, L->rgu, nr, L->K, q, d, v, np, 256);
-                for (int r = 0; r < nr && done; r++)
-                    for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + ra + r] = qx_silu(g[r * np + i]) * v[r * np + i];
-            }
-            if (done) continue;
-        }
-        for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
-            const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
-            const int8_t* q[QX_PB]; const float* d[QX_PB];
-            for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; q[i] = C.xq + (size_t)tk * L->K; d[i] = C.xd + (size_t)tk * (L->K / 256); }
-            if (qx_fact_on(L->tgu)) {
-                const float* xf[QX_PB]; const float* xs[QX_PB];
-                for (int i = 0; i < np; i++) { const int tk = C.ptok[p0 + i]; xf[i] = C.xf + (size_t)tk * L->K; xs[i] = C.xsum + (size_t)tk * (L->K / 32); }
-                for (int r = r0; r < r1; r++) {
-                    float g[QX_PB], v[QX_PB];
-                    qx_row_dotf_kq(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, xf, xs, g);
-                    qx_row_dotf_kq(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, xf, xs, v);
-                    for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
-                }
-                continue;
-            }
-            for (int r = r0; r < r1; r++) {
-                float g[QX_PB], v[QX_PB];
-                qx_row_dot256_n(L->tgu, C.mgn[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, q, d, g, 256);
-                qx_row_dot256_n(L->tgu, C.mun[nd][u] + (size_t)(r - lo) * L->rgu, L->K, np, q, d, v, 256);
-                for (int i = 0; i < np; i++) C.h[(size_t)(p0 + i) * L->F + r] = qx_silu(g[i]) * v[i];
+        qx_gate_rows(L, nd, lo, u, r0, r1);
+        if (C.fuse_gate_quant) {
+            /* Aligned work items own the complete scale block, so no other worker writes these rows. */
+            for (int p = C.pstart[u]; p < C.pstart[u + 1]; p++) {
+                const size_t offset = (size_t)p * L->F + r0;
+                float* scale = C.hd + (size_t)p * (L->F / 32) + r0 / qx_dn;
+                if (qx_dn == 64) qx_quant_ab(C.h + offset, r1 - r0, C.hq + offset, scale, 64);
+                else qx_quant(C.h + offset, r1 - r0, C.hq + offset, scale);
             }
         }
     }
@@ -1130,12 +1265,11 @@ static void qx_job(int t, int nact, void* arg) {
     moe_pool_barrier();
     QX_PH(2);
     /* step 2: quantize h */
-    while ((a = atomic_fetch_add_explicit(&C.next[1], 1, memory_order_relaxed)) < C.items[1])
-        if (qx_fact_on(L->tdn)) qx_sums32(C.h + (size_t)a * L->F, L->F, C.hsum + (size_t)a * (L->F / 32));
-        else if (qx_dn == 256) qx_quant256(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32));
-        else if (qx_dn == 64) qx_quant_ab(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32), 64);
-        else qx_quant(C.h + (size_t)a * L->F, L->F, C.hq + (size_t)a * L->F, C.hd + (size_t)a * (L->F / 32));
-    moe_pool_barrier();
+    if (!C.fuse_gate_quant) {
+        while ((a = atomic_fetch_add_explicit(&C.next[1], 1, memory_order_relaxed)) < C.items[1])
+            qx_quantize_down_input(L, (int)a);
+        moe_pool_barrier();
+    }
     QX_PH(3);
     /* step 3: down rows, the own node's first */
     for (int pass = 0; pass < 2; pass++) {
@@ -1145,72 +1279,14 @@ static void qx_job(int t, int nact, void* arg) {
     while ((a = atomic_fetch_add_explicit(&C.next3[nd], 1, memory_order_relaxed)) < C.items3[nd]) {
         const int u = (int)(a / per_e), r0 = lo + (int)(a % per_e) * C.dr;
         const int r1 = r0 + C.dr < hi ? r0 + C.dr : hi;
-        if (C.pstart[u + 1] - C.pstart[u] >= qx_predec && L->F <= 32 * QX_MAXSB && !qx_kq(L->tdn)) {
-            static __thread qx_drow DD;
-            for (int r = r0; r < r1; r++) {
-                qx_row_decode(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, &DD);
-                /* qx_dn 64 or 256 (one activation scale per 64 / 256 values): the block form. qx_dn 256 is the
-                   qwen35moe default; its Q6_K down matrices (Ornith-1.5) took the 32-value form here before 0.9 and
-                   read scales qx_quant256 never wrote */
-                if (qx_dn >= 64) {
-                    for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
-                        const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
-                        const int8_t* q[QX_PB]; const float* d[QX_PB];
-                        for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
-                        float v[QX_PB];
-                        qx_row_dot256_d(L->tdn, &DD, L->F, np, q, d, v, qx_dn);
-                        for (int i = 0; i < np; i++) C.val[(size_t)(p0 + i) * L->K + r] = v[i];
-                    }
-                    continue;
-                }
-                for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
-                    const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
-                    const int8_t* q[QX_PB]; const float* d[QX_PB];
-                    for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
-                    float v[QX_PB];
-                    qx_row_dot_d(&DD, L->F, np, q, d, v);
-                    for (int i = 0; i < np; i++) C.val[(size_t)(p0 + i) * L->K + r] = v[i];
-                }
-            }
-            continue;
-        }
-        if (qx_one && !qx_fact_on(L->tdn) && C.pstart[u + 1] - C.pstart[u] <= QX_NPMAX) {
-            const int p0 = C.pstart[u], np = C.pstart[u + 1] - p0;
-            const int8_t* q[QX_NPMAX]; const float* d[QX_NPMAX];
-            for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
-            int done = 1;
-            for (int ra = r0; ra < r1 && done; ra += 64) {
-                const int nr = r1 - ra < 64 ? r1 - ra : 64;
-                float v[64 * QX_NPMAX];
-                done = qx_dn >= 64 ? qx_rows256_k(L->tdn, np, C.mdn[nd][u] + (size_t)(ra - lo) * L->rdn, L->rdn, nr, L->F, q, d, v, np, qx_dn)
-                                   : qx_rows32_k(L->tdn, np, C.mdn[nd][u] + (size_t)(ra - lo) * L->rdn, L->rdn, nr, L->F, q, d, v, np);
-                for (int r = 0; r < nr && done; r++)
-                    for (int i = 0; i < np; i++) C.val[(size_t)(p0 + i) * L->K + ra + r] = v[r * np + i];
-            }
-            if (done) continue;
-        }
-        for (int p0 = C.pstart[u]; p0 < C.pstart[u + 1]; p0 += QX_PB) {
-            const int np = C.pstart[u + 1] - p0 < QX_PB ? C.pstart[u + 1] - p0 : QX_PB;
-            const int8_t* q[QX_PB]; const float* d[QX_PB];
-            for (int i = 0; i < np; i++) { q[i] = C.hq + (size_t)(p0 + i) * L->F; d[i] = C.hd + (size_t)(p0 + i) * (L->F / 32); }
-            if (qx_fact_on(L->tdn)) {
-                const float* hf[QX_PB]; const float* hs[QX_PB];
-                for (int i = 0; i < np; i++) { hf[i] = C.h + (size_t)(p0 + i) * L->F; hs[i] = C.hsum + (size_t)(p0 + i) * (L->F / 32); }
-                for (int r = r0; r < r1; r++) {
-                    float v[QX_PB];
-                    qx_row_dotf_kq(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, hf, hs, v);
-                    for (int i = 0; i < np; i++) C.val[(size_t)(p0 + i) * L->K + r] = v[i];
-                }
-                continue;
-            }
-            for (int r = r0; r < r1; r++) {
-                float v[QX_PB];
-                if (qx_dn >= 64) qx_row_dot256_n(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, q, d, v, qx_dn);
-                else qx_row_dot_n(L->tdn, C.mdn[nd][u] + (size_t)(r - lo) * L->rdn, L->F, np, q, d, v);
-                for (int i = 0; i < np; i++) C.val[(size_t)(p0 + i) * L->K + r] = v[i];
-            }
-        }
+        qx_down_rows(L, nd, lo, u, r0, r1);
     }
+    }
+    /* moe_pool_run waits for every writer before the caller consumes the parts. */
+    if (C.direct_parts) {
+        QX_PH(4);
+        QX_PH(5);
+        return;
     }
     moe_pool_barrier();
     QX_PH(4);
@@ -1258,10 +1334,12 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
     if (qx_ph_l >= 0) { memset(qx_ph[l], 0, sizeof qx_ph[l]); qx_ph[l][0] = ts0.tv_sec * 1000000000LL + ts0.tv_nsec; }
     const qx_layer* L = &QL[l];
     const size_t np = (size_t)T * nsel;
+    const int direct_parts = parts && qx_direct_parts;
     if ((size_t)T > B.tcap) { QX_GROW(B.xq, (size_t)T * L->K, int8_t); QX_GROW(B.xd, (size_t)T * L->K / 32, float); QX_GROW(B.xsum, (size_t)T * L->K / 32, float); QX_GROW(B.tpair, np, int); B.tcap = T; }
     if (np > B.pcap) {
         QX_GROW(B.ptok, np, int); QX_GROW(B.h, np * 4096, float); QX_GROW(B.hq, np * 4096, int8_t);
         QX_GROW(B.hd, np * 4096 / 32, float); QX_GROW(B.val, np * L->K, float); QX_GROW(B.hsum, np * 4096 / 32, float);
+        QX_GROW(B.down_rows, np, float*);
         B.pcap = np;
         if ((size_t)T > B.tcap) B.tcap = T;
         free(B.tpair); B.tpair = malloc(sizeof(int) * np);
@@ -1294,6 +1372,7 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
             if (skip && skip[t * nsel + s]) { B.tpair[t * nsel + s] = -1; continue; }
             const int u = B.umap[ids[t * nsel + s]], p = B.cnt[u]++;
             B.ptok[p] = t; B.tpair[t * nsel + s] = p;
+            B.down_rows[p] = direct_parts ? parts + ((size_t)t * nsel + s) * L->K : B.val + (size_t)p * L->K;
         }
     const size_t gm = (size_t)L->F * L->rgu, dm = (size_t)L->K * L->rdn;
     if (L->xs >= 0) {
@@ -1311,6 +1390,7 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
     C.xf = x; C.xsum = B.xsum; C.hsum = B.hsum;
     C.pstart = B.pstart; C.ptok = B.ptok; C.h = B.h; C.hq = B.hq; C.hd = B.hd; C.val = B.val;
     C.tpair = B.tpair; C.w = w; C.out = out; C.parts = parts;
+    C.down_rows = B.down_rows; C.direct_parts = direct_parts;
     /* work items: enough to keep every thread busy, small enough to balance (rows of 640-wide gate/up, 2560 down) */
     C.gr = 16; C.dr = 64;
     while (C.gr > 4 && (long)nu * ((L->F + C.gr - 1) / C.gr) < 8L * nthr) C.gr /= 2;
@@ -1335,6 +1415,9 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
         C.sgu = L->F; C.sdn = L->K;
         for (int u = 0; u < nu; u++) { C.mgn[0][u] = C.mg[u]; C.mun[0][u] = C.mu_[u]; C.mdn[0][u] = C.md[u]; }
     }
+    C.fuse_gate_quant = qx_fuse_gate_quant && T <= 5 && (qx_dn == 32 || qx_dn == 64) && !qx_fact_on(L->tdn)
+                        && L->F % qx_dn == 0 && C.sgu % qx_dn == 0 && (long)nu * (L->F / qx_dn) >= 2L * nthr;
+    if (C.fuse_gate_quant) C.gr = qx_dn;
     for (int nd = 0; nd < 2; nd++) {
         const int rg = nd ? L->F - C.sgu : C.sgu, rd = nd ? L->K - C.sdn : C.sdn;
         C.items1[nd] = rg > 0 ? (long)nu * ((rg + C.gr - 1) / C.gr) : 0;
@@ -1342,7 +1425,22 @@ static int qx_run(int l, int T, const float* x, int nsel, const int* ids, const 
         atomic_store(&C.next1[nd], 0); atomic_store(&C.next3[nd], 0);
     }
     if (qx_ph_l >= 0) { qx_ph[l][1] = qx_ns(); qx_ph[l][7] = nu; qx_ph[l][8] = B.pstart[nu]; }
-    (qx_gen++, moe_pool_run(qx_job, NULL));
+    qx_gen++;
+    const int pipeline = qx_verify_expert_pipeline == 1 || (qx_verify_expert_pipeline == -1 && nthr >= 32
+        && (L->tgu == QX_IQ3_S || L->tgu == QX_IQ3_XXS) && L->tdn == QX_Q2_0);
+    if (pipeline && C.direct_parts && T <= 5 && !C.fuse_gate_quant
+        && C.sgu == L->F && C.sdn == L->K) {
+        const int groups = (L->F + C.gr - 1) / C.gr;
+        atomic_store_explicit(&C.next_ready, 0, memory_order_relaxed);
+        for (int u = 0; u < nu; u++) {
+            atomic_store_explicit(&C.pending[u].gate_left, groups, memory_order_relaxed);
+            atomic_store_explicit(&C.pending[u].down_next, 0, memory_order_relaxed);
+            atomic_store_explicit(&C.ready_experts[u], 0, memory_order_relaxed);
+        }
+        moe_pool_run(qx_verify_pipeline_job, NULL);
+    } else {
+        moe_pool_run(qx_job, NULL);
+    }
     if (qx_ph_l >= 0) qx_ph[l][6] = qx_ns();
     if (L->xs >= 0) xs_release(L->xs, nu, B.uexp);
     struct timespec ts1; clock_gettime(CLOCK_MONOTONIC, &ts1);

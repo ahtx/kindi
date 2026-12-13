@@ -1,5 +1,8 @@
 # Kindi speed tests
 
+For Kindi 1.1, see the [agent-prompt measurements](SPEED-1.1.md)
+and the [machine-readable benchmark records](benchmarks/1.1-agent-serving.json).
+
 ## Kindi 0.9 speed tests
 
 Write means generated tokens per second. Read means prompt tokens per second. Tests ran one request at a time, with the same model file and the same context on both engines. Each row uses the best speed of each engine.

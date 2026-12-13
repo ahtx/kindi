@@ -21,7 +21,6 @@ _REJECTED = {
     "background": "background responses are not implemented",
     "truncation": "truncation is not implemented; keep input within the context",
     "include": "include is not implemented",
-    "reasoning": "reasoning configuration is not implemented",
     "max_tool_calls": "max_tool_calls is not implemented",
     "conversation": "conversations are not implemented; send input",
     "prompt": "prompt templates are not implemented; send input",
@@ -124,7 +123,19 @@ def messages(body):
         out.insert(0, {"role": "system", "content": text})
     if not out:
         raise ValueError("input must contain at least one message")
-    return out
+    return one_system(out)
+
+
+def one_system(msgs):
+    """The chat templates take one system message, first. Responses clients send several: instructions plus
+    developer items (Codex CLI sends two before the first user turn, and more later), and Claude Code sends a system
+    turn in its messages. The leading ones become one system message; a later one goes in as a user turn, in its
+    place."""
+    head = []
+    while msgs and msgs[0]["role"] == "system":
+        head.append(msgs.pop(0)["content"])
+    rest = [dict(m, role="user") if m["role"] == "system" else m for m in msgs]
+    return ([{"role": "system", "content": "\n\n".join(h for h in head if h)}] if head else []) + rest
 
 
 def tools(value):
@@ -171,11 +182,22 @@ def to_chat(body):
     """
     if not isinstance(body, dict):
         raise ValueError("the body must be a JSON object")
+    include = body.get("include")
+    if isinstance(include, list) and include and all(v == "reasoning.encrypted_content" for v in include):
+        body = dict(body, include=None)          # Kindi returns no reasoning items, so there is nothing to include
     for key, why in _REJECTED.items():
         if body.get(key) not in (None, False, [], {}):
             raise ValueError("%s is not supported: %s" % (key, why))
 
     req = {"messages": messages(body), "stream": bool(body.get("stream"))}
+    reasoning = body.get("reasoning")
+    if reasoning is not None:
+        # Codex CLI sends {"summary": "auto"} on every turn. A summary is optional in the API (Kindi returns none);
+        # the effort goes to the chat path's reasoning_effort, which applies when thinking is on
+        if not isinstance(reasoning, dict) or set(reasoning) - {"effort", "summary", "generate_summary"}:
+            raise ValueError("reasoning is not supported beyond effort and summary")
+        if reasoning.get("effort") is not None:
+            req["reasoning_effort"] = reasoning["effort"]
     max_out = body.get("max_output_tokens")
     if max_out is not None:
         if not isinstance(max_out, int) or isinstance(max_out, bool) or max_out < 1:

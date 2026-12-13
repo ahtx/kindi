@@ -1,0 +1,28 @@
+/* attn_merge.comp - merge of the chunks: one work-group of HD lanes per head; o = sum_c e^(m_c - M) o_c /
+   sum_c e^(m_c - M) l_c, times sigmoid(gate), to O [NH * HD]. The gate is dim i of the head's second half in the
+   projection row. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define HD 256
+#define CH 128
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer PT { float Part[]; };
+layout(std430, binding = 1) readonly buffer QB { float Q[]; };
+layout(std430, binding = 2) readonly buffer PRM { int prm[]; };
+layout(std430, binding = 3) buffer OB { float O[]; };
+layout(push_constant) uniform P { int NH; } p;
+void main() {
+    const int h = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x);
+    const int nc = prm[0] / CH + 1;
+    float M = NEG;
+    for (int c = 0; c < nc; c++) M = max(M, Part[(c * p.NH + h) * (HD + 2)]);
+    float L = 0.0, o = 0.0;
+    for (int c = 0; c < nc; c++) {
+        const int b = (c * p.NH + h) * (HD + 2);
+        const float e = exp(Part[b] - M);
+        L += e * Part[b + 1];
+        o += e * Part[b + 2 + i];
+    }
+    O[h * HD + i] = o / L * ksig(Q[h * 2 * HD + HD + i]);
+}

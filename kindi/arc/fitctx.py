@@ -69,6 +69,32 @@ def buffer_cost(model, ctx):
     return fake.allocated
 
 
+def fit_prompt_chunk(model, preferred, extra_bytes=0):
+    """Try a larger prompt workspace at the context that already fits."""
+    if preferred <= model.prompt_chunk:
+        return model.prompt_chunk
+    old = model.prompt_chunk
+    try:
+        model.prompt_chunk = preferred
+        fits = fits_buffers(model, extra_bytes)
+    finally:
+        model.prompt_chunk = old
+    return preferred if fits else old
+
+
+def fits_buffers(model, extra_bytes=0):
+    """Whether the model's current context and prompt workspace fit the card."""
+    total = card_bytes(model.dev)
+    return total is not None and (model.dev.allocated + buffer_cost(model, model.ctx)
+                                  + extra_bytes + reserve_bytes(total) <= total)
+
+
+def has_memory_headroom(dev, extra):
+    """Whether extra device allocations fit alongside the live model and driver reserve."""
+    total = card_bytes(dev)
+    return total is not None and dev.allocated + extra + reserve_bytes(total) <= total
+
+
 def fit(model, want, log=print, name="the model"):
     """the context to allocate: want when it fits the card, else the largest multiple of STEP that does. Call it
     after the weights are on the card and before model._buffers()."""

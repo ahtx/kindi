@@ -111,12 +111,34 @@ def _end_capture(s):
     return s.end_capture() if hasattr(s, "end_capture") else _RtGraph(s)
 
 
+def volta_mode(cc, env=""):
+    """the prompt GEMM mode of a card without int8 tensor cores: "hmma" (fp16 tensor cores), "dp4a" (dp4a tiles) or ""
+    (check passes of 8 tokens). Defaults: sm_70 hmma; sm_61/62 dp4a (GTX 1080, 2026-12-11: prompt read 52.5 -> 250 tok/s
+    on Llama 3.1 8B Q4_K_M, the same llama.cpp verify result as the 8-token passes); other cards "". KINDI_NB_VOLTA
+    (env) = hmma / dp4a forces a mode, 0 turns it off (the 8-token passes)."""
+    if env in ("hmma", "dp4a"):
+        mode = env
+    elif env == "":
+        mode = "hmma" if cc == 70 else ("dp4a" if cc in (61, 62) else "")
+    else:
+        mode = ""
+    if mode == "hmma" and cc < 70:
+        mode = "dp4a"                                          # (no tensor cores before sm_70)
+    return mode
+
+
 def _smem(cp, f, n):
-    """allow n bytes of dynamic shared memory for kernel f (a RawModule function or a Module function)"""
+    """allow n bytes of dynamic shared memory for kernel f (a RawModule function or a Module function). Up to 48 KB is
+    the default: cards before Volta have no opt-in and refuse the attribute for a kernel with static shared memory too
+    (sm_61); a launch that does not fit then reports its own error."""
     try:
-        f.max_dynamic_shared_size_bytes = n
-    except AttributeError:
-        cp.cuda.driver.funcSetAttribute(f.ptr, 8, n)   # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        try:
+            f.max_dynamic_shared_size_bytes = n
+        except AttributeError:
+            cp.cuda.driver.funcSetAttribute(f.ptr, 8, n)   # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+    except cp.cuda.driver.CUDADriverError:
+        if n > 48 * 1024:
+            raise
 
 
 def _bus(s):
@@ -134,7 +156,7 @@ def _free_bytes(cp, devices):
     try:
         import subprocess
         q = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,memory.used,memory.total,display_active",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
+                            "--format=csv,noheader,nounits"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=20).stdout
         for ln in q.strip().splitlines():
             f = [x.strip() for x in ln.split(",")]
             # a card that drives a desktop (WDDM, more than 1 GB used) pages well before it is full: keep 500 MB more
@@ -307,11 +329,8 @@ class Engine(object):
         # Volta (sm_70) has fp16 tensor cores and no int8 MMA. KINDI_NB_VOLTA: hmma (default on sm_70) = the prompt
         # GEMMs on fp16 tensor cores, dp4a = on dp4a tiles; both give the int32 dots of the int8 tensor-core kernels,
         # so the GEMM output is that of sm_80+ bit for bit. 0 = check passes of 8 tokens (before 0.7.0). The prompt
-        # attention takes the per-token kernels. On sm_61 to sm_75 the variable turns a mode on (untested there).
-        vv = os.environ.get("KINDI_NB_VOLTA", "")
-        vmode = vv if vv in ("hmma", "dp4a") else ("hmma" if vv == "" and cc == 70 else "")
-        if vmode == "hmma" and cc < 70:
-            vmode = "dp4a"                                     # (no tensor cores before sm_70)
+        # attention takes the per-token kernels. Pascal (sm_61/62) defaults to dp4a (see volta_mode).
+        vmode = volta_mode(cc, os.environ.get("KINDI_NB_VOLTA", ""))
         self.simt = bool(vmode) and not self.tc and 61 <= cc < 80 and not kepler(cp, devices[0])
         self.vmode = vmode if self.simt else ""
         self.cards = [Card(cp, d, bounds[i], bounds[i + 1], {"tc": self.tc, "vmode": self.vmode})

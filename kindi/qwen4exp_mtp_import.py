@@ -22,7 +22,7 @@ LICENSE_NOTICE = ("Qwen3.8-Flash-Next MTP head, converted from Qwen/Qwen3.8-Flas
 LAYER = 48
 
 # HF name (under mtp.layers.0.) -> the main model's GGUF name (under blk.48.); filled in from the main-model check
-# in docs/dev/FLASHNEXT-MTP.md
+# in docs/MTP.md
 LAYER_MAP = {
     "attn_hyper_connection.hc_norm.weight": "hc_attn_norm.weight",
     "attn_hyper_connection.input_mix_weight_down.weight": "hc_attn_down.weight",

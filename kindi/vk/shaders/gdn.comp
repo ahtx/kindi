@@ -1,0 +1,65 @@
+/* gdn.comp - one token of Gated DeltaNet for every V head (work-group = head, 256 lanes: lane (qr, j) keeps rows
+   64 qr .. 64 qr + 63 of column j of the head's state S [DK][DV]): q, k of the QK head L2-normalized (q also
+   / sqrt(DK)); S *= exp(g); mem = S^T k; S += k (beta (v - mem))^T; o = S^T q; then the gated norm
+   o * rsqrt(mean(o^2) + eps) * nw * silu(z). X: the conv output [q (NK DK) | k (NK DK) | v (NV DV)]; P: the projections
+   (z at zoff, beta at boff, alpha at aoff). Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define DK 128
+#define DV 128
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float X[]; };
+layout(std430, binding = 1) readonly buffer PB { float P[]; };
+layout(std430, binding = 2) buffer SB { float S[]; };
+layout(std430, binding = 3) readonly buffer AB { float ssm_a[]; };
+layout(std430, binding = 4) readonly buffer DB { float dtb[]; };
+layout(std430, binding = 5) readonly buffer NB { float nw[]; };
+layout(std430, binding = 6) buffer OB { float O[]; };
+layout(push_constant) uniform Q { int NK; int NV; int zoff; int boff; int aoff; float eps; } p;
+shared float qv[DK], kv[DK], part[2][DV], red[256];
+
+void main() {
+    const int hv = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x), j = i & (DV - 1), qr = i >> 7;
+    const int hk = hv % p.NK;
+    float s[64];
+    for (int r = 0; r < 64; r++) s[r] = S[hv * DK * DV + (64 * qr + r) * DV + j];
+    const float v = i < DK ? X[hk * DK + i] : X[p.NK * DK + hk * DK + (i - DK)];
+    red[i] = v * v;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (j < st) red[i] += red[i + st];
+        barrier();
+    }
+    const float n = v * inversesqrt(red[qr * 128] + 1e-6);
+    if (i < DK) qv[i] = n / sqrt(float(DK)); else kv[i - DK] = n;
+    barrier();
+    const float beta = ksig(P[p.boff + hv]);
+    const float ax = P[p.aoff + hv] + dtb[hv];
+    const float g = ssm_a[hv] * (ax > 20.0 ? ax : log(1.0 + exp(ax)));
+    const float eg = exp(g);
+    const float vj = X[2 * p.NK * DK + hv * DV + j];
+    float m = 0.0;
+    for (int r = 0; r < 64; r++) { s[r] *= eg; m += s[r] * kv[64 * qr + r]; }
+    part[qr][j] = m;
+    barrier();
+    const float mem = part[0][j] + part[1][j];
+    const float delta = (vj - mem) * beta;
+    barrier();
+    float o = 0.0;
+    for (int r = 0; r < 64; r++) { s[r] += kv[64 * qr + r] * delta; o += s[r] * qv[64 * qr + r]; }
+    part[qr][j] = o;
+    barrier();
+    const float ov = part[0][j] + part[1][j];
+    red[i] = qr == 0 ? ov * ov : 0.0;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (i < st) red[i] += red[i + st];
+        barrier();
+    }
+    if (qr == 0) {
+        const float z = P[p.zoff + hv * DV + j];
+        O[hv * DV + j] = ov * inversesqrt(red[0] / float(DV) + p.eps) * nw[j] * silu(z);
+    }
+    for (int r = 0; r < 64; r++) S[hv * DK * DV + (64 * qr + r) * DV + j] = s[r];
+}

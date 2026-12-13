@@ -1,6 +1,85 @@
 # Changelog
 
-## 1.0.0 (2026-12-08)
+## 1.1.0 (2026-12-13)
+
+- `kindi connect AGENT` points OpenCode, Claude Code, Codex CLI, pi, Hermes Agent or OpenClaw at the running server.
+  It writes the base URL, the model and the server's context and output limits into the agent's own config file,
+  changes only those keys, keeps a backup and prints the difference. `--dry-run` shows the change and `--undo` puts the
+  old file back. A server key stays in an environment variable. See [docs/AGENTS.md](docs/AGENTS.md).
+- The Responses API accepts the `reasoning` summary request and `include: ["reasoning.encrypted_content"]` that
+  Codex CLI sends on every turn.
+- Experimental Vulkan engine for Ternary Bonsai 2 (2B and 4B) on cards without CUDA or ROCm support. Install with
+  `install.sh --gpu vulkan`. On Bonsai 2 2B it matches the llama.cpp reference tokens on all 192 checked positions on an
+  RTX 3080, an AMD Radeon 780M and a GTX 1080. It reads the prompt and writes at 264 and 276 tokens/s on the RTX 3080,
+  108 and 110 on the Radeon 780M, and 91 and 94 on the GTX 1080. Bonsai 2 4B on the RTX 3080: 142 and 147 tokens/s
+  (191 of 192 reference tokens, one near-tie). See [docs/VULKAN.md](docs/VULKAN.md).
+- Qwen4-35B-A3B on Tesla P40 and other Pascal cards writes about 4x faster (4.4 to 14-17.5 tokens per second) and reads
+  4096-token prompts about 1.2x faster, and matches the reference tokens at 186 of 194 with no real misses (#102).
+- Intel Arc Pro B70 uses packed Qwen4 queries and faster Inkling 2 Mini decode
+  settings when the packaged kernels are available.
+- Inkling reuses verified prompts on eligible Ampere cards and holds fewer
+  checkpoint rows on the card. Dual Quadro K6000 systems use the two-card
+  prompt path and offer device checkpoints for exact repeats.
+- Pinned Inkling deployments can set both the prompt chunk and the graphics card
+  memory reserve.
+- DeepSeek can restore DSpark state for exact repeats and can combine expert
+  results on the card in the tested layer-major prompt profile.
+- `KINDI_CTX=0` on the Bonsai and Qwen dense engines stops with a message that asks for a context size. It
+  used to crash in the prompt cache (#106).
+- On SELinux hosts such as Fedora, `install.sh` mounts the data folder with `:z`, so Podman containers can read it
+  (#110).
+- The container image build waits up to 300 seconds for each download and retries the PyTorch download three
+  times (#111).
+- Code comments no longer cite design notes that are not in the repository (#90).
+- `install.sh --model bonsai25-27b` installs Ternary-Bonsai-2.5 27B on the cards that run the 27B, and the setup list
+  offers it after the 27B. The installer names an RTX 50 series card when the driver gives no compute capability, instead
+  of sm_61 (#91).
+- `kindi bench --sample-vram` and the CPU and GPU probes run under the Python 3.6 that the container uses by default.
+  `kindi bench` on a missing pack names the missing file and the command that makes it (#102).
+- The CPU engine has an AVX kernel for CPUs with AVX but not AVX2 (Sandy Bridge and Ivy Bridge), with the same tokens as the other kernels (`KINDI_CPU_KERNEL=avx`). Contributed by nealrauhauser (PR #104).
+- The CPU engine has an AVX-512 kernel for the ternary matrices (`KINDI_CPU_KERNEL=avx512`), picked at run time on CPUs with AVX-512 F and DQ, with the same tokens as the AVX2 kernel. Contributed by nealrauhauser (PR #103).
+- The Qwen3.6-35B-A3B CPU expert engine builds and runs on CPUs with AVX but not AVX2 (Sandy Bridge and Ivy Bridge Xeons). Contributed by nealrauhauser (PR #107).
+- The CPU engine builds on macOS with Apple clang and Homebrew libomp (`KINDI_LIBOMP`), and uses a NEON kernel for the ternary matrices on AArch64, with the same tokens as the plain kernel. Contributed by nealrauhauser (PR #100).
+- `kindi intel-info` reads the Intel CPU, display adapters, NPU, Level Zero and OpenVINO without loading an engine, and `KINDI_DEVICE=intel` stops with a message that points to `kindi arc`. Contributed by atimelessrage (PR #53).
+- On CPUs with AVX-512, the prompt and attention fast paths of the CPU engine stay on (they were tied to the AVX2 kernel name). Bonsai 2B `kindi verify` on a Ryzen 9 7940HS, 4 threads, CPU only: 176.9 tokens/s over the run with the AVX-512 kernel and 143.2 with the AVX2 kernel; the two kernels give the same tokens.
+- `install.sh` reuses a model file that is already in the models folder, also a link to a file elsewhere: the size of the target counts, and the sha256 of a file without a check mark is verified (then marked) before any download.
+- The install summary leaves out the tokens/s figure when the check did not report one, instead of printing "?".
+- The `curl` example at the end of the install allows 512 tokens, so models that think before they answer are not cut off.
+- `curl ... | bash` no longer prints "curl: Failed writing body" when the installer ends: the installer reads the whole
+  script before it runs. When a setup choice asks for more servers than there are free cards of a kind, the message
+  names the choice that took them and how to ask for one server on each card (#111, #112).
+- Tool calls written as JSON are read more leniently: escaped quotes and `$`, unescaped quotes inside strings and
+  closing brackets in the wrong order are repaired. A call cut off by the token limit or by the repeat stop now returns
+  its name with finish "length", so the agent asks again instead of ending the session.
+- Qwen4-35B-A3B files whose experts are in other formats than Q4_K, Q5_K or Q6_K (for example IQ3_XXS, IQ4_XS, Q3_K
+  or Q8_0) now run with the same expert settings as Q4_K_M. Before, their expert outputs were wrong on the card and
+  on the CPU. The Q4_K_M file the installer downloads was not affected.
+- The CUDA container image includes CuPy in its second Python, so the dense models (Llama, Mistral, Qwen2, Qwen3,
+  Gemma, Phi-3) start in the container. Before, they stopped at engine start with "No module named 'cupy'".
+- Kindi keeps its compiled card programs on disk (`<state dir>/kernels`), so a restart no longer recompiles them.
+  Each container start or first prompt took 70 to 85 seconds before; from the second start on it takes under a
+  second. `KINDI_KERNEL_CACHE=0` turns the cache off.
+- A Qwen4 server recovers after a prompt that does not fit in card memory. Before, every later request failed with
+  "no room" until a restart.
+- Kindi runs standard GGUF files of Llama 3.x, Mistral, Qwen2, Qwen3, Gemma 2, Gemma 3 and Phi-3 on NVIDIA cards,
+  Pascal (GTX 1080) and later. Experimental; no speed figures yet.
+  `kindi convert` recognizes them, and `kindi serve` answers on the OpenAI-compatible API with the chat template of the
+  file, thinking blocks, streaming and prompt reuse. The weights can be Q8_0, Q4_K, Q6_K, F16 or F32; Q8_0, Q4_K
+  and Q6_K matrices stay as the file's blocks on the card, so 7B and 8B Q4_K_M files fit a 10 GB card. Tested files:
+  Llama 3.2 1B and Llama 3.1 8B, Mistral 7B v0.3, Qwen2.5 0.5B, Qwen3 0.6B, Gemma 2 2B, Gemma 3 1B, Phi-3 mini 4k.
+- With two matching NVIDIA cards, `install.sh` and `kindi plan` offer to split one model across both, wherever the
+  two cards sit in the list, and rank the choices by score. On two Quadro K1200 cards, Ternary-Bonsai-2-27B passes
+  `kindi verify` 4 of 4 and writes 13.0 tokens/s. `--no-pair` (or `KINDI_NO_PAIR=1`) keeps one server per card.
+- `install.sh` and `kindi plan` leave out a card whose memory another program mostly holds (more than half in use,
+  or less than 1 GB free on a card over 2 GB) and say why. `KINDI_BUSY_SHARE` sets the share; `--gpu N` and
+  `kindi plan --use N` still take the card.
+- The Vulkan engine chooses its card on its own: never a software device, never an NVIDIA card on NVIDIA's driver
+  (the CUDA engine runs those; `KINDI_VULKAN_DEVICE` picks one), never a busy card. A GPU wait longer than
+  `KINDI_VK_TIMEOUT` seconds (default 20) stops with an error that names the card.
+- See [the agent-prompt measurements](docs/SPEED-1.1.md) for the tested model
+  files, request sizes and settings.
+
+## 1.0.0 (2026-12-10)
 
 ### New hardware
 

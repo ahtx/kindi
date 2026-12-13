@@ -129,12 +129,13 @@ class CardCache(object):
         # fills them); while the tail is off its experts are the CPU's, and no copy goes into it
         self.base_rows, self.vbuf, self.ext_cand = {}, {}, {}
         self.ext_live, self.ext_dead = False, False
+        ext_fetch = os.environ.get("KINDI_QXG_EXT_FETCH", "0") == "1"
         for ci, (rb, ls) in enumerate(sorted(self.classes.items())):
             cap = sum(len(place[l]) for l in ls)
             self.spare0[ci] = max(cap, 1)
             self.base_rows[ci] = max(cap, 1)
             cand = []
-            if ext and not self.nspare:
+            if ext and (not self.nspare or ext_fetch):
                 for l in ls:
                     cand += [(l, e) for e in ext.get(l, [])]
                 rank = {(l, e): i for l in ls for i, e in enumerate(ext.get(l, []))}
@@ -143,14 +144,16 @@ class CardCache(object):
             if cand:
                 try:
                     from kindi.qwen4exp_gpu import lib
-                    vb = VBuf(lib().cu, dv.index if hasattr(dv, "index") else int(dv), max(cap, 1), len(cand), rb)
+                    base = self.spare0[ci] + self.nspare
+                    vb = VBuf(lib().cu, dv.index if hasattr(dv, "index") else int(dv), base, len(cand), rb)
                     self.vbuf[ci], buf, nx = vb, vb.tensor, len(cand)
+                    self.base_rows[ci] = base
                     self.ext_cand[ci] = cand
                 except Exception as ex:                      # no virtual memory management: the static cache only
                     gm.log("KINDI_QXG_EXT: off (%s)" % ex)
             if buf is None:
                 buf = torch.empty((max(cap, 1) + self.nspare, rb), dtype=torch.uint8, device=dv)
-            owner = np.full((max(cap, 1) + nx, 2), -1, np.int32)   # slot -> (layer, expert)
+            owner = np.full((self.base_rows[ci] + nx, 2), -1, np.int32)   # slot -> (layer, expert)
             s = 0
             for l in ls:
                 self.cls_of[l] = ci
@@ -171,6 +174,13 @@ class CardCache(object):
         self.pending = []
         self.copies = 0
         self.steps = 0
+
+    def _policy_slot(self, ci, slot):
+        """The adaptive policy has no indices for the permanently backed fetch slots."""
+        return slot - (self.base_rows[ci] - self.spare0[ci]) if slot >= self.base_rows[ci] else slot
+
+    def _device_slot(self, ci, slot):
+        return slot + (self.base_rows[ci] - self.spare0[ci]) if slot >= self.spare0[ci] else slot
 
     # ------------------------------------------------------------ the elastic tail (KINDI_QXG_EXT)
     def ext_on(self, dec=None):
@@ -206,13 +216,16 @@ class CardCache(object):
         dirty = set()
         for ci, vb in self.vbuf.items():
             owner, b0 = self.owner[ci], self.base_rows[ci]
+            policy = self.adapt[ci] if self.adapt is not None else None
             if not getattr(self, "_ext_seeded", False):     # the first time: the plan's next experts
                 for i, (l, e) in enumerate(self.ext_cand[ci]):
                     if owner[b0 + i, 0] < 0 and self.g.slot[l][e] < 0:
-                        owner[b0 + i] = (l, e)
+                        slot = b0 + i
+                        if policy is None or self.C.ma_cache_seed_at(policy, self._policy_slot(ci, slot), l, e):
+                            owner[slot] = (l, e)
             live = b0 + self.ext_rows.get(ci, 0)
-            if getattr(self, "adapt", None):
-                self.C.ma_cache_set_live(self.adapt[ci], live)
+            if policy is not None:
+                self.C.ma_cache_set_live(policy, self._policy_slot(ci, live))
             for sl in range(b0, live):
                 l, e = owner[sl]
                 if l < 0 or self.g.slot[l][e] >= 0:
@@ -252,7 +265,7 @@ class CardCache(object):
         for ci, vb in self.vbuf.items():
             vb.unmap_ext()
             if getattr(self, "adapt", None):
-                self.C.ma_cache_set_live(self.adapt[ci], self.base_rows[ci])
+                self.C.ma_cache_set_live(self.adapt[ci], self.spare0[ci])
         self.ext_rows = {}
         self.ext_live = False
 
@@ -268,7 +281,7 @@ class CardCache(object):
         while not self.done.empty():
             self.pend.append(self.done.get())
         for ci, s, l, e, ev2 in self.pend:
-            self.C.ma_cache_admit(self.adapt[ci], s)
+            self.C.ma_cache_admit(self.adapt[ci], self._policy_slot(ci, s))
             self.owner[ci][s] = (l, e)
             self._set(dec, l, e, s)
             if dec is not None:
@@ -308,6 +321,8 @@ class CardCache(object):
         C.ma_cache_exclude_layer.argtypes = [V, I]
         C.ma_cache_seed.argtypes = [V, V, V, I]
         C.ma_cache_seed.restype = I
+        C.ma_cache_seed_at.argtypes = [V, I, I, I]
+        C.ma_cache_seed_at.restype = I
         C.ma_cache_note.argtypes = [V, I, V, I]
         C.ma_cache_tick.argtypes = [V, V, I]
         C.ma_cache_tick.restype = I
@@ -321,7 +336,7 @@ class CardCache(object):
         self.adapt = {}
         nl = self.g.L
         for ci, owner in self.owner.items():
-            c = C.ma_cache_new(nl, self.ne, len(owner), window, swap, decay)
+            c = C.ma_cache_new(nl, self.ne, self._policy_slot(ci, len(owner)), window, swap, decay)
             ls = set(l for l, ci_ in self.cls_of.items() if ci_ == ci)
             for l in range(nl):
                 if l not in ls:
@@ -330,8 +345,8 @@ class CardCache(object):
             lay, exp = np.ascontiguousarray(fill[:, 0]), np.ascontiguousarray(fill[:, 1])
             C.ma_cache_seed(c, lay.ctypes.data, exp.ctypes.data, len(fill))
             if ci in self.vbuf:                           # the tail has memory only while it is mapped (ext_on)
-                C.ma_cache_set_live(c, self.base_rows[ci] + (getattr(self, "ext_rows", {}).get(ci, 0)
-                                                             if self.ext_live else 0))
+                C.ma_cache_set_live(c, self.spare0[ci] + (getattr(self, "ext_rows", {}).get(ci, 0)
+                                                          if self.ext_live else 0))
             self.adapt[ci] = c
         self.swapbuf = np.zeros((256, 3), np.int32)
         self.stream = torch.cuda.Stream(self.dv)
@@ -356,6 +371,7 @@ class CardCache(object):
                 a = np.frombuffer(mm, np.uint8).ctypes.data
                 regions.setdefault(a, []).append((base, base + n * self.ne))
         self._addr = {}
+        registered = []
         for a, rs in regions.items():
             rs.sort()
             merged = []
@@ -367,15 +383,23 @@ class CardCache(object):
                     merged.append([lo, hi])
             for lo, hi in merged:
                 # read-only, and mapped into the card's address space (the PCIe share reads it from the card)
-                r = cu.cuMemHostRegister_v2(ctypes.c_void_p(a + lo), ctypes.c_size_t(hi - lo), 0x08 | 0x02)
+                pointer = ctypes.c_void_p(a + lo)
+                r = cu.cuMemHostRegister_v2(pointer, ctypes.c_size_t(hi - lo), 0x08 | 0x02)
                 if r:
                     # once per process (a container without page-locking, CUDA error 801 on a rented RTX 4060 Ti
                     # box, printed this line for every expert cache, about 250 times)
                     _PIN_FAILED = r
                     self.g.log("KINDI_QXG_PIN=1: page-locking the experts failed (CUDA error %d); staging copies" % r)
+                    for address in reversed(registered):
+                        error = cu.cuMemHostUnregister(address)
+                        if error:
+                            self.g.log("KINDI_QXG_PIN=1: releasing a registered expert range failed (CUDA error %d)"
+                                       % error)
+                    self._addr.clear()
                     return False
+                registered.append(pointer)
                 d = ctypes.c_uint64()
-                if cu.cuMemHostGetDevicePointer_v2(ctypes.byref(d), ctypes.c_void_p(a + lo), 0) == 0:
+                if cu.cuMemHostGetDevicePointer_v2(ctypes.byref(d), pointer, 0) == 0:
                     self._addr[a + lo] = (hi - lo, d.value)
         self.g.log("KINDI_QXG_PIN=1: card memory free %.3f -> %.3f GB around the page-locking" % (
             free0 / 1e9, torch.cuda.mem_get_info(self.dv)[0] / 1e9))
@@ -519,7 +543,7 @@ class CardCache(object):
         for p_ in getattr(self, "pend", []):
             ci, s, l, e, ev = p_
             if ev.query():
-                self.C.ma_cache_admit(self.adapt[ci], s)
+                self.C.ma_cache_admit(self.adapt[ci], self._policy_slot(ci, s))
                 self.owner[ci][s] = (l, e)
                 self._set(dec, l, e, s)
                 dirty.add(l)
@@ -535,6 +559,7 @@ class CardCache(object):
                 after = torch.cuda.Event()
                 after.record(torch.cuda.current_stream(self.dv))     # the work queued so far may read the victims
             for s, l, e in self.swapbuf[:n].tolist():
+                s = self._device_slot(ci, s)
                 if s >= self.base_rows[ci] + (getattr(self, "ext_rows", {}).get(ci, 0) if self.ext_live else 0):
                     continue                              # the tail has no memory now: the expert stays the CPU's
                 ol, oe = self.owner[ci][s]

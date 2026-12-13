@@ -1,0 +1,15 @@
+/* adv.comp - the end of a token step inside a chained command buffer: the next token is the next prompt token of the
+   chunk, or, past the chunk, this step's pick (free-running greedy decode); the position and the step counter advance.
+   prm: [0] position, [1] token, [2] position of the chunk's first token, [3] chunk length, [4] step counter.
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer PRM { int prm[]; };
+layout(std430, binding = 1) readonly buffer CK { int chunk[]; };
+layout(std430, binding = 2) readonly buffer IDS { int ids[]; };
+void main() {
+    const int i = prm[0] + 1 - prm[2], slot = prm[4];
+    prm[1] = i < prm[3] ? chunk[i] : ids[slot];
+    prm[0] += 1;
+    prm[4] = slot + 1;
+}

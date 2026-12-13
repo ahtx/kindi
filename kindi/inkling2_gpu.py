@@ -26,10 +26,13 @@ from .inkling2 import (
     _BLK_PARAMS,
     TY_NVFP4,
     TY_Q4_0,
+    TY_Q5K,
+    TY_Q8,
     _IkGpuHooks,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_PrefillProgress = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 
 
 def _find_libnvrtc():
@@ -104,10 +107,14 @@ def _compile_ptx_arch(src_bytes, src_hash, tbl_bytes, eff, cache_dir):
     return ptx_bytes
 
 
-def _compile_gpu(ccs):
+def _compile_gpu(ccs, *, kepler_e4m3=False, nvfp4_byte_perm=False):
     src_path = os.path.join(HERE, "inkling2_gpu.cu")
     tbl_path = os.path.join(HERE, "inkling2_iq2_tables.h")
     src = open(src_path, "rb").read()
+    if kepler_e4m3:
+        src = b"#define IK_KEPLER_E4M3_BITS 1\n" + src
+    if nvfp4_byte_perm:
+        src = b"#define IK_NVFP4_BYTE_PERM 1\n" + src
     tbl = open(tbl_path, "rb").read() if os.path.exists(tbl_path) else b""
     h = hashlib.sha256(src + tbl).hexdigest()[:16]
     cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "kindi")
@@ -134,7 +141,7 @@ def _compile_gpu(ccs):
             "-o", tmp,
             "-L" + cuda_lib,
             "-Wl,-rpath," + cuda_lib,
-            "-lcudart", "-ldl", "-lm",
+            "-lcudart", "-ldl", "-lm", "-pthread",
         ]
         subprocess.check_call(cmd)
         os.replace(tmp, so_path)
@@ -243,17 +250,42 @@ def _bind(lib):
     lib.ik_gpu_save_state.restype = ctypes.c_int
     lib.ik_gpu_load_state.argtypes = [ctypes.c_void_p]
     lib.ik_gpu_load_state.restype = ctypes.c_int
+    if hasattr(lib, "ik_gpu_prompt_window_state"):
+        lib.ik_gpu_prompt_window_state.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.ik_gpu_prompt_window_state.restype = ctypes.c_int
+    if hasattr(lib, "ik_gpu_repeat_state"):
+        lib.ik_gpu_repeat_state.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.ik_gpu_repeat_state.restype = ctypes.c_int
     lib.ik_gpu_park_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.ik_gpu_park_bytes.restype = ctypes.c_size_t
     lib.ik_gpu_park.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.ik_gpu_park.restype = ctypes.c_int
     lib.ik_gpu_unpark.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.ik_gpu_unpark.restype = ctypes.c_int
+    lib.ik_gpu_prepare_decode_peer.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_prepare_decode_peer.restype = ctypes.c_int
+    lib.ik_gpu_decode_parallel_launches.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_decode_parallel_launches.restype = ctypes.c_int
     lib.ik_gpu_forward_greedy_batch.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
     ]
     lib.ik_gpu_forward_greedy_batch.restype = ctypes.c_int
+    wavefront_args = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)] + [ctypes.c_int] * 4
+    lib.ik_gpu_prefill_wavefront.argtypes = wavefront_args
+    lib.ik_gpu_prefill_wavefront.restype = ctypes.c_int
+    lib.ik_gpu_prefill_wavefront_report.argtypes = wavefront_args + [_PrefillProgress]
+    lib.ik_gpu_prefill_wavefront_report.restype = ctypes.c_int
+    lib.ik_gpu_prefill_wavefront_greedy.argtypes = wavefront_args + [
+        _PrefillProgress, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.ik_gpu_prefill_wavefront_greedy.restype = ctypes.c_int
+    checkpoint = getattr(lib, "ik_gpu_prefill_wavefront_checkpoint", None)
+    if checkpoint is not None:
+        checkpoint.argtypes = wavefront_args + [_PrefillProgress, ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        checkpoint.restype = ctypes.c_int
+    lib.ik_gpu_set_route_mass_budget.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_set_route_mass_budget.restype = None
     return lib
 
 
@@ -262,6 +294,52 @@ class _GpuHandle(object):
         self.lib = lib
         self.ctx_ptr = ctx_ptr
         self.engine = engine
+
+    def prefill_wavefront(self, ids, width, progress, out_tok=None, out_gap=None, *, full_blocks=False,
+                          checkpoint=None, checkpoint_pos=0):
+        chunks = len(ids) // width if full_blocks else (len(ids) - 1) // width
+        if width < 256 or chunks < 3:
+            return 0
+        count = len(ids) if out_tok is not None or checkpoint is not None else chunks * width
+        tokens = np.ascontiguousarray(ids[:count], dtype=np.intc)
+        base = self.ctx_ptr, tokens.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+        issues = []
+
+        @_PrefillProgress
+        def notify(done):
+            try:
+                progress(done)
+            except BaseException as exc:
+                issues.append(exc)
+                return -1
+            return 0
+
+        args = (*base, chunks, width, 0, 3)
+        if checkpoint is not None:
+            checkpoint_fn = getattr(self.lib, "ik_gpu_prefill_wavefront_checkpoint", None)
+            if checkpoint_fn is None:
+                return 0
+            callback = notify if progress is not None else _PrefillProgress()
+            status = checkpoint_fn(*base, count, width, 0, 3, callback, checkpoint.ctypes.data,
+                                   checkpoint_pos, checkpoint.nbytes)
+        elif out_tok is not None:
+            callback = notify if progress is not None else _PrefillProgress()
+            status = self.lib.ik_gpu_prefill_wavefront_greedy(
+                *base, count, width, 0, 3, callback, ctypes.byref(out_tok), ctypes.byref(out_gap),
+            )
+            if status == -2:
+                return self.prefill_wavefront(ids, width, progress)
+        elif progress is None:
+            status = self.lib.ik_gpu_prefill_wavefront(*args)
+        else:
+            status = self.lib.ik_gpu_prefill_wavefront_report(*args, notify)
+        if issues:
+            raise issues[0]
+        if status == -2:
+            return 0
+        if status != 0:
+            raise RuntimeError("Inkling-2 pipeline prefill failed (%d)" % status)
+        return count
 
     def close(self):
         if self.engine is not None and self.engine.lib is not None:
@@ -297,7 +375,8 @@ def _align16_split(full_rows, gpu_frac):
     return full_rows - gpu_rows
 
 
-def _balanced_split(spec, ctx, free_mb, reserve_mb=700):
+def _balanced_split(spec, ctx, free_mb, reserve_mb=700, max_batch=IK_MAXB, expert_shards=(),
+                    required_split=None):
     """the layer split of the two-card mode: layers 0..s-1 on the first card, s..23 on the second, chosen so that the
     fuller card is as empty as possible. Counts each layer's weights (by its tensors' sizes), its K/V and short-conv
     state at ctx (the loop layers 6-17 run three times) and, on the second card, the output head. Raises with the
@@ -316,12 +395,23 @@ def _balanced_split(spec, ctx, free_mb, reserve_mb=700):
             head += b
     for ip in range(IK_NL_PHYS):
         virt = 3 if IK_CORE_START <= ip < IK_CORE_END else 1
-        cap = ctx if ip % 6 == 5 else (1024 + IK_MAXB)
+        cap = ctx if ip % 6 == 5 else (1024 + max_batch)
         per[ip] += virt * (2 * cap * 1024 * 2 + 3 * 8192 * 4)
+    shared = [0] * IK_NL_PHYS
+    if expert_shards:
+        for ip in range(IK_NL_PHYS):
+            pair = (int(spec.l_tys[ip * 42 + 25]), int(spec.l_tys[ip * 42 + 27]))
+            if pair in expert_shards:
+                shared[ip] = spec.expert_bytes[ip] * (IK_NE // 2)
+    common = sum(shared)
+    head_a = head // 2 if expert_shards else 0
     best = None
-    for split in range(1, IK_NL_PHYS):
-        a = sum(per[:split]) >> 20
-        b = (sum(per[split:]) + head) >> 20
+    if required_split is not None and not 1 <= required_split < IK_NL_PHYS:
+        raise ValueError("The layer split must leave at least one layer on each GPU")
+    splits = range(1, IK_NL_PHYS) if required_split is None else (required_split,)
+    for split in splits:
+        a = (sum(per[:split]) - 2 * sum(shared[:split]) + common + head_a) >> 20
+        b = (sum(per[split:]) - 2 * sum(shared[split:]) + common + head - head_a) >> 20
         worst = max(a / float(max(1, free_mb[0] - reserve_mb)), b / float(max(1, free_mb[1] - reserve_mb)))
         if best is None or worst < best[0]:
             best = (worst, split, a, b)
@@ -393,7 +483,18 @@ def attach(engine, usage, log=print):
         dev_list = [g[0] for g in sel_gpus]
         ccs = [g[2] for g in sel_gpus]
         c_mode = 1
-        layer_dev, need = _balanced_split(spec, engine.ctx, [g[3] for g in sel_gpus])
+        expert_shards = ()
+        if ccs == [35, 35] and os.environ.get("KINDI_INKLING_EXPERT_PARALLEL") == "1":
+            expert_shards = ((TY_NVFP4, TY_NVFP4),)
+            if os.environ.get("KINDI_INKLING_EXPERT_Q5") == "1":
+                expert_shards += ((TY_Q5K, TY_Q8),)
+        required_split = None
+        if ccs == [35, 35] and not expert_shards:
+            layer_boundary = os.environ.get("KINDI_INKLING_LOCAL_LAYER_SPLIT")
+            if layer_boundary:
+                required_split = int(layer_boundary)
+        layer_dev, need = _balanced_split(spec, engine.ctx, [g[3] for g in sel_gpus], max_batch=maxb,
+                                          expert_shards=expert_shards, required_split=required_split)
         exp_plan.fill(2)
         engine.on_gpu.fill(2)
         log("inkling2 gpu_full_multi: GPUs %s (cc%s, free %s MiB), all %d experts in VRAM (0 swap), layers 0-%d on the "
@@ -432,7 +533,9 @@ def attach(engine, usage, log=print):
         n_dcache = int(os.environ.get("KINDI_INKLING2_DCACHE", default_dc)) if supports_dc else 0
         dcache_mb = int(round(n_dcache * 4.35))
         fixed_mb = dense_total_mb + head_total_mb + kv_total_mb + 180 + dcache_mb
-        reserve_mb = 800
+        reserve_mb = int(os.environ.get("KINDI_INKLING2_PINNED_RESERVE_MIB", "800"))
+        if reserve_mb < 0:
+            raise ValueError("KINDI_INKLING2_PINNED_RESERVE_MIB must be nonnegative")
         budget = max(0, ginfo[3] - fixed_mb - reserve_mb) * (1 << 20)
         for _, ip, e, eb in _rank_experts(spec, usage, range(IK_NL_PHYS)):
             if budget >= eb:
@@ -460,7 +563,25 @@ def attach(engine, usage, log=print):
     else:
         return None
 
-    lib, ptx_map = _compile_gpu(ccs)
+    route_budget = 0
+    if (mode_name == "gpu_full_multi" and ccs == [35, 35] and not expert_shards
+            and os.environ.get("KINDI_INKLING_PREFILL_WAVEFRONT") == "1"
+            and os.environ.get("KINDI_INKLING_ATTN_PARALLEL") != "1"
+            and os.environ.get("KINDI_INKLING_SWA_PREFILL_PEER") != "1"):
+        route_budget = int(os.environ.get("KINDI_INKLING_WAVEFRONT_ROUTE_BPS", "0"))
+        if not 0 <= route_budget <= 3000:
+            raise ValueError("KINDI_INKLING_WAVEFRONT_ROUTE_BPS must be between 0 and 3000")
+    dual_kepler = mode_name == "gpu_full_multi" and ccs == [35, 35] and not expert_shards
+    kepler_e4m3 = (35 in ccs
+                   and os.environ.get("KINDI_INKLING_KEPLER_E4M3_BITS", "1" if dual_kepler else "0") == "1")
+    from . import inkling2_hip
+    nvfp4_byte_perm = (not inkling2_hip.enabled() and any(cc >= 80 for cc in ccs)
+                      and os.environ.get("KINDI_INKLING_NVFP4_BYTE_PERM", "0") == "1")
+    lib, ptx_map = _compile_gpu(ccs, kepler_e4m3=kepler_e4m3, nvfp4_byte_perm=nvfp4_byte_perm)
+    if kepler_e4m3:
+        log("inkling2: Kepler NVFP4 scale conversion enabled")
+    if nvfp4_byte_perm:
+        log("inkling2: CUDA NVFP4 byte permutation enabled")
     n_dev = len(dev_list)
     c_devs = (ctypes.c_int * n_dev)(*dev_list)
     c_ldev = (ctypes.c_int * IK_NL_PHYS)(*layer_dev)
@@ -487,6 +608,8 @@ def attach(engine, usage, log=print):
     )
     if not ctx_ptr:
         raise RuntimeError("ik_gpu_init failed for mode %s" % mode_name)
+    if route_budget:
+        lib.ik_gpu_set_route_mass_budget(ctx_ptr, route_budget)
     engine.lib.ik_set_gpu_hooks(ctypes.byref(hooks))
     _attach_fa(lib, ctx_ptr, dev_list, log)
     return _GpuHandle(lib, ctx_ptr, engine)
@@ -536,9 +659,14 @@ def _attach_fa(lib, ctx_ptr, dev_list, log):
             # the NVFP4 experts on pf-cuda's integer-scale path (k_xtile_ink_nvfp4i, MODE 0; 12-02 3090: 11K read
             # 2,282 -> 2,353 tok/s, same tokens, gate 523 + 2 TIE); KINDI_INKLING_XT_I=0: k_xtile_ink_nvfp4 (MODE 4)
             nv = "k_xtile_ink_nvfp4" if os.environ.get("KINDI_INKLING_XT_I", "1") == "0" else "k_xtile_ink_nvfp4i"
+            compact = nv == "k_xtile_ink_nvfp4i" and os.environ.get("KINDI_INKLING_XT_NV_COMPACT") == "1"
+            if compact:
+                nv = "k_xtile_ink_nvfp4i_compact"
             if lib.ik_gpu_set_xtile(ctx_ptr, i, ctypes.c_void_p(srt), fns[nv],
                                     fns["k_xtile_ink_q8"], fns["k_xtile_q5k"]) == 0:
                 on.append(dev)
+                if compact:
+                    log("Inkling: compact NVFP4 expert tiles enabled on GPU %s" % dev)
         if on:
             log("Inkling: grouped tensor-core experts for prompt chunks on GPU %s" % on)
     except Exception as e:  # noqa: BLE001 - the per-expert kernels still work

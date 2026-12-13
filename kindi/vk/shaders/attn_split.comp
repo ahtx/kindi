@@ -1,0 +1,74 @@
+/* attn_split.comp - split attention of one token: work-group (chunk c of CH positions, KV head g); its REP = NH / NKV
+   Q heads. Writes per (c, head): m (max score), l (sum of exp), o [HD] (unnormalized) to Part [c][NH][HD + 2].
+   Positions > pos are masked; chunks past pos exit. scale = 1 / sqrt(HD). The caches are fp16 packed in words.
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define HD 256
+#define CH 128
+#define MAXQ 8
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QR { float Qr[]; };
+layout(std430, binding = 1) readonly buffer KC { uint Kc[]; };
+layout(std430, binding = 2) readonly buffer VC { uint Vc[]; };
+layout(std430, binding = 3) readonly buffer PRM { int prm[]; };
+layout(std430, binding = 4) buffer PT { float Part[]; };
+layout(push_constant) uniform P { int NH; int NKV; float scale; } p;
+shared float qs[MAXQ][HD];
+shared float sc[MAXQ][CH];
+shared float mx[MAXQ], sm[MAXQ];
+
+void main() {
+    const int c = int(gl_WorkGroupID.x), g = int(gl_WorkGroupID.y), i = int(gl_LocalInvocationID.x);
+    const int pos = prm[0], p0 = c * CH;
+    if (p0 > pos) return;
+    const int REP = p.NH / p.NKV, NQ = REP;
+    for (int e = i; e < NQ * HD; e += 256) qs[e / HD][e % HD] = Qr[(g * REP + e / HD) * HD + e % HD] * p.scale;
+    barrier();
+    {
+        const int pl = i & (CH - 1), qh = i >> 7, pp = p0 + pl;
+        const int q0 = qh * ((NQ + 1) / 2), q1 = min(NQ, q0 + (NQ + 1) / 2);
+        float acc[MAXQ / 2];
+        for (int q = 0; q < MAXQ / 2; q++) acc[q] = 0.0;
+        if (pp <= pos) {
+            const int kb = ((pp * p.NKV + g) * HD) / 2;
+            for (int d2 = 0; d2 < HD / 2; d2++) {
+                const vec2 k = unpackHalf2x16(Kc[kb + d2]);
+                for (int q = 0; q < MAXQ / 2; q++)
+                    if (q0 + q < q1) acc[q] += k.x * qs[q0 + q][2 * d2] + k.y * qs[q0 + q][2 * d2 + 1];
+            }
+        }
+        for (int q = 0; q < MAXQ / 2; q++)
+            if (q0 + q < q1) sc[q0 + q][pl] = pp <= pos ? acc[q] : NEG;
+    }
+    barrier();
+    if (i < NQ) {
+        float m = NEG;
+        for (int k = 0; k < CH; k++) m = max(m, sc[i][k]);
+        float s = 0.0;
+        for (int k = 0; k < CH; k++) {
+            const float e = exp(sc[i][k] - m);
+            sc[i][k] = e;
+            s += e;
+        }
+        mx[i] = m;
+        sm[i] = s;
+    }
+    barrier();
+    const int pend = min(CH, pos - p0 + 1);
+    float o[MAXQ];
+    for (int q = 0; q < MAXQ; q++) o[q] = 0.0;
+    for (int pl = 0; pl < pend; pl++) {
+        const uint w = Vc[(((p0 + pl) * p.NKV + g) * HD + i) / 2];
+        const float v = unpackHalf2x16(w)[i & 1];
+        for (int q = 0; q < MAXQ; q++)
+            if (q < NQ) o[q] += sc[q][pl] * v;
+    }
+    for (int q = 0; q < MAXQ; q++) {
+        if (q >= NQ) break;
+        const int base = (c * p.NH + g * REP + q) * (HD + 2);
+        Part[base + 2 + i] = o[q];
+        if (i == 0) { Part[base] = mx[q]; Part[base + 1] = sm[q]; }
+    }
+}

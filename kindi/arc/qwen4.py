@@ -22,6 +22,7 @@ Every weight except the two embedding tables is on the card: about 21 GB. No MTP
 
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
 """
+import ctypes
 import mmap
 import os
 import re
@@ -38,6 +39,13 @@ from kindi.arc import qwen35moe as M
 from kindi.gguf import GGUF
 
 Q4_CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4.cl")
+HC_WRITE_CL = os.path.join(os.path.dirname(Q4_CL), "qwen4_hc_write.cl")
+EMB_CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4_embed.cl")
+MOEI_CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moei.cl")
+SWIGLU_GATHER_CL = os.path.join(os.path.dirname(Q4_CL), "qwen_swiglu_gather.cl")
+Q8_CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4q8.cl")
+Q8_SHAPE_CL = os.path.join(os.path.dirname(Q8_CL), "qwen4q8_tiles.cl")
+QSA_SCORE_CL = os.path.join(os.path.dirname(Q4_CL), "qsa_score_rows.cl")
 QP_CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4p.cl")
 # the precise path (default; qwen4p.cl): every product on fp32 activations (decode) or hi + lo activations with the
 # exact weight codes (prompt chunks), prompt attention hi + lo, the QSA kernels at every length: a prompt read gives
@@ -64,6 +72,8 @@ QSC8 = os.environ.get("KINDI_ARC_QSC8", "1") != "0"
 # 0: int8 activations (moe.cl moe_q4k)
 FACT = os.environ.get("KINDI_ARC_FACT", "1") != "0"
 LRF = "-ze-opt-large-register-file"
+Q8_SHAPE_OPTIONS = {(tokens, rows): f"{LRF} -DQ8_TILE_TOKENS={tokens} -DQ8_TILE_ROWS={rows}"
+                    for tokens, rows in ((64, 64), (128, 128))}
 
 
 def shards(path):
@@ -129,9 +139,56 @@ class MatBF(object):
 class Mat8P(M.Mat8):
     """Q8_0 matrices (qwen35moe.Mat8) with the precise products of qwen4p.cl"""
 
+    def __init__(self, dev, ty, parts, K, pack_prompt="0"):
+        super().__init__(dev, ty, parts, K)
+        self.dual_decode = (self.rows >= 2048 and self.rows % 2 == 0
+                            and os.environ.get("KINDI_ARC_Q4_DUAL_DECODE", "0") == "1")
+        self.prompt_qs, self.prompt_d, self.prompt_rows = self.p["QS"], self.p["D"], 0
+        if pack_prompt != "0" and K % 32 == 0:
+            self.pack_prompt(dev, parts, pack_prompt)
+
+    def pack_prompt(self, dev, parts, pack_prompt):
+        K = self.K
+        packed_rows = (self.rows + 15) // 16 * 16
+        if pack_prompt in ("scale", "fp16-scale"):
+            scales = np.zeros((K // 32, packed_rows), dtype=np.uint16)
+            first = 0
+            for raw, rows in parts:
+                blocks = np.frombuffer(raw, np.uint8).reshape(rows, K // 32, M.BLOCK8)
+                planes = np.ascontiguousarray(blocks[..., :2]).view(np.uint16).reshape(rows, -1)
+                scales[:, first:first + rows] = planes.T
+                first += rows
+            self.prompt_d = dev.to_dev(scales)
+            self.nbytes += self.prompt_d.nbytes
+            if pack_prompt == "scale":
+                self.prompt_rows = packed_rows
+                return
+        half_codes = pack_prompt in ("fp16", "fp16-scale")
+        codes_per_word = 2 if half_codes else 4
+        qs = np.zeros((K // codes_per_word, packed_rows), dtype=np.uint32)
+        first = 0
+        for raw, rows in parts:
+            codes = np.ascontiguousarray(M.planes8(raw, rows, K)["QS"])
+            if half_codes:
+                codes = codes.view(np.int8).astype(np.float16)
+            qs[:, first:first + rows] = codes.view(np.uint32).reshape(rows, -1).T
+            first += rows
+        prompt_qs = dev.alloc(qs.nbytes)
+        try:
+            dev.upload(prompt_qs, qs)
+        except (ze.ZeError, MemoryError):
+            dev.free(prompt_qs)
+            raise
+        self.prompt_qs, self.prompt_rows = prompt_qs, packed_rows
+        self.nbytes += prompt_qs.nbytes
+
     def fgemv(self, kp, cl, nc, x, y, ystride, acc=0):
-        getattr(kp, "gemvf_q80_%d" % nc).append(cl, ((self.rows + 3) // 4,), (64,), [
-            self.p["QS"], self.p["D"], self.rows, self.K, x, y, ystride, acc])
+        if nc == 1 and self.dual_decode:
+            kernel, rows_per_group = kp.gemvf_q80_dual, 8
+        else:
+            kernel, rows_per_group = getattr(kp, "gemvf_q80_%d" % nc), 4
+        groups = (self.rows + rows_per_group - 1) // rows_per_group
+        kernel.append(cl, (groups,), (64,), [self.p["QS"], self.p["D"], self.rows, self.K, x, y, ystride, acc])
 
     def pgemm(self, kp, cl, T, X, y, ystride, acc=0):
         kp.gemmp_q80.append(cl, ((T + 63) // 64, (self.rows + 127) // 128), (128,), [
@@ -156,6 +213,11 @@ class _Snap(list):
 
 
 class Model(M.Model):
+    def _convpf(self):
+        if Q.CONVPF_ENV is not None:
+            return Q.CONVPF_ENV == "1"
+        return getattr(self.dev, "device_id", None) == 0xe223
+
     def __init__(self, path, ctx=65536, dev=None, mtp=False, log=print):
         t0 = time.time()
         self.dev = dev = dev or ze.Device()
@@ -198,8 +260,9 @@ class Model(M.Model):
         assert Q.GDN_SCAN, "the Qwen4 engine needs the Gated DeltaNet scan kernels (KINDI_ARC_GDN=scan)"
         self.HCH = self.HC * self.H
         self.ctx = ctx
-        if "KINDI_ARC_TP" not in os.environ:
-            Q.TP = M.MOE_TP
+        chunk_override = os.environ.get("KINDI_ARC_TP")
+        self.prompt_chunk = M.MOE_TP if chunk_override is None else int(chunk_override)
+        b70 = getattr(dev, "device_id", None) == 0xe223
         self.fhs = [open(p, "rb") for p in files]
         self.mms = [mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) for f in self.fhs]
         self.mm = self.mms[0]
@@ -211,16 +274,136 @@ class Model(M.Model):
         self.kqb = dev.build(KQ.KQ_CL, "-ze-opt-large-register-file")
         self.ka = dev.build(Q.ATTN_CL, Q.attn_options(fax=self._fax()))
         self.k4 = dev.build(Q4_CL)
+        self.hc_write4 = None
+        write4 = os.environ.get("KINDI_ARC_Q4_HC_WRITE4")
+        if b70 and write4 in (None, "1"):
+            try:
+                self.hc_write4 = dev.build(HC_WRITE_CL).k_hc_write4
+            except ze.ZeError:
+                if write4 == "1":
+                    raise
+            if log and self.hc_write4 is not None:
+                log("arc: Qwen4 prompt residual writes use four-value vectors")
         self.k4l = dev.build(Q4_CL, LRF) if QSA8 else None
         self.kp = dev.build(QP_CL, LRF) if PREC else None
         self._xa = None                # the precise path: the fp32 rows the next product reads
-        self.kg = _GDNKernels(dev.build(Q.GDN_CL, "-ze-opt-large-register-file"), self.k4)
-        self.km = dev.build(M.MOE_CL, M.MOE_OPT)
+        self.kg = _GDNKernels(dev.build(Q.GDN_CL, LRF), self.k4)
+        fuse_gdn = os.environ.get("KINDI_ARC_Q4_GDN_CONV_PREP")
+        self.gdn_conv_prep = None
+        if self._convpf() and (fuse_gdn == "1" or (fuse_gdn is None and b70)):
+            try:
+                self.gdn_conv_prep = self.kg.k_gdn_conv_prep
+            except ze.ZeError:
+                if fuse_gdn == "1":
+                    raise
+        self.expert_int8 = os.environ.get("KINDI_ARC_Q4_EXPERT_INT8", "0")
+        if self.expert_int8 not in ("0", "up", "down", "both"):
+            raise ValueError("KINDI_ARC_Q4_EXPERT_INT8 must be 0, up, down, or both")
+        if self.expert_int8 != "0" and (not PREC or PEXP or M.BTE != 32):
+            raise ValueError("Qwen4 INT8 experts require precise dense, fast experts and 32-row tiles")
+        wide_experts = os.environ.get("KINDI_ARC_Q4_BTE64", "0") == "1"
+        if wide_experts and (not PREC or PEXP or self.expert_int8 != "0"):
+            raise ValueError("Qwen4 64-row expert tiles require precise dense and BF16 expert products")
+        self.expert_pairs = 64 if wide_experts else M.BTE
+        self.moe_options = (M.MOE_OPT + " -DBTE=64").strip() if wide_experts else M.MOE_OPT
+        self.km = dev.build(M.MOE_CL, self.moe_options)
+        self.kmi = dev.build(MOEI_CL, LRF) if self.expert_int8 != "0" else None
+        self.swiglu_gather = None
+        gather = os.environ.get("KINDI_ARC_Q4_SWIGLU_GATHER", "auto")
+        auto_gather = gather == "auto" and b70 and PREC and self.expert_int8 == "0"
+        if not PEXP and self.expert_int8 not in ("down", "both") and (gather == "1" or auto_gather):
+            try:
+                self.swiglu_gather = dev.build(SWIGLU_GATHER_CL).k_swiglu_gather_b
+            except ze.ZeError:
+                if gather == "1":
+                    raise
+            if log and self.swiglu_gather is not None:
+                log("arc: Qwen4 fused BF16 expert activation gather enabled")
+        q8_override = os.environ.get("KINDI_ARC_Q4_Q8_SPLIT")
+        bf16_override = os.environ.get("KINDI_ARC_Q4_BF16_SPLIT")
+        auto_split = b70 and PREC and PDENSE
+        self.q8_split = q8_override == "1" or (q8_override is None and auto_split)
+        self.q8_pack = os.environ.get("KINDI_ARC_Q4_Q8_PACK", "0") if self.q8_split else "0"
+        if self.q8_pack not in ("0", "1", "fp16", "scale", "fp16-scale"):
+            raise ValueError("KINDI_ARC_Q4_Q8_PACK must be 0, 1, fp16, scale, or fp16-scale")
+        self.bf16_split = bf16_override == "1" or (bf16_override is None and auto_split)
+        self.q4_split_rows = 64 if os.environ.get("KINDI_ARC_Q4_SPLIT_WG64", "0") == "1" else 128
+        split_options = LRF + " -DQ4_SPLIT_SUBGROUPS=4" if self.q4_split_rows == 64 else LRF
+        block2_override = os.environ.get("KINDI_ARC_Q4_SPLIT_BLOCK2")
+        tile_override = os.environ.get("KINDI_ARC_Q4_Q8_TILE64")
+        auto_wide = (auto_split and self.q8_split and self.q4_split_rows == 128 and self.q8_pack == "0"
+                     and block2_override is None and tile_override is None)
+        hi_option = (" -DQ4_Q8_HI_ONLY=1" if self.q8_split
+                     and os.environ.get("KINDI_ARC_Q4_Q8_HI_ONLY", "0") == "1" else "")
+        split_options += hi_option
+        if block2_override == "1":
+            split_options += " -DQ4_SPLIT_BLOCK2=1"
+        self.q8_tile_tokens = 64 if self.q8_split and tile_override == "1" else 32
+        if self.q8_tile_tokens == 64:
+            split_options += " -DQ4_Q8_TOKENS=64"
+        if self.q8_pack in ("fp16", "fp16-scale"):
+            split_options += " -DQ4_Q8_PACK_HALF=1"
+        if self.q8_pack in ("scale", "fp16-scale"):
+            split_options += " -DQ4_Q8_PACK_SCALE=1"
+        if (self.q8_pack in ("fp16", "fp16-scale")
+                and os.environ.get("KINDI_ARC_Q4_Q8_WIDE_WEIGHT_LOAD", "0") == "1"):
+            split_options += " -DQ4_Q8_WIDE_WEIGHT_LOAD=1"
+        self.kq8 = None
+        if auto_wide:
+            try:
+                self.kq8 = dev.build(Q8_CL, LRF + " -DQ4_SPLIT_BLOCK2=1 -DQ4_Q8_TOKENS=64" + hi_option)
+                self.q8_tile_tokens = 64
+            except ze.ZeError:
+                pass  # Older binary sets may only contain the 32-token product.
+        if self.kq8 is None and (self.q8_split or self.bf16_split):
+            try:
+                self.kq8 = dev.build(Q8_CL, split_options)
+            except ze.ZeError:
+                if q8_override == "1" or bf16_override == "1" or self.q8_pack != "0" or split_options != LRF:
+                    raise
+                self.q8_split = self.bf16_split = False
+        self.q8_shape_products = {}
+        self.q8_shape_exact_tiles = os.environ.get("KINDI_ARC_Q4_Q8_EXACT_TILES", "0") == "1"
+        if (b70 and self.q8_pack == "fp16" and block2_override == "1" and self.q8_tile_tokens == 64
+                and self.q4_split_rows == 128 and not hi_option):
+            self._load_q8_shape_products(log)
+        auto_pack = (auto_wide and self.kq8 is not None and not hi_option
+                     and "KINDI_ARC_Q4_Q8_PACK" not in os.environ
+                     and os.environ.get("KINDI_ARC_Q4_Q8_WIDE_WEIGHT_LOAD", "0") != "1")
+        self._prompt_pack_plan = [] if auto_pack else None
+        # With at most KB complete blocks, selection keeps all of them and ignores their scores.
+        skip_prefix = os.environ.get("KINDI_ARC_Q4_QSA_SKIP_PREFIX", "0") == "1"
+        self.first_scored_pos = (self.KB + 1) * self.RA - 1 if skip_prefix else 0
+        histogram = os.environ.get("KINDI_ARC_Q4_QSA_HISTOGRAM")
+        self.qsa_topk = self.k4.k_qsa_topk
+        if histogram == "1" or (histogram is None and b70):
+            try:
+                self.qsa_topk = self.k4.k_qsa_topk_split
+            except ze.ZeError:
+                if histogram == "1":
+                    raise
+        self.qsa_score_rows = {}
+        if b70 and PREC and self.NI == 4 and os.environ.get("KINDI_ARC_Q4_QSA_SCORE_ROWS", "1") == "1":
+            for width in (1, 2):
+                try:
+                    self.qsa_score_rows[width] = dev.build(QSA_SCORE_CL, "-DSCORE_ROWS=%d" % width).k_qsa_score_rows
+                except ze.ZeError:
+                    continue
+            if log and self.qsa_score_rows:
+                log("arc: Qwen4 four-head QSA score kernels for %s rows" % sorted(self.qsa_score_rows))
 
         # the two tables that stay in the file: token rows (Q8_0) and the n-gram rows (IQ4_NL), decoded per call
         self.V = self.t["output.weight"][0][1]
         self.emb = self._table("token_embd.weight")
         self.ple_tab = self._table("per_layer_token_embd.weight") if self.ple_layers else None
+        packed_override = os.environ.get("KINDI_ARC_Q4_EMB_GPU")
+        self.ke = None
+        if packed_override == "1" or (packed_override is None and b70):
+            try:
+                self.ke = dev.build(EMB_CL)
+            except ze.ZeError:
+                if packed_override == "1":
+                    raise
         self.out = self.mat(["output.weight"])
         self.ohc = self._hc("output_hc")
         self.layers = []
@@ -232,12 +415,92 @@ class Model(M.Model):
         self.mtp = None
         self.ple_ctx = None
         self._sparse = False
+        self._try_q8_pack(chunk_override, log)
+        if (auto_split and self.kq8 is not None and self.q8_pack == "0"
+                and (q8_override is None or bf16_override is None) and not fitctx.fits_buffers(self)):
+            # Allow the original context plan whenever automatically selected scratch will not fit it.
+            self.q8_split, self.bf16_split = q8_override == "1", bf16_override == "1"
+            if not (self.q8_split or self.bf16_split):
+                self.kq8 = None
         self.ctx = fitctx.fit(self, self.ctx, log=log, name=os.path.basename(path))
+        split_queries = os.environ.get("KINDI_ARC_Q4_QSA_SPLIT_Q", "auto")
+        self.qsa_split_q = (PREC and self.kq8 is not None and self.NH == 8 * self.NKV
+                            and self.NH * self.HD <= self.HCH
+                            and (split_queries == "1" or split_queries == "auto" and b70))
+        if b70 and chunk_override is None:
+            preferred = 3072 if self.q8_split and self.bf16_split else 2048
+            fitted = fitctx.fit_prompt_chunk(self, preferred)
+            if fitted == self.prompt_chunk and preferred == 3072:
+                fitted = fitctx.fit_prompt_chunk(self, 2048)
+            self.prompt_chunk = fitted
         self._buffers()
+        self._decode_io = None
+        if (getattr(dev, "device_id", None) == 0xe223 and
+                os.environ.get("KINDI_ARC_Q4_DECODE_IO", "0") == "1"):
+            self._init_decode_io()
+        if log and self._decode_io is not None:
+            log("arc: Qwen4 single-token input and output use the recorded command list")
         self.graphs = {}
         if log:
-            log("arc: %s loaded: %.2f GB on the card in %.0f s (Qwen4: %d streams, QSA over %d positions)" % (
-                os.path.basename(path), dev.allocated / 1e9, time.time() - t0, self.HC, self.QSA))
+            if self.qsa_split_q:
+                log("arc: Qwen4 split attention reuses packed queries")
+            if self._convpf():
+                log("arc: Qwen4 parallel prompt convolution enabled")
+                if self.gdn_conv_prep is not None:
+                    log("arc: Qwen4 fused Gated DeltaNet convolution and preparation enabled")
+            log("arc: %s loaded: %.2f GB on the card in %.0f s (Qwen4: %d streams, QSA over %d positions, "
+                "prompt chunk %d, packed embeddings %s, Q8_0 split tile %d, BF16 split %s)" % (
+                    os.path.basename(path), dev.allocated / 1e9, time.time() - t0, self.HC, self.QSA, self.prompt_chunk,
+                    "on" if self.ke is not None else "off", self.q8_tile_tokens if self.q8_split else 0,
+                    "on" if self.bf16_split else "off"))
+
+    def _load_q8_shape_products(self, log):
+        if os.environ.get("KINDI_ARC_Q4_Q8_SHAPE_TILES", "1") == "0":
+            return
+        for shape, options in Q8_SHAPE_OPTIONS.items():
+            try:
+                self.q8_shape_products[shape] = self.dev.build(Q8_SHAPE_CL, options).gemmp_q80_split
+            except ze.ZeError:
+                continue  # An older binary package may omit one or both optional shapes.
+        if log and self.q8_shape_products:
+            log("arc: Qwen4 shape-specific packed Q8 prompt tiles enabled")
+
+    def _try_q8_pack(self, chunk_override, log):
+        planned, self._prompt_pack_plan = self._prompt_pack_plan, None
+        if not planned:
+            return
+        extra = sum(2 * matrix.K * ((matrix.rows + 15) // 16 * 16) for matrix, _ in planned)
+        original_chunk = self.prompt_chunk
+        if chunk_override is None:
+            self.prompt_chunk = max(original_chunk, 3072)
+        try:
+            fits = fitctx.fits_buffers(self, extra)
+        finally:
+            self.prompt_chunk = original_chunk
+        if not fits:
+            if log:
+                log("arc: FP16-packed Q8 would exceed the requested context and workspace budget")
+            return
+        try:
+            options = LRF + " -DQ4_SPLIT_BLOCK2=1 -DQ4_Q8_TOKENS=64 -DQ4_Q8_PACK_HALF=1"
+            module = self.dev.build(Q8_CL, options)
+            for matrix, names in planned:
+                matrix.pack_prompt(self.dev, [(self.raw(n), self.t[n][0][1]) for n in names], "fp16")
+        except (ze.ZeError, MemoryError):
+            for matrix, _ in planned:
+                buf = matrix.prompt_qs
+                if buf is not matrix.p["QS"]:
+                    self.dev.free(buf)
+                    matrix.nbytes -= buf.nbytes
+                    matrix.prompt_qs, matrix.prompt_rows = matrix.p["QS"], 0
+            if log:
+                log("arc: using the original Q8 prompt weights after packed Q8 setup failed")
+            return
+        self.kq8 = module
+        self.q8_pack, self.q8_tile_tokens = "fp16", 64
+        self._load_q8_shape_products(log)
+        if log:
+            log("arc: FP16-packed Q8 selected after preserving the requested context")
 
     # ---------------------------------------------------------------- loading
     def raw(self, name):
@@ -267,16 +530,21 @@ class Model(M.Model):
         for n in names:
             ne, ty = self.t[n][:2]
             if groups and groups[-1][0] == ty:
-                groups[-1][1].append((self.raw(n), ne[1]))
+                groups[-1][1].append(n)
             else:
-                groups.append((ty, [(self.raw(n), ne[1])], col))
+                groups.append((ty, [n], col))
             col += ne[1]
         K = self.t[names[0]][0][0]
-        for ty, parts, c0 in groups:
+        prompt_eligible = names != ["output.weight"] and K <= self.HCH
+        for ty, group, c0 in groups:
+            parts = [(self.raw(n), self.t[n][0][1]) for n in group]
             if ty == BF16:
                 m = MatBF(self.dev, parts, K, self.k4, self.kqb)
             elif ty == M.Q8_0:
-                m = Mat8P(self.dev, ty, parts, K)
+                pack_prompt = self.q8_pack if prompt_eligible else "0"
+                m = Mat8P(self.dev, ty, parts, K, pack_prompt=pack_prompt)
+                if self._prompt_pack_plan is not None and prompt_eligible and K % 32 == 0:
+                    self._prompt_pack_plan.append((m, group))
             else:
                 m = Q.Mat(self.dev, ty, parts, K)
             out.append((m, c0))
@@ -322,8 +590,10 @@ class Model(M.Model):
         assert ng[1] == nu[1], (ng[1], nu[1])
         assert tuple(ng[0]) == (self.H, self.FE, self.E) and tuple(nd[0]) == (self.FE, self.H, self.E)
         Lr["egu"] = M.ExpMat(self.dev, ng[1], [self.raw(p + "ffn_gate_exps.weight"),
-                                               self.raw(p + "ffn_up_exps.weight")], self.FE, self.H, self.E)
-        Lr["edn"] = M.ExpMat(self.dev, nd[1], [self.raw(p + "ffn_down_exps.weight")], self.H, self.FE, self.E)
+                                               self.raw(p + "ffn_up_exps.weight")], self.FE, self.H, self.E,
+                             self.moe_options)
+        Lr["edn"] = M.ExpMat(self.dev, nd[1], [self.raw(p + "ffn_down_exps.weight")], self.H, self.FE, self.E,
+                             self.moe_options)
         Lr["sgu"] = self.mat([p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"])
         Lr["sdn"] = self.mat([p + "ffn_down_shexp.weight"])
         if l in self.ple_layers:
@@ -337,7 +607,7 @@ class Model(M.Model):
         return Lr
 
     def _buffers(self):
-        super()._buffers()                         # the MoE engine's buffers (and the 27B engine's under them)
+        super()._buffers(swiglu_buffer=self.swiglu_gather is None)
         d, H, HCH = self.dev, self.H, self.HCH
         T = self.TB
         f = lambda n: d.alloc(4 * n)                  # noqa: E731
@@ -347,10 +617,12 @@ class Model(M.Model):
         self.xq, self.xs, self.xb = d.alloc(T * HCH), f(T * HCH // 256), d.alloc(2 * T * HCH)
         self.R4, self.hn, self.U = f(T * HCH), f(T * HCH), f(T * HCH)
         self.D, self.wr, self.yb, self.ein = f(T * (self.LR + self.HC)), f(T * self.HC), f(T * H), f(T * H)
+        self.eraw = self._embedding_buffer(self.emb, T)
         if self.ple_layers:
             P = next(Lr["ple"] for Lr in self.layers if "ple" in Lr)
             self.PK = P["K"]
             self.pein, self.kvo = f(T * self.PK), f(T * (HCH + H))
+            self.peraw = self._embedding_buffer(self.ple_tab, T * (self.PK // self.ple_tab[2]))
             self.gv, self.gvn = f(T * HCH), f(T * HCH)
             self.plest = f((self.ple_kernel - 1) * self.ple_n * HCH)
             d.fill(self.plest, 0)
@@ -371,6 +643,12 @@ class Model(M.Model):
             self.mid = f(T * self.LR)                  # the mixers' low-rank rows (fp32)
             self.sswf = f(T * self.FS)                 # the shared expert's SwiGLU rows (fp32)
             self.xgf = f(T * self.NU * max(self.H, self.FE))   # the experts' gathered fp32 rows (prompt chunks)
+        if self.kmi is not None:
+            self.exsums = d.alloc(4 * max(T * H, T * self.NU * self.FE) // 32)
+        if self.kq8 is not None:
+            self.q8_lo = d.alloc(2 * T * HCH)
+        if self.bf16_split:
+            self.bf16_lo2 = d.alloc(2 * T * HCH)
 
     def reset(self):
         super().reset()
@@ -406,7 +684,39 @@ class Model(M.Model):
                 self.k.k_quant.append(cl, ((n // 256 + 3) // 4,), (64,), [self._xa, n // 256, self.xq, self.xs])
                 m.append(cl, T, self.xq, self.xs, y, ystride, acc)
             return
-        if T > Q.TMAX:
+        if T > Q.TMAX and self.q8_split and isinstance(m, Mat8P) and m.K % 32 == 0 and m.K <= self.HCH:
+            n = T * m.K
+            self.kq8.k_q80_split.append(cl, ((n + 255) // 256,), (256,), [self._xa, n, self.xb, self.q8_lo])
+            rows = self.q4_split_rows
+            tile = self.q8_tile_tokens
+            product = self.kq8.gemmp_q80_split
+            wide_tail = self.q8_shape_exact_tiles and T in (2043, 2048)
+            if self.q8_shape_products and m.prompt_rows and (T >= 2048 or wide_tail):
+                shape = (m.rows, m.K)
+                candidate = None
+                if shape == (260, 8192):
+                    candidate = (64, 64)
+                elif shape == (8192, 256) or (T >= 3072 and shape in ((9216, 2048), (12288, 2048), (2048, 4096))):
+                    candidate = (128, 128)
+                elif self.q8_shape_exact_tiles:
+                    if wide_tail and ((not acc and shape in ((9216, 2048), (12288, 2048))) or (
+                            acc and shape == (2048, 4096))):
+                        candidate = (128, 128)
+                    elif not acc and (wide_tail or T == 3072) and shape == (8192, 2048):
+                        candidate = (128, 128)
+                if candidate in self.q8_shape_products:
+                    tile, rows = candidate
+                    product = self.q8_shape_products[candidate]
+            product.append(cl, ((T + tile - 1) // tile, (m.rows + rows - 1) // rows), (rows,),
+                [m.prompt_qs, m.prompt_d, m.rows, m.K, self.xb, self.q8_lo, T, y, ystride, acc, m.prompt_rows])
+        elif T > Q.TMAX and self.bf16_split and isinstance(m, MatBF) and m.K % 32 == 0 and m.K <= self.HCH:
+            n = T * m.K
+            self.kq8.k_bf16_split.append(cl, ((n + 255) // 256,), (256,),
+                [self._xa, n, self.xb, self.q8_lo, self.bf16_lo2])
+            rows = self.q4_split_rows
+            self.kq8.gemmp_bf16_split.append(cl, ((T + 31) // 32, (m.rows + rows - 1) // rows), (rows,),
+                [m.wp, m.rows, m.K, self.xb, self.q8_lo, self.bf16_lo2, T, y, ystride, acc])
+        elif T > Q.TMAX:
             m.pgemm(self.kp, cl, T, self._xa, y, ystride, acc)
         else:
             m.fgemv(self.kp, cl, T, self._xa, y, ystride, acc)
@@ -474,6 +784,14 @@ class Model(M.Model):
         km.k_moe_comb.append(cl, ((T * H + 255) // 256,), (256,), [self.ey, self.ewts, self.NU, self.sy, self.lg,
                                                                    self.LS, self.E, H, T, h])
 
+    def _expert_product_i8(self, cl, mat, tiles, pairs, repeats, activation, scales, out, stride):
+        n32 = pairs // repeats * (mat.K // 32)
+        self.kqm.k_sx32.append(cl, ((n32 + 255) // 256,), (256,), [activation, n32, self.exsums])
+        self.kmi.k_moe_gather_i8.append(cl, (pairs,), (128,), [self.plist, repeats, activation, mat.K, self.xg])
+        self.kmi.moe_gemmi_q4k.append(cl, (tiles, (mat.R + 127) // 128), (128,),
+            [mat.p["QS"], mat.p["HD"], mat.R, mat.K, self.tiles, self.plist, repeats, self.xg, scales,
+             self.exsums, out, stride])
+
     def _ffn_p(self, cl, Lr, T, h):
         """the MoE on the precise path: fp32 router (as always), the shared expert and the Q4_K experts on fp32 rows
         (decode: moe_q4kf; prompt chunks: the pairs sorted by expert, gathered fp32 rows, moe_gemmp_q4k)"""
@@ -492,15 +810,29 @@ class Model(M.Model):
             self._mm(cl, m, T, self.sgu.at(4 * c0), 2 * FS)
         P = T * self.NU
         if T > Q.TMAX and not PEXP:   # the fast prompt experts (moe.cl gather + bf16 products)
-            mt = (P + M.BTE - 1) // M.BTE + self.E
-            n = T * H
-            self.kqm.k_tobf16.append(cl, ((n + 255) // 256,), (256,), [self.xf, np.int64(n), self.xb])
+            mt = (P + self.expert_pairs - 1) // self.expert_pairs + self.E
             km.k_moe_tiles.append(cl, (1,), (self.E,), [self.eids, P, self.E, self.plist, self.tiles])
-            km.k_moe_gather.append(cl, (P,), (128,), [self.plist, P, self.NU, self.xb, H, self.xg])
-            eg.gemmg(cl, mt, self.tiles, self.plist, self.xg, self.egu, 2 * FE)
-            self.k.k_swiglu_b.append(cl, ((P * FE // 16 + 255) // 256,), (256,), [self.egu, FE, P, self.exb])
-            km.k_moe_gather.append(cl, (P,), (128,), [self.plist, P, 1, self.exb, FE, self.xg])
-            ed.gemmg(cl, mt, self.tiles, self.plist, self.xg, self.ey, H)
+            if self.expert_int8 in ("up", "both"):
+                nb = T * H // 256
+                self.kqm.k_quant256.append(cl, ((nb + 3) // 4,), (64,), [self.xf, nb, self.xq, self.xs])
+                self._expert_product_i8(cl, eg, mt, P, self.NU, self.xq, self.xs, self.egu, 2 * FE)
+            else:
+                n = T * H
+                self.kqm.k_tobf16.append(cl, ((n + 255) // 256,), (256,), [self.xf, np.int64(n), self.xb])
+                km.k_moe_gather.append(cl, (P,), (128,), [self.plist, P, self.NU, self.xb, H, self.xg])
+                eg.gemmg(cl, mt, self.tiles, self.plist, self.xg, self.egu, 2 * FE)
+            if self.expert_int8 in ("down", "both"):
+                nb = P * FE // 256
+                k = self.k
+                k.k_swiglu_q.append(cl, ((nb + 3) // 4,), (64,), [self.egu, FE, P, self.exq, self.exs])
+                self._expert_product_i8(cl, ed, mt, P, 1, self.exq, self.exs, self.ey, H)
+            else:
+                if self.swiglu_gather is None:
+                    self.k.k_swiglu_b.append(cl, ((P * FE // 16 + 255) // 256,), (256,), [self.egu, FE, P, self.exb])
+                    km.k_moe_gather.append(cl, (P,), (128,), [self.plist, P, 1, self.exb, FE, self.xg])
+                else:
+                    self.swiglu_gather.append(cl, (P,), (128,), [self.egu, FE, self.plist, self.xg])
+                ed.gemmg(cl, mt, self.tiles, self.plist, self.xg, self.ey, H)
         elif T > Q.TMAX:
             mt = (P + M.BTE - 1) // M.BTE + self.E
             km.k_moe_tiles.append(cl, (1,), (self.E,), [self.eids, P, self.E, self.plist, self.tiles])
@@ -526,6 +858,10 @@ class Model(M.Model):
                                                                    self.LS, self.E, H, T, h])
 
     def _hc_write(self, cl, T, h):
+        if self.hc_write4 is not None and T > Q.TMAX:
+            self.hc_write4.append(cl, ((self.H + 255) // 256, T, self.HC), (64, 1, 1),
+                                  [h, self.yb, self.wr, self.H, self.HC])
+            return
         n = T * self.HCH
         self.k4.k_hc_write.append(cl, ((n + 255) // 256,), (256,), [h, self.yb, self.wr, self.H, self.HC, T])
 
@@ -561,7 +897,8 @@ class Model(M.Model):
         koff = qoff + self.NI * self.DI
         nu = T * (self.NI + 1)
         k4.k_qsa_prep.append(cl, ((nu + 3) // 4,), (64,), [self.proj, Lr["ws"], qoff, koff, self.NI, T, Lr["iqn"],
-                                                          self.eps, self.RD, self.rope, prm, self.qi, self.RK[ai]])
+                                                          self.eps, self.RD, self.rope, prm, self.qi, self.RK[ai],
+                                                          self.first_scored_pos])
         nbt = (T + self.RA - 1) // self.RA + 1
         k4.k_qsa_bkey.append(cl, ((nbt + 3) // 4,), (64,), [self.RK[ai], Lr["ikn"], self.eps, self.RD, self.rope, prm,
                                                            T, self.RA, self.BK[ai]])
@@ -587,26 +924,41 @@ class Model(M.Model):
         ng = SCORE_DEC if dec else SCORE_PF
         if QSC8 and self.NI == 4 and not PREC:
             k4.k_qsa_score8.append(cl, (16 if dec else 8, (T + 1) // 2), (16, 1), [
-                self.qi, self.BK[ai], self.NI, T, self.RA, prm, self.sc, self.scs])
+                self.qi, self.BK[ai], self.NI, T, self.RA, prm, self.sc, self.scs, self.first_scored_pos])
         else:
-            k4.k_qsa_score.append(cl, (ng, T), (64, 1), [self.qi, self.BK[ai], self.NI, T, self.RA, prm, self.sc,
-                                                        self.scs])
-        k4.k_qsa_topk.append(cl, (T,), (256,), [self.sc, self.scs, T, self.RA, self.KB, prm, self.sel])
+            width = 2 if T >= 1024 and 2 in self.qsa_score_rows else 1
+            score = self.qsa_score_rows.get(width)
+            if score is not None:
+                score.append(cl, (ng, (T + width - 1) // width), (64, 1),
+                             [self.qi, self.BK[ai], T, self.RA, prm, self.sc, self.scs, self.first_scored_pos])
+            else:
+                k4.k_qsa_score.append(cl, (ng, T), (64, 1), [self.qi, self.BK[ai], self.NI, T, self.RA, prm, self.sc,
+                                                            self.scs, self.first_scored_pos])
+        self.qsa_topk.append(cl, (T,), (256,), [self.sc, self.scs, T, self.RA, self.KB, prm, self.sel])
         ns = NS_DEC if dec else NS_PF
         a8 = QSA8 and self.NH // self.NKV == 8
         ap = PREC and not dec and self.NH // self.NKV == 8
         prog = self.kp if ap else (self.k4l if a8 else k4)
         name = "k_qsa_attn8p" if ap else ("k_qsa_attn8" if a8 else "k_qsa_attn")
         a8 = a8 or ap
-        getattr(prog, name).append(cl, (ns, self.NKV if a8 else self.NH, T), (16, 1, 1), [
-            self.qr, self.Kc[ai], self.Vc[ai], self.sel, self.NH, self.NKV, T, self.RA, self.KB, ns, prm,
-            1.0 / np.sqrt(self.HD), self.qpart])
+        grid = (ns, self.NKV if a8 else self.NH, T)
+        scale = 1.0 / np.sqrt(self.HD)
+        if ap and self.qsa_split_q:
+            values = T * self.NH * self.HD
+            prog.k_qsa_split_q.append(cl, ((values + 255) // 256,), (256,),
+                [self.qr, values, scale, self.xb, self.q8_lo])
+            prog.k_qsa_attn8p_split.append(cl, grid, (16, 1, 1), [self.xb, self.q8_lo,
+                self.Kc[ai], self.Vc[ai], self.sel, self.NH, self.NKV, T, self.RA, self.KB, ns, prm, self.qpart])
+        else:
+            getattr(prog, name).append(cl, grid, (16, 1, 1), [
+                self.qr, self.Kc[ai], self.Vc[ai], self.sel, self.NH, self.NKV, T, self.RA, self.KB, ns, prm,
+                scale, self.qpart])
         k4.k_qsa_merge.append(cl, (T * self.NH,), (self.HD,), [self.qpart, self.proj, ws, self.NH, T, ns, self.o])
         no = self.NH * self.HD
         self._acts(cl, T, self.o, no)
         self._mm(cl, Lr["o"][0], T, h, H, acc=1)
 
-    def record(self, T, hist=False, taps=None, sparse=False):
+    def record(self, T, hist=False, taps=None, sparse=False, head=True, staged=False):
         """the model on T tokens (their rows in ein / pein, positions and ids in prm), logits + argmax (ids);
         sparse: some query sees more than QSA positions (the QSA selection); taps (a buffer [L + 1][T][HC H]): the
         streams at the start of every layer and after the last one"""
@@ -615,6 +967,13 @@ class Model(M.Model):
         self._sparse = sparse
         g = d.graph()
         cl = g.cl
+        if staged:
+            host, copies, _, _, _ = self._decode_io
+            for dst, offset, size in copies:
+                d.copy(dst, host, size, src_off=offset, cl=cl)
+        self._record_embedding(cl, self.emb, self.eraw, self.ein, T)
+        if self.ple_tab is not None:
+            self._record_embedding(cl, self.ple_tab, self.peraw, self.pein, T * (self.PK // self.ple_tab[2]))
         n = T * HCH
         self.k4.k_hc_embed.append(cl, ((n + 255) // 256,), (256,), [self.ein, self.H, self.HC, T, self.R4])
         gi = ai = 0
@@ -625,6 +984,10 @@ class Model(M.Model):
             ai, gi = (ai + 1, gi) if Lr["attn"] else (ai, gi + 1)
         if taps is not None:
             d.copy(taps, self.R4, 4 * n, dst_off=4 * self.L * n, cl=cl)
+        if not head:
+            g.end()
+            self._sparse = False
+            return g
         To, src = (T, self.R4) if T <= Q.TMAX else (1, self.R4.at(4 * (T - 1) * HCH))
         self._hc_pre(cl, self.ohc, To, src, inject=False, prompt=False)
         m, _ = self.out
@@ -633,6 +996,8 @@ class Model(M.Model):
         else:
             m.append(cl, To, self.xq, self.xs, self.logits, self.V)
         k.k_argmax.append(cl, (To,), (1024,), [self.logits, self.V, self.ids])
+        if staged:
+            d.copy(host, self.ids, 4, dst_off=8, cl=cl)
         g.end()
         self._sparse = False
         return g
@@ -642,38 +1007,103 @@ class Model(M.Model):
         return ngram_rows(ids, prev, self.ple_eos, self.ple_n, self.ple_mult, self.ple_heads, self.ple_off,
                           self.ple_size)
 
+    def _embedding_buffer(self, table, rows):
+        if table is not None and self.ke is not None and table[1] in (QQ.Q8_0, QQ.IQ4_NL):
+            return self.dev.alloc(rows * table[0].shape[1])
+        return None
+
+    def _record_embedding(self, cl, table, raw, out, rows):
+        if raw is not None:
+            n = rows * table[2]
+            self.ke.k_q4_embedding.append(cl, ((n + 255) // 256,), (256,),
+                                          [raw, n, int(table[1] == QQ.IQ4_NL), out])
+
+    def _upload_embedding(self, table, ids, raw, out):
+        if raw is None:
+            self.dev.upload(out, self._rows(table, ids))
+        else:
+            index = np.asarray(ids, np.int64).reshape(-1)
+            self.dev.upload(raw, table[0][index])
+
     def _upload_rows(self, ids):
         """the token rows (ein) and the n-gram rows (pein) of ids at the current position"""
-        d = self.dev
-        d.upload(self.ein, np.ascontiguousarray(self._rows(self.emb, ids), np.float32))
+        self._upload_embedding(self.emb, ids, self.eraw, self.ein)
         if self.ple_tab is not None:
             r = self.ple_rows(ids, self.ple_ctx)
-            e = self._rows(self.ple_tab, r.reshape(-1)).reshape(len(ids), -1)
-            d.upload(self.pein, np.ascontiguousarray(e, np.float32))
+            self._upload_embedding(self.ple_tab, r, self.peraw, self.pein)
+
+    def _init_decode_io(self):
+        if self.eraw is None or (self.ple_tab is not None and self.peraw is None):
+            return
+        upload = [(self.eraw, self.emb[0].shape[1])]
+        if self.ple_tab is not None:
+            ple_rows = self.PK // self.ple_tab[2]
+            upload.append((self.peraw, ple_rows * self.ple_tab[0].shape[1]))
+        copies = [(self.prm, 0, 8)]
+        size = 64
+        for buf, length in upload:
+            copies.append((buf, size, length))
+            size += (length + 63) & ~63
+        try:
+            host = self.dev.alloc_host(size)
+        except ze.ZeError:
+            return
+        data = np.ctypeslib.as_array((ctypes.c_uint8 * size).from_address(host.ptr))
+        params = data[:8].view(np.int32)
+        top = data[8:12].view(np.int32)
+        rows = [data[offset:offset + length] for _, offset, length in copies[1:]]
+        self._decode_io = host, copies, params, top, rows
+
+    def _stage_decode_io(self, tok):
+        _, _, params, _, rows = self._decode_io
+        params[:] = self.pos, tok
+        rows[0][:] = self.emb[0][tok]
+        if self.ple_tab is not None:
+            ids = self.ple_rows([tok], self.ple_ctx).reshape(-1)
+            rows[1][:] = self.ple_tab[0][ids].reshape(-1)
 
     def _advance(self, ids):
         n = self.ple_n - 1
         prev = [int(v) for v in self.ple_ctx] if self.ple_ctx is not None else [self.ple_eos] * n
         self.ple_ctx = np.asarray((prev + [int(v) for v in ids])[-n:], np.int64)
 
-    def forward(self, ids, logits=False, hist=False):
+    def forward(self, ids, logits=False, hist=False, head=True):
         """run tokens ids (at most TP) at the current position; returns their argmax ids (and the logits)"""
         T = len(ids)
-        assert 1 <= T <= Q.TP and not hist
+        assert 1 <= T <= self.prompt_chunk and not hist
         if self.pos + T > self.ctx:
             raise ValueError("context full")
         sparse = PREC or self.pos + T > self.QSA
-        self._upload_rows(ids)
-        g = self.graph(("main", T, False, sparse), lambda: self.record(T, sparse=sparse))
-        self.dev.upload(self.prm, np.asarray([self.pos] + list(ids), np.int32))
+        staged = T == 1 and head and self._decode_io is not None
+        if staged:
+            self._stage_decode_io(ids[0])
+        else:
+            self._upload_rows(ids)
+        g = self.graph(("main", T, False, sparse, head, staged),
+                       lambda: self.record(T, sparse=sparse, head=head, staged=staged))
+        if not staged:
+            self.dev.upload(self.prm, np.asarray([self.pos] + list(ids), np.int32))
         g.run()
         self.pos += T
         self._advance(ids)
+        if not head:
+            return None
         To = T if T <= Q.TMAX else 1
-        top = self.dev.download(self.ids, np.int32, To)
+        top = self._decode_io[3].copy() if staged else self.dev.download(self.ids, np.int32, To)
         if logits:
             return top, self.dev.download(self.logits, np.float32, To * self.V).reshape(To, self.V)
         return top
+
+    def prefill(self, ids, logits_last=False, kd=0, *, head_last=True):
+        """Read the prompt and optionally compute its final chunk's output."""
+        out = None
+        for i in range(0, len(ids), self.prompt_chunk):
+            last = head_last and i + self.prompt_chunk >= len(ids)
+            out = self.forward(ids[i:i + self.prompt_chunk], logits=logits_last and last, head=last)
+        return out
+
+    def prefill_body(self, ids):
+        self.prefill(ids, head_last=False)
 
     def taps(self, ids):
         """the streams [L + 1, T, HC H] of tokens ids from position 0 (a debugging aid; T <= TP)"""

@@ -207,6 +207,11 @@ class Kindi(object):
             self.variant = "nanbeige"
             self.nanbeige = NanbeigeBackend(man, cfg, log=log)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_dense":         # Llama 3.x, Qwen2, Qwen3 (kindi/dense_gen.py)
+            from .dense_gen import DenseBackend
+            self.variant = "dense"
+            self.nanbeige = DenseBackend(man, cfg, log=log)       # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_kq":            # BPE models on the Nanbeige kernels (MiniCPM5, LFM3)
             from .kq_gen import KQBackend
             self.variant = "kq"
@@ -230,6 +235,11 @@ class Kindi(object):
             from .arc.backend import ArcBackend
             self.variant = "arc"
             self.nanbeige = ArcBackend(man, cfg, log=log)         # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_vulkan":        # Ternary-Bonsai on the Vulkan engine (experimental)
+            from .vk.backend import VulkanBackend
+            self.variant = "vulkan"
+            self.nanbeige = VulkanBackend(man, cfg, log=log)      # (the backend interface of Lightning's)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_arc_inkling":   # Inkling 2 Mini on the Intel Arc engine (kindi/arc/inkling.py)
             from .arc.inkserve import backend as arc_inkling

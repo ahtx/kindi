@@ -52,16 +52,24 @@ void ma_cache_exclude(ma_cache* c, int l, int e) {
 void ma_cache_exclude_layer(ma_cache* c, int l) {
     for (int e = 0; e < c->ne; e++) ma_cache_exclude(c, l, e);
 }
+int ma_cache_seed_at(ma_cache* c, int slot, int layer, int expert) {
+    if (slot < 0 || slot >= c->nslot || c->owner[slot] >= 0 ||
+        layer < 0 || layer >= c->nl || expert < 0 || expert >= c->ne) return 0;
+    const int key = layer * c->ne + expert;
+    if (c->state[key]) return 0;
+    c->owner[slot] = key;
+    c->ready[slot] = 1;
+    c->slot_of[key] = slot;
+    c->state[key] = 1;
+    return 1;
+}
+
 int ma_cache_seed(ma_cache* c, const int* layer, const int* expert, int n) {
     int s = 0;
     for (int i = 0; i < n && s < c->nslot; i++) {
-        if (layer[i] < 0 || layer[i] >= c->nl || expert[i] < 0 || expert[i] >= c->ne) continue;
-        const int k = layer[i] * c->ne + expert[i];
-        if (c->state[k]) continue;
         while (s < c->nslot && c->owner[s] >= 0) s++;
         if (s == c->nslot) break;
-        c->owner[s] = k; c->ready[s] = 1; c->slot_of[k] = s; c->state[k] = 1;
-        s++;
+        s += ma_cache_seed_at(c, s, layer[i], expert[i]);
     }
     int filled = 0;
     for (int i = 0; i < c->nslot; i++) filled += c->owner[i] >= 0;

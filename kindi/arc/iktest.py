@@ -335,8 +335,19 @@ def run(d, fake=False):
         fails.append("route_ids")
     check("route_w", dl(rw, T * NU).reshape(T, NU), A["r_w"], 1e-5)
     hb = dev.alloc(4 * P * R.FF)
-    go(lambda cl: k.ik_situ.append(cl, ((P * R.FF + 255) // 256,), (256,), [up(A["s_gu"]), R.FF, P, hb]))
+    gu = up(A["s_gu"])
+    go(lambda cl: k.ik_situ.append(cl, ((P * R.FF + 255) // 256,), (256,), [gu, R.FF, P, hb]))
     check("situ", dl(hb, P * R.FF).reshape(P, R.FF), A["s_want"], 1e-5)
+    order = up(np.arange(P - 1, -1, -1, dtype=np.int32))
+    converted, control, fused = [dev.alloc(2 * P * R.FF) for _ in range(3)]
+    go(lambda cl: (k.ik_tobf16.append(cl, ((P * R.FF + 255) // 256,), (256,),
+                                    [hb, np.int64(P * R.FF), converted]),
+                   k.k_moe_gather.append(cl, (P,), (128,), [order, P, 1, converted, R.FF, control])))
+    go(lambda cl: k.ik_situ_bf16_gather.append(cl, (P,), (128,), [gu, R.FF, order, fused]))
+    same = np.array_equal(dl(control, P * R.FF, np.uint16), dl(fused, P * R.FF, np.uint16))
+    print(json.dumps(dict(test="situ_bf16_gather", ok=same)), flush=True)
+    if not same:
+        fails.append("situ_bf16_gather")
     # attention (full and sliding-window layouts of the same keys: the window covers them all at P = 300)
     Pk = A["a_K0"].shape[0]
     prm = up(np.asarray([Pk] + [0] * T, np.int32))

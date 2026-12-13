@@ -269,7 +269,7 @@ class Model(object):
 
     def _buffers(self):
         d, H = self.dev, self.H
-        T = (max(TP, TMAX) + 31) // 32 * 32
+        T = (max(getattr(self, "prompt_chunk", TP), TMAX) + 31) // 32 * 32
         f = lambda n: d.alloc(4 * n)                  # noqa: E731
         wide = max(self.F, 2 * H, self.NV * self.DV, self.NH * self.HD)
         self.prm, self.prm2 = d.alloc(4 * (T + 8)), d.alloc(4 * (T + 8))
@@ -483,18 +483,27 @@ class Model(object):
             no = self.NH * self.HD
         else:
             C, NVDV = self.C, self.NV * self.DV
-            if self._convpf() and T > TMAX and not hist:
-                self.kg.k_conv_pf.append(cl, ((C + 255) // 256, T), (256, 1), [self.proj, ws, C, T, self.cs[gi],
-                                                                                    Lr["cw"], self.conv])
+            parallel_conv = self._convpf() and T > TMAX and not hist
+            fused_prep = getattr(self, "gdn_conv_prep", None) if parallel_conv and GDN_SCAN else None
+            if parallel_conv:
+                if fused_prep is not None:
+                    units = T * (2 * self.NK + self.NV + 1)
+                    fused_prep.append(cl, ((units + 3) // 4,), (64,), [
+                        self.proj, ws, C, T, self.cs[gi], Lr["cw"], C + NVDV, C + NVDV + self.NV,
+                        Lr["ssm_a"], Lr["dtb"], self.NK, self.NV, self.conv, self.qn, self.kn, self.bt, self.eg])
+                else:
+                    self.kg.k_conv_pf.append(cl, ((C + 255) // 256, T), (256, 1), [
+                        self.proj, ws, C, T, self.cs[gi], Lr["cw"], self.conv])
                 self.kg.k_conv_state.append(cl, ((C + 255) // 256,), (256,), [self.proj, ws, C, T, self.cs[gi]])
             else:
                 k.k_gdn_conv.append(cl, ((C + 255) // 256,), (256,), [self.proj, ws, C, T, self.cs[gi], Lr["cw"],
                                                                       self.conv, self.csh[gi] if hist else None])
             if GDN_SCAN:
-                nu = T * 2 * self.NK + T
-                self.kg.k_gdn_prep.append(cl, ((nu + 3) // 4,), (64,), [
-                    self.conv, C, self.proj, ws, C + NVDV, C + NVDV + self.NV, Lr["ssm_a"], Lr["dtb"], self.NK,
-                    self.NV, T, self.qn, self.kn, self.bt, self.eg])
+                if fused_prep is None:
+                    nu = T * 2 * self.NK + T
+                    self.kg.k_gdn_prep.append(cl, ((nu + 3) // 4,), (64,), [
+                        self.conv, C, self.proj, ws, C + NVDV, C + NVDV + self.NV, Lr["ssm_a"], Lr["dtb"], self.NK,
+                        self.NV, T, self.qn, self.kn, self.bt, self.eg])
                 self.kg.k_gdn_scan.append(cl, (self.NV,), (self.DV,), [
                     self.conv, C, self.qn, self.kn, self.bt, self.eg, self.NK, self.NV, T, self.S[gi], self.oraw,
                     self.Sh[gi] if hist else None])

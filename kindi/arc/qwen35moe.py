@@ -104,7 +104,7 @@ class ExpMat(object):
     """the routed experts of one layer and one matrix kind: gate | up (2 F rows per expert, K = H) or down (H rows
     per expert, K = F); planes stacked by expert"""
 
-    def __init__(self, dev, ty, raws, rows, K, E):
+    def __init__(self, dev, ty, raws, rows, K, E, moe_options=MOE_OPT):
         self.ty, self.R, self.K, self.E = ty, rows * len(raws), K, E
         pl = [mplanes(ty, raw, rows * E, K) for raw in raws]
         out = {}
@@ -113,7 +113,7 @@ class ExpMat(object):
             out[k] = np.ascontiguousarray(np.concatenate(per, axis=1)).reshape(-1)
         self.p = {k: dev.to_dev(v) for k, v in out.items()}
         self.nbytes = sum(b.nbytes for b in self.p.values())
-        self.km = dev.build(MOE_CL, MOE_OPT)
+        self.km = dev.build(MOE_CL, moe_options)
 
     def append(self, cl, P, ids, xr, xq, xs, y, ystride, rpw=4):
         name = {KQ.Q4_K: "moe_q4k", KQ.Q6_K: "moe_q6k", Q8_0: "moe_q80"}[self.ty]
@@ -258,9 +258,9 @@ class Model(Q.Model):
         Lr["sdn"] = self.mat([p + "ffn_down_shexp.weight"])
         return Lr
 
-    def _buffers(self):
+    def _buffers(self, *, swiglu_buffer=True):
         d = self.dev
-        T = (max(Q.TP, Q.TMAX) + 31) // 32 * 32
+        T = (max(getattr(self, "prompt_chunk", Q.TP), Q.TMAX) + 31) // 32 * 32
         self.TB = T
         f = lambda n: d.alloc(4 * n)                  # noqa: E731
         P = T * self.NU
@@ -270,7 +270,7 @@ class Model(Q.Model):
         self.xf = f(T * self.H)
         self.egu = f(P * 2 * self.FE)
         self.exq, self.exs = d.alloc(P * self.FE), f(P * self.FE // 256)
-        self.exb = d.alloc(2 * P * self.FE)
+        self.exb = d.alloc(2 * P * self.FE) if swiglu_buffer else None
         self.xg = d.alloc(2 * P * max(self.H, self.FE))
         self.maxtiles = (P + BTE - 1) // BTE + self.E
         self.plist, self.tiles = d.alloc(4 * P), d.alloc(4 * (4 + 4 * self.maxtiles))

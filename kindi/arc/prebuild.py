@@ -20,6 +20,27 @@ LRF = "-ze-opt-large-register-file"
 def modules(maxq):
     """(file, options) of every module the engine, probe and kernel tests build"""
     out = [("kq.cl", ""), ("kq.cl", LRF), ("attn.cl", LRF), ("gdn.cl", LRF), ("ternary.cl", LRF), ("qwen4.cl", ""), ("qwen4.cl", LRF), ("qwen4p.cl", LRF)]
+    out += [(name, "") for name in ("qwen4_embed.cl", "qwen_swiglu_gather.cl", "qwen4_hc_write.cl")]
+    out += [("qsa_score_rows.cl", "-DSCORE_ROWS=%d" % width) for width in (1, 2)]
+    out += [("moe.cl", ""), ("moe.cl", LRF), ("moei.cl", LRF)]
+    out.append(("qwen4q8.cl", LRF))
+    out.append(("qwen4q8.cl", LRF + " -DQ4_SPLIT_SUBGROUPS=4"))
+    out.append(("qwen4q8.cl", LRF + " -DQ4_SPLIT_BLOCK2=1"))
+    out.append(("qwen4q8.cl", LRF + " -DQ4_SPLIT_SUBGROUPS=4 -DQ4_SPLIT_BLOCK2=1"))
+    out += [("qwen4q8.cl", LRF + options + " -DQ4_Q8_TOKENS=64") for options in ("", " -DQ4_SPLIT_BLOCK2=1")]
+    out.append(("qwen4q8.cl", LRF + " -DQ4_SPLIT_BLOCK2=1 -DQ4_Q8_TOKENS=64 -DQ4_Q8_PACK_HALF=1"))
+    from kindi.arc.qwen4 import Q8_SHAPE_CL, Q8_SHAPE_OPTIONS
+    out += [(os.path.basename(Q8_SHAPE_CL), options) for options in Q8_SHAPE_OPTIONS.values()]
+    out += [("inkling.cl", options) for options in ("", "-DBTE=64")]
+    out += [(name, "") for name in ("ikhead.cl", "ikconv.cl")]
+    out += [("ikattn.cl", LRF + options) for options in ("", " -DIK_BLOCK_KEYS=1",
+                                                        " -DIK_BLOCK_KEYS=1 -DIK_BLOCK_VALUES=1")]
+    out.append(("ink_nvdecode.cl", ""))
+    out.append(("ink_nvdecode.cl", "-DIK_NV_PACKED_FP4=1"))
+    out += [("ink_nvprompt.cl", options) for options in ("", "-DBTE=64")]
+    out += [("ikattn_xmx.cl", LRF + options) for options in ("", " -DIK_BLOCK_VALUES=1",
+                                                            " -DIK_XMX_VALUES=1",
+                                                            " -DIK_XMX_VALUES=1 -DIK_BLOCK_VALUES=1")]
     from kindi.arc.qwen35 import attn_options
     out += [("attn.cl", attn_options(False, 128, 32, fx)) for fx in ("FA_ILP=1", "FA_ILP=1+FA_NATIVE", "FA_PIPE=1",
                                                                        "FA_PIPE=1+FA_NATIVE", "FA_NATIVE")]

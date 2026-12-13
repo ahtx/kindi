@@ -1,4 +1,4 @@
-"""kindi route: one OpenAI endpoint in front of every server of the plan (docs/dev/F6-PLACEMENT.md section 7).
+"""kindi route: one OpenAI endpoint in front of every server of the plan (docs/INSTALL.md).
 
   kindi route [--plan ~/.kindi/plan.json] [--host 127.0.0.1] [--port 8090] [--api-key K]
   kindi route --to bonsai2-27b=http://127.0.0.1:8093 --to deepseek-v4.1-flash=http://127.0.0.1:8101

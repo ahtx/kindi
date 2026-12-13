@@ -556,8 +556,8 @@ class Model(object):
         if n != self.ring_bytes:
             self.rings.clear()
             self.ring_bytes = n
-        buf = np.zeros(n, np.uint8)
-        if lib().dsv_ring_save(buf.ctypes.data):
+        buf = self.capture_ring(n)
+        if buf is None:
             return
         self.rings[p] = (self._ckpt_key(self.hist[:p]), buf)
         self.ring_stats["saved"] += 1
@@ -580,14 +580,27 @@ class Model(object):
             best = max([q for q in self.rings if q < best] or [0])
         return 0
 
+    def capture_ring(self, size=None):
+        """Capture the overwritten rows of the current GPU context, including the active drafter."""
+        n = int(lib().dsv_ring_size()) if size is None else size
+        if n <= 0:
+            return None
+        buf = np.zeros(n, np.uint8)
+        return None if lib().dsv_ring_save(buf.ctypes.data) else buf
+
+    def restore_ring(self, pos, buf):
+        """Restore captured rows while the caller still owns the matching compressed KV prefix."""
+        if buf.size != int(lib().dsv_ring_size()):
+            raise RuntimeError("dsv41: ring checkpoint of another size")
+        if lib().dsv_ring_load(pos, buf.ctypes.data):
+            raise RuntimeError("dsv41: ring checkpoint restore failed")
+        del self.hist[pos:]
+        self._ring_drop_after(pos)
+        self._aligned_upto = min(getattr(self, "_aligned_upto", 0), pos)
+
     def ring_restore(self, q):
         """back to ring checkpoint q (from ring_lookup): positions 0 .. q - 1 as they were"""
-        if self.rings[q][1].size != int(lib().dsv_ring_size()):
-            raise RuntimeError("dsv41: ring checkpoint of another size")
-        if lib().dsv_ring_load(q, self.rings[q][1].ctypes.data):
-            raise RuntimeError("dsv41: ring checkpoint restore failed")
-        del self.hist[q:]
-        self._ring_drop_after(q)
+        self.restore_ring(q, self.rings[q][1])
         self._aligned_upto = q                            # (ring checkpoints sit at ends of full-read chunk spans)
         self.ring_stats["restored"] += 1
 

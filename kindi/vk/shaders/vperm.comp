@@ -1,0 +1,14 @@
+/* vperm.comp - the GDN output in the grouped v-head order the Bonsai files' ssm_out expects (when NV > NK): position
+   e = head grp, dim hd reads head grp / rep + NK (grp % rep) of the engine's order (rep = NV / NK).
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) buffer YB { float y[]; };
+layout(push_constant) uniform P { int NV; int NK; int HK; } p;
+void main() {
+    const int i = int(gl_GlobalInvocationID.x), n = p.NV * p.HK;
+    if (i >= n) return;
+    const int rep = p.NV / p.NK, hd = i % p.HK, grp = i / p.HK;
+    y[i] = x[hd + p.HK * (grp / rep + p.NK * (grp % rep))];
+}

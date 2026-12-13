@@ -145,7 +145,7 @@ def _windows_cores():
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command",
                               "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum"],
-                             capture_output=True, text=True, timeout=20).stdout.strip()
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=20).stdout.strip()
         return int(out) if out.isdigit() and int(out) > 0 else None
     except Exception:  # noqa: BLE001 - WMI is optional
         return None
@@ -263,7 +263,7 @@ def _darwin_perf_cores():
         return None
     for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
         try:
-            out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5).stdout.strip()
+            out = subprocess.run(["sysctl", "-n", key], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=5).stdout.strip()
             if out.isdigit() and int(out) > 0:
                 return int(out)
         except Exception:  # noqa: BLE001 - sysctl is optional

@@ -11,7 +11,7 @@ import os
 TRUE = ("1", "true", "yes", "on")
 
 # One entry per setting. engine: which server reads it. env/value: what turbo sets when the variable is not set.
-# speed / delta: measured (docs/TURBO.md, docs/dev/bench-0.8.0/MATRIX.md), not estimated.
+# speed / delta: measured (docs/TURBO.md), not estimated.
 SETTINGS = [
     dict(engine="deepseek", env="KINDI_SPLIT_CARD", value="16",
          what="16 streamed prompt experts per layer on the main card (default 12)",

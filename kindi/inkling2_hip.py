@@ -88,8 +88,8 @@ def _agent_gfx(i):
     """the i-th GPU agent's gfx name (rocm_agent_enumerator; the CPU agent is gfx000)"""
     import subprocess
     try:
-        names = subprocess.run([os.path.join(_rocm(), "bin", "rocm_agent_enumerator"), "-name"], capture_output=True,
-                               text=True, timeout=30).stdout.split()
+        names = subprocess.run([os.path.join(_rocm(), "bin", "rocm_agent_enumerator"), "-name"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=30).stdout.split()
     except (OSError, subprocess.SubprocessError):
         names = []
     gpus = [n for n in names if n.startswith("gfx") and n != "gfx000"]

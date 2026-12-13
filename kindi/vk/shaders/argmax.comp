@@ -1,0 +1,27 @@
+/* argmax.comp - greedy pick of logits [V] (lowest index on ties) -> ids[prm[4]] (the step counter). One work-group. Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#define WG 512
+layout(local_size_x = WG) in;
+layout(std430, binding = 0) readonly buffer LB { float lg[]; };
+layout(std430, binding = 1) buffer IDS { int ids[]; };
+layout(std430, binding = 2) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform P { int V; } p;
+shared float bv[WG];
+shared int bx[WG];
+void main() {
+    const int i = int(gl_LocalInvocationID.x);
+    float b = -3.0e38;
+    int bi = 0x7fffffff;
+    for (int k = i; k < p.V; k += WG) { const float v = lg[k]; if (v > b) { b = v; bi = k; } }
+    bv[i] = b; bx[i] = bi;
+    barrier();
+    for (int s = WG / 2; s > 0; s >>= 1) {
+        if (i < s) {
+            const float v2 = bv[i + s]; const int x2 = bx[i + s];
+            if (v2 > bv[i] || (v2 == bv[i] && x2 < bx[i])) { bv[i] = v2; bx[i] = x2; }
+        }
+        barrier();
+    }
+    if (i == 0) ids[prm[4]] = bx[0];
+}

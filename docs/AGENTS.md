@@ -8,6 +8,61 @@ Kindi is an OpenAI-compatible endpoint. Use these values:
 
 For tool calls, Kindi uses the standard `tools` / `tool_calls` fields.
 
+## Connect a coding agent: kindi connect
+
+`kindi connect AGENT` points a coding agent at the running Kindi server. It reads the model id and the context size
+from the server (`/health` and `/v1/models`) and writes them, with the base URL and an output limit, into the agent's
+own config file:
+
+```sh
+kindi connect                     # the agents on this computer, and whether each one uses Kindi
+kindi connect opencode --dry-run  # show the change without writing it
+kindi connect opencode            # write it
+kindi connect --undo opencode     # put the old file back
+```
+
+The agents are `opencode`, `claude` (Claude Code), `codex` (Codex CLI), `pi`, `hermes` (Hermes Agent) and `openclaw`.
+Run the command on the computer where the agent runs. With Kindi in a container, run `python3 -m kindi connect AGENT`
+from the Kindi source folder on the host (the installer keeps it in `~/.kindi/src-VERSION`); the module needs only
+the Python standard library.
+
+| Agent | File | What `kindi connect` sets |
+|---|---|---|
+| OpenCode | `~/.config/opencode/opencode.json` (or `.jsonc`; `$XDG_CONFIG_HOME`) | the provider `kindi` (OpenAI-compatible) with the model's `limit.context` and `limit.output`, and `model: "kindi/MODEL"` |
+| Claude Code | `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR`) | in `env`: `ANTHROPIC_BASE_URL` (Kindi's `/v1/messages`), the model for `ANTHROPIC_MODEL`, the opus, sonnet and haiku aliases and the subagents, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` |
+| Codex CLI | `~/.codex/config.toml` (`$CODEX_HOME`) | `[model_providers.kindi]` on the Responses API, `model`, `model_provider`, `model_context_window`, `web_search = "disabled"` and `[agents] enabled = false` |
+| pi | `~/.pi/agent/models.json` and `settings.json` (`$PI_CODING_AGENT_DIR`) | the provider `kindi` (the same entry that the installer prints), `defaultProvider` and `defaultModel` |
+| Hermes Agent | `config.yaml` in `~/.hermes` (Windows: `%LOCALAPPDATA%\hermes`; `$HERMES_HOME`) | in `model:`: `provider: custom`, `base_url`, `default` and `context_length` |
+| OpenClaw | `~/.openclaw/openclaw.json` (`$OPENCLAW_CONFIG_PATH`, `$OPENCLAW_STATE_DIR`) | `models.providers.kindi` and `agents.defaults.model.primary: "kindi/MODEL"` (and an allowlist entry when `agents.defaults.models` is set) |
+
+How it works:
+
+- **Only the keys that point the agent at Kindi change.** Other providers, settings, comments and TOML tables stay as
+  they were. Running the command again with the same server changes nothing.
+- **A backup of each file.** Before it writes, the command copies the file to `FILE.kindi-YYYYmmdd-HHMMSS.bak` (or
+  records `FILE.kindi-...none` when there was no file), and it prints the difference. Values of keys and tokens in
+  the difference are hidden.
+- **`--undo AGENT`** puts back the newest backup. The current file is kept as a backup of its own, so an undo can be
+  undone. A file that did not exist before is removed.
+- **JSONC and JSON5 files** (OpenCode, OpenClaw) are written back as plain JSON. The command says so, and the backup
+  keeps the comments.
+- **The limits.** The context is the server's `ctx`. The output limit is a third of the context, at most 8,192 tokens
+  (24,576 -> 8,192; 4,096 -> 1,280). `--model`, `--ctx` and `--output` change them, and `--url` chooses the server.
+  Without `--url` the command tries the configured `host` and `port`, then the ports of the installer's servers.
+- **Codex CLI and Hermes Agent send no output limit**, so the server's `max_tokens` (default 1,024) caps each reply.
+  For these agents, start the server with `KINDI_MAX_TOKENS=8192` (or `max_tokens = 8192` in `kindi.conf`).
+- **Hermes Agent needs a context of at least 64,000 tokens.** The command writes the server's context and says when it
+  is smaller.
+- **Codex CLI** uses the Responses API (`/v1/responses`). Its hosted web search tool and its sub-agent tools are
+  turned off, because Kindi runs only function tools.
+
+**A server with an API key.** The command never writes a key into a file. When the server answers `/v1/models` with
+401, each agent reads the key from an environment variable: `KINDI_API_KEY` (choose another name with `--key-env`) for
+OpenCode, Codex CLI, pi, Hermes Agent and OpenClaw, and `ANTHROPIC_AUTH_TOKEN` for Claude Code. The command names the
+variable and says whether it is set. Set it to the server's `api_key` in the environment that starts the agent, for
+example `export KINDI_API_KEY=...`. OpenClaw stops at start when the variable is not set. Without a server key,
+Claude Code gets the placeholder token `kindi`, so it does not send your Anthropic credentials to the server.
+
 ## What to set in any client
 
 1. **Context window: 24,576 tokens** (or your `ctx`). Clients that summarise old turns ("compaction") should do it

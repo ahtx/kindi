@@ -4,6 +4,11 @@ Kindi's defaults are the fastest settings that give the same output as its exact
 
 Turn it on with `kindi serve --turbo`, `KINDI_TURBO=1`, or `turbo = true` in the config. For DeepSeek, add `--turbo` to the `kindi.dsv41_server` command. A setting's own environment variable always overrides turbo. `kindi turbo` (or `kindi serve --turbo --explain`) prints this table. At startup, `--turbo` logs one line for each setting it turns on.
 
+The figures below are historical Kindi 0.8 measurements. The
+[Kindi 1.1 agent-prompt results](SPEED-1.1.md) report the current DeepSeek
+profile at 8,192 prompt tokens, with 32 streamed experts and device-side
+expert summation.
+
 | Model and hardware | Setting | Speed, normal to turbo | Greedy tokens | Seeded sampled replies | `kindi verify`, normal and turbo |
 |---|---|---|---|---|---|
 | DeepSeek V4.1 Flash 1017 UD-Q4_K_XL, RTX 3060 12 GB main card + Quadro M4000 8 GB, dual Xeon E5-2673 v4 | `KINDI_SPLIT_CARD=16` (16 streamed prompt experts per layer on the main card, default 12) | Read 90.7 to 96.0 tokens/s at 4,284 prompt tokens and 92.7 to 97.2 at 13,779. Write unchanged. | Identical at 579, 4,284 and 13,779 prompt tokens | Identical at 4,284 tokens. Different at 13,779 tokens. | PASS, 1,266 of 1,280 top-1 (98.91%), in both modes |

@@ -1,0 +1,267 @@
+"""Generic dense-transformer reference for standard GGUF files (1.1 dense families): Llama (and Mistral, which GGUF
+stores as "llama"), Qwen2 and Qwen3. fp32 PyTorch on the CPU or a card; the weights are the file's own blocks decoded
+by kindi/qwen4exp_quant.py (Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32).
+
+This is the correctness oracle of the card engine for these families: the card engine's logits are compared against
+it, and it is itself compared against Hugging Face transformers (tests/dense_parity.py). It is not a speed path.
+
+One layer of every family here: pre-norm RMS, grouped-query attention (rotary on the first rope_dim dims of each
+head), optional q/k bias (Qwen2) or per-head q/k RMS norm (Qwen3), SwiGLU, residual; final RMS norm and an output
+matrix (tied to the token table when the file has none). The families differ in:
+  llama   rotary on adjacent pairs ("norm": the file's q/k rows are stored permuted for it), no bias, no q/k norm;
+          Llama 3.x scales the rotary frequencies with the tensor rope_freqs.weight (divide by factor)
+  qwen2   rotary on split halves ("neox"), q/k/v bias
+  qwen3   rotary on split halves, q/k per-head RMS norm (attn_q_norm / attn_k_norm), head size from key_length
+Spec: the model cards and Hugging Face configs of the families; the GGUF metadata keys of the published format."""
+import math
+import os
+
+import numpy as np
+
+import torch
+import torch.nn.functional as F
+
+from kindi import qwen4exp_ref as R
+
+FAMILIES = {
+    "llama": dict(rope="norm", bias=False, qk_norm=False),
+    "qwen2": dict(rope="neox", bias=True, qk_norm=False),
+    "qwen3": dict(rope="neox", bias=False, qk_norm=True),
+    # Gemma: embeddings scaled by sqrt(n_embd), GELU (tanh) gate, a norm after the attention and after the FFN output
+    # (weights stored with the +1 of Gemma's norm already added), the attention scale 1/sqrt(head size); windows:
+    # gemma2 every other layer (the even ones), gemma3 five of six (the sixth is global, with the file's rope base;
+    # the others use base 10000)
+    # Phi-3: one fused attn_qkv matrix (q, k, v rows) and one fused ffn_up (gate rows, then up rows); rotary on split halves
+    "phi3": dict(rope="neox", bias=False, qk_norm=False),
+    "gemma2": dict(rope="neox", bias=False, qk_norm=False, gemma=True, window="even"),
+    "gemma3": dict(rope="neox", bias=False, qk_norm=True, gemma=True, window="pattern"),
+}
+
+
+def supported(arch):
+    return arch in FAMILIES
+
+
+class DenseRef(object):
+    def __init__(self, path, device="cpu", wdtype=None, quant=None, keep=True):
+        """wdtype: the dtype the matrices are held in (fp32 on the CPU; fp16 on a card halves the memory: the products
+        then read fp16 weights and give fp32 sums, the residual stream stays fp32).
+        quant: keep Q8_0 / Q4_K / Q6_K matrices as the file's blocks on the card (kindi/dense_q.py); None = when their
+        fp16 size would take more than 55% of the card's free memory (KINDI_DENSE_QUANT=1 / 0 forces it).
+        keep=False: decode a matrix at each use and keep nothing (the CPU reference of a model that does not fit RAM)"""
+        self.w = W = R.Weights(path, ())
+        kv = self.kv = W.kv
+        a = self.arch = kv["general.architecture"]
+        if a not in FAMILIES:
+            raise ValueError("dense_ref: architecture %r is not supported (have %s)" % (a, ", ".join(sorted(FAMILIES))))
+        fam = FAMILIES[a]
+        g = lambda k, d=None: kv.get("%s.%s" % (a, k), d)     # noqa: E731
+        self.dev = torch.device(device)
+        self.qcache = {}
+        self.sdpa = False          # (the fused attention was not faster for the prompt chunks of 512: kept as an option)
+        self.kvdt = torch.float16 if self.dev.type == "cuda" else torch.float32       # K/V rows: fp16 on a card, fp32 in the CPU reference
+        self.wdt = wdtype or (torch.float32 if self.dev.type == "cpu" else torch.float16)
+        self.keep = keep
+        self.rope_style, self.bias, self.qk_norm = fam["rope"], fam["bias"], fam["qk_norm"]
+        self.L = g("block_count")
+        self.H = g("embedding_length")
+        self.nh = g("attention.head_count")
+        self.nkv = g("attention.head_count_kv", self.nh)
+        self.hd = g("attention.key_length", self.H // self.nh)
+        self.eps = float(g("attention.layer_norm_rms_epsilon", 1e-5))
+        self.rope_dim = g("rope.dimension_count", self.hd)
+        self.rope_base = float(g("rope.freq_base", 10000.0))
+        self.vocab = len(kv["tokenizer.ggml.tokens"])
+        self.tied = not W.has("output.weight")
+        inv = 1.0 / (self.rope_base ** (torch.arange(0, self.rope_dim, 2, dtype=torch.float64) / self.rope_dim))
+        if W.has("rope_freqs.weight"):                          # Llama 3.x: per-frequency divisors
+            inv = inv / W.get("rope_freqs.weight").double()
+        self.inv_freq = inv
+        self.gemma = fam.get("gemma", False)
+        self.window = int(g("attention.sliding_window", 0) or 0) if fam.get("window") else 0
+        self.wkind = fam.get("window")
+        self.pattern = int(g("attention.sliding_window_pattern", 6) or 6)
+        self.attn_cap = float(g("attn_logit_softcapping", 0) or 0)
+        self.final_cap = float(g("final_logit_softcapping", 0) or 0)
+        if g("rope.scaling.type") == "linear":                  # the global layers' rotary frequencies, divided
+            self.inv_freq = self.inv_freq / float(g("rope.scaling.factor", 1.0))
+        self.inv_local = self.inv_freq
+        if a == "gemma3":
+            self.inv_local = 1.0 / (10000.0 ** (torch.arange(0, self.rope_dim, 2, dtype=torch.float64) / self.rope_dim))
+        self.cache = {}
+        self.quant = False
+        if self.dev.type == "cuda":
+            from . import dense_q
+            qt = [(n, v) for n, v in W.t.items() if len(v[2]) == 2 and v[3] in dense_q.BLOCK_BYTES]
+            fp16 = sum(2 * v[2][0] * v[2][1] for n, v in W.t.items() if len(v[2]) == 2)
+            env = os.environ.get("KINDI_DENSE_QUANT", "")
+            free = torch.cuda.mem_get_info(self.dev)[0]
+            self.quant = quant if quant is not None else (env == "1" or (env != "0" and fp16 > 0.55 * free))
+
+    # ------------------------------------------------------------------ weights
+    def t(self, name):
+        x = self.cache.get(name)
+        if x is None:
+            mm, base, ne, ty = self.w.t[name]
+            if self.quant and len(ne) == 2:
+                from . import dense_q
+                if ty in dense_q.BLOCK_BYTES:
+                    raw = np.frombuffer(mm, np.uint8, R.Q.nbytes(ty, ne[0]) * ne[1], base)
+                    x = dense_q.QMatrix(torch.from_numpy(raw.copy()).to(self.dev), ty, ne[1], ne[0])
+                    self.cache[name] = x
+                    return x
+            x = self.w.get(name)
+            self.w.cache.pop(name, None)             # (the decoded fp32 copy is not kept next to the device copy)
+            x = x.to(self.dev, self.wdt if x.dim() == 2 else torch.float32)
+            if self.keep:
+                self.cache[name] = x
+        return x
+
+    def qt(self, name):
+        """the matrix in the file's blocks on the card for the one-token decoder (the prompt path keeps fp16 matrices when they
+        fit); the dense tensor when the file's type has no block kernel"""
+        if self.quant or self.dev.type != "cuda":
+            return self.t(name)
+        from . import dense_q
+        mm, base, ne, ty = self.w.t[name]
+        if len(ne) != 2 or ty not in dense_q.BLOCK_BYTES or ne[0] % dense_q.BLOCK_VALUES[ty]:
+            return self.t(name)
+        x = self.qcache.get(name)
+        if x is None:
+            raw = np.frombuffer(mm, np.uint8, R.Q.nbytes(ty, ne[0]) * ne[1], base)
+            x = self.qcache[name] = dense_q.QMatrix(torch.from_numpy(raw.copy()).to(self.dev), ty, ne[1], ne[0])
+        return x
+
+    def mm(self, x, name):
+        w = self.t(name)
+        if hasattr(w, "matvec"):
+            return w.mm(x)
+        return (x.to(w.dtype) @ w.T).float()
+
+    # ------------------------------------------------------------------ layer
+    def is_local(self, l):
+        if self.wkind == "even":
+            return l % 2 == 0
+        if self.wkind == "pattern":
+            return (l + 1) % self.pattern != 0
+        return False
+
+    def rope(self, x, pos, local=False):
+        """x (T, heads, d); the first rope_dim dims rotate"""
+        rd = self.rope_dim
+        inv = self.inv_local if local else self.inv_freq
+        ang = (pos[:, None].double() * inv[None, :].to(pos.device)).float()
+        c, s = ang.cos()[:, None, :], ang.sin()[:, None, :]
+        rot, rest = x[..., :rd], x[..., rd:]
+        if self.rope_style == "neox":
+            x1, x2 = rot[..., :rd // 2], rot[..., rd // 2:]
+            rot = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+        else:
+            x1, x2 = rot[..., 0::2], rot[..., 1::2]
+            rot = torch.stack([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1).flatten(-2)
+        return torch.cat([rot, rest], dim=-1)
+
+    def attn(self, l, x, st):
+        p = "blk.%d." % l
+        T = x.shape[0]
+        nh, nkv, hd = self.nh, self.nkv, self.hd
+        if self.w.has(p + "attn_qkv.weight"):
+            qkv = self.mm(x, p + "attn_qkv.weight")
+            q, k, v = qkv[:, :nh * hd], qkv[:, nh * hd:(nh + nkv) * hd], qkv[:, (nh + nkv) * hd:]
+        else:
+            q, k, v = self.mm(x, p + "attn_q.weight"), self.mm(x, p + "attn_k.weight"), self.mm(x, p + "attn_v.weight")
+        if self.bias:
+            q, k, v = q + self.t(p + "attn_q.bias"), k + self.t(p + "attn_k.bias"), v + self.t(p + "attn_v.bias")
+        q, k, v = q.view(T, nh, hd), k.view(T, nkv, hd), v.view(T, nkv, hd)
+        if self.qk_norm:
+            q = R.rms(q, self.t(p + "attn_q_norm.weight"), self.eps)
+            k = R.rms(k, self.t(p + "attn_k_norm.weight"), self.eps)
+        p0 = st["pos"]
+        pos = torch.arange(p0, p0 + T, device=self.dev)
+        loc = self.is_local(l)
+        q, k = self.rope(q, pos, loc), self.rope(k, pos, loc)
+        S = p0 + T
+        cap = st.get("cap") or 4096
+        if l not in st["k"] or st["k"][l].shape[1] < S:           # the K/V rows of the sequence: fp16, (kv head, position, dim)
+            cap = max(S, cap)
+            for n in ("k", "v"):
+                new = torch.zeros(nkv, cap, hd, device=self.dev, dtype=self.kvdt)
+                if l in st[n]:
+                    new[:, :p0] = st[n][l][:, :p0]
+                st[n][l] = new
+        st["k"][l][:, p0:S], st["v"][l][:, p0:S] = k.transpose(0, 1).to(self.kvdt), v.transpose(0, 1).to(self.kvdt)
+        qpos = (torch.arange(T, device=self.dev) + (S - T))[:, None]
+        kpos = torch.arange(S, device=self.dev)[None, :]
+        mask = kpos <= qpos
+        if loc and self.window:
+            mask = mask & (kpos > qpos - self.window)
+        if self.sdpa and self.dev.type == "cuda" and not self.attn_cap:       # fp16 K/V, fused attention (the soft cap of Gemma 2 needs the explicit form)
+            o = torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(0, 1).half()[None], st["k"][l][None, :, :S], st["v"][l][None, :, :S],
+                attn_mask=mask[None, None], scale=1.0 / math.sqrt(hd), enable_gqa=True)
+            o = o[0].transpose(0, 1).float().reshape(T, nh * hd)
+        else:                    # one K/V head at a time: its query heads share the fp32 copy of its rows (no copy per head)
+            rep = nh // nkv
+            o = torch.empty(T, nh, hd, device=q.device, dtype=torch.float32)
+            for g in range(nkv):
+                kk, vv = st["k"][l][g, :S].float(), st["v"][l][g, :S].float()                   # (S, d)
+                s = torch.einsum("thd,sd->hts", q[:, g * rep:(g + 1) * rep], kk) / math.sqrt(hd)
+                if self.attn_cap:
+                    s = self.attn_cap * torch.tanh(s / self.attn_cap)
+                s = s.masked_fill(~mask[None], float("-inf"))
+                o[:, g * rep:(g + 1) * rep] = torch.einsum("hts,sd->thd", torch.softmax(s, -1), vv)
+            o = o.reshape(T, nh * hd)
+        return self.mm(o, p + "attn_output.weight")
+
+    def ffn(self, l, x):
+        p = "blk.%d." % l
+        if self.w.has(p + "ffn_gate.weight"):
+            g, u = self.mm(x, p + "ffn_gate.weight"), self.mm(x, p + "ffn_up.weight")
+        else:
+            g, u = self.mm(x, p + "ffn_up.weight").chunk(2, dim=-1)
+        g = F.gelu(g, approximate="tanh") if self.gemma else F.silu(g)
+        return self.mm(g * u, p + "ffn_down.weight")
+
+    # ------------------------------------------------------------------ model
+    @staticmethod
+    def new_state(cap=None):
+        """cap: positions the K/V cache holds (the card decoder's graph needs a fixed one)"""
+        return {"pos": 0, "k": {}, "v": {}, "cap": cap}
+
+    def logits(self, ids, state=None, last_only=True, head=True):
+        """logits (vocab,) of the last position (or (T, vocab)) for the ids appended to the state; head=False: only
+        the state advances (a prompt chunk that is not the last)"""
+        st = state if state is not None else self.new_state()
+        ids = torch.as_tensor(list(ids), dtype=torch.long)
+        h = self.w.rows("token_embd.weight", ids.tolist()).to(self.dev)
+        if self.gemma:
+            h = h * math.sqrt(self.H)
+        with torch.no_grad():
+            for l in range(self.L):
+                p = "blk.%d." % l
+                a = self.attn(l, R.rms(h, self.t(p + "attn_norm.weight"), self.eps), st)
+                if self.gemma:
+                    a = R.rms(a, self.t(p + "post_attention_norm.weight"), self.eps)
+                h = h + a
+                f = self.ffn(l, R.rms(h, self.t(p + "ffn_norm.weight"), self.eps))
+                if self.gemma:
+                    f = R.rms(f, self.t(p + "post_ffw_norm.weight"), self.eps)
+                h = h + f
+            st["pos"] += len(ids)
+            if not head:
+                return None
+            h = R.rms(h[-1:] if last_only else h, self.t("output_norm.weight"), self.eps)
+            out = self.mm(h, "token_embd.weight" if self.tied else "output.weight")
+            if self.final_cap:
+                out = self.final_cap * torch.tanh(out / self.final_cap)
+        return out[0] if last_only else out
+
+    def generate(self, ids, n):
+        st = self.new_state()
+        out = []
+        z = self.logits(ids, st)
+        for _ in range(n):
+            t = int(z.argmax())
+            out.append(t)
+            z = self.logits([t], st)
+        return out

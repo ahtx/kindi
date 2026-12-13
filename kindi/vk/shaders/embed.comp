@@ -1,0 +1,26 @@
+/* embed.comp - the row prm[1] of a PTQ1_0 matrix W [V][H] as fp32 (before the rotation, which had.comp applies).
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WB { uint w[]; };
+layout(std430, binding = 1) readonly buffer PRM { int prm[]; };
+layout(std430, binding = 2) buffer HB_ { float h[]; };
+layout(push_constant) uniform P { int H; } p;
+
+uint bytev(uint bw, uint k) { return (w[bw + (k >> 2)] >> (8u * (k & 3u))) & 255u; }
+
+void main() {
+    const int row = prm[1], nb = p.H / 128;
+    for (int e = int(gl_LocalInvocationID.x); e < p.H; e += 256) {
+        const int blk = e >> 7, k = e & 127;
+        const uint bw = uint((row * nb + blk) * 7);
+        uint b, n;
+        if (k < 80) { b = bytev(bw, uint(k & 15)); n = uint(k >> 4); }
+        else if (k < 120) { b = bytev(bw, 16u + uint((k - 80) & 7)); n = uint((k - 80) >> 3); }
+        else { b = bytev(bw, 24u + uint((k - 120) & 1)); n = uint((k - 120) >> 1); }
+        const float d = unpackHalf2x16(w[bw + 6u]).y;
+        h[e] = (float(trit(b, n)) - 1.0) * d;
+    }
+}

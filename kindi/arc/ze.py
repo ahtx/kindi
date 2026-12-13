@@ -104,7 +104,7 @@ def _call(name, *a):
 
 def _ocloc_version():
     try:
-        return subprocess.run(["ocloc", "--version"], capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["ocloc", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True).stdout.strip()
     except OSError:
         return ""
 
@@ -113,7 +113,7 @@ def ocloc_driver_version():
     """the compiler's version for build records (`ocloc query OCL_DRIVER_VERSION`, e.g. 26.05.037020), or "" without
     ocloc. (_ocloc_version stays the cache key's input, unchanged, so existing caches stay valid.)"""
     try:
-        r = subprocess.run(["ocloc", "query", "OCL_DRIVER_VERSION"], capture_output=True, text=True)
+        r = subprocess.run(["ocloc", "query", "OCL_DRIVER_VERSION"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     except OSError:
         return ""
     v = r.stdout.strip().splitlines()
@@ -160,7 +160,7 @@ def ocloc_build(path, options, device, out):
         r = subprocess.run(["ocloc", "compile", "-q", "-file", path, "-device", device,
                             "-options", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I %s %s" % (
                                 os.path.dirname(path), options),
-                            "-o", o], capture_output=True, text=True)
+                            "-o", o], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         if r.returncode != 0 or not os.path.exists(o):
             raise ZeError("ocloc %s: %s%s" % (path, r.stdout[-4000:], r.stderr[-4000:]))
         os.replace(o, out)
@@ -195,11 +195,12 @@ def compile_cl(path, options, device_id, cdir=None):
 
 
 class Buf(object):
-    """device memory: ptr (an int), nbytes"""
-    __slots__ = ("ptr", "nbytes", "dev")
+    """Level Zero memory with an address and a byte length."""
+    __slots__ = ("ptr", "nbytes", "dev", "host")
 
-    def __init__(self, dev, ptr, nbytes):
+    def __init__(self, dev, ptr, nbytes, host=False):
         self.dev, self.ptr, self.nbytes = dev, ptr, nbytes
+        self.host = host
 
     def __int__(self):
         return self.ptr
@@ -367,10 +368,18 @@ class Device(object):
         self.allocated += int(nbytes)
         return Buf(self, p.value, int(nbytes))
 
+    def alloc_host(self, nbytes, align=64):
+        p = P()
+        d = _Desc(ST_HOST_MEM_ALLOC_DESC, None, 0)
+        _call("zeMemAllocHost", self.ctx, ctypes.byref(d), ctypes.c_size_t(nbytes), ctypes.c_size_t(align),
+              ctypes.byref(p))
+        return Buf(self, p.value, nbytes, host=True)
+
     def free(self, b):
         if b.ptr:
             _call("zeMemFree", self.ctx, P(b.ptr))
-            self.allocated -= b.nbytes
+            if not b.host:
+                self.allocated -= b.nbytes
             b.ptr = 0
 
     def upload(self, buf, arr, off=0):

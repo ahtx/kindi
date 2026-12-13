@@ -198,6 +198,8 @@ class Reply(object):
 
 class InklingBackend(object):
     name = "Inkling"
+    repeat_logits = False
+    repeat_prompt = None
 
     def __init__(self, man, cfg, log=print, engine=None):
         from .inkling2_tokenizer import Inkling2Tokenizer
@@ -214,6 +216,8 @@ class InklingBackend(object):
         self.cached = []              # the tokens in the engine, in order
         self.snap = []                # the prompt whose end state is copied (engine.snapshot)
         self.snap_state = None
+        self.earlier_snap = []
+        self.earlier_state = None
         # parked conversations (0.9): another client's prompt does not throw the last conversation away. The state of a
         # conversation (K/V rows, sliding-window rings, short-conv history) goes to a host buffer when another one
         # takes the engine, and comes back when a prompt continues it. KINDI_INKLING_PARK_MB is the host RAM for all
@@ -240,6 +244,13 @@ class InklingBackend(object):
                 # 12-01 session 8, so both drafters keep the default)
             except Exception as e:  # noqa: BLE001 - drafting is optional; plain decoding goes on
                 self.log("Inkling: no speculative decoding (%s)" % e)
+        repeat_available = getattr(self.eng, "repeat_checkpoint_available", None)
+        repeat_mode = os.environ.get("KINDI_INKLING_REPEAT_LOGITS", "auto")
+        repeat_selected = repeat_mode == "1" or (repeat_mode == "auto" and not self.spec)
+        self.repeat_logits = (repeat_selected and repeat_available is not None
+                              and repeat_available(automatic=repeat_mode == "auto"))
+        if self.repeat_logits:
+            self.log("Inkling: GPU exact-repeat checkpoint enabled")
         if os.environ.get("KINDI_INKLING_SELFCHECK", "1") != "0":
             self.selfcheck()
 
@@ -284,12 +295,24 @@ class InklingBackend(object):
         """bring the engine to the end of ids, reusing what it holds; returns (greedy next token, logits of the last
         position or None, reused tokens)"""
         eng = self.eng
+        repeat = self.repeat_prompt
+        if repeat is not None and not spec and repeat[0] == ids and repeat[1] == want_logits:
+            if eng.repeat_checkpoint(len(ids), save=False):
+                self.cached = list(ids)
+                return repeat[2], repeat[3], len(ids)
+            self.cached = []  # the ordinary pre-last snapshot can recover after a failed restore
+        self.repeat_prompt = None  # a different request can overwrite the shared global KV rows
         if self.cached and _lcp(self.cached, ids) == len(self.cached) and len(self.cached) < len(ids):
             start = len(self.cached)                       # the prompt continues the engine's tokens
         elif self.snap and _lcp(self.snap, ids) == len(self.snap) and len(self.snap) < len(ids):
             eng.restore(self.snap_state)                   # the prompt continues the last prompt
             start = len(self.snap)
+        elif self.earlier_snap and _lcp(self.earlier_snap, ids) == len(self.earlier_snap) < len(ids):
+            eng.restore(self.earlier_state)
+            start = len(self.earlier_snap)
         else:
+            self.earlier_snap = []
+            self.earlier_state = None
             hit = self._best_parked(ids) if self.park_max else None
             if self.park_max:
                 self._park_active(keep=hit[0] if hit else None)
@@ -308,7 +331,28 @@ class InklingBackend(object):
             if spec:
                 eng.ds_prefill(body, start, progress=done)  # (also fills the draft head's cache)
             else:
-                eng.prefill(body, start, progress=done)
+                read_body = getattr(eng, "prefill_body", eng.prefill)
+                body_start = start
+                # Leave a tail before the regular end snapshot.
+                if getattr(eng, "edit_prefix", False):
+                    batch = getattr(eng, "checkpoint_batch", eng.maxb)
+                    prefix = (len(body) - 1) // batch * batch
+                    if prefix and start + prefix >= 4096:
+                        checkpoint_read = getattr(eng, "prefill_with_checkpoint", None)
+                        if checkpoint_read is None:
+                            read_body(body[:prefix], start, progress=done)
+                            checkpoint = eng.snapshot("early")
+                            body_start = start + prefix
+                            body = body[prefix:]
+                            done = (lambda n: busy.update(read=prefix + n)) if busy is not None else None
+                        else:
+                            checkpoint = checkpoint_read(body, start, prefix, progress=done)
+                            body = ()
+                        if checkpoint is not None:
+                            self.earlier_state = checkpoint
+                            self.earlier_snap = list(ids[:start + prefix])
+                if body:
+                    read_body(body, body_start, progress=done)
         else:
             eng.pos = start
         # the state before the last token is the one kept (engine.snapshot): a later prompt that continues ids[:-1],
@@ -323,6 +367,12 @@ class InklingBackend(object):
             row = None
             greedy = eng.step(last)
         self.cached = list(ids)
+        if self.repeat_logits and not spec:
+            if eng.repeat_checkpoint(len(ids), save=True):
+                self.repeat_prompt = (list(ids), want_logits, greedy, None if row is None else row.copy())
+            else:
+                self.repeat_logits = False
+                self.log("Inkling: GPU exact-repeat checkpoint unavailable")
         return greedy, row, start
 
     # ---- parked conversations
@@ -431,6 +481,8 @@ class InklingBackend(object):
         row = eng.forward_logits([ids[-1]])[-1]           # the sampling path: the same first token
         eng.reset()
         self.cached, self.snap = [], []
+        self.earlier_snap, self.earlier_state = [], None
+        self.repeat_prompt = None
         ok = a == b and len(set(a)) > 3 and int(np.argmax(row)) == a[0]
         if not ok:
             raise RuntimeError("Inkling self-check failed: %s / %s (logits argmax %d)" % (a, b, int(np.argmax(row))))
@@ -510,7 +562,9 @@ class InklingBackend(object):
                     finish = "stop"
                     break
                 full = spec_it is None and self.eng.pos >= self.eng.ctx
-                if spec_it is None and n + 1 < max_new and not full:
+                advance = spec_it is None and n + 1 < max_new and not full
+                early_first = advance and n == 0 and reuse == len(ids) and not tools and not stop
+                if advance and not early_first:
                     greedy, row = self._next(token, want_logits)
                     self.cached.append(token)
                 hit = False
@@ -530,6 +584,13 @@ class InklingBackend(object):
                     break
                 if full:
                     break
+                # Exact prompt replay already has the first token. Stream it before running the next step.
+                if early_first:
+                    if cancel is not None and cancel.is_set():
+                        finish = "stop"
+                        break
+                    greedy, row = self._next(token, want_logits)
+                    self.cached.append(token)
         finally:
             K.busy["active"] = False
             if spec_it is not None:

@@ -17,9 +17,12 @@
 #   7. starts the server as a service (Docker, restart unless-stopped) on 127.0.0.1 and prints how to use it.
 # Run it again to upgrade or repair; the downloads and the converted model are kept. It never asks for or stores a
 # password or a key. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only.
+# The whole script is one { ... } block, so bash reads all of it before it runs any of it. With curl ... | bash,
+# an exit before the end would otherwise leave curl writing into a closed pipe ("curl: Failed writing body").
+{
 set -euo pipefail
 
-KINDI_VERSION="1.0.0"
+KINDI_VERSION="1.1.0"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -31,10 +34,13 @@ GGUF[2b]="Ternary-Bonsai-2-2B-PTQ1_0.gguf";  SHA[2b]="36061ad406df8a4903a6db005b
 GGUF[4b]="Ternary-Bonsai-2-4B-PTQ1_0.gguf";  SHA[4b]="56711263ec9a9ffeaa74a3a0e58dece8127cf9268404746c721113ca76994d60"; SIZE[4b]=949549920
 GGUF[9b]="Ternary-Bonsai-2-9B-PTQ1_0.gguf";  SHA[9b]="3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b"; SIZE[9b]=1997486976
 GGUF[27b]="Ternary-Bonsai-2-27B-PTQ1_0.gguf"; SHA[27b]="53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3"; SIZE[27b]=5946648928
+# Ternary-Bonsai-2.5 27B (the same engines as the 27B; pinned file hash, issue #91)
+GGUF[bonsai25-27b]="Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"; SHA[bonsai25-27b]="929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe"; SIZE[bonsai25-27b]=5993834848
 # NVIDIA Nemotron 3.5 Bolt E4B (Gemma 4), from unsloth's GGUF repository
 GGUF[nemotron]="NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf"; SHA[nemotron]="3f8032b9d2c18536c4ac51b97959a563cc27434de99823640c98147edc62ce9b"; SIZE[nemotron]=4219133120
 declare -A URL SHARDS
 for p in 2b 4b 9b 27b; do URL[$p]="$HF/Ternary-Bonsai-2-${p^^}-gguf/resolve/main/${GGUF[$p]}"; done
+URL[bonsai25-27b]="$HF/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/${GGUF[bonsai25-27b]}"
 URL[nemotron]="https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/${GGUF[nemotron]}"
 # Nemotron 3.5 Lightning 30B-A3B, Nota AI's ternary version (GGUF by boro64; licence OpenMDW 1.1): the Lightning
 # MoE engine. A 10 GB card holds all of it; on 6 to 8 GB cards the least used experts stay in host memory.
@@ -120,12 +126,15 @@ Options:
   --config N       take setup N of the list that the installer prints (see --dry-run); N,M runs several setups
                    side by side, one server each (for example a 27B on each of two cards); NxK runs setup N on
                    K cards of that kind. Each server gets its own container (kindi, kindi-2, ...) and port.
-  --model M        2b | 4b | 9b | 27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith | qwen4 (default: the recommended
+  --model M        2b | 4b | 9b | 27b | bonsai25-27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith | qwen4 (default: the recommended
                    model for the card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
   --gpu G          N (one NVIDIA card), N,M (two cards), amd or amdN (an AMD card), arc (an Intel Arc B-series card:
-                   --model a3b, ornith, inkling or qwen38-27b, a native install), all, or cpu (default: choose)
+                   --model a3b, ornith, inkling or qwen38-27b, a native install), vulkan (experimental: any
+                   Vulkan 1.1 card, --model 2b or 4b, a native install), all, or cpu (default: choose)
+  --no-pair        with --gpu auto or all, do not offer one model split over two matching cards (two Quadro
+                   M4000s or K1200s); each card gets its own server (same as KINDI_NO_PAIR=1)
   --port P         server port on 127.0.0.1 (default ${PORT})
   --lan            also serve the local network (other computers can use Kindi). Off by default. The installer
                    makes an API key (kept in ${DIR}/api-key) that every client must send, unless --api-key none
@@ -154,6 +163,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --no-dspine) NO_DSPINE=1 ;;
+    --no-pair) KINDI_NO_PAIR=1 ;;
     --runtime) shift; RUNTIME="${1:-}" ;;
     --no-mtp) NO_MTP=1 ;;
     --yes|-y) YES=1 ;;
@@ -459,6 +469,7 @@ cc_from_name() {
       *"RTX 20"*|*"GTX 16"*|*"Quadro RTX"*|*T4*) c=7.5 ;;
       *"RTX 30"*|*A[0-9]*) c=8.6 ;;
       *"RTX 40"*|*L4*) c=8.9 ;;
+      *"RTX 50"*|*"RTX PRO"*|*B200*|*B100*) c=12.0 ;;                                 # Blackwell (RTX 5000 series): not sm_61 (#91)
       *) c=6.1 ;;
     esac
   echo "$c"
@@ -471,7 +482,7 @@ DRIVER=""
 nv_row() { grep -E '^ *[0-9]+ *,' | sed -n 1p; }    # the first CSV row of an nvidia-smi query (no warning lines)
 detect_nvidia() {
   command -v nvidia-smi >/dev/null || return 0
-  local ids i row rc rc2 n m c
+  local ids i row rc rc2 n m c u
   local smi_out smi_rc=0
   smi_out=$(nvidia-smi -L 2>&1) || smi_rc=$?
   ids=$(printf '%s\n' "$smi_out" | sed -n 's/^GPU \([0-9][0-9]*\):.*/\1/p' || true)
@@ -502,14 +513,44 @@ detect_nvidia() {
     n=$(echo "$n" | sed 's/^ *//; s/ *$//'); c=$(echo "$c" | tr -d ' ')
     case "$c" in [0-9].[0-9]) ;; *) c=$(cc_from_name "$n") ;; esac
     GIDX+=("$i"); GNAME+=("$n"); GMEM+=("$(echo "$m" | tr -d ' ')"); GCC+=("$c")
+    u=$(nvidia-smi -i "$i" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | grep -E '^ *[0-9]+ *$' | sed -n '1{s/ //g;p}' || true)
+    GUSED+=("${u:-?}")
   done
 }
+# A card whose memory another program mostly holds (a display server, a model server such as llama.cpp, a training
+# job) is left out of the automatic setups, with the rule of kindi cards / kindi plan and the Vulkan device choice: more
+# than KINDI_BUSY_SHARE (0.5) of its memory in use, or less than 1024 MiB free on a card larger than 2048 MiB (an idle
+# 1 or 2 GB card has less than 1 GB free by itself). The cards of this installer's own servers (install.json; an upgrade
+# or repair replaces them) do not count. --gpu N still takes a busy card.
+BUSY_SHARE="${KINDI_BUSY_SHARE:-0.5}"
+busy_why() {      # NVIDIA card position -> prints why another program holds it and returns 0, or returns 1
+  local k=$1 used=${GUSED[$1]:-?} t=${GMEM[$1]}
+  case "$used" in ''|*[!0-9]*) return 1 ;; esac
+  case "$t" in ''|*[!0-9]*) return 1 ;; esac
+  case ",${OWN_GPUS:-}," in *",${GIDX[$k]},"*) return 1 ;; esac
+  if awk -v u="$used" -v t="$t" -v s="$BUSY_SHARE" 'BEGIN { exit !(t > 0 && u > s * t) }'; then
+    echo "${used} of ${t} MiB in use by another program (more than $(awk -v s="$BUSY_SHARE" 'BEGIN { printf "%d", s * 100 + 0.5 }')%)"
+  elif [ "$t" -gt 2048 ] && [ $((t - used)) -lt 1024 ]; then
+    echo "${used} of ${t} MiB in use by another program (less than 1024 MiB free)"
+  else return 1; fi
+}
+card_busy() { busy_why "$1" >/dev/null; }    # NVIDIA card position -> 0 if another program holds its memory
+GUSED=()
 detect_nvidia
 NG=${#GIDX[@]}
+OWN_GPUS=""; [ -f "$STATE" ] && OWN_GPUS=$(sed -n 's/.*"gpus": "\([^"]*\)".*/\1/p' "$STATE" | tr '\n' ',')
+GBUSY=()
+for k in $(seq 0 $((NG - 1))); do
+  if card_busy "$k"; then GBUSY[$k]=1; else GBUSY[$k]=0; fi
+done
 if [ "$NG" = 0 ]; then
   info "no NVIDIA GPU found (or no NVIDIA driver)"
 else
-  for k in $(seq 0 $((NG - 1))); do ok "GPU ${GIDX[$k]}: ${GNAME[$k]}, ${GMEM[$k]} MiB, sm_${GCC[$k]/./}"; done
+  for k in $(seq 0 $((NG - 1))); do
+    ok "GPU ${GIDX[$k]}: ${GNAME[$k]}, ${GMEM[$k]} MiB, sm_${GCC[$k]/./}"
+    if [ "${GBUSY[$k]}" = 1 ]; then warn "GPU ${GIDX[$k]} (${GNAME[$k]}) left out of the automatic setups: $(busy_why "$k") (--gpu ${GIDX[$k]} takes it)"; fi
+  done
+  case " ${GBUSY[*]} " in *" 0 "*) ;; *) warn "every NVIDIA card is in use by another program: the setups below take the card with the most memory anyway (stop the other program, or choose a CPU setup)" ;; esac
   info "NVIDIA driver ${DRIVER}"
   case "${GCC[0]}" in 3.*) [ "${DRIVER%%.*}" -le 470 ] || warn "Kepler cards need the NVIDIA 470 driver branch (found ${DRIVER})" ;; esac
 fi
@@ -535,7 +576,7 @@ for p in /sys/class/kfd/kfd/topology/nodes/*/properties; do
   [ "$gfx" = gfx1200 ] && name="${name:-Radeon RX 9060 (Navi 44)}"
   case "$gfx" in
     gfx103[0-6]|gfx110[0-3]|gfx115[0-2]|gfx120[01]) ;;
-    *) warn "AMD GPU ${bus} (${name:-$gfx}, ${gfx}): Kindi supports AMD RDNA2 (gfx1030-gfx1036), RDNA3 (gfx1100-gfx1103), RDNA 3.5 (gfx1150-gfx1152) and RDNA4 (gfx1200, gfx1201) GPUs only"; continue ;;
+    *) warn "AMD GPU ${bus} (${name:-$gfx}, ${gfx}): Kindi supports AMD RDNA2 (gfx1030-gfx1036), RDNA3 (gfx1100-gfx1103), RDNA 3.5 (gfx1150-gfx1152) and RDNA4 (gfx1200, gfx1201) GPUs only (the experimental Vulkan engine, --gpu vulkan, runs Ternary Bonsai 2 2B and 4B on it)"; continue ;;
   esac
   # an APU (the 780M) has a small carve-out and uses system memory (GTT): count the larger one
   m=$vram; [ "$gtt" -gt "$m" ] && [ "$vram" -lt 8192 ] && m=$gtt
@@ -549,8 +590,13 @@ done
 if [ "$IS_WSL" = 1 ] && [ "$NA" = 0 ] && [ "$NG" = 0 ]; then
   info "WSL2: no GPU that Kindi can use is visible here, so Kindi uses the CPU engine (an AMD GPU cannot be used in WSL2: its engine needs /dev/kfd)"
 elif [ "$NA" = 0 ] && lspci -n 2>/dev/null | grep -E ' 03(00|80): 1002:' >/dev/null; then
-  warn "an AMD GPU is in this machine, but its compute driver is not active (no /sys/class/kfd): Kindi cannot use it"
-  info "the amdgpu kernel driver ships with Linux; a kernel 6.2 or newer and the package linux-firmware are needed"
+  if [ "$GPU" = vulkan ]; then
+    info "an AMD GPU is in this machine: the Vulkan engine uses it through its Vulkan driver (Mesa RADV; no ROCm compute driver needed)"
+  else
+    warn "an AMD GPU is in this machine, but its compute driver is not active (no /sys/class/kfd): the ROCm engine cannot use it"
+    info "the amdgpu kernel driver ships with Linux; a kernel 6.2 or newer and the package linux-firmware are needed"
+    info "the experimental Vulkan engine (--gpu vulkan, Ternary Bonsai 2 2B and 4B) runs on it without the compute driver"
+  fi
 fi
 
 src_dir() {
@@ -598,6 +644,19 @@ if [ "$GPU" = arc ]; then   # the Arc engine runs natively (no container): tools
   [ "$YES" = 1 ] && AARGS+=(--yes)
   [ "$DRY" = 1 ] && AARGS+=(--dry-run)
   exec bash "$SRC/tools/install_arc.sh" "${AARGS[@]}"
+fi
+
+if [ "$GPU" = vulkan ]; then   # experimental Vulkan engine for Ternary Bonsai 2 (any Vulkan 1.1 card): native install
+  case "$MODEL" in auto) MODEL=2b ;; 2b|4b) ;; *) die "--gpu vulkan runs --model 2b or 4b (not ${MODEL})" ;; esac
+  step "Kindi on the Vulkan engine (experimental)" "tools/install_vulkan.sh: a Python environment, the model, the gate and a systemd user service."
+  src_dir
+  [ -f "$SRC/tools/install_vulkan.sh" ] || die "the Kindi source in ${SRC} has no tools/install_vulkan.sh"
+  VARGS=(--model "$MODEL" --dir "$DIR/vulkan-$MODEL")
+  [ "$PORT" = 8093 ] || VARGS+=(--port "$PORT")
+  [ "$CTX" = auto ] || VARGS+=(--ctx "$CTX")
+  [ "$YES" = 1 ] && VARGS+=(--yes)
+  [ "$DRY" = 1 ] && VARGS+=(--dry-run)
+  exec bash "$SRC/tools/install_vulkan.sh" "${VARGS[@]}"
 fi
 
 # GeForce RTX 30 cards (GA102/GA103/GA104/GA106) run FP16/BF16 matrix math at half rate. The third-party gpu-unlock
@@ -791,9 +850,13 @@ check_cwsr() {
 
 # ------------------------------------------------------------------------------------------------ 3. setup
 step "Choose the setup" "Every setup that Kindi supports on this machine, the recommended one first (docs/CARDS.md). One server per card, or several."
-pick_card() {     # the NVIDIA GPU with the most memory (first on a tie)
-  local best=0
-  for k in $(seq 0 $((NG - 1))); do [ "${GMEM[$k]}" -gt "${GMEM[$best]}" ] && best=$k; done
+pick_card() {     # the free NVIDIA GPU with the most memory (first on a tie); every card busy: the largest
+  local best="" k
+  for k in $(seq 0 $((NG - 1))); do
+    [ "${GBUSY[$k]:-0}" = 1 ] && continue
+    { [ -z "$best" ] || [ "${GMEM[$k]}" -gt "${GMEM[$best]}" ]; } && best=$k
+  done
+  if [ -z "$best" ]; then best=0; for k in $(seq 0 $((NG - 1))); do [ "${GMEM[$k]}" -gt "${GMEM[$best]}" ] && best=$k; done; fi
   echo $best
 }
 card_k() { local k; for k in $(seq 0 $((NG - 1))); do [ "${GIDX[$k]}" = "$1" ] && { echo "$k"; return 0; }; done; return 1; }
@@ -818,7 +881,11 @@ nb_cards() {      # NVIDIA card positions (candidates) -> the fewest of them, la
   done
   return 1
 }
-card_models() {   # NVIDIA card position -> the models that run on it, the best first
+is27b() { [ "$1" = 27b ] || [ "$1" = bonsai25-27b ]; }   # the two Bonsai 27B checkpoints share every engine and profile
+card_models() {   # NVIDIA card position -> the models that run on it, the best first; Bonsai 2.5 follows each 27B (#91)
+  card_models_base "$1" | sed 's/\(^\| \)27b\( \|$\)/\127b bonsai25-27b\2/'
+}
+card_models_base() {
   local V=${GMEM[$1]}
   case "$(card_class "$1")" in
     tc|pascal8) if [ "$V" -ge 5800 ]; then echo "27b lightning nemotron 9b 4b 2b"; else echo "27b nemotron 9b 4b 2b"; fi ;;
@@ -834,6 +901,21 @@ pair_ok() {       # two NVIDIA card positions -> 0 if they run a model split ove
   local a=$1 b=$2
   [ "${GCC[$a]/./}" -ge 50 ] && [ "${GCC[$a]/./}" -lt 61 ] && [ "${GCC[$b]/./}" -ge 50 ] && [ "${GCC[$b]/./}" -lt 61 ] \
     && [ "${GMEM[$a]}" -ge 3800 ] && [ "${GMEM[$b]}" -ge 3800 ]
+}
+find_pair() {     # -> "a b": the first two NVIDIA card positions that run one model together, two cards of the same
+  # name first (two Quadro M4000s next to a Tesla K80 and a K420: not cards 0 and 1). Memory sizes of one model can
+  # differ by a few MiB (8118 and 8127 MiB), so the name decides.
+  local a b same
+  for same in 1 0; do
+    for a in $(seq 0 $((NG - 1))); do
+      for b in $(seq $((a + 1)) $((NG - 1))); do
+        [ "$same" = 1 ] && [ "${GNAME[$a]}" != "${GNAME[$b]}" ] && continue
+        [ "${GBUSY[$a]:-0}" = 1 ] || [ "${GBUSY[$b]:-0}" = 1 ] && continue
+        pair_ok "$a" "$b" && { echo "$a $b"; return 0; }
+      done
+    done
+  done
+  return 1
 }
 amd_models() {    # AMD GPU position -> the models that run on it, the best first
   local V=${AMEM[$1]} m=""
@@ -861,6 +943,7 @@ amd_models() {    # AMD GPU position -> the models that run on it, the best firs
 model_label() {
   case "$1" in
     27b) echo "Ternary-Bonsai-2 27B" ;;
+    bonsai25-27b) echo "Ternary-Bonsai-2.5 27B" ;;
     nemotron) echo "NVIDIA Nemotron 3.5 Bolt E4B" ;;
     lightning) echo "Nemotron 3.5 Lightning 30B-A3B (ternary)" ;;
     nanbeige) echo "AH-Nanbeige4.3-33B IQ3_XXS" ;;
@@ -874,7 +957,7 @@ model_label() {
 }
 # A setup is one or more servers. Each server is "backend|model|cards", where cards is a card list ("0,1": one model
 # split over both), "kind:0 3 5" (any free card of this kind: each pick takes the next one) or "" (the CPU).
-short() { case "$1" in nemotron) echo Nemotron ;; lightning) echo Lightning ;; nanbeige) echo Nanbeige ;; a3b) echo A3B ;; ornith) echo Ornith ;; qwen4) echo Qwen4 ;; qwen38-27b) echo Qwen3.8-27B ;; inkling) echo Inkling ;; *) echo "${1^^}" ;; esac; }
+short() { case "$1" in bonsai25-27b) echo "Bonsai 2.5 27B" ;; nemotron) echo Nemotron ;; lightning) echo Lightning ;; nanbeige) echo Nanbeige ;; a3b) echo A3B ;; ornith) echo Ornith ;; qwen4) echo Qwen4 ;; qwen38-27b) echo Qwen3.8-27B ;; inkling) echo Inkling ;; *) echo "${1^^}" ;; esac; }
 CFG=()            # the servers of each setup, separated by ";"
 CFG_N=()          # the label of each setup
 add_cfg() { CFG+=("$1"); CFG_N+=("$2"); }
@@ -905,12 +988,14 @@ will_it_work() {
 if [ "$GPU" != cpu ]; then
   if [ "$NG" -gt 0 ]; then
     if [[ "$GPU" == *,* ]]; then pa=$(card_k "${GPU%%,*}") || die "no NVIDIA GPU ${GPU%%,*}"; pb=$(card_k "${GPU##*,}") || die "no NVIDIA GPU ${GPU##*,}"
-    elif [ "$NG" -ge 2 ] && { [ "$GPU" = auto ] || [ "$GPU" = all ]; }; then pa=0; pb=1
+    elif [ "$NG" -ge 2 ] && { [ "$GPU" = auto ] || [ "$GPU" = all ]; } && [ "${KINDI_NO_PAIR:-0}" != 1 ] && pp=$(find_pair); then
+      pa=${pp% *}; pb=${pp#* }
     else pa=""; pb=""; fi
     PAIR=""
     if [ -n "$pa" ] && pair_ok "$pa" "$pb"; then
       PAIR="${GIDX[$pa]},${GIDX[$pb]}"
       want 27b && add_cfg "cuda|27b|$PAIR" "$(model_label 27b) on GPUs ${PAIR}, split over both cards"
+      want bonsai25-27b && add_cfg "cuda|bonsai25-27b|$PAIR" "$(model_label bonsai25-27b) on GPUs ${PAIR}, split over both cards"
       want nemotron && add_cfg "cuda|nemotron|$PAIR" "$(model_label nemotron) on GPUs ${PAIR}, split over both cards"
     elif [[ "$GPU" == *,* ]] && ! { want nanbeige && nb_cards "$pa" "$pb" >/dev/null; }; then die "GPUs ${GPU} cannot run one model together (two Maxwell cards of 4 GB, such as two K1200s, can; Nanbeige 33B needs sm_80 cards or Tesla P100s with 16.2 GB in total, plus 0.7 GB for each more card)"
     fi
@@ -918,7 +1003,9 @@ if [ "$GPU" != cpu ]; then
       # one card: the card with the most memory first, then each other kind of card. A setup on a kind of card
       # takes any free card of that kind, so "1,1" runs setup 1 on two such cards.
       # (with one card, grep finds nothing and exits 1: pipefail would stop the installer here)
-      if [ "$GPU" = auto ] || [ "$GPU" = all ]; then best=$(pick_card); order="$best $(seq 0 $((NG - 1)) | { grep -vx "$best" || true; } | tr '\n' ' ')"
+      if [ "$GPU" = auto ] || [ "$GPU" = all ]; then
+        best=$(pick_card)
+        order="$best $(for k in $(seq 0 $((NG - 1))); do if [ "$k" != "$best" ] && [ "${GBUSY[$k]:-0}" != 1 ]; then echo "$k"; fi; done | tr '\n' ' ')"
       else order=$(card_k "$GPU") || die "no NVIDIA GPU ${GPU}"; fi
       seen="|"
       for k in $order; do
@@ -1085,7 +1172,7 @@ for part in ${SEL//,/ }; do
       IFS='|' read -r b m c <<< "$s"
       if [[ "$c" == kind:* ]]; then
         got=""; for x in ${c#kind:}; do case "$USED" in *"|$x|"*) ;; *) got=$x; break ;; esac; done
-        [ -n "$got" ] || die "setup ${num}: every card of this kind already has a server (${c#kind:})"
+        [ -n "$got" ] || die "setup ${num}: no free card of this kind is left: GPUs ${c#kind:} already have a server from the choice '${SEL}' (setup 1 on a machine with several cards puts a server on every card). Choose fewer servers, for example \"${num}\" for one or \"${num}x$(echo ${c#kind:} | wc -w)\" for one on each of these cards"
         c=$got
       elif [ "$b" = cpu ]; then
         case "$USED" in *"|cpu|"*) die "only one CPU server" ;; esac; c=""; USED="${USED}cpu|"
@@ -1132,7 +1219,9 @@ profile_of() {
         tc) C=${CTX/auto/131072}; MEM=14g; [ "$M" = 2b ] && NEED_MTP=1
             ENV+=(-e KINDI_CARDS=1 -e KINDI_REPEAT_STOP=1 -e KINDI_CHECKPOINT_BUDGET_MB=1280 -e KINDI_PARK_MAX=1
                   -e KINDI_DENSE_SPACING=2048 -e KINDI_PREFIX_MAX=2 -e KINDI_MAX_TOKENS=65536)
-            if [ "$M" = 27b ]; then   # the profile of the RTX 3080 cluster servers (docs/CARDS.md)
+            if [ "$M" = bonsai25-27b ]; then   # the 27B tensor-core profile without the 2B or DSpine drafters
+              ENV+=(-e KINDI_TC=1 -e KINDI_FD=1 -e KINDI_ATT_TC=1 -e KINDI_CKPT_VRAM=1 -e KINDI_MEM_RESERVE_MB=160)
+            elif [ "$M" = 27b ]; then   # the profile of the RTX 3080 cluster servers (docs/CARDS.md)
               [ "${NO_DSPINE:-0}" = 0 ] && NEED_DSPINE=1
               ENV+=(-e KINDI_TC=1 -e KINDI_FD=1 -e KINDI_ATT_TC=1 -e KINDI_CKPT_VRAM=1 -e KINDI_MEM_RESERVE_MB=160 -e KINDI_SPEC=auto)
               if dspine_ready; then
@@ -1159,7 +1248,7 @@ profile_of() {
                 # the 4B on a 2 GB card: the context that the engine fits on the Quadro K420 2 GB (849 MiB free)
                 [ "$M" = 4b ] && [ "$V" -lt 2500 ] && C=${CTX/auto/23808}
                 # the 27B on a 12 GB Kepler card (Quadro K6000): the one-card engine, as on the GTX 1080
-                [ "$M" = 27b ] && { MEM=14g; ENV+=(-e KINDI_CARDS=1 -e KINDI_REPEAT_STOP=1 -e KINDI_MAX_TOKENS=65536); } ;;
+                is27b "$M" && { MEM=14g; ENV+=(-e KINDI_CARDS=1 -e KINDI_REPEAT_STOP=1 -e KINDI_MAX_TOKENS=65536); } ;;
         *) C=${CTX/auto/24576} ;;
       esac
     fi
@@ -1179,7 +1268,7 @@ profile_of() {
 # the 1.0 models (on AMD GPUs: the HIP engines in their own image, ROCM_1X_IMAGE)
 is_1x() { case "$1" in a3b|ornith|qwen4|qwen38-27b|inkling) return 0 ;; *) return 1 ;; esac; }
 model_name() { case "$1" in nemotron) echo "nemotron-bolt-e4b" ;; lightning) echo "nemotron-lightning-30b" ;; nanbeige) echo "nanbeige-33b-iq3" ;;
-  a3b) echo "qwen36-35b-a3b" ;; ornith) echo "ornith-1.5-35b-a3b" ;; qwen4) echo "qwen4-35b-a3b" ;; qwen38-27b) echo "qwen3.8-27b" ;; inkling) echo "inkling-2-mini" ;; *) echo "bonsai2-$1" ;; esac; }
+  a3b) echo "qwen36-35b-a3b" ;; ornith) echo "ornith-1.5-35b-a3b" ;; qwen4) echo "qwen4-35b-a3b" ;; qwen38-27b) echo "qwen3.8-27b" ;; inkling) echo "inkling-2-mini" ;; bonsai25-27b) echo "bonsai25-27b" ;; *) echo "bonsai2-$1" ;; esac; }
 
 PACKS=(); BACKENDS=" "; ram_need=0; cwsr=0
 for i in $(seq 0 $((NS - 1))); do
@@ -1198,10 +1287,10 @@ if [ "$NS" -gt 1 ] && [ "$ram_need" -gt "$RAM_MB" ]; then
   warn "the ${NS} servers may use up to $((ram_need / 1024)) GB of RAM together (this machine: $((RAM_MB / 1024)) GB); they start one after another"
 fi
 for i in $(seq 0 $((NS - 1))); do
-  if [ "${SV_M[$i]}" = 27b ] && [[ "${SV_C[$i]}" == *,* ]] && [ "$AVAIL_MB" -lt 5000 ] && [ -z "$OURS" ] && [ "${KINDI_HOST_RAM_CHECK:-1}" = 1 ]; then
+  if is27b "${SV_M[$i]}" && [[ "${SV_C[$i]}" == *,* ]] && [ "$AVAIL_MB" -lt 5000 ] && [ -z "$OURS" ] && [ "${KINDI_HOST_RAM_CHECK:-1}" = 1 ]; then
     die "the 27B on two cards needs about 5 GB of free RAM while it loads (free now: $((AVAIL_MB / 1024)) GB of $((RAM_MB / 1024)) GB).
   Stop the other model servers and large programs, then run the installer again (KINDI_HOST_RAM_CHECK=0 skips this check)."
-  elif [ "${SV_M[$i]}" = 27b ] && [[ "${SV_C[$i]}" != *,* ]] && [ "$AVAIL_MB" -lt 14000 ]; then
+  elif is27b "${SV_M[$i]}" && [[ "${SV_C[$i]}" != *,* ]] && [ "$AVAIL_MB" -lt 14000 ]; then
     warn "a 27B needs about 14 GB of free RAM for its first load (free now: $((AVAIL_MB / 1024)) GB of $((RAM_MB / 1024)) GB)"
     break
   fi
@@ -1248,6 +1337,10 @@ UIDGID="$(id -u):$(id -g)"
 # the images run as a fixed user (1000:1000); rootful Docker runs them as this user, rootless Docker as the
 # container's root, which is this user on the host (the image's own user would be a subuid that cannot write $DIR)
 USERARG=(-u "$UIDGID"); [ "$ROOTLESS" = 1 ] && USERARG=(-u 0:0)
+# issue #110: on SELinux hosts (Fedora, RHEL) the container cannot read $DIR without a label. :z (shared), not :Z,
+# because every model's server mounts the same folder
+VOLOPT=""
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then VOLOPT=":z"; ok "SELinux is on: $DIR is mounted with :z"; fi
 
 # ------------------------------------------------------------------------------------------------ 4. image
 src_id=""
@@ -1333,7 +1426,17 @@ for p in ${PACKS[@]+"${PACKS[@]}"}; do
   if [ -n "${SHARDS[$p]:-}" ]; then shard_lines="${SHARDS[$p]}"; else shard_lines="${GGUF[$p]} ${SHA[$p]} ${SIZE[$p]}"; fi
   while read -r sf ssha ssize; do
     f="$DIR/models/$sf"; surl="${URL[$p]%/*}/$sf"
-    if [ -f "$f" ] && [ "$(stat -c %s "$f")" = "$ssize" ] && [ -f "$f.sha256-ok" ]; then ok "$sf is here (checked before)"; continue; fi
+    # a file that is already here (also a link to a file elsewhere: stat -L reads the target's size) is reused when its
+    # size matches and its sha256 was checked before, or is checked now; only a different file is downloaded again
+    if [ -f "$f" ] && [ "$(stat -L -c %s "$f")" = "$ssize" ]; then
+      if [ -f "$f.sha256-ok" ]; then ok "$sf is here (checked before)"; continue; fi
+      if [ "$DRY" = 1 ]; then ok "$sf is here (its sha256 is checked when the installer runs)"; continue; fi
+      info "$sf is here: checking its sha256"
+      if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$ssha" ]; then
+        touch "$f.sha256-ok" 2>/dev/null || true; ok "$sf is here: sha256 ${ssha:0:16}... matches"; continue
+      fi
+      warn "$sf is here, but its sha256 is not the expected one: it is downloaded again"
+    fi
     info "$sf: $(human "$ssize")"
     if [ -t 2 ]; then prog=--progress-bar; else prog=-sS; fi     # no progress bar in a log file
     run curl -fL --retry 5 --retry-delay 5 -C - "$prog" -o "$f.part" "$surl"
@@ -1408,7 +1511,7 @@ state_of() {      # the cache folder of server i: one per model, and one per car
 }
 base_of() {
   local sd; sd=$(state_of "$1")
-  BASE=(${USERARG[@]+"${USERARG[@]}"} -v "$DIR:/data" -e HOME=/tmp -e "CUPY_CACHE_DIR=/data/${sd}/cupy" -e "CUDA_CACHE_PATH=/data/${sd}/cudacache"
+  BASE=(${USERARG[@]+"${USERARG[@]}"} -v "$DIR:/data${VOLOPT:-}" -e HOME=/tmp -e "CUPY_CACHE_DIR=/data/${sd}/cupy" -e "CUDA_CACHE_PATH=/data/${sd}/cudacache"
         -e "KINDI_STATE_DIR=/data/${sd}" -e KINDI_CPU_CACHE=/data/cpu)
 }
 for p in ${PACKS[@]+"${PACKS[@]}"}; do
@@ -1429,7 +1532,7 @@ for i in $(seq 0 $((NS - 1))); do
   else k=$(card_k "${SV_C[$i]%%,*}"); kind="${GNAME[$k]}/${GMEM[$k]}/${SV_C[$i]//[0-9]/}"; fi
   key="$M/$PROFILE/$kind"
   if [ -n "${SPK[$key]:-}" ]; then SPEED+=("${SPK[$key]}"); ok "server $((i + 1)): checked above (the same model on the same kind of card)"; continue; fi
-  [ "$M" = 27b ] && [ "$PROFILE" != k1200x2 ] && [ "$PROFILE" != kepler ] && info "the first 27B start writes its 5-trit weights into the pack (5.6 GB, up to 15 minutes)"
+  is27b "$M" && [ "$PROFILE" != k1200x2 ] && [ "$PROFILE" != kepler ] && info "the first 27B start writes its 5-trit weights into the pack (5.6 GB, up to 15 minutes)"
   base_of "$i"; gpu_args "$b"; IMAGE=$(image_of "$b" "$i")
   VERIFY_OUT="$DIR/verify-$((i + 1)).log"; sp="?"
   if [ "$b" = rocm ] && [ "$M" = inkling ]; then
@@ -1593,7 +1696,7 @@ echo "${G}${B}Kindi is running$([ "$NS" -gt 1 ] && echo ": ${NS} servers").${N}"
 echo
 echo "  Kindi      ${GOT_VER}${GOT_SHA:+ (commit ${GOT_SHA})}"
 for i in $(seq 0 $((NS - 1))); do
-  echo "  ${SV_NAME[$i]}  http://127.0.0.1:${SV_PORT[$i]}/v1  $(model_name "${SV_M[$i]}") on $([ "${SV_B[$i]}" = cpu ] && echo "the CPU" || echo "$([ "${SV_B[$i]}" = rocm ] && echo "AMD ")GPU ${SV_C[$i]}"), ${GOT_CTX[$i]:-?} tokens, ${SPEED[$i]:-?} tokens/s in the check"
+  echo "  ${SV_NAME[$i]}  http://127.0.0.1:${SV_PORT[$i]}/v1  $(model_name "${SV_M[$i]}") on $([ "${SV_B[$i]}" = cpu ] && echo "the CPU" || echo "$([ "${SV_B[$i]}" = rocm ] && echo "AMD ")GPU ${SV_C[$i]}"), ${GOT_CTX[$i]:-?} tokens$([ -n "${SPEED[$i]:-}" ] && [ "${SPEED[$i]}" != "?" ] && echo ", ${SPEED[$i]} tokens/s in the check")"
 done
 URL="http://127.0.0.1:${SV_PORT[0]}/v1"; MODEL_NAME=$(model_name "${SV_M[0]}")
 AUTH_H=""; [ -n "$KEY" ] && AUTH_H=" -H \"Authorization: Bearer \$(cat ${KEYFILE})\""
@@ -1613,7 +1716,7 @@ cat <<EOF
 
 Try it:
   curl ${URL}/chat/completions -H 'Content-Type: application/json'${AUTH_H} \\
-    -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
+    -d '{"messages": [{"role": "user", "content": "Hello!"}], "max_tokens": 512}'
 
 OpenAI clients:
   export OPENAI_BASE_URL=${URL}  OPENAI_API_KEY=$([ -n "$KEY" ] && echo "\$(cat ${KEYFILE})" || echo none)
@@ -1639,3 +1742,4 @@ Kindi Bridge:
   Over SSH: ssh -t HOST kindi-bridge. Detach with View > Detach: the agents keep running.
 EOF
 fi
+}

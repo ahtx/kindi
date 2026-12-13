@@ -11,6 +11,8 @@ K / V caches are positional. No draft head on the Arc yet: requests decode token
 
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
 """
+import os
+
 import numpy as np
 
 CAP = 30.0                                     # the head's logit softcap (the engine's argmax applies it too)
@@ -25,7 +27,17 @@ class ArcInklingEngine(object):
         self.gguf = GGUF(path)
         self.ctx = self.m.ctx
         self.maxb = self.m.TB                  # the spare slots of a sliding-window ring (SWA + TB slots)
-        self._snap = None
+        self._snap = {}
+        self.edit_prefix = False
+        edit_default = "1" if getattr(self.m, "b70_tuned", False) else "0"
+        if os.environ.get("KINDI_ARC_IK_EDIT_PREFIX", edit_default) == "1":
+            from .fitctx import has_memory_headroom
+            # Leave room for both the end and earlier prompt states.
+            self.edit_prefix = has_memory_headroom(self.m.dev, 2 * sum(b.nbytes for b in self._parts()))
+        self.checkpoint_batch = self.maxb
+        capture_default = "1" if getattr(self.m, "fast_prompt_checkpoint", False) else "0"
+        if self.edit_prefix and os.environ.get("KINDI_ARC_IK_CAPTURE_MID_CHUNK", capture_default) == "1":
+            self.checkpoint_batch = min(self.maxb, 1536)
 
     @property
     def pos(self):
@@ -55,6 +67,36 @@ class ArcInklingEngine(object):
                 progress(min(i + step, len(ids)))
         return (int(top[-1]), float(gap[-1])) if return_gap else int(top[-1])
 
+    def prefill_body(self, ids, pos, progress=None, checkpoint=None):
+        """Read prompt rows whose logits the chat backend will never consume."""
+        if pos + len(ids) > self.ctx:
+            raise AssertionError("prompt exceeds ctx %d" % self.ctx)
+        self.pos = pos
+        for start in range(0, len(ids), self.m.TB):
+            end = min(start + self.m.TB, len(ids))
+            if checkpoint is not None and start < checkpoint < end:
+                assert checkpoint - start >= 3
+                rings = self._rings()
+                saved = self._snapshot_buffers("early", self._parts(rings))
+                self.m.forward(ids[start:end], head=False, capture=(checkpoint - start, tuple(saved[len(rings):])))
+                # A ring has a full prompt batch of extra slots, so this chunk's later rows
+                # cannot evict any keys still needed at the checkpoint.
+                self._copy_state(saved, rings)
+            else:
+                self.m.forward(ids[start:end], head=False)
+            if progress:
+                progress(end)
+
+    def prefill_with_checkpoint(self, ids, pos, prefix, progress=None):
+        if prefix % self.m.TB >= 3:
+            self.prefill_body(ids, pos, progress, checkpoint=prefix)
+            return ("early", pos + prefix)
+        self.prefill_body(ids[:prefix], pos, progress)
+        checkpoint = self.snapshot("early")
+        finish = (lambda n: progress(prefix + n)) if progress else None
+        self.prefill_body(ids[prefix:], pos + prefix, finish)
+        return checkpoint
+
     def step(self, tok, return_gap=False):
         if self.m.pos >= self.ctx:
             raise AssertionError("context full (%d)" % self.ctx)
@@ -73,34 +115,34 @@ class ArcInklingEngine(object):
         return (CAP * np.tanh(lg / CAP)).astype(np.float32)
 
     # ---------------------------------------------------------------- the state at the end of a prompt
-    def _parts(self):
-        m = self.m
-        out = []
-        for il, (cap, kb, vb) in enumerate(m.kv):
-            if cap != m.ctx:                       # a sliding-window ring (the full-attention caches are positional)
-                out += [kb, vb]
-        for h in m.hist:
-            out += list(h)
-        return out
+    def _rings(self):
+        # The full-attention caches retain the original rows at their positions.
+        return [b for cap, kb, vb in self.m.kv if cap != self.m.ctx for b in (kb, vb)]
 
-    def snapshot(self):
+    def _parts(self, rings=None):
+        return (self._rings() if rings is None else rings) + [b for h in self.m.hist for b in h]
+
+    def _snapshot_buffers(self, slot, parts):
+        if slot not in self._snap:
+            self._snap[slot] = [self.m.dev.alloc(b.nbytes) for b in parts]
+        return self._snap[slot]
+
+    def _copy_state(self, dest, source):
         d = self.m.dev
-        parts = self._parts()
-        if self._snap is None:
-            self._snap = [d.alloc(b.nbytes) for b in parts]
-        for dst, src in zip(self._snap, parts):
+        for dst, src in zip(dest, source):
             d.copy(dst, src, src.nbytes)
         d.sync()
-        return ("arc", self.m.pos)
+
+    def snapshot(self, slot="arc"):
+        parts = self._parts()
+        self._copy_state(self._snapshot_buffers(slot, parts), parts)
+        return (slot, self.m.pos)
 
     def restore(self, snap):
-        _, pos = snap
-        if self._snap is None:
+        slot, pos = snap
+        if slot not in self._snap:
             raise RuntimeError("Inkling (Arc): no state copy to restore")
-        d = self.m.dev
-        for dst, src in zip(self._parts(), self._snap):
-            d.copy(dst, src, src.nbytes)
-        d.sync()
+        self._copy_state(self._parts(), self._snap[slot])
         self.m.pos = int(pos)
 
 
