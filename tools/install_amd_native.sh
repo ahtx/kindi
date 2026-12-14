@@ -61,6 +61,7 @@ case "$SVC_NAME" in kindi-amd-*) ;; *) echo "--name must start with kindi-amd- (
 CTX=${CTX:-16384}               # 32K is not yet measured on AMD GPUs
 GGUF=$DIR/model/$(basename "$URL")
 say() { echo "$SVC_NAME: $*"; }
+. "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 ask() {
@@ -135,6 +136,9 @@ fi
 SVC_ENV="KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_CTX=$CTX KINDI_HOST=127.0.0.1 HIP_VISIBLE_DEVICES=$GPUK"
 SVC_ENV="$SVC_ENV MIOPEN_USER_DB_PATH=$DIR/state/miopen MIOPEN_CUSTOM_CACHE_DIR=$DIR/state/miopen PYTHONUNBUFFERED=1"
 [ "$GFX" != gfx1103 ] || SVC_ENV="$SVC_ENV HSA_OVERRIDE_GFX_VERSION=11.0.2 HSA_ENABLE_SDMA=0"   # the 780M: gfx1102 code
+# the reply limit when a request sets no max_tokens (#112): the server default is 1,024 tokens, which ends a long
+# reasoning reply before its answer; the container profiles of install.sh set 65,536 (the server keeps it within the context)
+SVC_ENV="$SVC_ENV KINDI_MAX_TOKENS=${KINDI_MAX_TOKENS:-65536}"
 say "context: $CTX tokens"
 if [ $VERIFY = 1 ]; then
     say "the gate: kindi verify on the GPU (minutes)"
@@ -143,9 +147,16 @@ fi
 
 # ---- 5. the server (127.0.0.1 only); a systemd user unit only with --service
 CMD="env $SVC_ENV PYTHONPATH=$HERE $PY -m kindi serve --host 127.0.0.1 --port $PORT"
+UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
+if [ -f "$UNIT" ] && [ $FORCE = 0 ]; then
+    # an upgrade over an existing unit: it is left as it is (--force replaces it), except the reply limit, added when
+    # the unit has none (#112; a value set there stays)
+    say "$UNIT exists already; it is left as it is (use --force to replace it)"
+    unit_env_add "$UNIT" KINDI_MAX_TOKENS "${KINDI_MAX_TOKENS:-65536}" "$SVC_NAME"
+    say "done"
+    exit 0
+fi
 if [ $SERVICE = 1 ]; then
-    UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
-    [ ! -f "$UNIT" ] || [ $FORCE = 1 ] || die "$UNIT exists already (use --force to replace it)"
     { command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; } || [ $DRY = 1 ] \
         || die "no systemd user session; start the server yourself: $CMD"
     say "writing $UNIT (127.0.0.1:$PORT)"

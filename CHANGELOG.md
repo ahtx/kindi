@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.2 (2026-12-14)
+
+- Qwen4-35B-A3B reads prompts up to the default 32,768-token context on 24 GB cards. Before, an RTX 3090 ran out of
+  card memory on a 29,069-token prompt, and the request got an error. The tokens are the same as before.
+- Inkling 2 Mini starts on 12 GB cards. Before, it ran out of card memory at start. If a context cannot fit, Kindi
+  refuses it and names the largest context that fits.
+- Windows download: DSpine works when you turn it on. Before, it stopped because Kindi could not find the CUDA
+  headers.
+- The native installers for Intel Arc, AMD without Docker and Flash-Next set a reply limit of 65,536 tokens, as the
+  container installs do. Before, a request without `max_tokens` stopped after 1,024 tokens. Then a long reply could
+  stop before its answer (#112).
+- To add the limit to a native install from an earlier release, run the installer again. If the service has no limit,
+  the installer adds it. A value that you set stays. The installer makes a backup of the service file first.
+
 ## 1.1.1 (2026-12-14)
 
 - A reply can hold several tool calls when the request does not send `parallel_tool_calls`, as the OpenAI API

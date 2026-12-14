@@ -8,6 +8,7 @@ and binds C hooks directly into libinkling2_cpu so inference has zero Python ove
 """
 import ctypes
 import hashlib
+import math
 import os
 import subprocess
 
@@ -422,6 +423,30 @@ def _balanced_split(spec, ctx, free_mb, reserve_mb=700, max_batch=IK_MAXB, exper
     return [0] * split + [1] * (IK_NL_PHYS - split), [a, b]
 
 
+# gpu_pinned: card memory per prompt-chunk token (activation buffers, grouped expert rows), MiB; the 3090 whole-GPU
+# figure (Engine.PLAN_PER_TOKEN_MB) also covers a drafter's feature rows
+PINNED_PER_CHUNK_TOKEN_MB = 0.9
+
+
+def pinned_refusal(ctx, ginfo, short_mb):
+    """the message for a context that does not fit on a gpu_pinned card even with every expert in host memory"""
+    fit = max(0, int(ctx - short_mb * 32) // 1024 * 1024)       # 8 global layers' fp16 K/V: 1/32 MiB per token
+    hint = ("start with --ctx %d or less, or free card memory (close other programs on this card)" % fit if fit >= 2048
+            else "free card memory (close other programs on this card) or use a card with more memory")
+    return ("Inkling: context %d does not fit on GPU%d (%s, %d MiB free): about %d MiB short with every expert in host "
+            "memory; %s" % (ctx, ginfo[0], ginfo[1], ginfo[3], short_mb, hint))
+
+
+def _pinned_place(exp_plan, ranked, budget_mb):
+    """gpu_pinned: the most used experts that fit budget_mb on the card (2), the rest pinned in host memory (1)"""
+    exp_plan.fill(1)
+    budget = int(budget_mb) * (1 << 20)
+    for _, ip, e, eb in ranked:
+        if budget >= eb:
+            exp_plan[ip, e] = 2
+            budget -= eb
+
+
 def attach(engine, usage, log=print):
     gpus = engine.gpus
     if not gpus:
@@ -429,7 +454,13 @@ def attach(engine, usage, log=print):
     mode_name = engine.mode
     spec = engine.spec
 
-    maxb = getattr(engine, "maxb_plan", None) or IK_MAXB
+    # tokens per forward call: the planned chunk, else the CPU build's IK_MAXB (128 on x86): the engine never feeds
+    # more, so the activation buffers and sliding-window rings are sized to it (12-13: sizing them for 4,096 on a
+    # 12 GB card in gpu_pinned mode cost about 2.5 GB and the start-up ran out of card memory)
+    maxb = getattr(engine, "maxb_plan", None)
+    if not maxb:
+        lib_maxb = getattr(getattr(engine, "lib", None), "ik_max_batch", None)
+        maxb = min(IK_MAXB, int(lib_maxb())) if lib_maxb is not None else IK_MAXB
     kv_total_mb = (40 * (1024 + maxb) * 4096 + 8 * engine.ctx * 4096) >> 20
     exp_plan = np.zeros((IK_NL_PHYS, IK_NE), dtype=np.uint8)
     n_dcache = 0
@@ -531,23 +562,23 @@ def attach(engine, usage, log=print):
         supports_dc = int(spec.l_tys[25]) in (TY_NVFP4, 13)
         default_dc = ("128" if ginfo[3] >= 7000 else "105") if supports_dc else "0"
         n_dcache = int(os.environ.get("KINDI_INKLING2_DCACHE", default_dc)) if supports_dc else 0
-        dcache_mb = int(round(n_dcache * 4.35))
-        fixed_mb = dense_total_mb + head_total_mb + kv_total_mb + 180 + dcache_mb
+        # (the slots serve NVFP4 experts only; the card makes none for other files: inkling2_gpu.cu)
+        has_nv = any(int(spec.l_tys[ip * 42 + 25]) == TY_NVFP4 for ip in range(IK_NL_PHYS))
+        dcache_mb = int(round(n_dcache * 4.35)) if has_nv else 0
+        fixed_mb = (dense_total_mb + head_total_mb + kv_total_mb + 180 + dcache_mb
+                    + int(math.ceil(maxb * PINNED_PER_CHUNK_TOKEN_MB)))
         reserve_mb = int(os.environ.get("KINDI_INKLING2_PINNED_RESERVE_MIB", "800"))
         if reserve_mb < 0:
             raise ValueError("KINDI_INKLING2_PINNED_RESERVE_MIB must be nonnegative")
-        budget = max(0, ginfo[3] - fixed_mb - reserve_mb) * (1 << 20)
-        for _, ip, e, eb in _rank_experts(spec, usage, range(IK_NL_PHYS)):
-            if budget >= eb:
-                exp_plan[ip, e] = 2
-                budget -= eb
-        for ip in range(IK_NL_PHYS):
-            for e in range(IK_NE):
-                if exp_plan[ip, e] == 0:
-                    exp_plan[ip, e] = 1
+        short = fixed_mb + reserve_mb - ginfo[3]
+        if short > 0:
+            raise RuntimeError(pinned_refusal(engine.ctx, ginfo, short))
+        pinned_ranked = list(_rank_experts(spec, usage, range(IK_NL_PHYS)))
+        pinned_free = (ginfo, short)
+        _pinned_place(exp_plan, pinned_ranked, max(0, ginfo[3] - fixed_mb - reserve_mb))
         engine.on_gpu.fill(2)
         log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %d DCACHE (%d MiB) + pinned cold" % (
-            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), n_dcache, dcache_mb))
+            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), n_dcache if has_nv else 0, dcache_mb))
 
     elif mode_name == "gpu_full":
         ginfo = max(gpus, key=lambda x: x[4])
@@ -593,7 +624,7 @@ def attach(engine, usage, log=print):
 
     if lib.ik_gpu_set_max_batch(int(maxb)) != 0:
         raise RuntimeError("ik_gpu_set_max_batch(%d) failed" % maxb)
-    ctx_ptr = lib.ik_gpu_init(
+    init = lambda: lib.ik_gpu_init(
         engine.model_path.encode("utf-8"),
         ctypes.c_size_t(spec.data_start),
         spec.g_offs, spec.g_tys,
@@ -606,6 +637,21 @@ def attach(engine, usage, log=print):
         ctypes.c_void_p(conv_ptr), moe_fn,
         c_ptx, ctypes.byref(hooks),
     )
+    ctx_ptr = init()
+    if not ctx_ptr and mode_name == "gpu_pinned":
+        # the estimate fell short (the init frees what it allocated): keep fewer experts on the card, then none
+        n_stat = int((exp_plan == 2).sum())
+        while not ctx_ptr and n_stat:
+            budget_mb = max(0, sum(eb for _, ip, e, eb in pinned_ranked if exp_plan[ip, e] == 2) // (1 << 20) - 2048)
+            _pinned_place(exp_plan, pinned_ranked, budget_mb)
+            n_new = int((exp_plan == 2).sum())
+            log("inkling2 gpu_pinned: card memory ran short at start with %d experts on the card; retrying with %d" % (
+                n_stat, n_new))
+            n_stat = n_new
+            ctx_ptr = init()
+        if not ctx_ptr:
+            ginfo, short = pinned_free
+            raise RuntimeError(pinned_refusal(engine.ctx, ginfo, max(256, short + 256)))
     if not ctx_ptr:
         raise RuntimeError("ik_gpu_init failed for mode %s" % mode_name)
     if route_budget:

@@ -23,7 +23,8 @@ def _ptx_module(src,arch):
     import re
     import cupy as cp
     from cupy.cuda import compiler,function
-    inc=os.path.join(cp.cuda.get_cuda_path() or "/usr/local/cuda","include")
+    from .cudainc import cuda_include
+    inc=cuda_include()
     ptx,_=compiler._NVRTCProgram(src,"gemma4_tc.cu").compile(("-arch=compute_75","-I"+inc))
     if isinstance(ptx,bytes): ptx=ptx.decode()
     ptx=re.sub(r"\.version \d+\.\d+",".version 7.1",ptx,count=1)

@@ -595,6 +595,16 @@ class Model(object):
             near = os.environ.get("KINDI_MTP_FILE") or next(
                 (os.path.join(here, n) for n in names if os.path.exists(os.path.join(here, n))), "")
             mtp = near if near and os.path.exists(near) else None
+        # KINDI_QXG_KVSHARE (1.2, default 1): one copy of the attention K/V and indexer keys. The prompt writes its rows
+        # into the decoder's caches (kv_buffers, ik_buffer) and its state holds views of them, so the decoder's load()
+        # copies nothing and the plan counts the context's K/V once: the same values (fp32), the same bits. 3090,
+        # 32K context: the second fp32 copy (about 1.5 GB) left 450 of 10,240 experts on the CPU (served write 97-103
+        # against 112-120 tok/s with every expert on the card, a 4K read 4.4 s against 1.1 s). A state that is not
+        # such a view (a copied state) keeps its own tensors and is copied as before. (qwen35moe sets its own: fp16)
+        if "kv_share" not in self.__dict__:
+            self.kv_share = os.environ.get("KINDI_QXG_KVSHARE", "1") == "1"
+            self._kvbuf = {}
+        self._ikbuf = {}
         from kindi.qwen35moe_ref import open_model
         self.ref = open_model(path, mtp=mtp)     # the config, the file's tensors, and the host-side helpers
         self.ref.gdn_heads = "tile"
@@ -1402,6 +1412,51 @@ class Model(object):
         self.slot[l] = slot
         self.hot_count[l] = len(experts)
 
+    # ---------------------------------------------------------------- the shared K/V (KINDI_QXG_KVSHARE)
+    def kv_buffers(self, l, n):
+        """the shared K/V caches of attention layer l (the decoder's kc / vc), at least n positions"""
+        b = self._kvbuf.get(l)
+        if b is None or b[0].shape[0] < n:
+            dv = self.devices[self.dev_of[l]]
+            shp = (n, self.ref.nkv, self.ref.hd)
+            kvd = getattr(self, "kv_dtype", torch.float32)
+            b = self._kvbuf[l] = (torch.zeros(shp, dtype=kvd, device=dv), torch.zeros(shp, dtype=kvd, device=dv))
+        return b
+
+    def ik_buffer(self, l, n):
+        """the shared indexer-key cache of attention layer l (the decoder's rk), at least n positions"""
+        b = self._ikbuf.get(l)
+        if b is None or b.shape[0] < n:
+            dv = self.devices[self.dev_of[l]]
+            di = self.mat["blk.%d.indexer.k_proj.weight" % l][2]
+            b = self._ikbuf[l] = torch.zeros((n, di), dtype=torch.float32, device=dv)
+        return b
+
+    def _share_rows(self, l, st, p0, k, v, kr):
+        """KINDI_QXG_KVSHARE: a chunk's K/V and indexer keys written at p0 into the shared caches; the state then holds
+        views of their first p0 + T rows. False (nothing written) when the state is not such a view of p0 rows or the
+        rows pass the decode cache length"""
+        lm = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
+        n = p0 + k.shape[0]
+        if not getattr(self, "kv_share", False) or l >= self.ref.L or n > lm or k.dtype != torch.float32:
+            return False
+        b, ib = self._kvbuf.get(l), self._ikbuf.get(l)
+        if l in st["k"]:
+            if (b is None or ib is None or st["k"][l].data_ptr() != b[0].data_ptr()
+                    or st["v"][l].data_ptr() != b[1].data_ptr() or st["ik"].get(l) is None
+                    or st["ik"][l].data_ptr() != ib.data_ptr() or st["k"][l].shape[0] != p0
+                    or st["ik"][l].shape[0] != p0):
+                return False
+        elif p0 != 0:
+            return False
+        kb, vb = self.kv_buffers(l, lm)
+        ib = self.ik_buffer(l, lm)
+        kb[p0:n].copy_(k)
+        vb[p0:n].copy_(v)
+        ib[p0:n].copy_(kr)
+        st["k"][l], st["v"][l], st["ik"][l] = kb[:n], vb[:n], ib[:n]
+        return True
+
     # ---------------------------------------------------------------- pieces
     def mv(self, name, x):
         """x [T, cols] fp32 on the tensor's card -> [T, rows]"""
@@ -1849,15 +1904,17 @@ class Model(object):
         v = self.mv(p + "attn_v.weight", x).view(T, nkv, hd)
         pos = torch.arange(p0, p0 + T, device=x.device)
         q, k = self._rope(q, pos), self._rope(k, pos)
-        if st is not None:
-            if l in st["k"]:
-                k, v = torch.cat([st["k"][l], k]), torch.cat([st["v"][l], v])
-            st["k"][l], st["v"][l] = k, v
         kr = self.mv(p + "indexer.k_proj.weight", x)
         if st is not None:
-            if l in st["ik"]:
-                kr = torch.cat([st["ik"][l], kr])
-            st["ik"][l] = kr
+            if self._share_rows(l, st, p0, k, v, kr):
+                k, v, kr = st["k"][l], st["v"][l], st["ik"][l]
+            else:
+                if l in st["k"]:
+                    k, v = torch.cat([st["k"][l], k]), torch.cat([st["v"][l], v])
+                st["k"][l], st["v"][l] = k, v
+                if l in st["ik"]:
+                    kr = torch.cat([st["ik"][l], kr])
+                st["ik"][l] = kr
         if (env("KINDI_QXG_TENSOR_QSA") == "fp16" and kr.shape[0] >= 2 * R.QSA_TOKENS
                 and hd in (128, 256) and nh // nkv <= 16 and _qxg.tensor_cores(x.device.index)):
             try:
@@ -3526,7 +3583,8 @@ class GraphDecoder(object):
                     self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd, dt=kvd), z(lmax, m.nkv, m.hd, dt=kvd)
                 if "blk.%d.indexer.k_proj.weight" % l in gm.mat:      # QSA (qwen4exp); qwen35moe has none
                     di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
-                    self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
+                    self.rk[l] = gm.ik_buffer(l, lmax)[:lmax] if getattr(gm, "kv_share", False) else z(lmax, di)
+                    self.bk[l] = z(lmax // R.QSA_RATIO, di)
             else:
                 dvv = gm.vec["blk.%d.ssm_norm.weight" % l].numel()
                 self.S[l] = z(nv, dk, dvv)
@@ -4948,16 +5006,35 @@ class GraphDecoder(object):
                     self.kc[l][T:].zero_(); self.vc[l][T:].zero_()
                     if l in self.rk:
                         self.rk[l][T:].zero_(); self.bk[l][T // R.QSA_RATIO:].zero_()
-                elif T and st["k"][l].data_ptr() == self.kc[l].data_ptr():
+                elif T and st["k"][l].data_ptr() == self.kc[l].data_ptr() and l not in self.rk:
                     continue                         # the state's K/V are views of these caches (qwen35moe kv_share)
                 else:
-                    self.kc[l].zero_()
-                    self.vc[l].zero_()
-                    self.kc[l][:T].copy_(st["k"][l])
-                    self.vc[l][:T].copy_(st["v"][l])
+                    shared = (T and st["k"][l].data_ptr() == self.kc[l].data_ptr()
+                              and st["v"][l].data_ptr() == self.vc[l].data_ptr()
+                              and st["ik"][l].data_ptr() == self.rk[l].data_ptr())
+                    if shared:
+                        # qwen4exp KINDI_QXG_KVSHARE: the rows are in place; what lies past them (an earlier, longer
+                        # sequence's rows) is cleared as the copy below would leave it
+                        self.kc[l][T:].zero_()
+                        self.vc[l][T:].zero_()
+                    else:
+                        # (a state partly in these caches: its rows copied out before the caches are cleared)
+                        sk, sv = st["k"][l], st["v"][l]
+                        si = st["ik"][l] if l in self.rk else None
+                        if sk.data_ptr() == self.kc[l].data_ptr() or sv.data_ptr() == self.vc[l].data_ptr() or (
+                                si is not None and si.data_ptr() == self.rk[l].data_ptr()):
+                            sk, sv = sk.clone(), sv.clone()
+                            si = si.clone() if si is not None else None
+                        self.kc[l].zero_()
+                        self.vc[l].zero_()
+                        self.kc[l][:T].copy_(sk)
+                        self.vc[l][:T].copy_(sv)
                     if l in self.rk:
-                        self.rk[l].zero_()
-                        self.rk[l][:T].copy_(st["ik"][l])
+                        if shared:
+                            self.rk[l][T:].zero_()
+                        else:
+                            self.rk[l].zero_()
+                            self.rk[l][:T].copy_(si)
                         nb, ra = T // R.QSA_RATIO, R.QSA_RATIO
                         self.bk[l].zero_()
                         if nb:

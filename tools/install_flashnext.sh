@@ -105,6 +105,7 @@ esac
 [ -n "$DIR" ] || DIR=$DIR_DEFAULT
 [ -n "$PORT" ] || PORT=$PORT_DEFAULT
 say() { echo "$SVC_NAME: $*"; }
+. "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 # ---- 1. host checks
@@ -250,6 +251,9 @@ fi
 say "engine: $ENG_ENV"
 SVC_ENV="$PLAN_ENV $ENG_ENV KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_CPU_CACHE=$DIR/cpu KINDI_MODEL_NAME=$MODEL_NAME PYTHONUNBUFFERED=1"
 [ $MTP = 1 ] || [ "$MODEL_KEY" != flashnext ] || SVC_ENV="$SVC_ENV KINDI_MTP=0"
+# the reply limit when a request sets no max_tokens (#112): the server default is 1,024 tokens, which ends a long
+# reasoning reply before its answer; the container profiles of install.sh set 65,536 (the server keeps it within the context)
+SVC_ENV="$SVC_ENV KINDI_MAX_TOKENS=${KINDI_MAX_TOKENS:-65536}"
 if [ $VERIFY = 1 ]; then
     case "$MODEL_KEY" in a3b) GATE="9 prompts, 194 tokens" ;; ornith) GATE="9 prompts, 206 tokens" ;; qwen4) GATE="the qwen4 reference prompts" ;; *) GATE="8 prompts, 174 tokens" ;; esac
     say "the gate: kindi verify ($GATE, teacher-forced; minutes)"
@@ -260,6 +264,8 @@ UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
 if [ $SERVICE = 1 ] && [ -f "$UNIT" ] && [ $FORCE = 0 ]; then
     say "a $SVC_NAME.service exists already ($UNIT); it is left as it is (use --force to replace it)"
     SERVICE=0
+    # an upgrade: the reply limit added when the unit has none (#112); a value set there stays
+    unit_env_add "$UNIT" KINDI_MAX_TOKENS "${KINDI_MAX_TOKENS:-65536}" "$SVC_NAME"
 fi
 if [ $SERVICE = 1 ]; then
     say "writing $UNIT (port $PORT)"

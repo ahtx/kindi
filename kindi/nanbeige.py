@@ -64,7 +64,8 @@ def module(cp, src, tc=True, extra=()):
     if cp.cuda.nvrtc.getVersion()[0] < 11 and tc:            # (cards before sm_80 compile for themselves)
         from .tc import _patched_module
         p = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
-        inc = ("-I" + os.path.join(cp.cuda.get_cuda_path() or "/usr/local/cuda", "include"),)   # cuda_fp16.h
+        from .cudainc import cuda_include as _cuda_include
+        inc = ("-I" + _cuda_include(),)   # cuda_fp16.h
         return _patched_module(src, "sm_%d%d" % (p["major"], p["minor"]), opts + inc)
     return cp.RawModule(code=src, options=opts)
 

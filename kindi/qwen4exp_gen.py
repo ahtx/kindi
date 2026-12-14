@@ -664,6 +664,36 @@ class FlashNextBackend(LightningBackend):
             return self._read_once(ids, joint_checkpoints=False)
         except torch.cuda.OutOfMemoryError as e:
             self.log(self.name + ": CUDA out of memory again for the %d-token prompt: %s" % (len(ids), e))
+        # 1.1.2: then a step down. The layer-major read holds the experts of KINDI_QXG_LM_TOK tokens at once (8,192 by
+        # default); a pick's row does not depend on its batch, so a smaller batch gives the same bits with a lower
+        # peak. Last, the prompt chunk by chunk without the layer-major buffers: slower, but the request is answered.
+        # Public 1.1.1 on a 3090 at --ctx 32768 ran out of memory twice on a 29,069-token prompt and failed it.
+        gm = getattr(self.eng, "gm", None)
+        if not self.cpu and gm is not None and getattr(gm, "layer_major", False):
+            for step in ("batch", "chunks"):
+                self.drop_state()
+                old_tok, old_lm = os.environ.get("KINDI_QXG_LM_TOK"), gm.layer_major
+                failed = None
+                try:
+                    if step == "batch":
+                        if int(old_tok or "8192") <= 2048:
+                            continue
+                        os.environ["KINDI_QXG_LM_TOK"] = "2048"
+                        self.log(self.name + ": reading the %d-token prompt in 2,048-token expert batches" % len(ids))
+                    else:
+                        gm.layer_major = False
+                        self.log(self.name + ": reading the %d-token prompt chunk by chunk (no layer-major buffers)"
+                                 % len(ids))
+                    return self._read_once(ids, joint_checkpoints=False)
+                except torch.cuda.OutOfMemoryError as e:
+                    failed = str(e).splitlines()[0][:160] if str(e) else ""
+                finally:
+                    gm.layer_major = old_lm
+                    if old_tok is None:
+                        os.environ.pop("KINDI_QXG_LM_TOK", None)
+                    else:
+                        os.environ["KINDI_QXG_LM_TOK"] = old_tok
+                self.log(self.name + ": CUDA out of memory in the %s step too: %s" % (step, failed))
         # (outside the except block: an error raised inside it would carry the out-of-memory error and its frames,
         # whose tensors then stayed allocated while the server kept the error: the next request, even 512 tokens,
         # found 0.08 GB free on the 3090)

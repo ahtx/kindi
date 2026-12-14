@@ -10518,6 +10518,11 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
 
     int n_cold_nv = 0, n_cold_k20 = 0;
     if (n_dcache > 0) {
+        /* the cache slots serve NVFP4 experts only (dcache_resolve_experts); a file without them (UD-Q4_K_M: Q5_K)
+           still needs use_dcache for its cold-expert layout, but no slots (12-13: 557 MiB unused on a 12 GB card) */
+        int any_nv = 0;
+        for (int ip = 0; ip < IK_NL_PHYS; ip++) any_nv |= (l_tys[ip * 42 + 25] == TY_NVFP4);
+        if (!any_nv) n_dcache = 0;
         for (int ip = 0; ip < IK_NL_PHYS; ip++) {
             int is_nv = (l_tys[ip * 42 + 25] == TY_NVFP4);
             for (int e = 0; e < IK_NE; e++) {
@@ -10529,14 +10534,14 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
         }
         G->use_dcache = 1;
         G->n_dcache = n_dcache;
-        G->dcache = (DcacheSlot*)calloc(n_dcache, sizeof(DcacheSlot));
+        G->dcache = (DcacheSlot*)calloc(n_dcache > 0 ? n_dcache : 1, sizeof(DcacheSlot));
         size_t gu_sc_sz = (size_t)(IK_FF2 / 16) * (IK_D / QK_NV) * 64;
         size_t gu_qs_sz = (size_t)(IK_FF2 / 16) * (IK_D / QK_NV) * 512;
         size_t dn_sc_sz = (size_t)(IK_D / 16) * (IK_FF / QK_NV) * 64;
         size_t dn_qs_sz = (size_t)(IK_D / 16) * (IK_FF / QK_NV) * 512;
         size_t exp_slot_bytes = gu_sc_sz + gu_qs_sz + dn_sc_sz + dn_qs_sz;
         cudaSetDevice(G->devs[0]);
-        if (cudaMalloc((void**)&G->d_dcache_slab, (size_t)n_dcache * exp_slot_bytes) != cudaSuccess) {
+        if (n_dcache > 0 && cudaMalloc((void**)&G->d_dcache_slab, (size_t)n_dcache * exp_slot_bytes) != cudaSuccess) {
             fprintf(stderr, "inkling2_gpu: dcache slab OOM (%d slots = %.1f MiB)\n",
                     n_dcache, ((size_t)n_dcache * exp_slot_bytes) / 1048576.0);
             ik_gpu_free(G);

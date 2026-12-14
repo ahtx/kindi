@@ -96,6 +96,7 @@ case "$SVC_NAME" in kindi-arc-*) ;; *) echo "--name must start with kindi-arc- (
 [ -n "$PORT" ] || PORT=$PORT_DEFAULT
 GGUF=$DIR/model/$(basename "$URL")
 say() { echo "$SVC_NAME: $*"; }
+. "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 ask() {   # ask QUESTION -> 0 for yes
@@ -266,6 +267,9 @@ fi
 SVC_ENV="KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_ARC_CACHE=$DIR/kernels PYTHONUNBUFFERED=1"   # the model id: from the pack
 [ ! -f "$ARC_BIN/.sha256-ok" ] || SVC_ENV="$SVC_ENV KINDI_ARC_BIN=$ARC_BIN"
 [ -z "$ARC_CTX" ] || SVC_ENV="$SVC_ENV KINDI_CTX=$ARC_CTX"
+# the reply limit when a request sets no max_tokens (#112): the server default is 1,024 tokens, which ends a long
+# reasoning reply before its answer; the container profiles of install.sh set 65,536 (the server keeps it within the context)
+SVC_ENV="$SVC_ENV KINDI_MAX_TOKENS=${KINDI_MAX_TOKENS:-65536}"
 [ $MTP = 1 ] || SVC_ENV="$SVC_ENV KINDI_ARC_MTP=0"
 if [ $VERIFY = 1 ]; then
     say "the gate: kindi verify on the card (the first run compiles the kernels with ocloc: minutes)"
@@ -277,6 +281,8 @@ UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
 if [ $SERVICE = 1 ] && [ -f "$UNIT" ] && [ $FORCE = 0 ]; then
     say "a $SVC_NAME.service exists already ($UNIT); it is left as it is (use --force to replace it)"
     SERVICE=0
+    # an upgrade: the reply limit added when the unit has none (#112); a value set there stays
+    unit_env_add "$UNIT" KINDI_MAX_TOKENS "${KINDI_MAX_TOKENS:-65536}" "$SVC_NAME"
 fi
 if [ $SERVICE = 1 ]; then
     if ! { command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }; then

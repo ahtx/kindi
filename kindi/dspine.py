@@ -61,7 +61,8 @@ def kernels():
     if m is None:
         from . import tc as _tc
         src = open(os.path.join(HERE, "dspine.cu"), encoding="utf-8").read()
-        inc = "-I" + os.path.join(cp.cuda.get_cuda_path() or "/usr/local/cuda", "include")      # cuda_fp16.h
+        from .cudainc import cuda_include as _cuda_include
+        inc = "-I" + _cuda_include()      # cuda_fp16.h
         if _tc.pascal():
             m = cp.RawModule(code=src, options=("--std=c++14", inc))
         else:                                    # sm_80+: compute_75 PTX retargeted (the image's NVRTC predates sm_86)
