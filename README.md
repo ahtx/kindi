@@ -1,10 +1,10 @@
-<p align="center"><img src="assets/kindi-banner.svg?v=1.1.0" alt="Kindi 1.1.0: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini." width="100%"></p>
+<p align="center"><img src="assets/kindi-banner.svg?v=1.1.1" alt="Kindi 1.1.1: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini." width="100%"></p>
 
-# Kindi 1.1.0
+# Kindi 1.1.1
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Commercial licenses available](https://img.shields.io/badge/commercial%20licenses-available-green.svg)](COMMERCIAL-LICENSE.md)
-[![Release v1.1.0](https://img.shields.io/badge/release-v1.1.0-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.1.0)
+[![Release v1.1.1](https://img.shields.io/badge/release-v1.1.1-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.1.1)
 
 Kindi 1.1 includes updated prompt processing and reuse on Arc, CUDA and dual Quadro K6000 systems.
 See the [1.1 measurements](docs/SPEED-1.1.md) for model files, request sizes and which settings each test used.
@@ -195,7 +195,7 @@ its own installer ([docs/DEEPSEEK.md](docs/DEEPSEEK.md)).
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/CARDS.md](docs/CARDS.md): the measurements and the settings
 - [WHY.md](WHY.md): the one-page summary
-- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.1.0/How-To-Get-Work-Done-with-Kindi-1.1.0.pdf)
+- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.1.1/How-To-Get-Work-Done-with-Kindi-1.1.1.pdf)
 - Project page: [amirhusain.com/kindi](https://amirhusain.com/kindi/)
 
 By [Amir Husain](https://www.amirhusain.com).
@@ -287,22 +287,22 @@ exactly that.
 
 ```sh
 git clone https://github.com/ahtx/kindi.git && cd kindi
-docker build -t kindi:1.1.0 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
+docker build -t kindi:1.1.1 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
 ```
 
-For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.1.0`, about 6 GB to download). For
-RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.1.0`, about 9 GB to download). See
+For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.1.1`, about 6 GB to download). For
+RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.1.1`, about 9 GB to download). See
 [docs/AMD.md](docs/AMD.md).
 
-You can also use the release archive. Download `kindi-1.1.0.tar.gz` from the
-[v1.1.0 release](https://github.com/ahtx/kindi/releases/tag/v1.1.0), then run
-`tar xzf kindi-1.1.0.tar.gz && cd kindi-1.1.0` and build the image with the same `docker build` command.
+You can also use the release archive. Download `kindi-1.1.1.tar.gz` from the
+[v1.1.1 release](https://github.com/ahtx/kindi/releases/tag/v1.1.1), then run
+`tar xzf kindi-1.1.1.tar.gz && cd kindi-1.1.1` and build the image with the same `docker build` command.
 
 Check that Docker sees the GPU (create `~/.kindi` first, so it belongs to you and not to root):
 
 ```sh
 mkdir -p ~/.kindi
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.0 info
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.1 info
 ```
 
 More in [docs/DOCKER.md](docs/DOCKER.md).

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.1 (2026-12-14)
+
+- A reply can hold several tool calls when the request does not send `parallel_tool_calls`, as the OpenAI API
+  defines it. In 1.1.0, Kindi ended each reply after its first call unless the client sent
+  `parallel_tool_calls: true`. An agent that does not send it (pi) needed more turns for the same task.
+  `parallel_tool_calls: false` (on `/v1/messages`: `tool_choice.disable_parallel_tool_use`) still allows one call, and
+  a call that repeats an earlier one still ends the reply. This applies to the Chat Completions, Responses and
+  Messages APIs on every engine.
+- Qwen4-35B-A3B on a 12 GB card now turns on its fast prompt and decode settings by itself. It does this when the
+  computer has enough free RAM to lock the experts. In 1.1.0, you had to set them by hand. On an RTX 3060 12 GB at
+  16K context, it reads prompts at up to 1,190 tokens per second. Where Kindi cannot lock the experts, it keeps the
+  1.1.0 settings.
+
 ## 1.1.0 (2026-12-13)
 
 - `kindi connect AGENT` points OpenCode, Claude Code, Codex CLI, pi, Hermes Agent or OpenClaw at the running server.

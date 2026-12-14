@@ -14,6 +14,7 @@ import uuid
 import numpy as np
 
 from .nanbeige_gen import CALL_OPEN, _lcp, parse_calls
+from .oai import parallel_calls
 
 IM_START = "<|im_start|>"
 THINK_OPEN, THINK_CLOSES = "<think>", ("</think>", "</thought>", "</thinking>")
@@ -366,10 +367,10 @@ class LightningBackend(object):
         generated, text, finish = [], "", "length"
         got = {"text": [], "reasoning": []}
         reuse = 0
-        # one call per reply unless the client asks for parallel calls (as llama.cpp); with parallel calls, a call
-        # that repeats an earlier one (same name and arguments) ends the reply. Without this the model can write
-        # the same call 20 times (3,000+ tokens) before it stops.
-        parallel = bool(req.get("parallel_tool_calls", False))
+        # several calls per reply unless the client sets parallel_tool_calls false (the OpenAI default is true); a
+        # call that repeats an earlier one (same name and arguments) ends the reply. Without this the model can
+        # write the same call 20 times (3,000+ tokens) before it stops.
+        parallel = parallel_calls(req)
         closes = 0
         # the request's sampling, for a backend whose _read drafts sampled tokens itself (Flash-Next)
         self._rng = rng

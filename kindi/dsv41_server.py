@@ -1235,6 +1235,8 @@ def make_handler(E):
                                  "total_tokens": len(r["ids"]) + len(r["gen"]),
                                  "prompt_tokens_details": {"cached_tokens": len(r["ids"]) - r["computed"]}}
                         m = r["msg"]
+                        if req.get("parallel_tool_calls") is False and len(m.get("tool_calls") or []) > 1:
+                            m["tool_calls"] = m["tool_calls"][:1]      # the client allows one call per reply
                         tcs = [{"index": i, "id": tc["id"], "type": "function", "function": tc["function"]}
                                for i, tc in enumerate(m.get("tool_calls") or [])]
                         if stream:

@@ -6,7 +6,9 @@ Kindi is an OpenAI-compatible endpoint. Use these values:
 - Model: `bonsai2-2b` (or your `model_name`).
 - API key: your `api_key`. If you did not set an `api_key`, any string works.
 
-For tool calls, Kindi uses the standard `tools` / `tool_calls` fields.
+For tool calls, Kindi uses the standard `tools` / `tool_calls` fields. A reply can hold several calls, as in the
+OpenAI API. `parallel_tool_calls` is `true` unless the request sets it to `false`. With `false`, a reply holds one
+call.
 
 ## Connect a coding agent: kindi connect
 

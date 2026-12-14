@@ -26,6 +26,13 @@ class RequestError(ValueError):
         self.param = param
 
 
+def parallel_calls(req):
+    """parallel_tool_calls as the OpenAI API defines it: true unless the request sets it to false. With it, a reply
+    may hold several tool calls (a call that repeats an earlier one still ends the reply); false allows one call.
+    Before 1.2 Kindi took a missing field as false, so a client that does not send it (pi) got one call per reply."""
+    return req.get("parallel_tool_calls") is not False
+
+
 def _tool_names(tools):
     return [((t.get("function") or t).get("name")) for t in tools or [] if isinstance(t, dict)]
 

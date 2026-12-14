@@ -21,6 +21,8 @@ import uuid
 
 import numpy as np
 
+from .oai import parallel_calls
+
 MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING = "<|message_model|>", "<|content_text|>", "<|content_thinking|>"
 INVOKE_JSON, INVOKE_TEXT, END_MESSAGE = "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|end_message|>"
 # a token that starts another speaker's turn ends the reply
@@ -129,6 +131,12 @@ class CallStream(object):
             out.append({"index": self.index, "function": {"arguments": self.body[self.sent:end]}})
             self.sent = end
         return out
+
+
+def _key(call):
+    """a parsed call as (name, arguments): two calls with the same key are the same call"""
+    f = call.get("function") or {}
+    return f.get("name"), f.get("arguments")
 
 
 class Reply(object):
@@ -517,7 +525,7 @@ class InklingBackend(object):
         if isinstance(stop, str):
             stop = [stop]
         repeat_stop = True if str(cfg.get("repeat_stop")) == DEFAULTS.get("repeat_stop") else bool(int(cfg["repeat_stop"]))
-        parallel = bool(req.get("parallel_tool_calls", False))
+        parallel = parallel_calls(req)    # several calls unless the client sets parallel_tool_calls false
         seed = req.get("seed")
         rng = np.random.RandomState(seed if seed is not None else int(time.time() * 1000) % 2 ** 31)
         names = {(t.get("function") or t).get("name") for t in tools} if tools else set()
@@ -580,7 +588,16 @@ class InklingBackend(object):
                     finish = "stop"
                     break
                 if reply.calls and reply.kind == "between" and not parallel:
-                    finish = "stop"           # one call per reply unless the client asks for parallel calls
+                    finish = "stop"           # one call per reply: the client set parallel_tool_calls false
+                    break
+                if parallel and len(reply.calls) > 1 and reply.kind == "between" and _key(reply.calls[-1]) in \
+                        [_key(c) for c in reply.calls[:-1]]:
+                    # a call that repeats an earlier one ends the reply. A call already streamed as deltas stays
+                    # (the client has it); otherwise the repeat is dropped
+                    if not reply.stream_calls:
+                        reply.calls.pop()
+                    self.log("Inkling: a call repeated an earlier one; stopped after the calls")
+                    finish = "stop"
                     break
                 if full:
                     break

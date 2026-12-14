@@ -707,6 +707,8 @@ class Model(object):
                                "KINDI_QX_DNCOPY": "0", "KINDI_QX_NIB": "0", "KINDI_QX_NUMA": "0"}.items():
                 os.environ.setdefault(key, value)
             self.log("Flash-Next: staged prompt expert profile selected")
+        self._pre_g = (PGEMM, PFUSE, CAUSAL_PREFILL)   # the prompt settings before the stream's profile (B6)
+        self.autopin = self._auto_pin(m, devices, cpu_experts, path)
         self._willneed()
         self._g_defaults(cpu_experts)
         lib()
@@ -900,6 +902,7 @@ class Model(object):
                 sum(len(place[l]) * eb[l] for l in layers) / 1e9))
         if self.layer_major == "auto":             # a given expert_gb: no room was measured, so chunked
             self.layer_major = False
+        self._autopin_verify()
         self.all_on_cards = all(self.hot_count[l] == m.n_exp for l in range(self.L))
         # drafting pays only while the head leaves enough of the card to the main model's experts (B4, 3060: the
         # head and its reserves halved the card's share of the picks and drafting lost): draft_ok when the hot set
@@ -938,6 +941,105 @@ class Model(object):
                 n *= int(d)
             need += Q.nbytes(ty, int(ne[0])) * n
         return total >= need + (3 << 30)
+
+    def _auto_pin(self, m, devices, cpu_experts, path):
+        """1.1.1: KINDI_QXG_PIN=auto (default). Qwen4-35B-A3B on one NVIDIA sm_80+ card that cannot hold every expert
+        (a 12 GB card), CPU experts in this process: when the RAM allows the lock (kindi.memfit.plan_pin, swap-aware),
+        page-lock the experts (KINDI_QXG_PIN=1, which turns on the streamed prompt and its read profile), and turn on
+        the mailbox pass (KINDI_QXG_PASS=1, which also enables MTP drafting) and the adaptive card cache
+        (KINDI_QXG_ADAPT=1). 1.1 left them off: an RTX 3060 host with 62 GB read and wrote at 25-31 tok/s, against
+        57 write with them. KINDI_QXG_PIN=0 keeps the 1.1 behaviour; any of the three set in the environment wins.
+        Returns the decision (logged)."""
+        for k in os.environ.pop("_KINDI_AUTOPIN_SET", "").split(","):    # an earlier load's choice: not given
+            if k:
+                os.environ.pop(k, None)
+        if os.environ.get("KINDI_QXG_PIN", "auto") != "auto":
+            return {"pin": os.environ.get("KINDI_QXG_PIN") == "1", "why": "KINDI_QXG_PIN=%s set" % os.environ["KINDI_QXG_PIN"]}
+        why = None
+        if getattr(m, "n_exp", 0) != 256 or getattr(m, "arch", "qwen4exp") != "qwen4exp":
+            why = "not Qwen4-35B-A3B"
+        elif _qxg.is_hip() or len(devices) != 1 or not _qxg.tensor_cores(torch.device("cuda", devices[0])):
+            why = "needs one NVIDIA sm_80+ card"
+        elif cpu_experts.startswith("tcp:"):
+            why = "CPU experts in another process"
+        elif self._q4_one_card(m, devices):
+            why = "every expert fits on the card"
+        if why:
+            os.environ.pop("KINDI_QXG_PIN", None)              # ("auto": off, as 1.1)
+            return {"pin": False, "why": why}
+        from kindi import hostram, memfit
+        exp = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in m.w.t.items() if "_exps." in name)
+        avail = hostram.available() or 0
+        d = memfit.plan_pin(avail, exp, swap=memfit.swap_on())
+        os.environ.pop("KINDI_QXG_PIN", None)
+        if d["pin"]:
+            # page-locking file pages can be refused (CUDA error 801 in some rented containers): try one page first,
+            # and on a refusal keep the 1.1.0 behaviour (nothing set, nothing left locked)
+            err = self._pin_probe(m, devices[0])
+            if err:
+                self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): page-locking is not available here (CUDA error "
+                         "%d): the 1.1.0 settings" % err)
+                return {"pin": False, "why": "page-locking refused (CUDA error %d)" % err}
+        if d["pin"]:
+            set_ = [k for k in ("KINDI_QXG_PIN", "KINDI_QXG_PASS", "KINDI_QXG_ADAPT") if k not in os.environ]
+            for k in set_:
+                os.environ[k] = "1"
+            os.environ["_KINDI_AUTOPIN_SET"] = ",".join(set_)
+        self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): %s" % d["note"])
+        d["why"] = d["note"]
+        return d
+
+    def _autopin_verify(self):
+        """B6: KINDI_QXG_PIN=auto chose the lock and the one-page probe passed, but locking the experts themselves
+        failed (the probe cannot see every limit): the streamed prompt read through staging copies is slower than
+        the 1.1.0 path (3060: 98-107 tok/s, and a 16K prompt out of card memory), so turn the stream, the layer-major
+        prompt and the read profile off and drop the settings the auto path made; one log line"""
+        if not (getattr(self, "autopin", None) or {}).get("pin") or not getattr(self, "stream", False):
+            return
+        if getattr(self, "_staged_stream", False):
+            return
+        caches = list({id(c): c for c in self.cache_of.values()}.values())
+        ok = bool(caches)
+        for cc in caches:
+            if not getattr(cc, "pinned", False):
+                cc.pinned = cc._pin()                  # (rolls back its own registrations when it fails)
+            ok = ok and cc.pinned
+        if ok:
+            return
+        global PGEMM, PFUSE, CAUSAL_PREFILL
+        self.stream = False
+        self.layer_major = False
+        self.profile = False
+        _PROFILE.clear()
+        PGEMM, PFUSE, CAUSAL_PREFILL = self._pre_g
+        for k in os.environ.pop("_KINDI_AUTOPIN_SET", "").split(","):
+            if k:
+                os.environ.pop(k, None)
+        self.autopin = {"pin": False, "why": "page-locking the experts failed after the probe"}
+        self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): page-locking the experts failed after the probe passed: "
+                 "streamed prompt off, the 1.1.0 settings")
+
+    @staticmethod
+    def _pin_probe(m, device):
+        """page-lock one page of the first routed-expert tensor and release it: 0, or the CUDA error"""
+        name = next((n for n in m.w.t if "_exps." in n), None)
+        if name is None:
+            return 0
+        mm, base, ne, ty = m.w.t[name]
+        page = 4096
+        a = np.frombuffer(mm, np.uint8).ctypes.data
+        lo = (a + base + page - 1) // page * page
+        if lo + page > a + len(mm):
+            return 0
+        try:
+            torch.zeros(1, device=torch.device("cuda", device))      # the primary context current on this thread
+            cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+            r = cu.cuMemHostRegister_v2(ctypes.c_void_p(lo), ctypes.c_size_t(page), 0x08 | 0x02)
+        except (OSError, AttributeError, RuntimeError):
+            return -1
+        if r == 0:
+            cu.cuMemHostUnregister(ctypes.c_void_p(lo))
+        return int(r)
 
     def _locked_ram(self):
         """bytes of RAM the engine has page-locked or will: the experts (KINDI_QXG_PIN=1, the prompt stream or
@@ -1038,7 +1140,8 @@ class Model(object):
           the environment so the CPU library uses the same blocks (card rows == CPU rows needs both)
         - KINDI_QXG_TCX (the prompt's experts on int8 tensor cores): auto = sm_80+
         - KINDI_QXG_STREAM (the prompt's experts all on the card): auto = sm_80+, one card, in-process CPU experts and
-          the experts page-locked (KINDI_QXG_PIN=1: it takes about 50 GB of locked RAM, so the host decides)
+          the experts page-locked (KINDI_QXG_PIN=1: all routed experts locked, Flash-Next about 50 GB, Qwen4-35B-A3B
+          Q4_K_M 18.1 GB; KINDI_QXG_PIN=auto decides from their real size, Model._auto_pin)
         - prompt_chunk: the chunk the callers should feed (4096 with the stream, else 256)
         Any of them set explicitly wins."""
         sm80 = all(_qxg.tensor_cores(d) for d in self.devices)

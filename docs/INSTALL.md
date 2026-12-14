@@ -29,14 +29,14 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "47d23061f800ca480fbe94f3d5c29d5c2f03a9559d6981034fd35c4b008142c4  install.sh" | sha256sum -c -
+echo "c61bef3e54b5322d959e938cfb467655110d8cd916dcb3e619fa8ec7b51d5b2f  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 1.1.0) | `47d23061f800ca480fbe94f3d5c29d5c2f03a9559d6981034fd35c4b008142c4` |
+| `install.sh` (Kindi 1.1.1) | `c61bef3e54b5322d959e938cfb467655110d8cd916dcb3e619fa8ec7b51d5b2f` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
 and in the source archive of the release.

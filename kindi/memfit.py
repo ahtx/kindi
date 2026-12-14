@@ -55,6 +55,44 @@ def plan_flashnext(avail, experts=EXPERTS_GB * GB, tables=TABLES_GB * GB, pinned
                     "GB of RAM or more" % (avail / GB, need_ram / GB, need_ram / GB)}
 
 
+def swap_on():
+    """swap can take this process's pages: swap configured on the host and not set to 0 for the cgroup
+    (memory.swap.max, cgroup v2)"""
+    try:
+        with open("/proc/meminfo") as f:
+            total = next((int(l.split()[1]) for l in f if l.startswith("SwapTotal:")), 0)
+    except OSError:
+        return False
+    if total <= 0:
+        return False
+    try:
+        cg = open("/proc/self/cgroup").read().strip().split("::")[-1]
+        with open("/sys/fs/cgroup%s/memory.swap.max" % cg) as f:
+            return f.read().strip() != "0"
+    except (OSError, ValueError, IndexError):
+        return True
+
+
+def plan_pin(avail, experts, swap=False, ws=0.0):
+    """1.1.1: the 12 GB-card fast path of Qwen4-35B-A3B (its experts do not all fit on the card): page-lock every routed
+    expert (KINDI_QXG_PIN=1) with the mailbox pass and the adaptive card cache, or leave them in the page cache
+    (1.1: "streamed off", 25-31 tok/s on an RTX 3060 against 57 with the fast path). -> dict(pin, need_gb, note).
+    avail: bytes of RAM available (hostram.available()); experts: the routed experts' bytes. The lock needs the
+    experts plus HEADROOM; with swap on (swap_on) also the engine's working set (ws, else 4.7 GB, measured on
+    the 3090 rows of 1.2's expert tiers), since locked pages push the engine's own pages to swap instead of being evicted."""
+    keep = HEADROOM + (max(ws or 0.0, 4.7 * GB) if swap else 0.0)
+    need = experts + keep
+    if avail >= need:
+        return {"pin": True, "need_gb": need / GB,
+                "note": "%.0f GB available covers the %.1f GB of experts page-locked plus %.0f GB kept%s: the "
+                        "experts page-locked, mailbox pass, adaptive card cache" % (
+                            avail / GB, experts / GB, keep / GB, " (swap on)" if swap else "")}
+    return {"pin": False, "need_gb": need / GB,
+            "note": "%.0f GB available is less than the %.0f GB the page lock needs (%.1f GB of experts + %.0f GB "
+                    "kept%s): the experts stay in the page cache (slower; KINDI_QXG_PIN=1 forces the lock)" % (
+                        avail / GB, need / GB, experts / GB, keep / GB, " with swap on" if swap else "")}
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] != "flashnext":

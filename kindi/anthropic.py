@@ -153,6 +153,8 @@ def to_chat(body):
         req["tools"] = ft
         tc = body.get("tool_choice")
         if isinstance(tc, dict):
+            if tc.get("disable_parallel_tool_use"):
+                req["parallel_tool_calls"] = False       # the Messages API's switch for one tool use per reply
             kind = tc.get("type")
             if kind == "any":
                 req["tool_choice"] = "required"

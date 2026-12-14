@@ -16,7 +16,7 @@ from . import cachestats
 from .cache import Cancelled, Runner
 from .constrained import STRUCTURED_TYPES, is_structured
 from .engine import EOS
-from .oai import RequestError
+from .oai import RequestError, parallel_calls
 from .sampling import Sampler
 
 
@@ -477,8 +477,8 @@ class Kindi(object):
             # inside a tool call, only tokens that keep the call syntax valid are sampled (as llama.cpp's grammar does)
             grammar=gemma4_tools.CallGrammar([(t.get("function") or t).get("name") for t in tools]) if tools else None
             call_open=self.tok.ids.get(gemma4_tools.CALL_OPEN)
-            parallel=bool(req.get("parallel_tool_calls",False))
-            gst=None
+            parallel=parallel_calls(req)      # several calls unless the client sets false; a repeated call ends the reply
+            gst=None; seen=0; repeated=False
             for n in range(max_new):
                 if cancel is not None and cancel.is_set():
                     finish="stop"; break
@@ -534,8 +534,14 @@ class Kindi(object):
                         gst=grammar.advance(gst,self._g4_text(token))
                         if grammar.done(gst):
                             gst=None
-                            if not parallel:               # one call per reply, as llama.cpp without parallel_tool_calls
+                            if not parallel:               # one call per reply: the client set parallel_tool_calls false
                                 finish="stop"; break
+                            keys=[(c["function"]["name"],c["function"]["arguments"])
+                                  for c in gemma4_tools.split_reply((gemma4_tools.THINK_OPEN+"thought\n" if thinking_open else "")
+                                                                   +"".join(content))[2]]
+                            if len(keys)>seen and len(set(keys))<len(keys):
+                                repeated=True; finish="stop"; break   # a call that repeats an earlier one ends the reply
+                            seen=len(keys)
             self.busy["active"]=False
         except BaseException:
             self.busy["active"]=False
@@ -549,6 +555,13 @@ class Kindi(object):
         raw=(gemma4_tools.THINK_OPEN+"thought\n" if thinking_open else "")+"".join(content)
         reply,reasoning,calls=gemma4_tools.split_reply(raw)
         if not tools and calls: reply,calls=raw.strip(),[]
+        if repeated:                       # the repeat itself is dropped
+            keep,keys=[],set()
+            for c in calls:
+                k=(c["function"]["name"],c["function"]["arguments"])
+                if k not in keys: keys.add(k); keep.append(c)
+            calls=keep
+            self.log("Gemma 4: a call repeated an earlier one; stopped after the calls")
         if tools and not calls and gemma4_tools.CALL_CLOSE in raw:
             self.log("Gemma 4: call markup but no call parsed; the reply starts %r"%raw[:160])
         if calls: finish="tool_calls"
@@ -1003,6 +1016,10 @@ def run_generate(K, req, cancel, prio):
                 t_first = time.time()
             if item[0] == "done":
                 done = True
+                if not parallel_calls(req) and len(item[1].get("tool_calls") or []) > 1:
+                    # parallel_tool_calls false: one call per reply on every engine (Lightning, Inkling and Gemma 4
+                    # also stop writing after it)
+                    item = ("done", dict(item[1], tool_calls=item[1]["tool_calls"][:1]))
                 try:
                     _note_last(item[1], t0, t_first)
                     cachestats.note(K, item[1])
