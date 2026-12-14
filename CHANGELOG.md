@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.3 (2026-12-14)
+
+- The native installers for Intel Arc, AMD without Docker and Flash-Next stopped in 1.1.2 because a file was missing.
+  They work again. If the service exists, run the installer again to add the reply limit of 65,536 tokens (#112).
+
 ## 1.1.2 (2026-12-14)
 
 - Qwen4-35B-A3B reads prompts up to the default 32,768-token context on 24 GB cards. Before, an RTX 3090 ran out of
