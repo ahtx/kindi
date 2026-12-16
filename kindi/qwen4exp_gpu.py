@@ -1358,6 +1358,21 @@ class Model(object):
         return len(att) * per_att + scores + gdn + extra
 
 
+    def _slotmap_dev(self, l, dv):
+        """the card copy of layer l's slot table for the prompt's slot kernels (k_gus4f / k_dns4f), uploaded again
+        whenever the table has changed since the last upload. The card cache moves experts between prompt reads
+        (KINDI_QXG_ADAPT swaps, the elastic tail, a decode's fetches); a copy made once and kept (1.0-1.1.3) pointed
+        later prompt reads at slots that by then held other experts, and the CPU computed the experts the current
+        table had moved off the card as well (Maxwell / Pascal fast mode: the second self-check run read the prompt
+        wrong and the server did not start, Quadro M4000 12-16). A new tensor per change: kernels still queued
+        may read the old one"""
+        cache = self.__dict__.setdefault("_slotmap_d", {})
+        cur = np.asarray(self.slot[l])
+        got = cache.get(l)
+        if got is None or got[1] != dv or not np.array_equal(got[0], cur):
+            got = cache[l] = (cur.copy(), dv, torch.from_numpy(cur.copy()).to(dv))
+        return got[2]
+
     def _nbytes(self, name):
         mm, base, ne, ty = self.ref.w.t[name]
         return Q.nbytes(ty, int(np.prod(ne)))
@@ -2524,9 +2539,7 @@ class Model(object):
             slotf = (L.FACT and gty == 12 and dty == 12 and xt is None and K % 256 == 0 and Fd % 256 == 0
                      and not tcx)
             if slotf:                                        # float activations on a card without tensor cores
-                sm = self.__dict__.setdefault("_slotmap_d", {}).get(l)
-                if sm is None:
-                    sm = self._slotmap_d[l] = torch.from_numpy(self.slot[l]).to(dv)
+                sm = self._slotmap_dev(l, dv)
                 ix = idx.int().contiguous()
                 ns = T * n
                 _xh, _xl, xs = L.xsplit(d_, st, _p(xc), T, K)

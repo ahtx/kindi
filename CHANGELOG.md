@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.4 (2026-12-16)
+
+- Qwen4-35B-A3B now starts and serves on Maxwell cards such as the Quadro M4000. In 1.1.3 the server stopped at
+  start-up with "Flash-Next self-check failed".
+
 ## 1.1.3 (2026-12-14)
 
 - The native installers for Intel Arc, AMD without Docker and Flash-Next stopped in 1.1.2 because a file was missing.
