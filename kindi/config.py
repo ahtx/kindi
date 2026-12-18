@@ -99,6 +99,14 @@ def _sm_major():
         return 0
 
 
+def _bonsai_release(man):
+    """The catalog id of a Ternary-Bonsai-2 release pack ("bonsai-27b"), found by its source sha256; else None."""
+    from .catalog_id import variant_for
+    v = variant_for(man)
+    mid = v.get("model_id") if v and v.get("family") == "bonsai-ternary" else None
+    return mid if mid and mid.startswith("bonsai-") else None
+
+
 def _bonsai25_mtp(cfg):
     """Bonsai 2.5 27B with its MTP head in the pack (python -m kindi.bonsai25_mtp) on an sm_80+ card: two-draft MTP on
     the tensor-core plan engine by default (0.8, RTX 3090: write 85-87 -> 135-167 tok/s, the same greedy tokens).
@@ -203,6 +211,9 @@ def load(explicit=None, overrides=None):
             cfg["model_name"] = "bonsai25-27b"
         elif m.get("backend") in ("kindi_gemma4", "kindi_lightning", "kindi_qwen4exp", "kindi_inkling2"):
             cfg["model_name"] = m.get("model_id", "gemma4")
+        elif _bonsai_release(m):
+            # a Ternary-Bonsai-2 release file, known by its sha256 whatever its file name (kindi.catalog_id)
+            cfg["model_name"] = _bonsai_release(m).replace("bonsai-", "bonsai2-", 1)
         else:
             # the GGUF's general.name, then its file name: some files name the model only "Hf"
             size = None

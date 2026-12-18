@@ -176,6 +176,10 @@ class Engine(object):
                 and "KINDI_MTP" not in os.environ):
             os.environ["KINDI_MTP"] = "0"
             log("Flash-Next: drafting is off and KINDI_FN_HEAD_IDLE=0: the MTP head is not loaded")
+        # who set the context, for the advice of a context fit (1.1.5): KINDI_QXG_LMAX in the environment (the
+        # installer's service units write it, and it wins over ctx), else the configured ctx (KINDI_CTX, --ctx)
+        from . import qwen4exp_gpu as _qg
+        _qg.LMAX_FROM_ENV = "KINDI_QXG_LMAX" in os.environ
         if "KINDI_QXG_LMAX" not in os.environ and int(ctx) > 0:
             os.environ["KINDI_QXG_LMAX"] = str(int(ctx))
         # U3: the dense layers and the reserve must fit on the first card; otherwise say who holds it (not a quiet plan

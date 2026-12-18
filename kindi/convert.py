@@ -17,6 +17,7 @@ import time
 import numpy as np
 
 from . import __version__
+from .catalog_id import catalog_id
 from .gguf import GGUF
 
 PTQ1_0, F32, BF16 = 143, 0, 30
@@ -274,6 +275,11 @@ def convert(gguf_path, out_dir, log=print, force=None):
                 "chat_template": g.kv.get("tokenizer.chat_template", "")}
     if manifest["model"] == BONSAI25_27B_NAME:
         manifest["model_id"] = BONSAI25_27B
+    # the release file this is, by its sha256 (kindi.catalog_id): verify and the served model name use it, so a
+    # renamed GGUF still gets its own llama.cpp reference and name
+    cid = catalog_id(manifest["source_sha256"])
+    if cid:
+        manifest["catalog_id"] = cid
     # B16: each pack file's size, fast hash and sha256, checked before the pack is used (kindi.packcheck)
     from .packcheck import record
     manifest["files"] = record(out_dir, log)

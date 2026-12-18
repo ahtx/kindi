@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.5 (2026-12-18)
+
+- Qwen4-35B-A3B: when the context does not fit in the card's memory, the server now starts with the largest context
+  that fits and logs that context. In 1.1.4 the server stopped at start-up with "CUDA out of memory". If less than
+  4,096 tokens fit, the server stops with a message.
+- `kindi verify` now finds the reference answers from the sha256 of the model file, not from its name. A renamed file
+  gets the correct reference. For a file that Kindi has no reference for, verify stops with a message that names the
+  file. In 1.1.4 such a file got the reference of a different model, and every prompt failed.
+
 ## 1.1.4 (2026-12-16)
 
 - Qwen4-35B-A3B now starts and serves on Maxwell cards such as the Quadro M4000. In 1.1.3 the server stopped at

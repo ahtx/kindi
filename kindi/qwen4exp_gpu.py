@@ -574,6 +574,11 @@ def rms(x, w, eps, group=None):
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
 
 
+# whether KINDI_QXG_LMAX came from the environment (True) or from the configured ctx (False) when the server set it up;
+# None: not known (the model was opened directly), then its presence in the environment decides. Set by qwen4exp_gen.
+LMAX_FROM_ENV = None
+
+
 class Model(object):
     """devices: CUDA device numbers; the layers are split over them in this order (the output head on the last).
     expert_gb: VRAM for hot experts on each card (None: what is free after the dense weights and reserve_gb).
@@ -823,6 +828,7 @@ class Model(object):
                 cal_gb = 0.0 if os.environ.get("KINDI_QXG_RESERVE_GB") else self._cache_cal(dv, path, cpu_experts)
                 reserve_gb = float(os.environ.get("KINDI_QXG_RESERVE_GB") or (reserve_gb + cal_gb))
                 self._draft_bytes = 0.0
+                self._fit_context(layers, free - reserve_gb * 1e9, dv)
                 room = free - reserve_gb * 1e9 - self._context_bytes(layers)
                 # the drafter's decode-time buffers (window states, value rows, margin) come out of the calibration's
                 # reserve first, only the rest out of the expert cache; they and the layer-major prefill's buffers
@@ -1315,12 +1321,48 @@ class Model(object):
             lm_tok = max(floor, lm_tok // 2 // pc * pc)
         return lm_tok
 
-    def _context_bytes(self, layers, chunk=256):
+    def _fit_context(self, layers, room_bytes, dv):
+        """the context fit (1.1.5): when the context's caches leave less than KINDI_QXG_CTX_MIN_EXPERT_GB (0.5) of
+        room_bytes (free card memory less the reserve) for the experts, KINDI_QXG_LMAX comes down to the largest
+        multiple of 1,024 that leaves it, with a message naming it and the setting; below 4,096 positions the engine
+        stops with that message. 1.1.4 planned 0 hot experts and ran out of card memory at start-up (Qwen4-35B-A3B,
+        Quadro M4000 8 GB, 128K context: 6.1 GB of fp32 caches beside 2.16 GB of dense layers). Returns the context."""
+        lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
+        keep = float(os.environ.get("KINDI_QXG_CTX_MIN_EXPERT_GB", "0.5")) * 1e9
+        need = self._context_bytes(layers, lmax=lmax)
+        if room_bytes - need >= keep:
+            return lmax
+        b0 = self._context_bytes(layers, lmax=0)
+        slope = (self._context_bytes(layers, lmax=1 << 20) - b0) / float(1 << 20)
+        fit = int((room_bytes - keep - b0) / slope) // 1024 * 1024 if slope > 0 else 0
+        fit = min(fit, lmax)
+        while fit >= 4096 and room_bytes - self._context_bytes(layers, lmax=fit) < keep:
+            fit -= 1024
+        if fit < 4096:
+            raise SystemExit("kindi: a %d-token context needs %.2f GB of card memory on %s for its attention caches "
+                             "and state, and %.2f GB is free after the dense layers and the reserve: less than 4,096 "
+                             "tokens fit. Free card memory or use a card with more" % (lmax, need / 1e9, dv,
+                                                                                    room_bytes / 1e9))
+        from_env = LMAX_FROM_ENV if LMAX_FROM_ENV is not None else "KINDI_QXG_LMAX" in os.environ
+        if from_env:   # the installer's service units set KINDI_QXG_LMAX, and it wins over KINDI_CTX and --ctx
+            how = ("Set KINDI_QXG_LMAX=%d in the server's environment to start with it (for a service that the "
+                   "installer made: the Environment= line of its unit in ~/.config/systemd/user/, then systemctl --user "
+                   "daemon-reload and restart the service)" % fit)
+        else:
+            how = "Set KINDI_CTX=%d (kindi serve --ctx %d) to start with it" % (fit, fit)
+        self.log("context reduced from %d to %d tokens, the largest that fits the card (%s): the %d-token caches need "
+                 "%.2f GB of the %.2f GB free after the dense layers and the reserve. %s" % (
+                     lmax, fit, dv, lmax, need / 1e9, room_bytes / 1e9, how))
+        os.environ["KINDI_QXG_LMAX"] = str(fit)
+        return fit
+
+    def _context_bytes(self, layers, chunk=256, lmax=None):
         """VRAM that grows with the context for these layers: per attention layer the decoder's K/V and indexer
         caches and the prompt's K/V state (both lmax positions), the scores of one prompt chunk; per Gated
-        DeltaNet layer its state"""
+        DeltaNet layer its state. lmax: the context (default KINDI_QXG_LMAX)"""
         m = self.ref
-        lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
+        if lmax is None:
+            lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         att = [l for l in layers if (l + 1) % m.interval == 0]
         kvb = 2 if getattr(self, "kv_dtype", torch.float32) == torch.float16 else 4
         per_att = (1 if getattr(self, "kv_share", False) else 2) * (2 * lmax * m.nkv * m.hd * kvb + lmax * 128 * 4 * 1.25)

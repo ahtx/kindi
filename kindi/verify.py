@@ -7,17 +7,38 @@ import re
 import time
 
 
-def reference_for(pack):
-    """The reference file for the pack's model, with a size fallback for older Bonsai packs."""
+def find_reference(pack):
+    """(reference path or None, why): the llama.cpp reference for the pack's source file. The file is identified by
+    the sha256 kindi convert recorded (kindi.catalog_id), never by its file name: a renamed GGUF keeps its reference,
+    and a file Kindi has no reference for gets a clear message, not another model's reference."""
+    from . import catalog_id
     here = os.path.dirname(os.path.abspath(__file__))
     man = json.load(open(os.path.join(pack, "kindi_pack.json")))
+    sha = man.get("source_sha256")
+    v = catalog_id.variant_for(man)
+    if v is not None:
+        if not v.get("reference") or not os.path.exists(os.path.join(here, v["reference"])):
+            return None, "no llama.cpp reference for %s in this version of Kindi" % v.get("model_id")
+        return os.path.join(here, v["reference"]), "the llama.cpp reference for %s" % v.get("model_id")
+    if sha:
+        return None, ("no llama.cpp reference for this source file (%s, sha256 %s...): kindi verify compares against "
+                      "llama.cpp's output for a release file Kindi knows (kindi models lists them), so a re-quantized "
+                      "or edited GGUF has none" % (man.get("source_file") or "?", sha[:12]))
+    # a manifest without the source sha256 (not written by any released kindi convert): its names
     if man.get("model_id") == "bonsai25-27b" or man.get("model") == "Ternary-Bonsai-2.5-27B":
         p = os.path.join(here, "reference-bonsai25-27b.json")
-        return p if os.path.exists(p) else None
+        return (p if os.path.exists(p) else None), "no llama.cpp reference for bonsai25-27b in this version of Kindi"
     m = re.search(r"-(\d+)B[-_.]", man.get("source_file", "") + ".") or re.search(r"(\d+)B", man.get("model", ""))
-    size = (m.group(1) + "b") if m else "2b"
+    if not m:
+        return None, "no llama.cpp reference: the pack records neither its source file's sha256 nor a model size"
+    size = m.group(1) + "b"
     p = os.path.join(here, "reference.json" if size == "2b" else "reference-%s.json" % size)
-    return p if os.path.exists(p) else None
+    return (p if os.path.exists(p) else None), "no llama.cpp reference for a %s model in this version of Kindi" % size
+
+
+def reference_for(pack):
+    """The reference file for the pack's model (find_reference), or None."""
+    return find_reference(pack)[0]
 
 
 GEMMA4_MIN_PREFIX = 12      # Gemma 4: every prompt must agree with llama.cpp on at least this many first tokens
@@ -161,9 +182,9 @@ def run(cfg, log=print):
     if man.get("backend") == "kindi_lightning":
         from .lightning_cli import verify
         return verify(cfg, man, log=log)
-    rp = reference_for(pack)
+    rp, why = find_reference(pack)
     if rp is None:
-        log("no llama.cpp reference for this model in this version of Kindi")
+        log(why)
         return 2
     ref = json.load(open(rp))
     if ref.get("source_sha256") and ref["source_sha256"] != man.get("source_sha256"):
