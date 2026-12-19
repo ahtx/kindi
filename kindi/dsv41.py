@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 
+from . import fasttok
 from .cores import cores_used, default_cpu_list
 from .gguf import GGUF
 from .dsv41_tokenizer import Tok
@@ -1348,7 +1349,7 @@ def main(argv=None):
         fo = open(a.out, "w", encoding="utf-8") if a.out else sys.stdout
         for j, ref in zip(map(json.loads, open(a.prompts, encoding="utf-8")), refs):
             model.reset()
-            ids = model.tok.encode(j["text"])
+            ids = fasttok.encode_np(model.tok, j["text"])
             toks = [t for t, _ in ref]
             first = model.forward(ids)
             lg = first[None]
@@ -1439,7 +1440,7 @@ def main(argv=None):
         return
     if a.cmd == "gpucmp":
         # the CPU path and the GPU path (KINDI_DSV_GPU=2) on the same tokens: a prompt chunk, then -n decode steps
-        ids = model.tok.encode(chat_prompt(a.prompt or "What is the capital of France? Answer in one short sentence."))
+        ids = fasttok.encode_np(model.tok, chat_prompt(a.prompt or "What is the capital of France? Answer in one short sentence."))
         arr = np.ascontiguousarray(ids, np.int32)
         nxt = lib().dsv_compare(arr.ctypes.data, len(ids))
         for _ in range(a.n):

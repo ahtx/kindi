@@ -4,6 +4,8 @@ fragment or follows a special token (add_space_prefix), spaces become U+2581, an
 highest score first (ties: the leftmost pair). A piece that is not in the vocabulary is written as byte tokens."""
 import heapq
 
+from . import fasttok as _fasttok
+
 SP = "▁"
 
 
@@ -96,6 +98,12 @@ class SPM(object):
             a = b
 
     def encode(self, text, add_bos=None):
+        add = self.add_bos if add_bos is None else add_bos
+        nat = _fasttok.native_for(self, "spm", len(text)) if type(text) is str and not (add and self.bos is None) else None
+        if nat is not None:
+            r = nat.encode(text, True, int(self.bos) if add else -1)
+            if r is not None:
+                return r
         out = []
         if self.add_bos if add_bos is None else add_bos:
             out.append(self.bos)

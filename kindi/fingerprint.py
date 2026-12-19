@@ -734,9 +734,10 @@ def record_verify(pack, rc, log=print):
 
 
 def fast_path_gate(man, log=print):
-    """the qwen engine (A3B, Ornith, Flash-Next, 27B dense): the fast paths (KINDI_FAST=1) stay on for a file that
-    is a release reference file or passed kindi verify here; any other file of the family (a fine-tune, another
-    quant) runs the exact path (KINDI_FAST=0) unless KINDI_FAST is set. Returns "fast", "exact" or "set"."""
+    """the qwen engine (A3B, Ornith, Flash-Next, 27B dense): the fast paths (KINDI_FAST=1) are the default for every
+    file (1.2). A file that is not a release reference file and has not passed kindi verify here (a fine-tune, another
+    quant) keeps them too; one log line says so and names KINDI_FAST=0 (the exact path) and kindi verify. Returns
+    "fast", "unchecked" (fast, no reference and no verify) or "set" (KINDI_FAST given)."""
     try:
         fp, ident = _pack_file(man)
         if fp is None:
@@ -761,11 +762,10 @@ def fast_path_gate(man, log=print):
     except Exception as e:
         log("kindi: the fingerprint of the model file failed (%s); the fast paths stay as configured" % e)
         return "fast"
-    os.environ["KINDI_FAST"] = "0"
-    log("kindi: %s has no llama.cpp reference in this Kindi and has not passed kindi verify here: the exact path "
-        "(KINDI_FAST=0). KINDI_FAST=1 turns the fast paths on unchecked; kindi plan FILE shows why."
+    log("kindi: %s has no llama.cpp reference in this Kindi and has not passed kindi verify here: the fast paths "
+        "stay on (the default). KINDI_FAST=0 is the exact path; kindi plan FILE shows why."
         % os.path.basename(man.get("model_path") or "the model file"))
-    return "exact"
+    return "unchecked"
 
 
 def check_convert(path, log=print):
@@ -945,7 +945,7 @@ def render(rep):
             L.append("  reference   no kindi verify check for this family; its gate: %s" % r["gate"])
         else:
             L.append("  reference   none for this file: kindi verify cannot check it%s%s" % (
-                "; Kindi runs the exact path (KINDI_FAST=0) unless you set KINDI_FAST=1" if fam["engine"] == "qwen"
+                "; Kindi runs it unchecked on the fast paths (KINDI_FAST=0 is the exact path)" if fam["engine"] == "qwen"
                 else "; Kindi runs it unchecked",
                 " (the family's reference is for %s)" % v.get("file") if v and v.get("reference") else ""))
             if r["this_file"] and r["note"]:

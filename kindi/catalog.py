@@ -196,6 +196,9 @@ def use(cfg, mid, gguf=None, log=print):
     elif cards and not fits(m, cards):
         log("note: %s needs a card with %d MiB%s; this machine may not hold it" %
             (mid, m["one"], " (or two with %d MiB each)" % m["two"] if m["two"] else ""))
+    if m["engine"] == "gemma4" and os.name == "nt":      # E4B on Windows: NVIDIA cuBLAS, once (kindi.wincublas)
+        from .wincublas import ensure
+        ensure(log)
     if not gguf:
         d = model_dir(cfg); os.makedirs(d, exist_ok=True)
         gguf = os.path.join(d, m["file"])

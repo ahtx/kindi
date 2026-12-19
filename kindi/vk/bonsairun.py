@@ -57,9 +57,11 @@ def gate(m, ref, tie, log=print, only=None):
     return hard == 0
 
 
-def speed(m, n, log=print):
+def speed(m, n, log=print, depth=0):
+    """decode tok/s after a prompt of depth random ids (5 ids when 0)"""
     m.reset()
-    m.prefill([1, 2, 3, 4, 5])
+    rng = np.random.default_rng(7)
+    m.prefill([int(x) for x in rng.integers(1000, 100000, depth)] if depth > 5 else [1, 2, 3, 4, 5])
     tok = 6
     m.forward([tok])
     t = time.perf_counter()
@@ -78,6 +80,8 @@ def prefill(m, n, log=print):
     rng = np.random.default_rng(n)
     ids = [int(x) for x in rng.integers(1000, 100000, n)]
     m.reset()
+    m.prefill(ids[:8])           # first use: records the prompt graph
+    m.reset()
     t = time.perf_counter()
     m.prefill(ids)
     dt = time.perf_counter() - t
@@ -90,6 +94,7 @@ def main(argv=None):
     ap.add_argument("--ref", default="")
     ap.add_argument("--tie", type=float, default=0.35)
     ap.add_argument("--speed", type=int, default=0)
+    ap.add_argument("--depth", default="0", help="decode speed after prompts of these lengths, e.g. 512,4096")
     ap.add_argument("--prefill", default="")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--device", default=None, help="Vulkan device: index or part of its name")
@@ -107,7 +112,8 @@ def main(argv=None):
     try:
         ok = gate(m, a.ref, a.tie, only=only) if a.ref else True
         if a.speed:
-            speed(m, a.speed)
+            for dp in [int(x) for x in a.depth.split(",") if x]:
+                speed(m, a.speed, depth=dp)
         for n in [int(x) for x in a.prefill.split(",") if x]:
             prefill(m, n)
     except vkc.GpuHang as e:

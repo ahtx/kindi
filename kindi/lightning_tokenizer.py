@@ -12,6 +12,7 @@ model was trained. Its GGUF marks them as normal tokens (type 1), so the type do
 tag-like vocabulary entries (<...>) that the merges cannot produce from their own text."""
 import re
 
+from . import fasttok as _fasttok
 from .tokenizer import _B2U, _cat, bpe, gpt2_bytes
 from .tokenizer import pretoken as qwen_pretoken
 
@@ -169,11 +170,17 @@ class LightningTokenizer(object):
             self.added = [s for i, (s, t) in enumerate(zip(self.vocab, self.types))
                           if t == 1 and tag.match(s) and self._plain(s) != [i]]
             whole += self.added
+        self._whole = list(whole)
         alts = "|".join(re.escape(s) for s in sorted(whole, key=len, reverse=True))
         self.split_re = re.compile("(" + alts + ")")
         self.u2b = {v: k for k, v in _B2U.items()}
 
     def encode(self, text, special=True):
+        nat = _fasttok.native_for(self, "lightning", len(text)) if type(text) is str else None
+        if nat is not None:
+            r = nat.encode(text, bool(special), self.bos if self.add_bos else -1)
+            if r is not None:
+                return r
         out = [self.bos] if self.add_bos else []
         parts = self.split_re.split(text) if special else [text]
         for k, part in enumerate(parts):

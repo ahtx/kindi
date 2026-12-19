@@ -23,6 +23,11 @@ import torch.nn.functional as F
 
 from kindi import qwen4exp_ref as R
 
+# the K/V rows of a sliding-window layer: a ring of window + RING_PAD positions (position p in row p % rows) when the state
+# has a fixed capacity. A pass of T tokens writes its rows before it reads, so a ring holds every key a pass needs while
+# T <= RING_PAD (prompt chunks are 512 tokens, decode steps and check passes at most 8). KINDI_DENSE_KV_RING=0: full rows.
+RING_PAD = 512
+
 FAMILIES = {
     "llama": dict(rope="norm", bias=False, qk_norm=False),
     "qwen2": dict(rope="neox", bias=True, qk_norm=False),
@@ -56,6 +61,7 @@ class DenseRef(object):
             raise ValueError("dense_ref: architecture %r is not supported (have %s)" % (a, ", ".join(sorted(FAMILIES))))
         fam = FAMILIES[a]
         g = lambda k, d=None: kv.get("%s.%s" % (a, k), d)     # noqa: E731
+        self.ctx_train = int(g("context_length", 0) or 0)       # the training context (GGUF metadata; 0: not given)
         self.dev = torch.device(device)
         self.qcache = {}
         self.sdpa = False          # (the fused attention was not faster for the prompt chunks of 512: kept as an option)
@@ -120,11 +126,17 @@ class DenseRef(object):
     def qt(self, name):
         """the matrix in the file's blocks on the card for the one-token decoder (the prompt path keeps fp16 matrices when they
         fit); the dense tensor when the file's type has no block kernel"""
-        if self.quant or self.dev.type != "cuda":
+        if self.dev.type != "cuda":
             return self.t(name)
         from . import dense_q
         mm, base, ne, ty = self.w.t[name]
-        if len(ne) != 2 or ty not in dense_q.BLOCK_BYTES or ne[0] % dense_q.BLOCK_VALUES[ty]:
+        if ty in dense_q.INT8_ONLY and name.startswith("blk.") and len(ne) == 2 and ne[0] % 256 == 0:
+            from . import dense_tc                  # (also with quant: t() keeps such a matrix in fp16)
+            if not dense_tc.mvq_ok():
+                return self.t(name)
+        elif self.quant:
+            return self.t(name)
+        elif len(ne) != 2 or ty not in dense_q.BLOCK_BYTES or ne[0] % dense_q.BLOCK_VALUES[ty]:
             return self.t(name)
         x = self.qcache.get(name)
         if x is None:
@@ -139,6 +151,12 @@ class DenseRef(object):
         return (x.to(w.dtype) @ w.T).float()
 
     # ------------------------------------------------------------------ layer
+    def kv_rows(self, l, cap):
+        """the K/V rows layer l keeps for a state of capacity cap: a ring for a sliding-window layer, else cap"""
+        if cap and self.window and self.is_local(l) and os.environ.get("KINDI_DENSE_KV_RING", "1") != "0":
+            return min(int(cap), self.window + RING_PAD)
+        return cap
+
     def is_local(self, l):
         if self.wkind == "even":
             return l % 2 == 0
@@ -182,34 +200,52 @@ class DenseRef(object):
         q, k = self.rope(q, pos, loc), self.rope(k, pos, loc)
         S = p0 + T
         cap = st.get("cap") or 4096
-        if l not in st["k"] or st["k"][l].shape[1] < S:           # the K/V rows of the sequence: fp16, (kv head, position, dim)
-            cap = max(S, cap)
-            for n in ("k", "v"):
-                new = torch.zeros(nkv, cap, hd, device=self.dev, dtype=self.kvdt)
-                if l in st[n]:
-                    new[:, :p0] = st[n][l][:, :p0]
-                st[n][l] = new
-        st["k"][l][:, p0:S], st["v"][l][:, p0:S] = k.transpose(0, 1).to(self.kvdt), v.transpose(0, 1).to(self.kvdt)
+        rows = self.kv_rows(l, st.get("cap"))
+        if rows and rows < cap:                                   # a ring (sliding-window layer, fixed capacity)
+            assert T <= rows - self.window, "a pass longer than the ring's margin"
+            if l not in st["k"]:
+                for n in ("k", "v"):
+                    st[n][l] = torch.zeros(nkv, rows, hd, device=self.dev, dtype=self.kvdt)
+            slot = pos % rows
+            st["k"][l][:, slot], st["v"][l][:, slot] = k.transpose(0, 1).to(self.kvdt), v.transpose(0, 1).to(self.kvdt)
+            lo = max(0, p0 - self.window + 1)                     # the oldest key the first query of the pass sees
+            kidx = torch.arange(lo, S, device=self.dev)
+            K, V = st["k"][l][:, kidx % rows], st["v"][l][:, kidx % rows]
+        else:
+            if l not in st["k"] or st["k"][l].shape[1] < S:       # the K/V rows of the sequence: fp16, (kv head, position, dim)
+                cap = max(S, cap)
+                for n in ("k", "v"):
+                    new = torch.zeros(nkv, cap, hd, device=self.dev, dtype=self.kvdt)
+                    if l in st[n]:
+                        new[:, :p0] = st[n][l][:, :p0]
+                    st[n][l] = new
+            st["k"][l][:, p0:S], st["v"][l][:, p0:S] = k.transpose(0, 1).to(self.kvdt), v.transpose(0, 1).to(self.kvdt)
+            kidx = torch.arange(S, device=self.dev)
+            K, V = st["k"][l][:, :S], st["v"][l][:, :S]
         qpos = (torch.arange(T, device=self.dev) + (S - T))[:, None]
-        kpos = torch.arange(S, device=self.dev)[None, :]
+        kpos = kidx[None, :]
         mask = kpos <= qpos
         if loc and self.window:
             mask = mask & (kpos > qpos - self.window)
         if self.sdpa and self.dev.type == "cuda" and not self.attn_cap:       # fp16 K/V, fused attention (the soft cap of Gemma 2 needs the explicit form)
             o = torch.nn.functional.scaled_dot_product_attention(
-                q.transpose(0, 1).half()[None], st["k"][l][None, :, :S], st["v"][l][None, :, :S],
+                q.transpose(0, 1).half()[None], K[None], V[None],
                 attn_mask=mask[None, None], scale=1.0 / math.sqrt(hd), enable_gqa=True)
             o = o[0].transpose(0, 1).float().reshape(T, nh * hd)
         else:                    # one K/V head at a time: its query heads share the fp32 copy of its rows (no copy per head)
             rep = nh // nkv
             o = torch.empty(T, nh, hd, device=q.device, dtype=torch.float32)
+            # (query rows in blocks: the scores of a block stay near 16 MB however long the context)
+            tb = max(16, min(T, (1 << 22) // max(1, rep * K.shape[1])))
             for g in range(nkv):
-                kk, vv = st["k"][l][g, :S].float(), st["v"][l][g, :S].float()                   # (S, d)
-                s = torch.einsum("thd,sd->hts", q[:, g * rep:(g + 1) * rep], kk) / math.sqrt(hd)
-                if self.attn_cap:
-                    s = self.attn_cap * torch.tanh(s / self.attn_cap)
-                s = s.masked_fill(~mask[None], float("-inf"))
-                o[:, g * rep:(g + 1) * rep] = torch.einsum("hts,sd->thd", torch.softmax(s, -1), vv)
+                kk, vv = K[g].float(), V[g].float()                                             # (keys, d)
+                for t0 in range(0, T, tb):
+                    t1 = min(T, t0 + tb)
+                    s = torch.einsum("thd,sd->hts", q[t0:t1, g * rep:(g + 1) * rep], kk) / math.sqrt(hd)
+                    if self.attn_cap:
+                        s = self.attn_cap * torch.tanh(s / self.attn_cap)
+                    s = s.masked_fill(~mask[None, t0:t1], float("-inf"))
+                    o[t0:t1, g * rep:(g + 1) * rep] = torch.einsum("hts,sd->thd", torch.softmax(s, -1), vv)
             o = o.reshape(T, nh * hd)
         return self.mm(o, p + "attn_output.weight")
 

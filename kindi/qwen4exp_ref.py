@@ -32,6 +32,9 @@ QSA_TOKENS = 2048          # the indexer's token budget: up to this many visible
 QSA_RATIO = 4              # tokens per key block
 
 
+QSA_BLOCK_BYTES = 64 << 20   # qsa_mask: the indexer's [rows, heads, blocks] fp32 products are made this much at a time
+
+
 def qsa_mask(qi, kraw, pos, knorm, eps, rope, budget=QSA_TOKENS, ratio=QSA_RATIO):
     """Qwen Sparse Attention block selection (the transformers qwen4_exp indexer), on any torch device.
     qi [T, heads, d]: the indexer queries of the new tokens (normed, RoPE at their positions); kraw [P, d]: the raw
@@ -46,7 +49,10 @@ def qsa_mask(qi, kraw, pos, knorm, eps, rope, budget=QSA_TOKENS, ratio=QSA_RATIO
     if P <= budget:
         return causal
     nb = P // ratio
-    top, nvis = _qsa_top(qi, kraw, pos, knorm, eps, rope, budget, ratio)
+    # rows at a time: a 2,048-token chunk at 32K positions made 240 MB products three times over (relu, sum) and ran
+    # a full RTX 3090 out of memory in kindi verify (exact path, 12-14); each row's scores are the same products
+    rows = max(1, QSA_BLOCK_BYTES // max(1, qi.shape[1] * nb * 4))
+    top, nvis = _qsa_top(qi, kraw, pos, knorm, eps, rope, budget, ratio, rows=rows)
     sel = torch.zeros(T, nb, dtype=torch.bool, device=dev)
     sel.scatter_(1, top.indices, top.values > float("-inf"))
     tok = torch.zeros(T, P, dtype=torch.bool, device=dev)
@@ -55,20 +61,28 @@ def qsa_mask(qi, kraw, pos, knorm, eps, rope, budget=QSA_TOKENS, ratio=QSA_RATIO
     return (tok | tail) & causal
 
 
-def _qsa_top(qi, kraw, pos, knorm, eps, rope, budget, ratio):
+def _qsa_top(qi, kraw, pos, knorm, eps, rope, budget, ratio, rows=None):
     nb, d = kraw.shape[0] // ratio, kraw.shape[1]
     dev = kraw.device
     bk = kraw[:nb * ratio].view(nb, ratio, d).float().mean(1)
     bk = rope(rms(bk, knorm, eps)[:, None, :], torch.arange(nb, device=dev) * ratio)[:, 0, :]
-    sc = torch.relu(torch.einsum("thd,bd->thb", qi.float(), bk)).sum(1) / math.sqrt(d)     # [T, nb]
+    if rows is None or rows >= qi.shape[0]:
+        sc = torch.relu(torch.einsum("thd,bd->thb", qi.float(), bk)).sum(1) / math.sqrt(d)     # [T, nb]
+    else:
+        sc = torch.cat([torch.relu(torch.einsum("thd,bd->thb", qi[a:a + rows].float(), bk)).sum(1)
+                        for a in range(0, qi.shape[0], rows)]) / math.sqrt(d)
     nvis = (pos + 1) // ratio                                                                  # complete blocks
-    sc = sc.masked_fill(torch.arange(nb, device=dev)[None, :] >= nvis[:, None], float("-inf"))
+    sc.masked_fill_(torch.arange(nb, device=dev)[None, :] >= nvis[:, None], float("-inf"))    # (sc is new here)
     return sc.topk(min(budget // ratio, nb), dim=-1), nvis
 
 
-def qsa_positions(qi, kraw, pos, knorm, eps, rope, budget=QSA_TOKENS, ratio=QSA_RATIO):
-    """Selected key positions and validity for contexts longer than the QSA budget."""
-    top, nvis = _qsa_top(qi, kraw, pos, knorm, eps, rope, budget, ratio)
+def qsa_positions(qi, kraw, pos, knorm, eps, rope, budget=QSA_TOKENS, ratio=QSA_RATIO, rows=None):
+    """Selected key positions and validity for contexts longer than the QSA budget: [T, K ratio + ratio - 1], the
+    best K blocks' positions in score order (the visible blocks first: below K visible blocks the rest are padding,
+    not valid), then the tail. rows="auto": the indexer products made rows at a time, as in qsa_mask"""
+    if rows == "auto":
+        rows = max(1, QSA_BLOCK_BYTES // max(1, qi.shape[1] * (kraw.shape[0] // ratio) * 4))
+    top, nvis = _qsa_top(qi, kraw, pos, knorm, eps, rope, budget, ratio, rows=rows)
     offsets = torch.arange(ratio, device=pos.device)
     positions = (top.indices[:, :, None] * ratio + offsets).flatten(1)
     valid = (top.values > float("-inf")).repeat_interleave(ratio, dim=1)
@@ -197,6 +211,66 @@ class Weights(object):
         return torch.from_numpy(self._raw(name, e * n, n).reshape(ne[1], ne[0]))
 
 
+# the built-in MTP head's input and output tensors (GGUF nextn names, under blk.L.) -> the names of the MTP file
+# (qwen4exp_mtp_import); the head's decoder layer already has the main model's names under blk.L.
+BUILTIN_MTP = {
+    "nextn.enorm.weight": "mtp.norm_emb.weight",
+    "nextn.hnorm.weight": "mtp.norm_hid.weight",
+    "nextn.hc_head_norm.weight": "mtp.output_hc_norm.weight",
+    "nextn.hc_head_down.weight": "mtp.output_hc_down.weight",
+    "nextn.hc_head_up.weight": "mtp.output_hc_up.weight",
+}
+
+
+def trunk_layers(kv, a="qwen4exp"):
+    """the decoder layers of the main network: block_count less the NextN prediction blocks GGUF counts after it
+    (nextn_predict_layers; unsloth's Qwen4-35B-A3B UD files: 41 blocks, one head)"""
+    total = int(kv["%s.block_count" % a])
+    heads = int(kv.get("%s.nextn_predict_layers" % a, 0) or 0)
+    if not 0 <= heads < total:
+        raise ValueError("invalid NextN count %d for %d blocks" % (heads, total))
+    return total - heads
+
+
+def split_eh_proj(raw, ty, cols, rows):
+    """nextn.eh_proj (ne [cols, rows], cols = 2H: each row the embedding's H columns, then the hidden state's) ->
+    (fc_emb, fc_hid) bytes: each row's two halves copied out, whole quantization blocks, so the same bytes"""
+    half = cols // 2
+    blk = Q.BLOCK[ty][0] if ty in Q.BLOCK else 1
+    if cols % 2 or half % blk:
+        raise ValueError("eh_proj: %d columns do not split into whole blocks" % cols)
+    rb, hb = Q.nbytes(ty, cols), Q.nbytes(ty, half)
+    a = np.frombuffer(raw, dtype=np.uint8, count=rows * rb).reshape(rows, rb)
+    return tuple(np.ascontiguousarray(a[:, k * hb:(k + 1) * hb]).tobytes() for k in range(2))
+
+
+def alias_builtin_mtp(W, L):
+    """a file with the MTP head built in: its nextn tensors under the MTP file's names. nextn.eh_proj is [fc_emb |
+    fc_hid] by columns (ne [2H, H], the embedding's H columns first, as the head's input is cat(norm(emb),
+    norm(hidden))); each half becomes a matrix of its own: the rows' first and second halves copied out (whole
+    quantization blocks, so the same bytes, no rounding)."""
+    p = "blk.%d." % L
+    for src, dst in BUILTIN_MTP.items():
+        if p + src in W.t and dst not in W.t:
+            W.t[dst] = W.t[p + src]
+    eh = p + "nextn.eh_proj.weight"
+    if eh not in W.t or "mtp.fc_emb.weight" in W.t:
+        return
+    mm, base, ne, ty = W.t[eh]
+    cols, rows = int(ne[0]), int(ne[1])
+    raw = memoryview(mm)[base:base + rows * Q.nbytes(ty, cols)]
+    for name, part in zip(("mtp.fc_emb.weight", "mtp.fc_hid.weight"), split_eh_proj(raw, ty, cols, rows)):
+        W.t[name] = (part, 0, [cols // 2, rows], ty)
+
+
+def drop_builtin_mtp(W, L):
+    """the built-in head left out (no drafting): its layer's tensors (blk.L.*) and their mtp.* aliases"""
+    head = "blk.%d." % L
+    for name in [n for n in W.t if n.startswith(head) or n.startswith("mtp.")]:
+        del W.t[name]
+        W.cache.pop(name, None)
+
+
 def gdn_gate(m, z):
     """the output gate of Gated DeltaNet's gated norm: sigmoid(z) in qwen4exp, z * sigmoid(z) (SiLU) in qwen35moe
     (the model's gdn_gate)"""
@@ -227,7 +301,18 @@ class Model(object):
         # like the card engine's G.H: one model a process.
         global H
         H = self.H = g("embedding_length")
-        self.L = g("block_count")
+        # a file with the MTP head built in (nextn_predict_layers 1: unsloth's Qwen4-35B-A3B UD files) counts the head's
+        # decoder layer in block_count; it is layer L (blk.L.*), as in the MTP file of qwen4exp_mtp_import. With an
+        # MTP head file as well, that file's head is the one used: it loads after the model file, so its blk.L.*
+        # tensors replace the built-in ones, and the built-in head's own nextn.* tensors are left out
+        self.L = trunk_layers(kv, a)
+        self.nextn = g("block_count") - self.L
+        if self.nextn:
+            if mtp:
+                for name in [n for n in W.t if n.startswith("blk.%d.nextn." % self.L)]:
+                    del W.t[name]
+            else:
+                alias_builtin_mtp(W, self.L)
         self.interval = g("full_attention_interval")
         self.nh, self.nkv, self.hd = g("attention.head_count"), g("attention.head_count_kv"), g("attention.key_length")
         self.rope_dim, self.rope_base = g("rope.dimension_count"), g("rope.freq_base")

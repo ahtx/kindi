@@ -155,7 +155,12 @@ class KQBackend(LightningBackend):
         self.translate = self.minicalls
         from .native_calls import Tools
         self.tools = Tools(self, kv) if self.minicalls is None else None       # the native call formats of the other families
-        self.eng = KQEngine(man, int(cfg["ctx"]), log)
+        ctx = int(cfg["ctx"])
+        arch = kv.get("general.architecture")
+        from .dense_cli import ARCHS, train_ctx
+        if arch in ARCHS:                          # the dense families: at most their training context
+            ctx = train_ctx(ctx, int(kv.get("%s.context_length" % arch) or 0), log)
+        self.eng = KQEngine(man, ctx, log)
         self.cached = []
         self.snap = []
         if os.environ.get("KINDI_KQ_SELFCHECK", "1") != "0":

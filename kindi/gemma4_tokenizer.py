@@ -16,6 +16,7 @@ template writes the <bos> itself, so encode() adds none. Each plain run is cache
 import heapq
 import re
 
+from . import fasttok as _fasttok
 from .gguf import GGUF
 
 _RUNS = re.compile(r"[^\n]+|\n+")
@@ -120,6 +121,11 @@ class Tok:
     def encode(self, text):
         if not isinstance(text, str):
             text = str(text)
+        nat = _fasttok.native_for(self, "gemma4", len(text))
+        if nat is not None:
+            r = nat.encode(text)
+            if r is not None:
+                return r
         if self._special_rx is None:
             return self._plain(text)
         out, pos = [], 0

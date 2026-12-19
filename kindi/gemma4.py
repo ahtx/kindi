@@ -32,12 +32,35 @@ def _ptx_module(src,arch):
     m=function.Module(); m.load(ptx.encode())
     return m
 
+def _cublas_ok():
+    """CuPy's cuBLAS loads (on Windows after kindi.wincublas.ensure). The Windows package before 1.2 had none ("DLL load failed while importing cublas"):
+    then the prompt products run on Kindi's k_g4_sgemm and the cuBLAS tensor-core GEMM is off. KINDI_G4_BLAS=0 takes
+    that path on purpose (to measure it)."""
+    if os.environ.get("KINDI_G4_BLAS","1")=="0": return False
+    if os.name=="nt":                  # the Windows package has no cuBLAS: kindi.wincublas gets it on the first start
+        from .wincublas import ensure
+        try:
+            ensure()
+        except SystemExit as e:        # offline: run on k_g4_sgemm (slower prompt reading) instead of stopping
+            import sys
+            print("%s\n[kindi] until then Gemma 4 runs its prompt products on Kindi's own GEMM kernel (prompt reading "
+                  "is slower)"%e,file=sys.stderr)
+            return False
+    try:
+        from cupy_backends.cuda.libs import cublas  # noqa: F401
+        return True
+    except (ImportError,OSError) as e:
+        import sys
+        print("[kindi] cuBLAS is not available (%s): Gemma 4 runs its prompt products on Kindi's own GEMM kernel"
+              %str(e).splitlines()[0],file=sys.stderr)
+        return False
+
 class Kernels:
     NAMES=("k_g4_attn_ffn_norm_residual","k_g4_rmsnorm","k_g4_residual","k_g4_gelu_mul","k_g4_ple_gate","k_g4_softcap","k_g4_rope","k_g4_q8_mv","k_g4_f32_mv","k_g4_bf16_mv","k_g4_q32","k_g4_quant_mm4","k_g4_qkv_mm4","k_g4_embed_batch","k_g4_rope_batch","k_g4_iq4xs_dp4a_mv","k_g4_iq4xs_dual_dp4a_mv","k_g4_quant_mv","k_g4_embed","k_g4_scale_vector","k_g4_dequant_q3_rows","k_g4_q3_mv_selected","k_g4_qkv_mv","k_g4_dual_quant_mv","k_g4_attn_scores","k_g4_attn_softmax","k_g4_attn_values","k_g4_attn_split_part","k_g4_attn_split_merge",
          "k_g4_embed_dev","k_g4_rope_dev","k_g4_kv_store","k_g4_attn_dev_part_g1","k_g4_attn_dev_part_g2","k_g4_attn_dev_part_g4","k_g4_attn_dev_part_g8",
          "k_g4_attn_dev_merge","k_g4_attn_dev_merge_live","k_g4_kv_store_batch",
          )+tuple("k_g4_%s_w%d"%(k,w) for k in ("iq4w_mv","iq4w_dual_mv","q3k_mv","q6k_mv","q2k_mv","q5k_mv","q3p_mv","q6p_mv","q8k_mv","k4_mv","k4_dual_mv") for w in (1,2,4,8))\
-         +tuple("k_g4_mmq_t%d"%t for t in (8,10,11,13,14,23,123,111,114,108))+tuple("k_g4_dequant_t%d"%t for t in (8,10,11,13,14,23,123,111,114,108))+("k_g4_iq4_repack","k_g4_pad_blocks")+('k_g4_norm_q32', 'k_g4_qnorm_rope', 'k_g4_kv_norm_rope_store', 'k_g4_attn_merge_q32', 'k_g4_norm_residual_q32', 'k_g4_gelu_mul_q32', 'k_g4_norm_add_q32', 'k_g4_norm_add_scale', 'k_g4_ple_gate_q32', 'k_g4_q8_mv256', 'k_g4_q8_repack', 'k_g4_q8r_mv', 'k_g4_softmax_mask', 'k_g4_attn_merge64_q32', 'k_g4_tp_xsum', 'k_g4_gelu_mul2_q32', 'k_g4_softmax_mask_h')
+         +tuple("k_g4_mmq_t%d"%t for t in (8,10,11,13,14,23,123,111,114,108))+tuple("k_g4_dequant_t%d"%t for t in (8,10,11,13,14,23,123,111,114,108))+("k_g4_iq4_repack","k_g4_pad_blocks")+('k_g4_norm_q32', 'k_g4_qnorm_rope', 'k_g4_kv_norm_rope_store', 'k_g4_attn_merge_q32', 'k_g4_norm_residual_q32', 'k_g4_gelu_mul_q32', 'k_g4_norm_add_q32', 'k_g4_norm_add_scale', 'k_g4_ple_gate_q32', 'k_g4_q8_mv256', 'k_g4_q8_repack', 'k_g4_q8r_mv', 'k_g4_softmax_mask', 'k_g4_attn_merge64_q32', 'k_g4_tp_xsum', 'k_g4_gelu_mul2_q32', 'k_g4_softmax_mask_h', 'k_g4_sgemm')
     def __init__(self):
         import cupy as cp
         source=open(os.path.join(os.path.dirname(__file__),"gemma4.cu"),encoding="utf-8").read()
@@ -59,7 +82,8 @@ class Ops:
         self.tcmm=None                     # the prompt GEMM on int8 tensor cores (sm_80+, CUDA)
         self.tcmm_tokens=64                # tokens per block of tcmm (the 780M WMMA kernel takes 128, except Q2_K / Q5_K)
         self.hgemm=None
-        if cc!="hip" and int(cc)>=70 and os.environ.get("KINDI_G4_TC","1")!="0":     # cuBLAS on tensor cores
+        self.blas=_cublas_ok()             # False: k_g4_sgemm for the float32 products, no cuBLAS tensor-core GEMM
+        if cc!="hip" and int(cc)>=70 and os.environ.get("KINDI_G4_TC","1")!="0" and self.blas:     # cuBLAS on tensor cores
             from cupy_backends.cuda.libs import cublas
             ctypes_mod=__import__("ctypes")
             one=np.array([1.0],dtype=np.float32); zero=np.array([0.0],dtype=np.float32)
@@ -150,7 +174,8 @@ class Ops:
         if not self.dp4a:                 # no integer dot product (sm_50): dequantize to float32 and use cuBLAS
             wf=cp.empty((rows,cols),dtype=cp.float32); n=rows*(cols//256)*16
             getattr(self.k,"k_g4_dequant_t%d"%gguf_type)(((n+255)//256,),(256,),(packed,wf,np.int32(rows),np.int32(cols)))
-            if ldy==rows and out.flags.c_contiguous: cp.matmul(x,wf.T,out=out)
+            if not self.blas: out[:,:rows]=self._sgemm(x,wf,1)
+            elif ldy==rows and out.flags.c_contiguous: cp.matmul(x,wf.T,out=out)
             else: out[:,:rows]=x@wf.T     # q/k/v write column slices of one (tokens, q+k+v) array
             return out
         qx,xs=xq if xq is not None else self.quant_input(x.reshape(-1),nt*cols)
@@ -159,6 +184,19 @@ class Ops:
         (self.tcmm[gguf_type] if self.tcmm else getattr(self.k,"k_g4_mmq_t%d"%gguf_type))(grid,(256,),
             (packed,qx,xs,out,np.int32(rows),np.int32(cols),np.int32(nt),np.int32(ldy)))
         return out
+    def _sgemm(self,A,B,tb):
+        """Kindi's float32 GEMM (no cuBLAS): A[M,K] @ B[N,K]^T (tb=1) or A[M,K] @ B[K,N] (tb=0)"""
+        cp=self.cp; A=cp.ascontiguousarray(A,dtype=cp.float32); B=cp.ascontiguousarray(B,dtype=cp.float32)
+        M,K=int(A.shape[0]),int(A.shape[1]); N=int(B.shape[0] if tb else B.shape[1])
+        C=cp.empty((M,N),dtype=cp.float32)
+        self.k.k_g4_sgemm(((N+63)//64,(M+63)//64),(256,),(A,B,C,np.int32(M),np.int32(N),np.int32(K),np.int32(tb)))
+        return C
+    def mm_nt(self,A,B):
+        """A @ B.T in float32: CuPy (cuBLAS), or k_g4_sgemm without cuBLAS"""
+        return A@B.T if self.blas else self._sgemm(A,B,1)
+    def mm_nn(self,A,B):
+        """A @ B in float32: CuPy (cuBLAS), or k_g4_sgemm without cuBLAS"""
+        return self.cp.matmul(A,B) if self.blas else self._sgemm(A,B,0)
     def linear_batch(self,packed,x,rows,cols,gguf_type,xq=None):
         if gguf_type in (8,10,11,13,14,23,123,111,114,108) and int(cols)%256==0 and self.mmq_on:
             x=self.cp.ascontiguousarray(x,dtype=self.cp.float32); rows,cols=int(rows),int(cols)
@@ -166,7 +204,7 @@ class Ops:
         if gguf_type==30 and self.mmq_on:     # BF16: widen to float32 for this batch and use cuBLAS
             cp=self.cp; x=cp.ascontiguousarray(x,dtype=cp.float32)
             w=(packed.view(cp.uint16).astype(cp.uint32)<<16).view(cp.float32).reshape(int(rows),int(cols))
-            return x@w.T
+            return x@w.T if self.blas else self._sgemm(x,w,1)
         cp=self.cp; x=cp.ascontiguousarray(x,dtype=cp.float32); nt=int(x.shape[0]); rows,cols=int(rows),int(cols)
         out=cp.empty((nt,rows),dtype=cp.float32)
         self.k.k_g4_quant_mm4((rows,(nt+3)//4),(128,),(packed,x,out,np.int32(rows),np.int32(cols),np.int32(gguf_type),np.int32(nt)))
@@ -607,10 +645,10 @@ class Engine(object):
         for b0 in range(0,nt,sub):
             m=min(sub,nt-b0)
             for g in range(G):
-                S=cp.ascontiguousarray(cp.matmul(q[b0:b0+m,g].reshape(m*gs,hd),K[:,g].T))
+                S=cp.ascontiguousarray(self.ops.mm_nt(q[b0:b0+m,g].reshape(m*gs,hd),K[:,g]))
                 self.ops.k.k_g4_softmax_mask((m*gs,),(256,),(S,np.int32(L),np.int32(gs),np.int32(pos+b0),np.int32(lo),
                     np.int32(512 if local else 0)))
-                out[b0:b0+m,g]=cp.matmul(S,V[:,g]).reshape(m,gs,hd)
+                out[b0:b0+m,g]=self.ops.mm_nn(S,V[:,g]).reshape(m,gs,hd)
         return out.reshape(nt,G*gs*hd)
     def _attend_batch_h(self,q,pos,nt,cache,cap,local,hd,lo,kp,slots,L):
         """_attend_batch with the two products on float16 matrix cores (scores and the output in float32)"""
@@ -810,7 +848,7 @@ class Engine(object):
         if not logits: return x
         if self.shortlist>0 and self.fast_assign is not None and self.fast_centroids is not None:
             count=min(int(self.shortlist),int(self.fast_centroids.shape[0]))
-            cluster_score=self.fast_centroids@x
+            cluster_score=self.ops.mm_nn(self.fast_centroids,x.reshape(-1,1)).reshape(-1)
             chosen=cp.argpartition(cluster_score,-count)[-count:]
             candidate=cp.nonzero(cp.isin(self.fast_assign,chosen))[0].astype(cp.int32)
             if self.fast_special is not None and self.fast_special.size:

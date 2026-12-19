@@ -16,7 +16,10 @@ layout(std430, binding = 3) readonly buffer AB { float ssm_a[]; };
 layout(std430, binding = 4) readonly buffer DB { float dtb[]; };
 layout(std430, binding = 5) readonly buffer NB { float nw[]; };
 layout(std430, binding = 6) buffer OB { float O[]; };
-layout(push_constant) uniform Q { int NK; int NV; int zoff; int boff; int aoff; float eps; } p;
+layout(push_constant) uniform Q { int NK; int NV; int zoff; int boff; int aoff; float eps; int ws; } p;
+#ifdef BATCH
+layout(std430, binding = 7) readonly buffer PRM { int prm[]; };    /* a chunk of n = prm[3] tokens, one after the other */
+#endif
 shared float qv[DK], kv[DK], part[2][DV], red[256];
 
 void main() {
@@ -24,7 +27,15 @@ void main() {
     const int hk = hv % p.NK;
     float s[64];
     for (int r = 0; r < 64; r++) s[r] = S[hv * DK * DV + (64 * qr + r) * DV + j];
-    const float v = i < DK ? X[hk * DK + i] : X[p.NK * DK + hk * DK + (i - DK)];
+#ifdef BATCH
+    const int nt = prm[3];
+#else
+    const int nt = 1;
+#endif
+    const int xstr = 2 * p.NK * DK + p.NV * DV;      /* token rows: X of xstr values, P of ws, O of NV DV */
+    for (int t = 0; t < nt; t++) {
+    const int xo = t * xstr, po = t * p.ws, oo = t * p.NV * DV;
+    const float v = i < DK ? X[xo + hk * DK + i] : X[xo + p.NK * DK + hk * DK + (i - DK)];
     red[i] = v * v;
     barrier();
     for (int st = 64; st > 0; st >>= 1) {
@@ -34,11 +45,11 @@ void main() {
     const float n = v * inversesqrt(red[qr * 128] + 1e-6);
     if (i < DK) qv[i] = n / sqrt(float(DK)); else kv[i - DK] = n;
     barrier();
-    const float beta = ksig(P[p.boff + hv]);
-    const float ax = P[p.aoff + hv] + dtb[hv];
+    const float beta = ksig(P[po + p.boff + hv]);
+    const float ax = P[po + p.aoff + hv] + dtb[hv];
     const float g = ssm_a[hv] * (ax > 20.0 ? ax : log(1.0 + exp(ax)));
     const float eg = exp(g);
-    const float vj = X[2 * p.NK * DK + hv * DV + j];
+    const float vj = X[xo + 2 * p.NK * DK + hv * DV + j];
     float m = 0.0;
     for (int r = 0; r < 64; r++) { s[r] *= eg; m += s[r] * kv[64 * qr + r]; }
     part[qr][j] = m;
@@ -58,8 +69,10 @@ void main() {
         barrier();
     }
     if (qr == 0) {
-        const float z = P[p.zoff + hv * DV + j];
-        O[hv * DV + j] = ov * inversesqrt(red[0] / float(DV) + p.eps) * nw[j] * silu(z);
+        const float z = P[po + p.zoff + hv * DV + j];
+        O[oo + hv * DV + j] = ov * inversesqrt(red[0] / float(DV) + p.eps) * nw[j] * silu(z);
+    }
+    barrier();
     }
     for (int r = 0; r < 64; r++) S[hv * DK * DV + (64 * qr + r) * DV + j] = s[r];
 }

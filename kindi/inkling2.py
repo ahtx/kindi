@@ -382,10 +382,14 @@ def _load_usage(spec):
 
 
 class Engine(object):
-    def __init__(self, model_path, ctx=4096, device=None, log=print):
+    def __init__(self, model_path, ctx=4096, device=None, log=print, drafter="auto"):
         self.model_path = os.path.abspath(model_path)
         self.ctx = max(512, int(ctx))
         self.log = log
+        # the draft model the context plan leaves room for: "auto" (unknown: PLAN_DRAFTER_MB), None (none), or the
+        # path the server will attach (a DSpark GGUF: its size and K/V; a DFlash 2 folder: PLAN_DRAFTER_MB)
+        self.plan_drafter = drafter
+        self.head_dropped = False         # the plan left the head out (_plan_chunk): the server does not attach it
         t0 = time.time()
         self.gguf = GGUF(self.model_path)
         self.spec = Spec(self.gguf)
@@ -502,20 +506,84 @@ class Engine(object):
         if self.mode == "gpu_full_multi":
             return 1024                  # (two cards share the weights; the split leaves less room per card)
         free = next((g[3] for g in self.gpus if g[0] == self.device), self.gpus[0][3])
-        fixed = vram_mb + self.PLAN_RESERVE_MB + self.PLAN_DRAFTER_MB + 40 * 1024 * 4096 / float(1 << 20)
+        # the draft head: one path, a list of candidates (the server's: DFlash 2 first, then DSpark), "auto" (an
+        # unknown drafter: PLAN_DRAFTER_MB) or None. A head is left out when it would squeeze the context under 16K
+        # tokens and leaving it out gives 16K or more (agent work needs the context more than faster writing); of
+        # several, the first that keeps 16K is taken. KINDI_INKLING_HEAD_KEEP=1 keeps the first head regardless.
+        cands = self.plan_drafter if isinstance(self.plan_drafter, (list, tuple)) else [self.plan_drafter]
+        cands = [d for d in cands if d is not None] or [None]
+        want = min(self.ctx, self.HEAD_MIN_CTX)
+        fits = []
+        for d in cands:
+            dm, pt = self._plan_drafter_mb(d)
+            fits.append((d, dm, pt) + self._plan_fit(free, vram_mb, dm, pt))
+        no_head = self._plan_fit(free, vram_mb, 0.0, 1 / 32.0)
+        keep = os.environ.get("KINDI_INKLING_HEAD_KEEP", "0") == "1"
+        real = [f for f in fits if f[0] not in (None, "auto")]
+        if keep or not real:
+            pick = fits[0]
+        else:
+            pick = next((f for f in real if f[4] >= want), None)
+            if pick is None and no_head[1] >= want:
+                self.log("Inkling: the draft head is left out: with it %d tokens of context fit, without it %d "
+                         "(card %d MiB free); KINDI_INKLING_HEAD_KEEP=1 keeps the head" % (
+                             max(f[4] for f in real), no_head[1], free))
+                self.head_dropped = True
+                pick = (None, 0.0, 1 / 32.0) + no_head
+            elif pick is None:
+                pick = max(real, key=lambda f: f[4])
+            elif pick is not real[0]:
+                self.log("Inkling: draft head %s (with %s only %d tokens of context fit)" % (
+                    os.path.basename(str(pick[0]).rstrip("/\\")), os.path.basename(str(real[0][0]).rstrip("/\\")),
+                    real[0][4]))
+        self.plan_drafter, draft_mb, per_tok, chunk, ctx_fit = pick
+        no_head = no_head if draft_mb else None
+        if ctx_fit >= self.ctx:
+            self.log("Inkling: prompt chunks of %d tokens (card %d MiB free, ctx %d)" % (chunk, free, self.ctx))
+            return chunk
+        self.log("Inkling: context %d does not fit next to the weights on this card (%d MiB free); using %d" % (
+            self.ctx, free, ctx_fit))
+        self.ctx = ctx_fit
+        if ctx_fit < 8192:
+            more = []
+            if no_head is not None:
+                more.append("without the draft head (KINDI_INKLING_SPEC=0) about %d tokens" % no_head[1])
+            more.append("each further 1 GB of free card memory adds about %d tokens" % int(1024 / per_tok))
+            self.log("Inkling: WARNING: only %d tokens of context fit: the card has %d MiB free for %d MiB of weights"
+                     "%s; close other programs on this card or use a card with more memory (%s)" % (
+                         ctx_fit, free, vram_mb, (" and a %d MiB draft head" % draft_mb) if draft_mb else "",
+                         "; ".join(more)))
+        return 128
+
+    HEAD_MIN_CTX = 16384
+    head_dropped = False
+
+    def _plan_fit(self, free, vram_mb, draft_mb, per_tok):
+        """(prompt chunk, context) for free MiB of card memory: the largest chunk that fits the asked context, or
+        chunks of 128 and the context that fits beside them"""
+        fixed = vram_mb + self.PLAN_RESERVE_MB + draft_mb + 40 * 1024 * 4096 / float(1 << 20)
         for mb in (4096, 2048, 1024, 512, 256, 128):
             if mb > IK_MAXB:
                 continue
-            if fixed + mb * self.PLAN_PER_TOKEN_MB + self.ctx / 32.0 <= free:
-                self.log("Inkling: prompt chunks of %d tokens (card %d MiB free, ctx %d)" % (mb, free, self.ctx))
-                return mb
+            if fixed + mb * self.PLAN_PER_TOKEN_MB + self.ctx * per_tok <= free:
+                return mb, self.ctx
         room = free - fixed - 128 * self.PLAN_PER_TOKEN_MB
-        ctx_fit = max(512, int(room * 32) // 1024 * 1024)
-        if ctx_fit < self.ctx:
-            self.log("Inkling: context %d does not fit next to the weights on this card (%d MiB free); using %d" % (
-                self.ctx, free, ctx_fit))
-            self.ctx = ctx_fit
-        return 128
+        return 128, min(self.ctx, max(512, int(room / per_tok) // 1024 * 1024))
+
+    def _plan_drafter_mb(self, d):
+        """(MiB for the draft model d, MiB per context token for the K/V of the model and its draft): the target's
+        K/V is 1/32 MiB a token. A DSpark head on the GPU is about 1.2x its file (Q8_0 weights, bf16 tables) plus
+        4 KiB a token (its one global layer; RTX 3090, the gated Q8_0 head: 452 MiB at 512 tokens, 1,020 at 131,072).
+        A DFlash 2 folder: its bf16 safetensors as Q8_0 rows (bf16 selector tables kept), about 0.6x the file, plus
+        a fixed 2,048-slot K/V ring and buffers (150 MiB): the same at any context."""
+        if d is None:
+            return 0.0, 1 / 32.0
+        if isinstance(d, str) and d != "auto" and os.path.isfile(d):
+            return os.path.getsize(d) / float(1 << 20) * 1.2 + 64, 1 / 32.0 + 1 / 256.0
+        st = os.path.join(d, "model.safetensors") if isinstance(d, str) and d != "auto" else ""
+        if st and os.path.isfile(st):
+            return os.path.getsize(st) / float(1 << 20) * 0.6 + 150, 1 / 32.0
+        return float(self.PLAN_DRAFTER_MB), 1 / 32.0
 
     def attach_dspark(self, gguf_path, threads=None):
         """Attach a CPU DSpark drafter (Q8_0, zero VRAM) to accelerate greedy decoding."""
@@ -605,7 +673,11 @@ class Engine(object):
             return False
         single_cuda = len(self.gpus) == 1 and self.gpus[0][2] >= 80
         if automatic:
-            return (single_cuda and self.gpus[0][2] == 86 and self.mode == "gpu_full" and self.ctx <= 12288)
+            ampere = single_cuda and self.gpus[0][2] == 86 and self.mode == "gpu_full" and self.ctx <= 12288
+            kepler = (self._plain_kepler_pair() and self.ctx == 65536
+                      and os.environ.get("KINDI_INKLING_KEPLER_DECODE") == "1"
+                      and self._edit_wavefront_available())
+            return ampere or kepler
         return single_cuda or self._plain_kepler_pair()
 
     def repeat_checkpoint(self, pos, save):
@@ -1035,14 +1107,31 @@ class Engine(object):
         self.prepare_decode_peer()
         return int(out_tok.value)
 
-    def ds_tokens(self, anchor, max_new, k=7, stats=None, fed=None):
+    def ds_tokens(self, anchor, max_new, k=7, stats=None, fed=None, suffix=None):
         """greedy speculative decoding as a generator: yields anchor (the chosen token for self.pos), then each
         verified token, the same tokens as step() one at a time, up to max_new. fed (a list) gets the tokens whose
-        K/V the engine holds, in order. Closing the generator early is safe."""
+        K/V the engine holds, in order. Closing the generator early is safe.
+        suffix: a kindi.suffix_draft.SuffixIndex of the prompt (1.2 N4): a pass whose suffix match proposes at least
+        as many tokens as the head would draft checks the copied run instead (up to 7), and skips the head's draft."""
         g, c = self.gpu_ctx.lib, self.gpu_ctx.ctx_ptr
         st = stats if stats is not None else {}
-        for key in ("passes", "drafted", "accepted", "draft_s", "verify_s"):
+        for key in ("passes", "drafted", "accepted", "draft_s", "verify_s", "sfx_passes", "sfx_drafted",
+                    "sfx_accepted"):
             st.setdefault(key, 0)
+        if suffix is not None:
+            suffix.add(int(anchor))
+        skmax = int(os.environ.get("KINDI_SUFFIX_K", "7") or 7)
+        # beside the head, a copied run is used only for a match at least this long (default 12; 0: whenever the run
+        # is as long as the head's draft)
+        head_min = int(os.environ.get("KINDI_SUFFIX_HEAD_MIN", "12") or 0)
+        # adaptive head (1.2): when the running acceptance of the head's drafts (accepted / drafted, decay 0.8 a pass)
+        # falls under KINDI_INKLING_SPEC_AMIN, the next KINDI_INKLING_SPEC_BACKOFF passes check no head drafts (one
+        # token, its features still go to the head's cache; suffix runs still go), then the head tries again.
+        # Default 0.5 (1.2, RTX 3090: chat 0.85x -> 0.98x of plain, edits unchanged); 0: off (the 0.9 behaviour)
+        a_min = float(os.environ.get("KINDI_INKLING_SPEC_AMIN", "0.5") or 0)
+        backoff = int(os.environ.get("KINDI_INKLING_SPEC_BACKOFF", "16") or 16)
+        acc_avg, skip_left = 1.0, 0
+        st.setdefault("head_skipped", 0)
         fed = fed if fed is not None else []
         k = max(1, min(int(k), self.ds_gpu["block"] - 1))
         # adaptive draft length (DFlash 2): verify the drafts up to the first position whose selector margin is below
@@ -1062,7 +1151,17 @@ class Engine(object):
                 nd = min(k, room - 1, remain - 1)
                 pos0 = self.pos
                 t0 = time.perf_counter()
-                if nd >= 1:
+                sd = suffix.propose(min(skmax, 7, room - 1, remain - 1)) if suffix is not None and nd >= 1 else []
+                if sd and len(sd) >= nd and suffix.mlen >= head_min:
+                    nd = len(sd)                          # the copied run replaces the head's draft this pass
+                    for i, t in enumerate(sd):
+                        self._ds_drafts[i] = int(t)
+                elif skip_left > 0:                       # adaptive head: a plain pass (one token)
+                    skip_left -= 1
+                    sd, nd = [], 0
+                    st["head_skipped"] += 1
+                elif nd >= 1:
+                    sd = []
                     self._tok_embd(int(anchor), self._embd_buf)
                     if adapt > 0:                          # (draft the whole block, verify only the confident prefix)
                         nd = min(self.ds_gpu["block"] - 1, room - 1, remain - 1)
@@ -1100,6 +1199,17 @@ class Engine(object):
                 fed.extend(int(self._ds_in[i]) for i in range(acc))
                 anchor = int(self._ds_out[m])
                 outs = [int(self._ds_out[i]) for i in range(acc)]
+                if a_min > 0 and not sd and T > 1:
+                    acc_avg = 0.8 * acc_avg + 0.2 * (m / float(T - 1))
+                    if acc_avg < a_min:
+                        skip_left, acc_avg = backoff, a_min      # after the backoff: one more try at the floor
+                if suffix is not None:
+                    if sd:
+                        suffix.kept(m, T - 1)
+                        st["sfx_passes"] += 1
+                        st["sfx_drafted"] += T - 1
+                        st["sfx_accepted"] += m
+                    suffix.extend(outs)
                 for tk in outs:
                     if n_out >= max_new:
                         break
@@ -1108,6 +1218,248 @@ class Engine(object):
         finally:
             g.ik_gpu_enable_conv_trace(c, 0)
             self._ds_taps(False)
+
+    def ds_prefill_logits(self, tok):
+        """read one token with the draft head's taps on (as ds_prefill([tok]) does); returns its logits row"""
+        g = self.gpu_ctx
+        self._ds_taps(True)
+        try:
+            pos0 = self.pos
+            row = self.forward_logits([int(tok)])[-1]
+            if g.lib.ik_gpu_ds_inject(g.ctx_ptr, pos0, 1) != 0:
+                raise RuntimeError("ik_gpu_ds_inject failed")
+        finally:
+            self._ds_taps(False)
+        return row
+
+    def ds_sample_tokens(self, anchor, max_new, dist, rng, k=3, stats=None, fed=None, suffix=None):
+        """sampled decoding with the draft head (DSpark or DFlash 2) and suffix runs (1.2), lossless: the drafts are a
+        deterministic function of the context (the head's best path; a copied run), so speculative sampling with a
+        one-hot q (kindi.sampling.spec_accept) emits tokens distributed exactly as one-at-a-time sampling. A pass
+        reads the logits rows of [last token] + drafts in one batch (at most 8) with the head's taps on, keeps the
+        drafts spec_accept keeps, rolls the short-conv history back and gives the head the kept rows. The draft
+        choice follows ds_tokens: DFlash 2's confident prefix, suffix runs of KINDI_SUFFIX_HEAD_MIN or more, and the
+        adaptive back-off. dist(row, outs) -> (ids, probs) as in sample_tokens."""
+        from .sampling import spec_accept
+        g, c = self.gpu_ctx.lib, self.gpu_ctx.ctx_ptr
+        st = stats if stats is not None else {}
+        for key in ("passes", "drafted", "accepted", "draft_s", "verify_s", "sfx_passes", "sfx_drafted",
+                    "sfx_accepted", "head_skipped"):
+            st.setdefault(key, 0)
+        if suffix is not None:
+            suffix.add(int(anchor))
+        skmax = int(os.environ.get("KINDI_SUFFIX_K", "7") or 7)
+        head_min = int(os.environ.get("KINDI_SUFFIX_HEAD_MIN", "12") or 0)
+        a_min = float(os.environ.get("KINDI_INKLING_SPEC_AMIN", "0.5") or 0)
+        backoff = int(os.environ.get("KINDI_INKLING_SPEC_BACKOFF", "16") or 16)
+        acc_avg, skip_left = 1.0, 0
+        fed = fed if fed is not None else []
+        k = max(1, min(int(k), self.ds_gpu["block"] - 1))
+        adapt = float(os.environ.get("KINDI_DF2_ADAPT", "4") or 0) if self.ds_gpu.get("kind") == "dflash2" else 0.0
+        kmin = int(os.environ.get("KINDI_DF2_KMIN", "2") or 0) or k
+        if adapt > 0 and not hasattr(self, "_ds_marg"):
+            self._ds_marg = (ctypes.c_float * 8)()
+        outs_all = [int(anchor)]
+        n_out = 1
+        yield int(anchor)
+        self._ds_taps(True)
+        g.ik_gpu_enable_conv_trace(c, 1)
+        try:
+            while n_out < max_new and self.pos < self.ctx:
+                remain, room = max_new - n_out, self.ctx - self.pos
+                nd = min(k, room - 1, remain - 1)
+                pos0 = self.pos
+                t0 = time.perf_counter()
+                sd = suffix.propose(min(skmax, 7, room - 1, remain - 1)) if suffix is not None and nd >= 1 else []
+                if sd and len(sd) >= nd and suffix.mlen >= head_min:
+                    drafts = [int(t) for t in sd]
+                elif skip_left > 0:
+                    skip_left -= 1
+                    sd, drafts = [], []
+                    st["head_skipped"] += 1
+                elif nd >= 1:
+                    sd = []
+                    self._tok_embd(int(anchor), self._embd_buf)
+                    if adapt > 0:
+                        nd = min(self.ds_gpu["block"] - 1, room - 1, remain - 1)
+                    nd = g.ik_gpu_ds_draft(c, int(anchor), pos0, nd, ctypes.addressof(self._embd_buf), self._ds_drafts)
+                    if nd < 0:
+                        raise RuntimeError("ik_gpu_ds_draft failed (%d)" % nd)
+                    if adapt > 0 and nd > 1:
+                        g.ik_gpu_df2_margins(c, ctypes.addressof(self._ds_marg), nd)
+                        n_ok = 0
+                        while n_ok < nd and self._ds_marg[n_ok] >= adapt:
+                            n_ok += 1
+                        nd = max(min(kmin, nd), n_ok)
+                    drafts = [int(self._ds_drafts[i]) for i in range(max(nd, 0))]
+                else:
+                    sd, drafts = [], []
+                t1 = time.perf_counter()
+                batch = [int(anchor)] + drafts
+                rows = self.forward_logits(batch)
+                outs = spec_accept(lambda i: dist(rows[i], outs_all + batch[1:i + 1]), drafts, rng)
+                acc = len(outs)
+                m = acc - 1
+                g.ik_gpu_rollback_conv(c, acc)
+                if g.ik_gpu_ds_inject(c, pos0, acc) != 0:
+                    raise RuntimeError("ik_gpu_ds_inject failed")
+                self.pos = pos0 + acc
+                fed.extend(batch[:acc])
+                anchor = outs[-1]
+                st["verify_s"] += time.perf_counter() - t1
+                st["draft_s"] += t1 - t0
+                st["passes"] += 1
+                st["drafted"] += len(drafts)
+                st["accepted"] += m
+                if a_min > 0 and not sd and drafts:
+                    acc_avg = 0.8 * acc_avg + 0.2 * (m / float(len(drafts)))
+                    if acc_avg < a_min:
+                        skip_left, acc_avg = backoff, a_min
+                if suffix is not None:
+                    if sd:
+                        suffix.kept(m, len(drafts))
+                        st["sfx_passes"] += 1
+                        st["sfx_drafted"] += len(drafts)
+                        st["sfx_accepted"] += m
+                    suffix.extend(outs)
+                outs_all.extend(outs)
+                for tk in outs:
+                    if n_out >= max_new:
+                        break
+                    n_out += 1
+                    yield tk
+        finally:
+            g.ik_gpu_enable_conv_trace(c, 0)
+            self._ds_taps(False)
+
+    def suffix_tokens(self, anchor, max_new, suffix, stats=None, fed=None, kmax=7):
+        """greedy decoding with suffix drafts only (no draft head; kindi.suffix_draft, 1.2 N4) as a generator: yields
+        anchor (the chosen token for self.pos), then each verified token, the same tokens as step() one at a time,
+        up to max_new. suffix: the SuffixIndex of the prompt; fed gets the tokens whose K/V the engine holds. A pass
+        with a proposal checks [last token] + drafts in one batch (ik_gpu_forward_greedy_batch, at most 8 tokens)
+        and rolls the short-conv history back to the agreeing prefix; without one, a plain step."""
+        g, c = self.gpu_ctx.lib, self.gpu_ctx.ctx_ptr
+        st = stats if stats is not None else {}
+        for key in ("passes", "drafted", "accepted", "plain", "verify_s"):
+            st.setdefault(key, 0)
+        fed = fed if fed is not None else []
+        kmax = max(1, min(int(kmax), 7))
+        if not hasattr(self, "_sx_in"):
+            self._sx_in, self._sx_out = (ctypes.c_int * 8)(), (ctypes.c_int * 8)()
+        n_out = 1
+        suffix.add(int(anchor))
+        yield int(anchor)
+        # the short-conv trace only for the check passes (1.2): a pass writes the history it rolls back to itself, and
+        # plain steps with the trace on cost about 2% (cbench on a 3090, 12-14) and use the trace's own step graphs
+        lazy = os.environ.get("KINDI_SUFFIX_TRACE_ALWAYS", "0") != "1"
+        g.ik_gpu_enable_conv_trace(c, 0 if lazy else 1)
+        try:
+            while n_out < max_new and self.pos < self.ctx:
+                remain, room = max_new - n_out, self.ctx - self.pos
+                sd = suffix.propose(min(kmax, room - 1, remain - 1))
+                if not sd:
+                    fed.append(int(anchor))
+                    anchor = self.step(anchor)
+                    st["plain"] += 1
+                    outs = [anchor]
+                else:
+                    t1 = time.perf_counter()
+                    T, pos0 = 1 + len(sd), self.pos
+                    self._sx_in[0] = int(anchor)
+                    for i, t in enumerate(sd):
+                        self._sx_in[i + 1] = int(t)
+                    if lazy:
+                        g.ik_gpu_enable_conv_trace(c, 1)
+                    if g.ik_gpu_forward_greedy_batch(c, T, pos0, self._sx_in, self._sx_out) != 0:
+                        raise RuntimeError("verify forward failed")
+                    m = T - 1
+                    for i in range(T - 1):
+                        if self._sx_out[i] != self._sx_in[i + 1]:
+                            m = i
+                            break
+                    acc = m + 1
+                    g.ik_gpu_rollback_conv(c, acc)        # (as the head's passes do, also when all agree)
+                    if lazy:
+                        g.ik_gpu_enable_conv_trace(c, 0)
+                    self.pos = pos0 + acc
+                    fed.extend(int(self._sx_in[i]) for i in range(acc))
+                    outs = [int(self._sx_out[i]) for i in range(acc)]
+                    anchor = outs[-1]
+                    suffix.kept(m, T - 1)
+                    st["passes"] += 1
+                    st["drafted"] += T - 1
+                    st["accepted"] += m
+                    st["verify_s"] += time.perf_counter() - t1
+                suffix.extend(outs)
+                for tk in outs:
+                    if n_out >= max_new:
+                        break
+                    n_out += 1
+                    yield tk
+        finally:
+            g.ik_gpu_enable_conv_trace(c, 0)
+
+    def sample_tokens(self, anchor, max_new, suffix, dist, rng, stats=None, fed=None, kmax=7):
+        """sampled decoding with suffix drafts (1.2), lossless: the tokens are distributed exactly as tokens sampled
+        one at a time (speculative sampling, kindi.sampling.spec_accept; a copied run is a deterministic draft, so its
+        q is one-hot). A generator like suffix_tokens: yields anchor (the sampled token for self.pos), then each
+        token. dist(row, outs) -> (token ids, probabilities): the sampler's distribution for logits row after the
+        tokens outs of this reply (outs: for the repeat penalty). A pass with a proposal reads the logits of
+        [last token] + drafts in one batch (at most 8 rows: IK_LOGIT_ROWS), keeps the drafts spec_accept keeps,
+        and rolls the short-conv history back; without one, a plain step with logits and one draw, as plain."""
+        from .sampling import spec_accept
+        g, c = self.gpu_ctx.lib, self.gpu_ctx.ctx_ptr
+        st = stats if stats is not None else {}
+        for key in ("passes", "drafted", "accepted", "plain", "verify_s"):
+            st.setdefault(key, 0)
+        fed = fed if fed is not None else []
+        kmax = max(1, min(int(kmax), 7))
+        outs_all = [int(anchor)]
+        n_out = 1
+        suffix.add(int(anchor))
+        yield int(anchor)
+        lazy = os.environ.get("KINDI_SUFFIX_TRACE_ALWAYS", "0") != "1"      # (suffix_tokens: the trace for passes only)
+        g.ik_gpu_enable_conv_trace(c, 0 if lazy else 1)
+        try:
+            while n_out < max_new and self.pos < self.ctx:
+                remain, room = max_new - n_out, self.ctx - self.pos
+                sd = suffix.propose(min(kmax, room - 1, remain - 1))
+                if not sd:
+                    fed.append(int(anchor))
+                    row = self.forward_logits([anchor])[-1]
+                    idx, p = dist(row, outs_all)
+                    anchor = int(rng.choice(idx, p=p))
+                    st["plain"] += 1
+                    outs = [anchor]
+                else:
+                    t1 = time.perf_counter()
+                    pos0 = self.pos
+                    batch = [int(anchor)] + [int(t) for t in sd]
+                    if lazy:
+                        g.ik_gpu_enable_conv_trace(c, 1)
+                    rows = self.forward_logits(batch)
+                    outs = spec_accept(lambda i: dist(rows[i], outs_all + batch[1:i + 1]), batch[1:], rng)
+                    acc = len(outs)                       # the tokens read: the last one and the kept drafts
+                    g.ik_gpu_rollback_conv(c, acc)
+                    if lazy:
+                        g.ik_gpu_enable_conv_trace(c, 0)
+                    self.pos = pos0 + acc
+                    fed.extend(batch[:acc])
+                    anchor = outs[-1]
+                    suffix.kept(acc - 1, len(sd))
+                    st["passes"] += 1
+                    st["drafted"] += len(sd)
+                    st["accepted"] += acc - 1
+                    st["verify_s"] += time.perf_counter() - t1
+                suffix.extend(outs)
+                outs_all.extend(outs)
+                for tk in outs:
+                    if n_out >= max_new:
+                        break
+                    n_out += 1
+                    yield tk
+        finally:
+            g.ik_gpu_enable_conv_trace(c, 0)
 
     def ds_decode(self, anchor, max_new, stop=(), k=7, stats=None, emit=None):
         """the tokens of ds_tokens as a list (anchor first), ending at a stop token or when emit(tok) is True"""

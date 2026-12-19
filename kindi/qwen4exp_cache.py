@@ -365,11 +365,13 @@ class CardCache(object):
         cu = lib().cu
         page = 4096
         free0 = torch.cuda.mem_get_info(self.dv)[0]          # the driver's bookkeeping for the pinned pages takes card memory
-        regions = {}
+        from kindi.qwen4exp_gpu import pin_flags
+        regions, mms = {}, {}
         for l, parts in self.src.items():
             for mm, base, n in parts:
                 a = np.frombuffer(mm, np.uint8).ctypes.data
                 regions.setdefault(a, []).append((base, base + n * self.ne))
+                mms[a] = mm
         self._addr = {}
         registered = []
         for a, rs in regions.items():
@@ -384,7 +386,7 @@ class CardCache(object):
             for lo, hi in merged:
                 # read-only, and mapped into the card's address space (the PCIe share reads it from the card)
                 pointer = ctypes.c_void_p(a + lo)
-                r = cu.cuMemHostRegister_v2(pointer, ctypes.c_size_t(hi - lo), 0x08 | 0x02)
+                r = cu.cuMemHostRegister_v2(pointer, ctypes.c_size_t(hi - lo), pin_flags(mms[a]))
                 if r:
                     # once per process (a container without page-locking, CUDA error 801 on a rented RTX 4060 Ti
                     # box, printed this line for every expert cache, about 250 times)

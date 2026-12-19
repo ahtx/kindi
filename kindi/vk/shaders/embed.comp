@@ -8,11 +8,20 @@ layout(std430, binding = 0) readonly buffer WB { uint w[]; };
 layout(std430, binding = 1) readonly buffer PRM { int prm[]; };
 layout(std430, binding = 2) buffer HB_ { float h[]; };
 layout(push_constant) uniform P { int H; } p;
+#ifdef BATCH
+layout(std430, binding = 3) readonly buffer TOK { int tok[]; };     /* the chunk's token ids; row y = token y */
+#endif
 
 uint bytev(uint bw, uint k) { return (w[bw + (k >> 2)] >> (8u * (k & 3u))) & 255u; }
 
 void main() {
-    const int row = prm[1], nb = p.H / 128;
+#ifdef BATCH
+    const int t = int(gl_WorkGroupID.y);
+    if (t >= prm[3]) return;
+    const int row = tok[t], nb = p.H / 128, ho = t * p.H;
+#else
+    const int row = prm[1], nb = p.H / 128, ho = 0;
+#endif
     for (int e = int(gl_LocalInvocationID.x); e < p.H; e += 256) {
         const int blk = e >> 7, k = e & 127;
         const uint bw = uint((row * nb + blk) * 7);
@@ -21,6 +30,6 @@ void main() {
         else if (k < 120) { b = bytev(bw, 16u + uint((k - 80) & 7)); n = uint((k - 80) >> 3); }
         else { b = bytev(bw, 24u + uint((k - 120) & 1)); n = uint((k - 120) >> 1); }
         const float d = unpackHalf2x16(w[bw + 6u]).y;
-        h[e] = (float(trit(b, n)) - 1.0) * d;
+        h[ho + e] = (float(trit(b, n)) - 1.0) * d;
     }
 }

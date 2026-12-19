@@ -140,6 +140,10 @@ def list_devices():
     return out
 
 
+# VkPipelineShaderStageCreateFlagBits REQUIRE_FULL_SUBGROUPS (Vulkan 1.3; the binding names it but its value is None)
+FULL_SUBGROUPS = 0x2
+
+
 class OutOfMemory(MemoryError):
     """a Vulkan allocation failed: the message names the device, the request and what to change"""
 
@@ -188,7 +192,7 @@ class Buf(object):
 
 
 class Device(object):
-    def __init__(self, pick=None, want_dot=False):
+    def __init__(self, pick=None, want_dot=False, want_coop=False):
         """want_dot: True = the integer dot product shader when the device has it; "auto" = only when the device
         runs it in hardware (RADV exposes it on Polaris / GCN 4 as an emulation, where the plain shader is the path)"""
         self.inst = vk.vkCreateInstance(vk.VkInstanceCreateInfo(
@@ -205,17 +209,38 @@ class Device(object):
         cand = [i for i, q in enumerate(qfs) if q.queueFlags & vk.VK_QUEUE_COMPUTE_BIT]
         self.qf = next((i for i in cand if not qfs[i].queueFlags & vk.VK_QUEUE_GRAPHICS_BIT), cand[0])
         self.ts_valid = qfs[self.qf].timestampValidBits
-        feats13 = None
+        try:
+            self.exts = {e.extensionName if isinstance(e.extensionName, str) else ffi.string(e.extensionName).decode()
+                         for e in vk.vkEnumerateDeviceExtensionProperties(self.pd, None)}
+        except Exception:
+            self.exts = set()
+        self.subgroup_size, self.clustered, self.shuffle = self._subgroup()
+        self.shared_bytes = self.props.limits.maxComputeSharedMemorySize
+        if os.environ.get("KINDI_VK_NOSUB"):        # the shared-memory forms of the subgroup shaders
+            self.clustered = self.shuffle = False
         pn = ffi.NULL
         self.dot = False
         if want_dot and self.props.apiVersion >= vk.VK_MAKE_VERSION(1, 3, 0) and self._has_dot() \
                 and (want_dot != "auto" or self._dot_accelerated()):
-            feats13 = vk.VkPhysicalDeviceVulkan13Features(shaderIntegerDotProduct=True)
-            pn = feats13
             self.dot = True
+        # subgroup shaders assume gl_SubgroupSize lanes per subgroup; a driver that may compile them narrower
+        # (Intel picks SIMD8 / 16 / 32 per shader) gets the size required on those pipelines
+        self.sub_ctl = self.shuffle or self.clustered
+        self.sub_ctl = self.sub_ctl and self._size_control()
+        if self.dot or self.sub_ctl:
+            pn = vk.VkPhysicalDeviceVulkan13Features(shaderIntegerDotProduct=self.dot,
+                                                     subgroupSizeControl=self.sub_ctl, computeFullSubgroups=self.sub_ctl)
+        exts = []
+        self.coop = bool(want_coop) and self._has_coop_int8()
+        if self.coop:       # int8 cooperative matrices: the extension, its feature, int8 and the Vulkan memory model
+            exts = ["VK_KHR_cooperative_matrix"]
+            pn = vk.VkPhysicalDeviceVulkan12Features(shaderInt8=True, vulkanMemoryModel=True, pNext=pn)
+            pn = vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR(cooperativeMatrix=True, pNext=pn)
+        self._feat = pn
         self.d = vk.vkCreateDevice(self.pd, vk.VkDeviceCreateInfo(
             pNext=pn, queueCreateInfoCount=1, pQueueCreateInfos=[vk.VkDeviceQueueCreateInfo(
-                queueFamilyIndex=self.qf, queueCount=1, pQueuePriorities=[1.0])]), None)
+                queueFamilyIndex=self.qf, queueCount=1, pQueuePriorities=[1.0])],
+            enabledExtensionCount=len(exts), ppEnabledExtensionNames=exts or None), None)
         self.q = vk.vkGetDeviceQueue(self.d, self.qf, 0)
         self.pool = vk.vkCreateCommandPool(self.d, vk.VkCommandPoolCreateInfo(
             queueFamilyIndex=self.qf, flags=vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT), None)
@@ -224,6 +249,39 @@ class Device(object):
             maxSets=4096, poolSizeCount=1, pPoolSizes=[vk.VkDescriptorPoolSize(
                 vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 * 8)], flags=0), None)
         self.nsets = 0
+
+    def _subgroup(self):
+        """(subgroup size, clustered operations in compute shaders) from VkPhysicalDeviceSubgroupProperties"""
+        try:
+            sp = vk.VkPhysicalDeviceSubgroupProperties()
+            vk.vkGetPhysicalDeviceProperties2(self.pd, vk.VkPhysicalDeviceProperties2(pNext=sp))
+            comp = bool(sp.supportedStages & vk.VK_SHADER_STAGE_COMPUTE_BIT)
+            ops = sp.supportedOperations
+            shuf = vk.VK_SUBGROUP_FEATURE_BASIC_BIT | vk.VK_SUBGROUP_FEATURE_SHUFFLE_BIT | vk.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+            return (sp.subgroupSize, comp and bool(ops & vk.VK_SUBGROUP_FEATURE_CLUSTERED_BIT) and sp.subgroupSize >= 4,
+                    comp and ops & shuf == shuf and sp.subgroupSize >= 4)
+        except Exception:
+            return 0, False, False
+
+    def _has_coop_int8(self):
+        """VK_KHR_cooperative_matrix with 16 x 16 x 16 int8 x int8 -> int32 at subgroup scope, int8 arithmetic, the Vulkan
+        memory model, and 256-lane work-groups made of 32- or 64-lane subgroups"""
+        try:
+            exts = {e.extensionName if isinstance(e.extensionName, str) else ffi.string(e.extensionName).decode()
+                    for e in vk.vkEnumerateDeviceExtensionProperties(self.pd, None)}
+            if "VK_KHR_cooperative_matrix" not in exts or self.subgroup_size not in (32, 64):
+                return False
+            f = vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR()
+            f12 = vk.VkPhysicalDeviceVulkan12Features(pNext=f)
+            vk.vkGetPhysicalDeviceFeatures2(self.pd, vk.VkPhysicalDeviceFeatures2(pNext=f12))
+            if not (f.cooperativeMatrix and f12.shaderInt8 and f12.vulkanMemoryModel):
+                return False
+            get = vk.vkGetInstanceProcAddr(self.inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")
+            S8, S32 = vk.VK_COMPONENT_TYPE_SINT8_KHR, vk.VK_COMPONENT_TYPE_SINT32_KHR
+            return any((c.MSize, c.NSize, c.KSize, c.AType, c.BType, c.CType, c.ResultType, c.scope) ==
+                       (16, 16, 16, S8, S8, S32, S32, vk.VK_SCOPE_SUBGROUP_KHR) for c in get(self.pd))
+        except Exception:
+            return False
 
     def _has_dot(self):
         """the device supports shaderIntegerDotProduct (core in Vulkan 1.3)"""
@@ -305,9 +363,34 @@ class Device(object):
         vk.vkDestroyFence(self.d, fence, None)
         vk.vkFreeCommandBuffers(self.d, self.pool, 1, [cb])
 
+    def _size_control(self):
+        """the device can require subgroupSize lanes in full subgroups on compute pipelines (Vulkan 1.3)"""
+        if self.props.apiVersion < vk.VK_MAKE_VERSION(1, 3, 0):
+            return False
+        try:
+            f13 = vk.VkPhysicalDeviceVulkan13Features()
+            vk.vkGetPhysicalDeviceFeatures2(self.pd, vk.VkPhysicalDeviceFeatures2(pNext=f13))
+            sp = vk.VkPhysicalDeviceSubgroupSizeControlProperties()
+            vk.vkGetPhysicalDeviceProperties2(self.pd, vk.VkPhysicalDeviceProperties2(pNext=sp))
+            return bool(f13.subgroupSizeControl and f13.computeFullSubgroups
+                        and sp.requiredSubgroupSizeStages & vk.VK_SHADER_STAGE_COMPUTE_BIT
+                        and sp.minSubgroupSize <= self.subgroup_size <= sp.maxSubgroupSize
+                        and sp.minSubgroupSize < sp.maxSubgroupSize)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _uses_subgroups(blob):
+        """the SPIR-V declares a GroupNonUniform capability (OpCapability 61 .. 68)"""
+        w = np.frombuffer(blob, np.uint32)
+        hit = np.flatnonzero(w[5:] == 0x00020011) + 6
+        hit = hit[hit < len(w)]
+        return bool(np.any((w[hit] >= 61) & (w[hit] <= 68)))
+
     def pipeline(self, spv_path, nbuf, push_bytes, spec=()):
         blob = open(spv_path, "rb").read()      # a bytes object's data is 8-byte aligned (pCode needs 4)
         self._keep.append(blob)
+        sub = self.sub_ctl and self._uses_subgroups(blob)
         sm = vk.vkCreateShaderModule(self.d, vk.VkShaderModuleCreateInfo(
             codeSize=len(blob), pCode=blob), None)
         dsl = vk.vkCreateDescriptorSetLayout(self.d, vk.VkDescriptorSetLayoutCreateInfo(
@@ -326,12 +409,19 @@ class Device(object):
             self._keep.extend([data, entries, si])
         # keep every nested object alive in a local until the call returns (the binding copies structs by value)
         name = ffi.new("char[]", b"main")
-        stage = vk.VkPipelineShaderStageCreateInfo(stage=vk.VK_SHADER_STAGE_COMPUTE_BIT, module=sm, pName=name,
-                                                   pSpecializationInfo=si if si is not None else ffi.NULL)
+        rs, flags = ffi.NULL, 0
+        if sub:
+            rs = vk.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo(requiredSubgroupSize=self.subgroup_size)
+            flags = FULL_SUBGROUPS
+            self._keep.append(rs)
+        stage = vk.VkPipelineShaderStageCreateInfo(pNext=rs, flags=flags, stage=vk.VK_SHADER_STAGE_COMPUTE_BIT, module=sm,
+                                                   pName=name, pSpecializationInfo=si if si is not None else ffi.NULL)
         cinfo = vk.VkComputePipelineCreateInfo(stage=stage, layout=pl)
         pipe = vk.vkCreateComputePipelines(self.d, None, 1, [cinfo], None)[0]
         self._keep.extend([name, stage, cinfo])
-        return Pipe(self, pipe, pl, dsl, nbuf)
+        pp = Pipe(self, pipe, pl, dsl, nbuf)
+        pp.push_bytes = push_bytes
+        return pp
 
     def run(self, pipe, bufs, push, groups, reps=1, timed=False):
         """dispatch `reps` times in one command buffer; returns the GPU seconds per dispatch when timed"""
@@ -407,11 +497,20 @@ class Graph(object):
                                           dstAccessMask=vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT)
         self._last = None
         self.name_log = []
+        self.qp = None
+        if os.environ.get("KINDI_VK_PROFILE"):      # a timestamp after every dispatch: profile() sums the GPU time per shader
+            self.qp = vk.vkCreateQueryPool(dev.d, vk.VkQueryPoolCreateInfo(queryType=vk.VK_QUERY_TYPE_TIMESTAMP,
+                                                                         queryCount=8192), None)
+            vk.vkCmdResetQueryPool(self.cb, self.qp, 0, 8192)
+            vk.vkCmdWriteTimestamp(self.cb, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.qp, 0)
 
     def dispatch(self, pipe, bufs, push, groups):
         if self.n >= int(os.environ.get("KINDI_VK_NDISP", "1000000")):     # debugging: record only the first n
             return
         self.name_log.append(getattr(pipe, "name", "?"))
+        if len(push) > pipe.push_bytes or len(bufs) != pipe.nbuf:
+            raise ValueError("%s: %d push bytes for a %d-byte range, %d buffers for %d bindings" % (
+                getattr(pipe, "name", "?"), len(push), pipe.push_bytes, len(bufs), pipe.nbuf))
         cb = self.cb
         ds = pipe.set(bufs)
         if self._last is not pipe:
@@ -420,10 +519,12 @@ class Graph(object):
         vk.vkCmdBindDescriptorSets(cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pl, 0, 1, [ds], 0, None)
         if push:
             vk.vkCmdPushConstants(cb, pipe.pl, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, len(push), ffi.new("char[]", push))
-        vk.vkCmdDispatch(cb, groups[0], groups[1] if len(groups) > 1 else 1, 1)
+        vk.vkCmdDispatch(cb, groups[0], groups[1] if len(groups) > 1 else 1, groups[2] if len(groups) > 2 else 1)
         vk.vkCmdPipelineBarrier(cb, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, 1, [self.barrier], 0, None, 0, None)
         self.n += 1
+        if self.qp is not None and self.n < 8192:
+            vk.vkCmdWriteTimestamp(cb, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.qp, self.n)
 
     def copy(self, src, dst, nbytes):
         vk.vkCmdCopyBuffer(self.cb, src.buf, dst.buf, 1, [vk.VkBufferCopy(0, 0, nbytes)])
@@ -441,6 +542,19 @@ class Graph(object):
 
     def end(self):
         vk.vkEndCommandBuffer(self.cb)
+
+    def profile(self):
+        """{shader name: [GPU seconds, dispatches]} of the last run (KINDI_VK_PROFILE=1 at record time)"""
+        n = min(self.n, 8191)
+        res = ffi.new("uint64_t[%d]" % (n + 1))
+        vk.vkGetQueryPoolResults(self.dev.d, self.qp, 0, n + 1, 8 * (n + 1), res, 8,
+                                 vk.VK_QUERY_RESULT_64_BIT | vk.VK_QUERY_RESULT_WAIT_BIT)
+        out = {}
+        for k in range(n):
+            e = out.setdefault(self.name_log[k], [0.0, 0])
+            e[0] += (res[k + 1] - res[k]) * self.dev.ts_period * 1e-9
+            e[1] += 1
+        return out
 
     def run(self):
         d = self.dev

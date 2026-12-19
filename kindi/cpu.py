@@ -289,6 +289,8 @@ def _lib():
         lib.kc_prefill.restype = ctypes.c_int
         lib.kc_prefill_all.argtypes = [ctypes.POINTER(Model), ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, PF]
         lib.kc_prefill_all.restype = ctypes.c_int
+        lib.kc_verify.argtypes = lib.kc_prefill_all.argtypes
+        lib.kc_verify.restype = ctypes.c_int
     lib.kc_set_weights.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     assert lib.kc_sizeof_model() == ctypes.sizeof(Model) and lib.kc_sizeof_layer() == ctypes.sizeof(Layer)
     return lib
@@ -948,6 +950,26 @@ class Engine(object):
             raise RuntimeError("kindi: kc_prefill_all failed")
         return out
 
+    def arm_lookup_enabled(self):
+        return (os.environ.get("KINDI_ARM_LOOKUP") == "1" and self.kernel == "sdot"
+                and self.head_rows is None and not self.compact and hasattr(self.lib, "kc_verify"))
+
+    def arm_lookup(self, tokens):
+        """Opt-in for exact greedy decoding on the unsharded SDOT engine."""
+        if self.arm_lookup_enabled():
+            from .arm_lookup import ArmLookup
+            return ArmLookup(self, tokens)
+        return None
+
+    def verify_rows(self, toks, pos):
+        if not toks or pos < 0 or pos + len(toks) > self.ctx:
+            raise ValueError("invalid ARM verification range")
+        out = np.empty((len(toks), self.m.head.R), dtype=F32)
+        arr = (ctypes.c_int * len(toks))(*toks)
+        if self.lib.kc_verify(ctypes.byref(self.m), arr, len(toks), pos, _p(out)) < -1:
+            raise RuntimeError("kindi: ARM verification failed")
+        return out.argmax(axis=1).tolist()
+
     def gemm(self, name, X):
         """Y [M][R] = the loaded matrix `name` applied to X [M][C] (AArch64: NPU when it holds the matrix, else the
         batched NEON GEMM)."""
@@ -999,6 +1021,32 @@ class Engine(object):
             if self.lib.kc_prefill_b(ctypes.byref(self.m), len(c), arr, int(pos + i)) != 0:
                 raise RuntimeError("kindi: the CPU prompt batch failed")
 
+    def begin(self, tok):
+        """Embed one token into self.hidden; the next layer() call starts layer 0."""
+        self.lib.kc_embed(ctypes.byref(self.m), int(tok))
+
+    def layer(self, il, pos):
+        """Run exactly one block on self.hidden (the complete residual entering the layer)."""
+        il, pos = int(il), int(pos)
+        if not 0 <= il < self.NL:
+            raise IndexError("layer %d is outside 0..%d" % (il, self.NL - 1))
+        if not 0 <= pos < self.ctx:
+            raise OverflowError("position %d is past the context (%d)" % (pos, self.ctx))
+        if self.lib.kc_layer(ctypes.byref(self.m), il, pos):
+            raise ValueError("kindi: the CPU layer entry point rejected layer %d" % il)
+
+    def feed_layers(self, tok, pos):
+        """The per-layer equivalent of feed(): embed then run every block."""
+        if pos >= self.ctx:
+            raise OverflowError("position %d is past the context (%d)" % (pos, self.ctx))
+        self.begin(tok)
+        for il in range(self.NL):
+            self.layer(il, pos)
+
+    def head(self):
+        """Greedy token from the residual left by the last layer (or by begin() plus layers)."""
+        return int(self.lib.kc_head(ctypes.byref(self.m)))
+
     def feed(self, tok, pos):
         if pos >= self.ctx:
             raise OverflowError("position %d is past the context (%d)" % (pos, self.ctx))
@@ -1026,12 +1074,33 @@ class Engine(object):
         """A copy of the residual left by the last layer/head."""
         return self.hidden.copy()
 
+    def step_layers(self, tok, pos):
+        """The per-layer equivalent of step(): embed, every block, then the exact head."""
+        self.feed_layers(tok, pos)
+        return self.head()
+
+    def set_hidden(self, values):
+        """Copy a residual from another backend into the CPU layer input."""
+        x = np.asarray(values, dtype=F32)
+        if x.shape != (self.D,):
+            raise ValueError("hidden state has shape %r, expected (%d,)" % (x.shape, self.D))
+        np.copyto(self.hidden, x)
+
+    def get_hidden(self):
+        """A copy of the residual left by the last layer/head."""
+        return self.hidden.copy()
+
     def generate(self, ids, n):
         self.reset()
         self.feed_batch(ids[:-1], 0)                   # (the batched prompt path; KINDI_CPU_PREFILL=0: token by token)
         pos = len(ids)
         out = [self.step(ids[-1], pos - 1)]
-        while len(out) < n:
-            out.append(self.step(out[-1], pos))
-            pos += 1
+        draft = self.arm_lookup(list(ids))
+        try:
+            while len(out) < n:
+                out.append(draft.step(out[-1], n - len(out)) if draft else self.step(out[-1], pos))
+                pos += 1
+        finally:
+            if draft:
+                draft.close()
         return out

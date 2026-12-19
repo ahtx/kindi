@@ -6,9 +6,15 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer XB { float x[]; };
 layout(std430, binding = 1) buffer YB { float y[]; };
 layout(push_constant) uniform P { int NV; int NK; int HK; } p;
+#ifdef BATCH
+layout(std430, binding = 2) readonly buffer PRM { int prm[]; };
+#endif
 void main() {
-    const int i = int(gl_GlobalInvocationID.x), n = p.NV * p.HK;
+    const int i = int(gl_GlobalInvocationID.x), n = p.NV * p.HK, t = int(gl_WorkGroupID.y), o = t * n;   /* row t */
+#ifdef BATCH
+    if (t >= prm[3]) return;
+#endif
     if (i >= n) return;
     const int rep = p.NV / p.NK, hd = i % p.HK, grp = i / p.HK;
-    y[i] = x[hd + p.HK * (grp / rep + p.NK * (grp % rep))];
+    y[o + i] = x[o + hd + p.HK * (grp / rep + p.NK * (grp % rep))];
 }

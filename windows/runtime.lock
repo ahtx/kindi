@@ -8,6 +8,8 @@ e9240b29e36fa8f4bb7290316988e90c381e5092e0cbe84e7818cc3713bcf305  fastapi-0.115.
 da06d43e1625e2ffddd303edcd6d2cd068e1c486f5fd0102b3f079c44eb13e2c  fastrlock-0.8.3-cp312-cp312-win_amd64.whl  pypi
 63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86  h11-0.16.0-py3-none-any.whl  pypi
 ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c  idna-3.20-py3-none-any.whl  pypi
+85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67  jinja2-3.1.6-py3-none-any.whl  pypi
+11935df9bf455ed0c04eb87bcd720f02b1fe5e02128a9430f23aed6f93336fc7  markupsafe-3.0.4-cp312-cp312-win_amd64.whl  pypi
 08beddf13648eb95f8d867350f6a018a4be2e5ad54c8d8caed89ebca558b2818  numpy-1.26.4-cp312-cp312-win_amd64.whl  pypi
 72972ebdcf504d69462d3bcd67e7b81edd25d0fb85a2c46d3ea3517666636349  nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl  pypi
 8e018af8fa02363876860388bd10ccb89eb9ab8fb0aa749aaf58430a9f7c4891  nvidia_cuda_runtime_cu12-12.9.79-py3-none-win_amd64.whl  pypi

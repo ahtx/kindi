@@ -321,6 +321,37 @@ class LightningBackend(object):
             self._encoded_prompt = self.tok, prompt, tuple(ids)
         return ids
 
+    def _logits_np(self):
+        z = self.eng.logits
+        if hasattr(z, "detach"):
+            return z.detach().float().flatten().cpu().numpy()
+        cp = getattr(self.eng, "cp", None)
+        if cp is not None and not isinstance(z, np.ndarray):
+            return cp.asnumpy(z).astype(np.float32).ravel()
+        return np.asarray(z, dtype=np.float32).ravel()
+
+    def _guard_pick(self, guard, token):
+        """token, or the best-scored token that keeps the JSON call valid (kindi/call_guard.py)"""
+        def ok(t):
+            if t in self.stop_ids:
+                return guard.complete
+            return guard.ok(self.tok.decode_bytes(t))
+        if ok(token):
+            return token
+        for w in (4.0, 8.0, 16.0, 30.0):
+            got = self.eng.candidates(w)
+            if got is None:                                   # (too many within w: the whole vocabulary below)
+                break
+            cand, sc = got
+            for i in np.argsort(-np.asarray(sc)):
+                if ok(int(cand[i])):
+                    return int(cand[i])
+        z = self._logits_np()
+        for t in np.argsort(-z):
+            if ok(int(t)):
+                return int(t)
+        return token
+
     def generate(self, K, req, cancel=None):
         from .lightning_chat import render, template_thinks
         from .server import THINK_CLOSE, _looping
@@ -335,8 +366,9 @@ class LightningBackend(object):
         if req.get("_kindi_check"):                       # check_prompt(): the ids (/tokenize counts and returns them)
             return ids
         from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)
-        ids = _text_match(self, ids, [self.cached, self.snap, getattr(self, "_prompt", None),
-                                      getattr(self.eng, "history", None), getattr(self.eng, "snap_tokens", None)],
+        ids = _text_match(self, ids, [getattr(self, "_live", None), self.cached, self.snap,
+                                      getattr(self, "_prompt", None), getattr(self.eng, "history", None),
+                                      getattr(self.eng, "snap_tokens", None)],
                             self.tok, log=self.log)
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
         from .config import DEFAULTS
@@ -376,6 +408,12 @@ class LightningBackend(object):
         self._rng = rng
         self._samp = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p, "rp": rp,
                       "rlast": rlast}
+        # constrained JSON calls (KINDI_CONSTRAIN_CALLS=1): from <tool_call> to </tool_call> every token keeps the call
+        # valid JSON with an offered tool's name (kindi/call_guard.py)
+        from . import call_guard
+        guard, guard_from, fixes = None, 0, 0
+        guard_on = bool(tools) and call_guard.enabled()
+        names = [(t.get("function") or t).get("name") for t in tools or []]
         try:
             greedy, reuse = self._read(ids)
             K.busy.update(read=len(ids), cached=reuse, phase="generating")
@@ -391,6 +429,23 @@ class LightningBackend(object):
                     break
                 pen = (rp, set((ids + generated)[-rlast:] if rlast > 0 else ids + generated)) if rp > 1.0 else None
                 token = queue.pop(0) if queue else self._pick(greedy, temperature, top_p, top_k, rng, min_p, pen)
+                if guard_on and guard is None and sorter.mode != "think":
+                    at = text.rfind(CALL_OPEN)
+                    if at >= guard_from:
+                        body = text[at + len(CALL_OPEN):]
+                        guard_from = at + 1
+                        if not body.strip() or body.lstrip().startswith("{"):
+                            g = call_guard.JsonCallGuard(names)
+                            guard = g if g.feed(body.encode("utf-8")) else None
+                if guard is not None:
+                    t2 = self._guard_pick(guard, token)
+                    if t2 != token:
+                        fixes += 1
+                        token = t2
+                    if token not in self.stop_ids:
+                        guard.feed(self.tok.decode_bytes(token))
+                        if guard.closed == len(call_guard.CLOSE):
+                            guard = None
                 if token in self.stop_ids:
                     if os.environ.get("KINDI_LOG_RAW"):
                         self.log(self.name + ": stop token %d %r" % (token, self.tok.decode_bytes(token)))
@@ -413,18 +468,27 @@ class LightningBackend(object):
                 full = self.eng.pos >= self.eng.ctx        # the context is full: this token is the last
                 advance = n + 1 < max_new and not full
                 defer_step = advance and n == 0 and stream_repeat_first
+                fin = None
                 if advance and not defer_step:
-                    greedy = self.eng.step(token)
+                    # an engine with step_begin: the card computes the next token while this one's text is handled
+                    sb = getattr(self.eng, "step_begin", None)
+                    fin = sb(token) if sb is not None else None
+                    if fin is None:
+                        greedy = self.eng.step(token)
                     self.cached.append(token)
                 piece = decoder.decode(self.tok.decode_bytes(token))
                 if self.translate is not None:
                     piece = self.translate(token, piece)
                 text += piece
                 stopped = any(x and x in text for x in stop)
-                if not stopped:
-                    for kind, part in sorter.feed(piece):
-                        got[kind].append(part)
-                        yield kind, part
+                try:
+                    if not stopped:
+                        for kind, part in sorter.feed(piece):
+                            got[kind].append(part)
+                            yield kind, part
+                finally:
+                    if fin is not None:
+                        greedy = fin()
                 if defer_step:
                     # On an exact repeat the first token is ready before the decoder loads its saved state.
                     greedy = self.eng.step(token)
@@ -464,6 +528,8 @@ class LightningBackend(object):
         finally:
             K.busy["active"] = False
         elapsed = max(0.001, time.time() - prompt_done)
+        if fixes:
+            self.log(self.name + ": constrained call: %d token%s replaced to keep the call valid JSON" % (fixes, "s" * (fixes > 1)))
         calls = calls_of(sorter.tail, tools) if (tools and sorter.tail) else []
         if tools and not calls and sorter.tail and finish in ("stop", "length"):
             # the reply ended inside a call (a stop token before </tool_call>): close the open tags and parse again.

@@ -6,6 +6,8 @@ dependency) and byte-level BPE with the merges from the model file."""
 import re
 import unicodedata
 
+from . import fasttok as _fasttok
+
 # GPT-2 bytes_to_unicode
 _BS = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
 _CS = _BS[:]
@@ -170,6 +172,11 @@ class Tok(object):
         self.cache = {}
 
     def encode(self, text):
+        nat = _fasttok.native_for(self, "qwen35", len(text)) if type(text) is str else None
+        if nat is not None:
+            r = nat.encode(text)
+            if r is not None:
+                return r
         out = []
         for k, part in enumerate(self.split_re.split(text)):
             if not part:

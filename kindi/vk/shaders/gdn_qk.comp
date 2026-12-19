@@ -1,0 +1,42 @@
+/* gdn_qk.comp - the per-token inputs of the Gated DeltaNet state step for a chunk of n = prm[3] tokens (work-group:
+   QK head hk, token t): q and k of the head L2-normalized (q also / sqrt(DK)) as gdn.comp does them -> QK [t][NK][2][DK];
+   for the V heads hv = hk + NK r: beta = sigmoid(b) and the decay exp(g), g = ssm_a softplus(a + dt_bias) -> BG [t][NV][2].
+   X: conv output rows [q (NK DK) | k (NK DK) | v (NV DV)]; P: projection rows of ws values (beta at boff, alpha at aoff).
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define DK 128
+#define DV 128
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float X[]; };
+layout(std430, binding = 1) readonly buffer PB { float P[]; };
+layout(std430, binding = 2) readonly buffer AB { float ssm_a[]; };
+layout(std430, binding = 3) readonly buffer DB { float dtb[]; };
+layout(std430, binding = 4) buffer QKB { float QK[]; };
+layout(std430, binding = 5) buffer BGB { float BG[]; };
+layout(std430, binding = 6) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform Q { int NK; int NV; int boff; int aoff; int ws; } p;
+shared float red[256];
+
+void main() {
+    const int hk = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), i = int(gl_LocalInvocationID.x), j = i & 127, qr = i >> 7;
+    if (t >= prm[3]) return;
+    const int xo = t * (2 * p.NK * DK + p.NV * DV), po = t * p.ws;
+    const float v = i < DK ? X[xo + hk * DK + i] : X[xo + p.NK * DK + hk * DK + (i - DK)];
+    red[i] = v * v;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (j < st) red[i] += red[i + st];
+        barrier();
+    }
+    const float n = v * inversesqrt(red[qr * 128] + 1e-6);
+    QK[((t * p.NK + hk) * 2 + qr) * DK + j] = qr == 0 ? n / sqrt(float(DK)) : n;
+    const int rep = p.NV / p.NK;
+    if (i < rep) {
+        const int hv = hk + p.NK * i;
+        const float ax = P[po + p.aoff + hv] + dtb[hv];
+        BG[(t * p.NV + hv) * 2] = ksig(P[po + p.boff + hv]);
+        BG[(t * p.NV + hv) * 2 + 1] = exp(ssm_a[hv] * (ax > 20.0 ? ax : log(1.0 + exp(ax))));
+    }
+}

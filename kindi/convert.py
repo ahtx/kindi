@@ -104,11 +104,82 @@ def both_accept(g):
     return nanbeige_cli.is_llama_iq(g) and dense_cli.is_dense(g)
 
 
+_CARDS = []
+
+
+def _cards():
+    """[(compute capability, total bytes)] of the CUDA cards this process sees, in CUDA order (CUDA_VISIBLE_DEVICES
+    applies); [] without a driver or a card. Asked through the driver library itself, so it needs neither CuPy nor
+    PyTorch."""
+    import ctypes
+    try:
+        cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+    except OSError:
+        return []
+    try:
+        if cu.cuInit(0) != 0:
+            return []
+        n = ctypes.c_int()
+        if cu.cuDeviceGetCount(ctypes.byref(n)) != 0:
+            return []
+        out = []
+        for i in range(n.value):
+            d, a, b, mem = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_size_t()
+            if cu.cuDeviceGet(ctypes.byref(d), i) != 0:
+                continue
+            cu.cuDeviceGetAttribute(ctypes.byref(a), 75, d)    # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+            cu.cuDeviceGetAttribute(ctypes.byref(b), 76, d)    # ... _MINOR
+            cu.cuDeviceTotalMem_v2(ctypes.byref(mem), d)
+            out.append((a.value * 10 + b.value, mem.value))
+        return out
+    except (AttributeError, OSError):
+        return []
+
+
+def _seen():
+    if not _CARDS:
+        _CARDS.append(_cards())
+    return _CARDS[0]
+
+
+def dense_runs_here():
+    """False where the dense-family engine cannot run: a card before Maxwell (Kepler, sm_3x) among the visible cards.
+    PyTorch and the dense kernels start at sm_50. No card, or no driver, answers True: the CPU and the file decide.
+    Asked once per process."""
+    return all(cc >= 50 for cc, _ in _seen())
+
+
+DENSE_ROOM = 4 << 30            # the dense engine's K/V cache, prompt buffers and workspace next to the weights
+
+
+def dense_fits(g):
+    """the dense engine runs on one card (the first visible one): False when the file's weights and DENSE_ROOM do not fit
+    in it (a 14B Q4_K_M, about 9 GB, on a 10 GB card); the K-quant engine splits the layers over the cards instead.
+    No card answers True."""
+    cards = _seen()
+    if not cards:
+        return True
+    end = max((off + _nbytes(ne, ty) for _, ne, ty, off in g.tensors), default=0)
+    return end + DENSE_ROOM <= cards[0][1]
+
+
+KQ_BLOCK = {12: 144, 13: 176, 14: 210, 18: 98, 21: 110, 22: 82}   # file bytes per 256 weights (nanbeige.BLOCK)
+
+
+def _nbytes(ne, ty):
+    n = 1
+    for x in ne:
+        n *= int(x)
+    return 4 * n if ty == 0 else n // 256 * KQ_BLOCK.get(ty, 0)
+
+
 def choose_backend(g, gguf_path=None, force=None):
     """The engine that runs this GGUF. In this order: (1) a catalog model, found by the sha256 of its file, goes to its
     engine whatever its metadata says; (2) the specialized engines by architecture (Gemma 4, Inkling, the Qwen
     Flash-Next family, Nemotron-H Lightning, the llama K / I-quant engines of Nanbeige, MiniCPM5 and LFM3, the ternary
-    Bonsai files); (3) the dense-family engine, only for a file no specialized engine accepts. force: a name from
+    Bonsai files); (3) the dense-family engine, only for a file no specialized engine accepts, except a qwen2 K-quant
+    file (Qwen2.5, DeepSeek-R1-Distill-Qwen) on a card the dense engine cannot run on (Kepler) or too large for its one
+    card: the K-quant engine. force: a name from
     BACKENDS (kindi convert --backend). A file that no engine takes raises SystemExit."""
     from . import dense_cli, inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
     if force:
@@ -135,6 +206,10 @@ def choose_backend(g, gguf_path=None, force=None):
         return "nanbeige"        # (measured faster where both load the file: Llama 3 and Mistral K-quants)
     if arch == "qwen35":
         return "ternary"
+    if nanbeige_cli.is_qwen2_kq(g) and not (dense_runs_here() and dense_fits(g)):
+        # Qwen2.5 / R1-Distill-Qwen K-quants on Kepler, or too large for the dense engine's one card (14B on 10-12 GB):
+        # the K-quant engine (layers split over the cards; on Kepler CuPy, fp32-exact)
+        return "nanbeige"
     if dense_cli.is_dense(g):
         return "dense"
     raise SystemExit("kindi convert: expected a qwen35, Gemma 4, llama (K / I-quant), nemotron_h_moe or dense-family "

@@ -17,6 +17,15 @@ MODEL_ID = "qwen38-flash-next"
 MODEL_IDS = {"qwen4exp": MODEL_ID, "qwen35moe": "qwen36-35b-a3b", "qwen35": "qwen38-27b"}   # qwen35: kindi/qwen35dense.py
 QWEN4_A3B_ID = "qwen4-35b-a3b"
 TIE = 0.35
+# rows whose prompt is past the indexer's reach (Qwen4: 2,048 selected compressed keys at ratio 4, so past 8,192
+# tokens the top-k selection starts to drop keys) are scored on their first LONG_SCORED tokens only, with near-ties
+# up to LONG_TIE nats. There the reference does not agree with itself: on the same 32,768 ids llama.cpp's own
+# default and 256-token batches pick different tokens from token 5 on (UD-IQ4_XS, 3090, 12-13: gaps 1.82 and 4.56
+# in opposite directions), and Kindi's prompt chunk size moves its pick at the same places. One discrete selection
+# over thousands of nearly equal index scores amplifies rounding; the first tokens still check the long read.
+LONG_PROMPT = 8192
+LONG_SCORED = 4
+LONG_TIE = 0.6
 
 
 def model_id(kv):
@@ -101,6 +110,11 @@ def gate(model, rows, log=print, tie=TIE, witness=None):
     witness = witness or {}
     for ri, r in enumerate(rows):
         ids, gen = r["ids"], r["gen"]
+        row_tie, note = tie, ""
+        if len(ids) > LONG_PROMPT:
+            gen = gen[:LONG_SCORED]
+            row_tie, note = max(tie, LONG_TIE), "  (past the indexer's reach: first %d tokens, ties to %.2f)" % (
+                LONG_SCORED, LONG_TIE)
         seq = ids + [g["id"] for g in gen]
         t1 = time.time()
         pc = getattr(model, "prompt_chunk", 0) or 8192
@@ -127,14 +141,23 @@ def gate(model, rows, log=print, tie=TIE, witness=None):
             from .verify import gaps_text, near_tie, top2_gap
             kg = top2_gap(lg[i])
             wt = witness.get((ri, i))
-            t = near_tie(gap, kg, tie, inclusive=True, witness=wt, kindi_token=k)
+            t = near_tie(gap, kg, row_tie, inclusive=True, witness=wt, kindi_token=k)
             ties += t
             miss.append("token %d (%s%s%s)" % (i, gaps_text(gap, kg, "reference"), (", fp32 margin %.4f" % wt["margin"])
                                                if wt else "", ", a near-tie" if t else ""))
-        log("prompt %-40r %s  %d/%d tokens  (%.1fs)%s" % (r.get("prompt", "")[:40], "PASS" if not miss else (
+        log("prompt %-40r %s  %d/%d tokens  (%.1fs)%s%s" % (r.get("prompt", "")[:40], "PASS" if not miss else (
             "TIE" if all("near-tie" in x for x in miss) else "FAIL"), len(gen) - len(miss), len(gen),
-            time.time() - t1, ("  " + "; ".join(miss)) if miss else ""))
+            time.time() - t1, ("  " + "; ".join(miss)) if miss else "", note))
     return {"agree": agree, "total": total, "near_tie_misses": ties, "pass": agree + ties == total}
+
+
+def verify_ctx(rows, default=8192):
+    """the context the card engine is planned for in kindi verify: 0 (the engine's default, 8,192) when every row
+    fits it, else the longest row rounded up to 1,024. The expert plan keeps room for the decoder's caches of that
+    many positions; planned for 8,192, a 32K row ran the card out of memory (RTX 3090, Q4_K_M with every expert on
+    the card, 12-14), while serving the same prompt at --ctx 32768 fit"""
+    need = max((len(r["ids"]) + len(r["gen"]) for r in rows), default=0)
+    return 0 if need <= default else (need + 1023) // 1024 * 1024
 
 
 def verify(cfg, man, log=print):
@@ -170,7 +193,7 @@ def verify(cfg, man, log=print):
         needed = max(len(row["ids"]) + len(row["gen"]) for row in rows)
         model = CPUDecode(man["model_path"], ctx=max(int(cfg["ctx"]), needed), log=log).model
     else:
-        model = Engine(man["model_path"], ctx=0, log=log).gm
+        model = Engine(man["model_path"], ctx=verify_ctx(rows), log=log).gm
     from .verify import witness_rows
     s = gate(model, rows, log=log, witness=witness_rows(rp))
     log("%s: %d of %d tokens the reference's top-1, %d misses at near-ties (%.0f s)" % (

@@ -1,0 +1,117 @@
+/* gdn1.comp - one token of Gated DeltaNet for every V head (decode), in the column-parallel form of the prompt kernels:
+   work-group = V head hv, 512 lanes. First the steps of gdn_qk.comp (q, k of the QK head L2-normalized, q / sqrt(DK);
+   beta, the decay exp(g)), then the state step of gdn_scan.comp (four lanes per column of S [DK][DV], 32 rows each),
+   then the gated norm of gdn_norm.comp: each with the same operations in the same order as those kernels, so a token
+   read in a prompt chunk and a token decoded here give the same bits. X: the conv output [q (NK DK) | k (NK DK) |
+   v (NV DV)]; P: the projections (z at zoff, beta at boff, alpha at aoff). Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#ifndef NOSUB
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+#include "common.glsl"
+#define DK 128
+#define DV 128
+#define RL 32
+layout(local_size_x = 512) in;
+layout(std430, binding = 0) readonly buffer XB { float X[]; };
+layout(std430, binding = 1) readonly buffer PB { float P[]; };
+layout(std430, binding = 2) buffer SB { float S[]; };
+layout(std430, binding = 3) readonly buffer AB { float ssm_a[]; };
+layout(std430, binding = 4) readonly buffer DB { float dtb[]; };
+layout(std430, binding = 5) readonly buffer NB { float nw[]; };
+layout(std430, binding = 6) buffer OB { float O[]; };
+layout(std430, binding = 7) readonly buffer WAB { float wab[]; };     /* the beta and alpha rows [2 NV][H] (fp32) */
+layout(std430, binding = 8) readonly buffer XF { float xf[]; };       /* the normed layer input [H] */
+layout(push_constant) uniform Q { int NK; int NV; int zoff; int H; float eps; } p;
+shared float red[256], rab[128];   /* rab: the beta and alpha products, in mmf32.comp's order */
+shared vec4 qk[2 * DK / 4];        /* [q | k] of the head, as gdn_qk.comp writes them */
+shared float bg[2], ov[DV];
+#ifdef NOSUB
+shared float red4[512];
+float sum4(float x, uint lid) {
+    red4[lid] = x;
+    barrier();
+    const uint b = lid & ~3u;
+    const float s = (red4[b] + red4[b + 1u]) + (red4[b + 2u] + red4[b + 3u]);
+    barrier();
+    return s;
+}
+#else
+float sum4(float x, uint lid) { return subgroupClusteredAdd(x, 4); }
+#endif
+
+void main() {
+    const int hv = int(gl_WorkGroupID.x), hk = hv % p.NK;
+    const uint lid = gl_LocalInvocationID.x;
+    /* gdn_qk.comp */
+    if (lid >= 256u && lid < 384u) {      /* mmf32.comp for the head's beta (lanes 256 ..) and alpha (320 ..) rows */
+        const int i = int(lid) & 63, row = int(lid) < 320 ? hv : p.NV + hv;
+        float sa = 0.0;
+        for (int k = i; k < p.H; k += 64) sa += wab[row * p.H + k] * xf[k];
+        rab[int(lid) - 256] = sa;
+    }
+    if (lid < 256u) {
+        const int i = int(lid);
+        red[i] = i < DK ? X[hk * DK + i] * X[hk * DK + i] : X[p.NK * DK + hk * DK + (i - DK)] * X[p.NK * DK + hk * DK + (i - DK)];
+    }
+    barrier();
+    {
+        const int i = int(lid), j = i & 127;
+        for (int st = 64; st > 0; st >>= 1) {
+            if (i < 256 && j < st) red[i] += red[i + st];
+            if (i >= 256 && i < 384 && st <= 32 && (i & 63) < st) rab[i - 256] += rab[i - 256 + st];
+            barrier();
+        }
+        if (i < 256) {
+            const int qr = i >> 7;
+            const float v = i < DK ? X[hk * DK + i] : X[p.NK * DK + hk * DK + (i - DK)];
+            const float n = v * inversesqrt(red[qr * 128] + 1e-6);
+            qk[qr * (DK / 4) + j / 4][j & 3] = qr == 0 ? n / sqrt(float(DK)) : n;
+        }
+        if (i == 0) {
+            const float ax = rab[64] + dtb[hv];
+            bg[0] = ksig(rab[0]);
+            bg[1] = exp(ssm_a[hv] * (ax > 20.0 ? ax : log(1.0 + exp(ax))));
+        }
+    }
+    barrier();
+    /* gdn_scan.comp, one token */
+    const int rg = int(lid & 3u), j = int(lid >> 2);
+    float s[RL];
+    for (int r = 0; r < RL; r++) s[r] = S[hv * DK * DV + (RL * rg + r) * DV + j];
+    {
+        const int qb = rg * (RL / 4), kb = qb + DK / 4;
+        const float vj = X[2 * p.NK * DK + hv * DV + j];
+        const float eg = bg[1];
+        float m = 0.0;
+        for (int r4 = 0; r4 < RL / 4; r4++) {
+            const vec4 k = qk[kb + r4];
+            s[4 * r4] *= eg; s[4 * r4 + 1] *= eg; s[4 * r4 + 2] *= eg; s[4 * r4 + 3] *= eg;
+            m += s[4 * r4] * k.x + s[4 * r4 + 1] * k.y + s[4 * r4 + 2] * k.z + s[4 * r4 + 3] * k.w;
+        }
+        const float delta = (vj - sum4(m, lid)) * bg[0];
+        float o = 0.0;
+        for (int r4 = 0; r4 < RL / 4; r4++) {
+            const vec4 k = qk[kb + r4], q = qk[qb + r4];
+            s[4 * r4] += k.x * delta; s[4 * r4 + 1] += k.y * delta; s[4 * r4 + 2] += k.z * delta; s[4 * r4 + 3] += k.w * delta;
+            o += s[4 * r4] * q.x + s[4 * r4 + 1] * q.y + s[4 * r4 + 2] * q.z + s[4 * r4 + 3] * q.w;
+        }
+        o = sum4(o, lid);
+        if (rg == 0) ov[j] = o;
+    }
+    for (int r = 0; r < RL; r++) S[hv * DK * DV + (RL * rg + r) * DV + j] = s[r];
+    barrier();
+    /* gdn_norm.comp */
+    if (lid < 128u) red[lid] = ov[lid] * ov[lid];
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (int(lid) < st) red[lid] += red[lid + uint(st)];
+        barrier();
+    }
+    if (lid < 128u) {
+        const int jj = int(lid);
+        O[hv * DV + jj] = ov[jj] * inversesqrt(red[0] / float(DV) + p.eps) * nw[jj] * silu(P[p.zoff + hv * DV + jj]);
+    }
+}

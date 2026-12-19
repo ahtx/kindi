@@ -13,6 +13,7 @@ Characters that no alternative matches stay together as one piece (split behavio
 import re
 import unicodedata
 
+from . import fasttok as _fasttok
 from .tokenizer import _B2U, bpe
 
 _ASCII_PUNCT = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -146,6 +147,11 @@ class Tok(object):
         self.cache = {}
 
     def encode(self, text, special=True):
+        nat = _fasttok.native_for(self, "dsv41", len(text)) if type(text) is str else None
+        if nat is not None:
+            r = nat.encode(text, bool(special))
+            if r is not None:
+                return r
         out = []
         parts = self.split_re.split(text) if special else [text]
         for k, part in enumerate(parts):

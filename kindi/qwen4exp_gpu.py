@@ -57,6 +57,36 @@ Q8W = (os.environ.get("KINDI_QXG_Q8W") or ("0" if os.environ.get("KINDI_FAST", "
 # of the picks to the host), as the A3B engine has done since 0.9 (kindi/qwen35moe_gpu.py CARDGRAPH);
 # KINDI_QXG_CARDGRAPH=0: the per-layer graphs. The same kernels in the same order: the same bits.
 CARDGRAPH = os.environ.get("KINDI_QXG_CARDGRAPH", "1") != "0"
+
+
+def _resident_window_planned(devices):
+    """will the decoder keep resident multi-token windows (GraphDecoder.resident_window; on by default since 1.2 for
+    one CUDA card with every expert on it, KINDI_QXG_RESIDENT_WINDOW=0 turns them off; not the mailbox pass)? The
+    card plan reserves their memory (Model._context_bytes)"""
+    return (os.environ.get("KINDI_QXG_RESIDENT_WINDOW", "1") == "1" and len(devices) == 1 and not _qxg.is_hip()
+            and os.environ.get("KINDI_QXG_PASS", "0") != "1")
+
+
+def _window_tokens():
+    """the most tokens a resident window holds: suffix drafting's KINDI_SUFFIX_K + 1 (8) unless it is off
+    (KINDI_SUFFIX_DRAFT=0), else the decoder's default of 4"""
+    if os.environ.get("KINDI_SUFFIX_DRAFT", "1") == "0":
+        return 4
+    return int(os.environ.get("KINDI_SUFFIX_K", "7")) + 1
+
+
+def _wrms_on():
+    """KINDI_QXG_WRMS (default 1, 1.2; read when a step is built or captured): a decode step's residual write and
+    the next mixer's norm in one launch (k_write_rms, with the routed experts' combine after the experts); the same
+    bits"""
+    return os.environ.get("KINDI_QXG_WRMS", "1") == "1"
+
+
+def _shx_branch():
+    """KINDI_QXG_SHX_BRANCH (default 1, 1.2; read when a step is built or captured): the decode step's shared expert
+    on a second stream beside the routed experts (GraphDecoder._pre_b / _post); the same bits"""
+    return os.environ.get("KINDI_QXG_SHX_BRANCH", "1") == "1"
+
 # KINDI_QXG_Q8R (auto, q4perf): the card copies of the dense Q8_0 matrices regrouped (Q8R, type 108: per 8 blocks
 # their 256 int8 values, then their 8 scales; the same 34 bytes a block, the same rows) so the one-token products load
 # them 16 bytes at a time (k_dv8: Qwen4-35B-A3B's Q8_0 rows went at 370-500 GB/s as 34-byte blocks on a 3090). Every
@@ -83,6 +113,26 @@ def q8r_regroup(raw):
     return np.ascontiguousarray(g).reshape(-1)
 
 
+def bf16_q8r(raw, rows, cols):
+    """BF16 matrix bytes [rows, cols] -> Q8R bytes (KINDI_QXG_BF16Q8R): Q8_0 blocks of 32 values (scale = the block's
+    largest magnitude / 127 as fp16, codes round(x / scale)), regrouped as q8r_regroup does"""
+    u = np.frombuffer(raw, np.uint16, rows * cols).astype(np.uint32) << 16
+    x = u.view(np.float32).reshape(rows * cols // 32, 32)
+    amax = np.abs(x).max(axis=1)
+    d = (amax / 127.0).astype(np.float16)
+    df = d.astype(np.float32)
+    q = np.where(df[:, None] > 0, np.rint(x / np.where(df > 0, df, 1)[:, None]), 0)
+    q = np.clip(q, -127, 127).astype(np.int8)
+    blk = np.empty((rows * cols // 32, 34), np.uint8)
+    blk[:, :2] = d.view(np.uint8).reshape(-1, 2)
+    blk[:, 2:] = q.view(np.uint8)
+    return q8r_regroup(blk.reshape(-1))
+
+
+def _bq8_name(name):
+    return ".hc_ffn_" in name or name.startswith("output_hc_")
+
+
 GEMM_MAX_VALUES = 64 << 20
 # KINDI_QXG_HGWT (default on AMD WMMA cards; 0 off): the prompt's fp16 dense GEMMs on k_hg_wt instead of hipBLAS (780M,
 # Qwen4-35B-A3B's shapes at T=2048: 74 against 146 ms; the 4-stream mixers' 8,192 x 260 product 2.6 against 18.5 ms)
@@ -104,6 +154,9 @@ PFUSE = os.environ.get("KINDI_QXG_PFUSE", "0") == "1"
 # KINDI_PF_MOE (P4, default on; 0 off): a layer whose experts are all on an sm_80+ card groups its routed pairs on
 # the card (no host round trip; the same rows, bit for bit). A3B on a 24 GB Ampere card: about +16-18% read (12-02)
 PF_MOE = os.environ.get("KINDI_PF_MOE", "1") != "0"
+# KINDI_QXG_XH_PRE (512): a read of at most this many tokens through a layer with experts on the CPU brings the
+# layer's input down with its routing (one wait, not two); longer reads fetch it when they need it
+XH_PRE = int(os.environ.get("KINDI_QXG_XH_PRE", "512"))
 QCHUNK = int(os.environ.get("KINDI_QXG_QCHUNK") or (256 if _qxg.is_hip() else 64))   # AMD 256 (780M +3%); queries per attention step of a prompt chunk (B24: 64
 # gives 256's bits and speed with a quarter of the scores' memory)
 # KINDI_QXG_QCHUNK_LONG (default 49152): past that many stored positions the prompt's attention steps take half of
@@ -144,6 +197,7 @@ PROFILE_DRAFT = ({"KINDI_QXG_LM_TOK_DRAFT": "8192", "KINDI_QXG_PREFETCH_PREFIX":
                   "KINDI_QXG_PREFETCH_COMPUTE_GROUP": "128", "KINDI_QXG_TENSOR_QSA": "fp16"})
 PROFILE_LONG = 8192          # prompts above this many tokens use the long-prompt profile
 _PROFILE = {}                # the items in force now (empty: the profile is off)
+_Q4PART_PREV = None          # (Kernels.GDN4, FAST attn, FAST tail) before Model._q4_part_extras, while it is in force
 
 
 def env(key, default=None):
@@ -197,6 +251,27 @@ def _weight_spans(experts):
     return [(int(start), int(end), int(experts[start])) for start, end in zip(starts, ends)]
 
 
+def exact_long_bytes(T, P, nh):
+    """the exact path's attention workspace for a T-token prompt chunk at P positions: the indexer's bool masks
+    (about five of [T, P]), its block scores ([T, P / 4] fp32, twice) and row blocks (R.QSA_BLOCK_BYTES, twice), and
+    the PyTorch score blocks of QCHUNK queries ([nh, QCHUNK, P] fp32, three at once: scores, masked, softmax)"""
+    return 5 * T * P + 2 * T * (P // 4) * 4 + 2 * R.QSA_BLOCK_BYTES + 3 * nh * QCHUNK * P * 4
+
+
+def _half_mode(v):
+    """KINDI_QXG_STREAM_HALF's value: all | last-3q | last-half; 1 / true / on / yes mean all; 0 / false / off / no
+    (or empty) are off; anything else is off with a warning on stderr"""
+    v = (v or "0").strip().lower()
+    if v in ("all", "last-3q", "last-half"):
+        return v
+    if v in ("1", "true", "on", "yes"):
+        return "all"
+    if v not in ("0", "false", "off", "no", ""):
+        import sys
+        print("kindi: KINDI_QXG_STREAM_HALF=%r is not one of all, last-3q, last-half, 1, 0: off" % v, file=sys.stderr)
+    return "0"
+
+
 def _fast_config():
     """the fast mode (lossy, ON by default since 11-22, Amir: defaults give speed unless a high quality risk; kbench
     B27 62/65 fast = 62/65 exact): KINDI_FAST=0 is the exact path. KINDI_FAST=1 (default) turns on the items marked (on); each item's own variable
@@ -216,16 +291,109 @@ def _fast_config():
     f = {"tail": int(item("KINDI_FAST_TAIL", "7")),
          "attn": item("KINDI_FAST_ATTN", "fp16" if _qxg.is_hip() else "tf32")}
     f["attn"] = f["attn"] if f["attn"] in ("tf32", "fp16", "qsafa") else ""
+    # KINDI_QXG_STREAM_HALF=all (on) | last-3q | last-half | 0: prompt batches of 1,024+ tokens put their Q4_K expert
+    # products on one fp16 activation array (k_xf_q4k_h16_reuse_header; on the all-hot path the inline fp16 products
+    # with the SiLU fused) in place of the hi + lo pair (_stream_half_on). 3060 pin host 16K read 1,270 -> 1,567 tok/s,
+    # 3090 (420 W) 4K 4,430 -> 5,263, 16K 4,044 -> 4,769; top-1 against the exact path over 512 positions of a 16K read
+    # 499/512 (3060) and 498/512 (3090), the fast mode without it 499 / 496 (tools/qwen4exp_long_ab.py); fast gate PASS
+    # (needle found, chats 0.997); 3090 3-seed kbench in docs/dev
+    f["half"] = item("KINDI_QXG_STREAM_HALF", "all")
+    f["half"] = _half_mode(f["half"])
+    # KINDI_QXG_STREAM_SIMT=1 (on) | 0: one NVIDIA card without tensor cores (Maxwell, Pascal) streams the prompt's
+    # experts to the card like the sm_80+ path (phase G) and multiplies them on fp32 FMA (qx_aux.cu k_xf_f32: the
+    # weights expanded to fp32 per 32-value block, not the CPU's rounding). Off: the prompt's experts stay split
+    # between the card's hot set (one-token float kernels) and the CPU, as in 1.1
+    f["simt"] = item("KINDI_QXG_STREAM_SIMT", "1")
+    # KINDI_QXG_DV8I=1 (opt-in, 1.2 Maxwell dev): the decode's one-token Q8R products on integer XMAD products with the
+    # input as int16 per 32 values (qx_gpu.cu k_dv8i; K1200 12-16: 47 -> 58 GB/s on the 8,192 and 12,288-row
+    # matrices, max relative error 2.4e-5). Drafting windows keep k_dv8T's float products. Fast mode only: unlike the
+    # other items, the variable alone does not turn it on with KINDI_FAST=0 (exact mode never changes bits)
+    f["dv8i"] = "1" if on and os.environ.get("KINDI_QXG_DV8I", "0") == "1" else "0"
+    # KINDI_QXG_BF16Q8R=1 (opt-in, fast mode only, 1.2 Maxwell dev): the BF16 hc_ffn / output_hc mixer matrices of
+    # Qwen4-35B-A3B (338 MB a token) as Q8R copies made at load (Q8_0 blocks of the BF16 values: half the bytes, and
+    # the one-token products on k_dv8i with KINDI_QXG_DV8I); the values change, so the fast gate decides
+    f["bq8"] = "1" if on and os.environ.get("KINDI_QXG_BF16Q8R", "0") == "1" else "0"
+    # KINDI_QXG_KV16=auto (on, fast mode only, Maxwell cards) | 1 | 0: the attention K/V caches in fp16
+    # (the decoder's caches, shared with the prompt's state) above 32,768 positions (auto) or always (1): half the card memory of fp32, so a 128K
+    # context fits an 8 GB card (fp32: 10 attention layers x 0.61 GB). The decode's QSA kernels read and write fp16
+    # (k_qsa_*_h), the prompt's attention reads fp32 copies of the rounded values. Fast mode only: with KINDI_FAST=0
+    # the caches stay fp32 (exact mode never changes bits) and the context is fitted to the card instead
+    kv = os.environ.get("KINDI_QXG_KV16", "auto")
+    f["kv16"] = kv if on and kv in ("auto", "1") else "0"
+    # KINDI_QXG_PROMPT_SEL=auto (on, fast mode only) | 1 | 0: past the indexer's budget (2,048 visible positions) the
+    # prompt's attention runs over each query's selected positions (qwen4exp_ref.qsa_positions: the best 512 blocks
+    # and the tail) on the decode's QSA kernels (k_qsa_attn8p8, fp16 or fp32 caches) instead of PyTorch's score
+    # blocks over the whole context with the QSA mask: no [queries, context] scores, mask or fp32 copy of fp16 K/V,
+    # and about 2,051 positions a query instead of all of them (from KINDI_QXG_PROMPT_SEL_MIN positions). auto:
+    # NVIDIA Maxwell cards (where it was measured; 1: any card). Fast mode only (another summation
+    # order). K1200, 1,024 queries at 32K: 333 against 1,026 ms
+    ps = os.environ.get("KINDI_QXG_PROMPT_SEL", "auto")
+    f["psel"] = ps if on and ps in ("auto", "1") else "0"
     return f
 
 
 FAST = _fast_config()
 
 
+def _maxwell_card(dv):
+    """an NVIDIA Maxwell card (sm_5x): where the 1.2 auto defaults below were measured (Quadro M4000, K1200). Other
+    cards keep 1.1's behaviour unless the variable is set to 1"""
+    if _qxg.is_hip():
+        return False
+    try:
+        return torch.cuda.get_device_capability(dv)[0] == 5
+    except (AssertionError, RuntimeError):
+        return False
+
+
+def prompt_sel_on(dv):
+    """does the prompt's attention past the QSA budget run on the selected positions (FAST["psel"]) on card dv?"""
+    mode = FAST.get("psel", "0")
+    if mode == "1":
+        return True
+    return mode == "auto" and _maxwell_card(dv)
+
+
+QSEL_TB = int(os.environ.get("KINDI_QXG_PROMPT_SEL_TB", "128"))   # queries a launch (part: TB x 16 x 16 x 258 x 4)
+# KINDI_QXG_PROMPT_SEL_MIN (12,288): the selected-position prompt attention from this many stored positions. K1200,
+# 1,024 queries, fp16 caches: 8K 309 ms against PyTorch's 243 (the selection costs about the same at any length),
+# 32K 333 against 1,026 ms with 148 against 560 MB of buffers
+QSEL_MIN = int(os.environ.get("KINDI_QXG_PROMPT_SEL_MIN", "12288"))
+# KINDI_QXG_EXACT_PARTS (1.2; auto or 1 = on, 0 = off): the PyTorch prompt attention (the exact mode's) with its mask
+# made for each query block from the indexer's picks and the scores scaled, masked and normalised in place: the same
+# products, mask and softmax, so the same bits, with one block of scores instead of three and no [T, P] mask (at 256K
+# the whole-context mask and its parts came to about 1.3 GB and the three score blocks to 3.2 GB). Faster as well:
+# Quadro M4000, one 1,024-query chunk, 16K-128K positions, 0.867-0.872 of the whole-mask loop's time (12-19). On past
+# KINDI_QXG_EXACT_PARTS_MIN cache positions (default the indexer's budget, 2,048: below it every key is visible).
+EXACT_PARTS = "0" if os.environ.get("KINDI_QXG_EXACT_PARTS", "auto") == "0" else "auto"
+EXACT_PARTS_MIN = int(os.environ.get("KINDI_QXG_EXACT_PARTS_MIN", "2048"))
+
+
+def _mem_available():
+    """the host's MemAvailable in bytes (0 where /proc/meminfo is missing)"""
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def kv16_dtype(mode, lmax, maxwell=True):
+    """the attention caches' dtype for FAST["kv16"] (auto: fp16 above 32,768 positions on Maxwell cards (measured on
+    the M4000; other cards keep 1.1's fp32 caches); 1: fp16; 0: fp32)"""
+    return torch.float16 if mode == "1" or (mode == "auto" and lmax > 32768 and maxwell) else torch.float32
+
+
 def fast_summary():
     """one line for the start-up log: which fast items are on"""
     it = (["tail skip at rank >= %d" % FAST["tail"]] if FAST["tail"] > 0 else []) + \
-        (["%s prompt attention" % FAST["attn"]] if FAST["attn"] else [])
+        (["%s prompt attention" % FAST["attn"]] if FAST["attn"] else []) + \
+        (["fp16 streamed prompt experts (%s)" % FAST["half"]] if FAST.get("half", "0") != "0" else []) + \
+        (["fp32 streamed prompt experts on cards without tensor cores"] if FAST.get("simt", "0") == "1" else []) + \
+        (["int16 one-token dense products"] if FAST.get("dv8i", "0") == "1" else []) + \
+        (["Q8R copies of the BF16 mixer matrices"] if FAST.get("bq8", "0") == "1" else [])
     return "fast mode ON (lossy): " + ", ".join(it) if it else "fast mode off (exact)"
 
 
@@ -310,12 +478,79 @@ def _xmm(L, d_, st, ty, cols, rows, ab, part, mats_d, pstart_d, ptok_d, pslot_d,
 
 
 def _xmmf(L, d_, st, cols, rows, part, mats_d, ptok_d, pslot_d, n, in_pair, bufs, out, ldo, xt, u0, u1):
-    """_xmm on float activations (KINDI_QXG_FACT, Q4_K): the tiled k_xf_q4k over the same tile list"""
+    """_xmm on float activations (KINDI_QXG_FACT, Q4_K): the tiled k_xf_q4k over the same tile list (xt[2], when
+    given: its pairs per tile)"""
     if u1 <= u0:
         return
     a, b = int(xt[1][u0]), int(xt[1][u1])
     L.ftile(d_, st, cols, rows, _p(mats_d), part, _p(xt[0]) + 16 * a, b - a, _p(ptok_d), _p(pslot_d), n, in_pair,
-            bufs, out, ldo)
+            bufs, out, ldo, xt[2] if len(xt) > 2 else 64)
+
+
+def _xmmh(L, d_, st, cols, rows, part, mats_d, ptok_d, pslot_d, n, in_pair, x, out, ldo, xt, u0, u1):
+    """_xmmf with one fp16 activation array (KINDI_QXG_STREAM_HALF, fast mode only): k_xf_q4k_h16_reuse_header
+    over the same 64-pair tile list; the weights expanded to fp16 in the tile, one product instead of hi + lo"""
+    if u1 <= u0:
+        return
+    a, b = int(xt[1][u0]), int(xt[1][u1])
+    L.launch(d_, st, "k_xf_q4k_h16_reuse_header", (rows // 128, b - a), 256,
+             [("i", cols), ("p", _p(mats_d)), ("i", part), ("p", _p(xt[0]) + 16 * a), ("p", _p(ptok_d)),
+              ("p", _p(pslot_d)), ("i", n), ("i", in_pair), ("p", x), ("p", out), ("i", ldo)])
+
+
+def _autopin_unset():
+    """drop the variables an earlier load's auto choice set (_KINDI_AUTOPIN_SET); with their values recorded
+    (_KINDI_AUTOPIN_VALS, K=V;...: the Maxwell fast path) a variable changed since then is the user's and stays"""
+    vals = dict(kv.split("=", 1) for kv in os.environ.pop("_KINDI_AUTOPIN_VALS", "").split(";") if "=" in kv)
+    for k in os.environ.pop("_KINDI_AUTOPIN_SET", "").split(","):
+        if k and (k not in vals or os.environ.get(k) == vals[k]):
+            os.environ.pop(k, None)
+
+
+def _simt_stream_card(dv):
+    """KINDI_QXG_STREAM_SIMT (fast mode): an NVIDIA card without tensor cores whose prompt experts stream to the card
+    and run on k_xf_f32 (fp32 FMA)"""
+    if FAST.get("simt", "0") != "1" or _qxg.is_hip() or _qxg.tensor_cores(dv):
+        return False
+    # (by default Maxwell only, where it was measured; KINDI_QXG_STREAM_SIMT=1 set: any card without tensor cores)
+    return os.environ.get("KINDI_QXG_STREAM_SIMT") == "1" or _maxwell_card(dv)
+
+
+def _xmms(L, d_, st, cols, rows, part, mats_d, ptok_d, pslot_d, n, in_pair, x, out, ldo, xt, u0, u1):
+    """_xmmf on fp32 FMA for cards without tensor cores (KINDI_QXG_STREAM_SIMT, fast mode): qx_aux.cu k_xf_f32 over
+    the 64-pair tile list, fp32 activations x"""
+    if u1 <= u0:
+        return
+    a, b = int(xt[1][u0]), int(xt[1][u1])
+    kn = os.environ.get("KINDI_QXG_SIMT_KERNEL", "k_xf_f32c")
+    L.launch(d_, st, kn, (rows // 128, b - a), 128 if kn == "k_xf_f32c" else 256,
+             [("i", cols), ("p", _p(mats_d)), ("i", part), ("p", _p(xt[0]) + 16 * a), ("p", _p(ptok_d)),
+              ("p", _p(pslot_d)), ("i", n), ("i", in_pair), ("p", x), ("p", out), ("i", ldo)])
+
+
+def _stream_half_on(l, nl, T, dv):
+    """KINDI_QXG_STREAM_HALF (fast mode only; 0 = off): the streamed prompt's Q4_K expert products on one fp16
+    activation array for layers >= a start: all | last-3q | last-half; prompt batches of 1,024 tokens or more
+    (KINDI_QXG_STREAM_HALF_MIN_T, dev: read at each call), sm_80+ NVIDIA cards"""
+    mode = FAST.get("half", "0")
+    if mode == "0" or T < int(os.environ.get("KINDI_QXG_STREAM_HALF_MIN_T", "1024")) or _qxg.is_hip():
+        return False
+    if torch.cuda.get_device_capability(dv)[0] < 8:
+        return False
+    start = {"all": 0, "last-3q": nl // 4, "last-half": nl // 2}.get(mode)
+    return start is not None and l >= start
+
+
+class _AnonCopy(__import__("mmap").mmap):
+    """the anonymous mapping that holds the routed experts' copy (K0, Model._pin_copy)"""
+
+
+def pin_flags(mm):
+    """cuMemHostRegister flags for expert pages in mm: mapped into the card's address space (0x02), and read-only
+    (0x08) for the model file's read-only mapping. The writable anonymous copy (K0, Model._pin_copy) is registered
+    without READ_ONLY: hosts that refuse the file's pages (CUDA error 801) refuse read-only registrations of
+    anonymous memory too, and accept plain ones (rented 3060 host 24747)"""
+    return 0x02 if isinstance(mm, _AnonCopy) else 0x08 | 0x02
 
 
 def _upload(dv, *arrays):
@@ -331,8 +566,31 @@ def _upload(dv, *arrays):
     for a, o in zip(arrays, offs):
         hb[o:o + a.nbytes] = np.ascontiguousarray(a).view(np.uint8).reshape(-1)
     card = host.to(dv, non_blocking=True)
-    tdt = {np.dtype(np.int64): torch.int64, np.dtype(np.int32): torch.int32}
+    tdt = {np.dtype(np.int64): torch.int64, np.dtype(np.int32): torch.int32, np.dtype(np.float32): torch.float32}
     return [card[o:o + a.nbytes].view(tdt[a.dtype]).view(*a.shape) for a, o in zip(arrays, offs)]
+
+
+def _put_rows(parts, ph, mask):
+    """parts [T, n, K] on the card <- the host's rows ph[mask]: the rows and their flat indices in one page-locked
+    upload, placed by index (a boolean mask on the card would wait for the stream to count it)"""
+    T, n, K = parts.shape
+    at = np.flatnonzero(mask.reshape(-1)).astype(np.int64)
+    if not len(at):
+        return
+    at_d, rows_d = _upload(parts.device, at, np.ascontiguousarray(ph.reshape(T * n, K)[at]))
+    parts.view(T * n, K).index_copy_(0, at_d, rows_d)
+
+
+def _download(*tensors):
+    """card tensors to numpy in one wait: each copied on the current stream into page-locked memory from PyTorch's
+    caching host allocator, then one stream sync (a pageable copy waits for the stream once per tensor)"""
+    hosts = []
+    for t in tensors:
+        h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        h.copy_(t, non_blocking=True)
+        hosts.append(h)
+    torch.cuda.current_stream(tensors[0].device).synchronize()
+    return [h.numpy() for h in hosts]
 
 
 
@@ -609,10 +867,22 @@ class Model(object):
         if "kv_share" not in self.__dict__:
             self.kv_share = os.environ.get("KINDI_QXG_KVSHARE", "1") == "1"
             self._kvbuf = {}
+        if "kv_dtype" not in self.__dict__:          # (qwen35moe sets its own)
+            mx = FAST["kv16"] == "auto" and all(_maxwell_card(torch.device("cuda", d)) for d in devices)
+            self.kv_dtype = kv16_dtype(FAST["kv16"], int(os.environ.get("KINDI_QXG_LMAX", "8192")), mx)
         self._ikbuf = {}
         from kindi.qwen35moe_ref import open_model
         self.ref = open_model(path, mtp=mtp)     # the config, the file's tensors, and the host-side helpers
         self.ref.gdn_heads = "tile"
+        # an MTP head built into the model file (unsloth's Qwen4-35B-A3B UD files: blk.L and its nextn tensors, aliased
+        # to the MTP file's names by qwen4exp_ref.alias_builtin_mtp): drafted with when KINDI_MTP_BUILTIN=1 (off by
+        # default until its acceptance is measured); otherwise its tensors are left out (no card or host copies)
+        if getattr(self.ref, "nextn", 0) and not mtp:
+            if os.environ.get("KINDI_MTP", "1") != "0" and os.environ.get("KINDI_MTP_BUILTIN", "0") == "1":
+                mtp = path
+            else:
+                from kindi.qwen4exp_ref import drop_builtin_mtp
+                drop_builtin_mtp(self.ref.w, self.ref.L)
         m = self.ref
         global H, PGEMM, PFUSE, CAUSAL_PREFILL
         H = m.H                                  # the stream width from the file (Flash-Next 2560, Qwen4-35B-A3B 2048)
@@ -629,6 +899,7 @@ class Model(object):
             # chunks, the card cache as large as it fits, and fp32 prompt GEMMs on the exact path
             os.environ.setdefault("KINDI_QX_DN", "256")
             from kindi.qx_gpu import Kernels as _K
+            _K.dv8i = FAST.get("dv8i", "0") == "1"
             _K.dv8_model = not _qxg.is_hip() and getattr(m, "n_exp", 0) == 256   # Qwen4-35B-A3B: its Q8_0 decode products on k_dv8
             # KINDI_QXG_FACT (default on for Qwen4-35B-A3B, q4perf 1.0): its Q4_K experts on float activations; the
             # int8 blocks made the decode and prompt paths disagree by 0.4-2.7 logits (tools/qwen4exp_decode_check.py).
@@ -652,6 +923,9 @@ class Model(object):
                 # Every variable set in the environment wins.
                 os.environ.setdefault("KINDI_QXG_CHUNK", "2048")
                 os.environ.setdefault("KINDI_QXG_LAYER_MAJOR", "1")
+                if os.environ.pop("_KINDI_QXG_SHORT_SET", None):     # an earlier load's short-plan batch: not given
+                    os.environ.pop("KINDI_QXG_LM_TOK", None)
+                self._lm_tok_given = "KINDI_QXG_LM_TOK" in os.environ   # (the short-plan fallback keeps a given one)
                 os.environ.setdefault("KINDI_QXG_LM_TOK", "8192")
                 if os.environ.get("KINDI_FAST", "1") == "1":
                     if "KINDI_QXG_GDN4" not in os.environ:
@@ -698,6 +972,9 @@ class Model(object):
                 if fast:
                     PFUSE = os.environ.get("KINDI_QXG_PFUSE", "1") == "1"
                     CAUSAL_PREFILL = os.environ.get("KINDI_QXG_CAUSAL_PREFILL", "1") == "1"
+            # (the Maxwell fast path's 4,096, from an earlier load's auto choice: not given)
+            self._chunk_given = ("KINDI_QXG_CHUNK" in os.environ
+                                 and "KINDI_QXG_CHUNK" not in os.environ.get("_KINDI_AUTOPIN_SET", "").split(","))
             os.environ.setdefault("KINDI_QXG_CHUNK", "1024")
             os.environ.setdefault("KINDI_QXG_CAL", "0")
             if os.environ.get("KINDI_FAST", "1") == "0" and "KINDI_QXG_PGEMM" not in os.environ:
@@ -749,6 +1026,9 @@ class Model(object):
             mm, base, ne, ty = W.t[name]
             if len(ne) == 2 and ne[1] > 1 and not name.endswith("conv1d.weight"):
                 raw = np.frombuffer(mm, np.uint8, self._nbytes(name), base)
+                if FAST.get("bq8") == "1" and ty == Q.BF16 and ne[0] % 256 == 0 and _bq8_name(name):
+                    self.mat[name] = (torch.from_numpy(bf16_q8r(raw, ne[1], ne[0])).to(d), Q8R, ne[1], ne[0])
+                    continue
                 if q8r and ty == Q.Q8_0 and ne[0] % 256 == 0:
                     self.mat[name] = (torch.from_numpy(q8r_regroup(raw)).to(d), Q8R, ne[1], ne[0])
                     continue
@@ -800,7 +1080,8 @@ class Model(object):
         }
         # the last session's decode set (written by the adaptive cache, kindi/qwen4exp_cache.py save_hot): those
         # experts first, so a fresh start decodes like a warmed-up one (B23: card hits 0.10 -> 0.38 over the first
-        # ~100 tokens of a cold start; the first run's decode 14.6-18.3 against 19.9-20.1). Placement only: no bits.
+        # ~100 tokens of a cold start; the first run's decode 14.6-18.3 against 19.9-20.1). Placement (in fast mode the
+        # tail skip, which drops only CPU experts' low-rank picks, makes the card set count: _tier_setup)
         self.hotset_path = hotset_path(path)
         saved = load_hotset(self.hotset_path, m.n_exp)
         if saved and use.has_counts():
@@ -811,6 +1092,7 @@ class Model(object):
                         use.counts[l][e] += top
             self.log("card cache seeded from the last session's decode set (%d experts, %s)" % (
                 sum(len(v) for v in saved.values()), self.hotset_path))
+        self._tier_setup(path, m, use, cpu_experts)
         for di, dv in enumerate(self.devices):
             layers = [l for l in range(self.L) if self.dev_of[l] == di]
             if expert_gb is not None:
@@ -860,6 +1142,19 @@ class Model(object):
                              "%.2f GB for the experts" % ("on" if self.layer_major else "off (not enough card memory)",
                                                           lmb / 1e9, min(lmb, cal_gb * 1e9) / 1e9,
                                                           (room - max(lm_take, draft_take)) / 1e9))
+                # the resident windows by default (1.2) run only with every expert on the card: where the experts
+                # would not all fit beside the window buffers, the plan keeps the memory for experts (the windows
+                # then stay off: GraphDecoder.resident_window needs all_on_cards). KINDI_QXG_RESIDENT_WINDOW=1 set
+                # explicitly keeps the reserve whatever the fit.
+                if (draft_take and getattr(self, "_draft_window", False)
+                        and os.environ.get("KINDI_QXG_RESIDENT_WINDOW") is None):
+                    est_margin = float(os.environ.get("KINDI_QXG_FIT_MARGIN_GB") or
+                                       (1.0 if self.layer_major else 0.0)) * 1e9
+                    if room - max(lm_take, draft_take) - est_margin < sum(eb[l] for l in layers) * m.n_exp:
+                        self.log("resident windows off: the experts do not all fit on the card beside them")
+                        draft_take = 0.0
+                        self._draft_bytes = 0.0
+                        self._windows_dropped = True
                 room -= max(lm_take, draft_take)
                 # KINDI_QXG_FIT_MARGIN_GB (1.0 with the layer-major prompt on, else 0): card memory the plan does not
                 # see. 0.9.5 on a 3090 (Qwen4, 20,480 context, every expert on the card, the plan "18.83 GB for the
@@ -869,10 +1164,43 @@ class Model(object):
                 # prompt beside a load test then ran out of memory. With the margin the least used experts (1-2%)
                 # run on the CPU instead.
                 margin = float(os.environ.get("KINDI_QXG_FIT_MARGIN_GB") or (1.0 if self.layer_major else 0.0)) * 1e9
+                # the short-plan fallback (1.2, KINDI_QXG_SHORT_PLAN, default on; Qwen4 on one card): when the plan
+                # leaves experts off the card (a 24 GB card at 24,576 context: 9,800-9,960 of 10,240), 2,048-token
+                # layer-major expert batches, and the plan takes back the 8,192 batch's reserve (1.94 -> 1.21 GB at
+                # 24K). 3090 (350 W), 24K, moe12 round 25: every expert on the card, read 512 / 8K / 22K 1,322 /
+                # 1,157 / 1,187 -> 3,198 / 4,063 / 3,673 tok/s, write 110 -> 126 tok/s at 512. The fit margin stays
+                # (round 26: at 0.5 GB a card with 0.77 GB held by another process ran out of memory at 22K).
+                # Where every expert fits, nothing changes (a forced 2,048 there: 8K read 4,210 -> 4,092)
+                need = sum(eb[l] for l in layers) * m.n_exp
+                if (self.layer_major and margin and room - margin < need
+                        and not os.environ.get("KINDI_QXG_FIT_MARGIN_GB")
+                        and getattr(self, "_lm_tok_given", True) is False
+                        and os.environ.get("KINDI_QXG_SHORT_PLAN", "1") != "0"):
+                    short = need - (room - margin)
+                    Fd = m.w.t["blk.0.ffn_gate_exps.weight"][2][1]
+                    os.environ["KINDI_QXG_LM_TOK"] = "2048"
+                    os.environ["_KINDI_QXG_SHORT_SET"] = "1"
+                    # the smaller batch's layer-major buffers: the plan takes back what 8,192 tokens' reserved
+                    # (3090, 24K: 1.94 -> 1.21 GB, enough for every expert on the card)
+                    lm_take2 = max(0.0, self._lm_bytes(getattr(self, "prompt_chunk", 1024), Fd, int(
+                        os.environ.get("KINDI_QXG_LMAX", "8192"))) - cal_gb * 1e9)
+                    room += max(lm_take, draft_take) - max(lm_take2, draft_take)
+                    self.log("short plan: %.2f GB of experts do not fit; layer-major expert batch 2,048 tokens "
+                             "(KINDI_QXG_SHORT_PLAN=0: off)" % (short / 1e9))
                 if margin:
                     room -= margin
                     self.log("fit margin: %.2f GB of card memory kept out of the expert plan (KINDI_QXG_FIT_MARGIN_GB)"
                              % (margin / 1e9))
+                # the exact path's attention past 8,192 positions (kindi verify at 32K, KINDI_FAST=0): the indexer's
+                # masks and the PyTorch score blocks grow with the context; the margin above was measured at 8,192.
+                # RTX 3090, Q4_K_M, 33,792 positions, 12-14: the plan as at 8K ran out of memory in the indexer
+                lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
+                if margin and not FAST["attn"] and lmax > 8192:
+                    xb = exact_long_bytes(getattr(self, "prompt_chunk", 1024), lmax, m.nh) - exact_long_bytes(
+                        getattr(self, "prompt_chunk", 1024), 8192, m.nh)
+                    room -= xb
+                    self.log("exact attention at %d positions: %.2f GB more kept out of the expert plan" % (
+                        lmax, xb / 1e9))
             room = max(0.0, room)
             sp = moe.MoESpec(layers, m.n_exp, m.n_used, {l: eb[l] for l in layers})
             u = moe.Usage(sp, {l: use.counts[l] for l in layers}) if use.has_counts() else moe.Usage(sp)
@@ -937,6 +1265,103 @@ class Model(object):
                 from kindi.qx_cpu import Experts
                 self.cpu = Experts(path, cpu_experts, locked=self._locked_ram())
         self.times = {"cpu_experts": 0.0}
+        self._tier_finish(path, m, W, use)
+
+    # ---------------------------------------------------------------- 4A: the expert tiers (kindi/expert_tier.py)
+    def _tier_setup(self, path, m, use, cpu_experts):
+        """KINDI_EXPERT_DISK (default auto; 1 / page / 0): when the experts do not fit in the RAM this process can hold,
+        the learned routing counts join the placement's counts and the planner sizes the RAM store (xstore.c) of the
+        experts the card does not hold, before the CPU experts are made; when they fit, nothing changes but the learned
+        counts (KINDI_EXPERT_LEARN, default on), which place the card's experts. The store holds the file's bytes: the
+        same bits as the experts read in place (3090, 12-12: tokens and logits identical at 512 and 8K, gate 185/194).
+        Which experts the card holds is placement too, with one exception: the fast mode's tail skip
+        (KINDI_FAST_TAIL) drops low-rank picks of CPU experts only, so a different card set can change tokens with
+        KINDI_FAST=1 (with KINDI_FAST=0: the same tokens, 12-12), as the last session's hot set already does."""
+        from kindi import expert_tier as XT
+        self.tier = None
+        self._tier_observe = False
+        tm = XT.mode()
+        if tm == "0" or cpu_experts.startswith("tcp:") or os.name == "nt":
+            return
+        model_bytes = sum(self.eb[l] * m.n_exp for l in range(self.L))
+        eb = max(self.eb.values())
+        ram_total = XT.usable_ram()
+        own = XT.own_ram()
+        learn = os.environ.get("KINDI_EXPERT_LEARN", "") != "0"
+        learned = XT.load_learned(path, self.L, m.n_exp) if learn else None
+        if learned:
+            use.counts = XT.blend(use.counts if use.has_counts() else {}, learned, m.n_exp)
+            self.log("expert tier: learned routing counts joined the placement (%s, %d picks)" % (
+                XT.usage_path(path), int(sum(v.sum() for v in learned.values()))))
+        if tm == "auto" and XT.fits(model_bytes, ram_total, own):
+            # the page cache holds every expert: no store, no measurement; the learned counts (above) still choose the
+            # card's experts and keep learning (3090 12-12, all experts in RAM, 4 GB of them on the card: 40.0 -> 52.4)
+            if learn:
+                self.tier = {"mode": "page", "ram_gb": 0.0, "why": "the experts fit in RAM", "learn_only": True}
+            return
+        bw = XT.measure(path, eb, log=self.log)
+        counts = use.counts if use.has_counts() else {l: [1.0] * m.n_exp for l in range(self.L)}
+        swap, ws = XT.swap_on(), XT.engine_ws(path)
+        p = XT.plan(model_bytes, eb, self.L, m.n_used, counts, {}, bw, ram_total, own, swap=swap, ws=ws)
+        if tm == "page":
+            p["mode"], p["ram_gb"], p["why"] = "page", 0.0, "KINDI_EXPERT_DISK=page"
+        elif tm == "1" and p["mode"] != "nvme":
+            p["mode"] = "nvme"
+            p["ram_gb"] = max(p.get("ram_room_gb", 0.0), 1.0)
+            p["why"] = "KINDI_EXPERT_DISK=1"
+        if os.environ.get("KINDI_EXPERT_RAM_GB"):
+            p["mode"], p["ram_gb"] = "nvme", float(os.environ["KINDI_EXPERT_RAM_GB"])
+            p["why"] = "KINDI_EXPERT_RAM_GB"
+        p["ram_seen"], p["ram_engine"], p["ws"] = ram_total, own, ws
+        self.tier = p
+        if p["mode"] == "nvme":
+            os.environ["KINDI_QX_XS_GB"] = "%.3f" % p["ram_gb"]
+            if os.environ.get("KINDI_QXG_PIN", "0") == "1":
+                self.log("expert tier: KINDI_QXG_PIN=1 page-locks the whole file; off with the store")
+                os.environ["KINDI_QXG_PIN"] = "0"
+        self.log("expert tier: mode %s, RAM store %.2f GB (RAM %.1f GB, engine %.1f GB, %.1f GB kept%s): %s" % (
+            p["mode"], p.get("ram_gb", 0.0), p["ram_total_gb"], p["ram_engine_gb"], p.get("ram_kept_gb", 0.0),
+            ", swap on" if p.get("swap") else "", p["why"]))
+
+    def _tier_finish(self, path, m, W, use):
+        """after the placement: the store learns which experts the cards hold (never cached in RAM), starts from the
+        counts and pins the most used others; each layer reads ahead the experts of the next layer's router; the
+        decode picks are learned into the state dir"""
+        if self.tier is None or self.cpu is None or isinstance(self.cpu, RemoteExperts):
+            return
+        from kindi import expert_tier as XT
+        x = self.cpu
+        on_card = {l: np.flatnonzero(np.asarray(self.slot[l]) >= 0) for l in range(self.L) if l in self.slot}
+        counts = use.counts if use.has_counts() else {}
+        if getattr(x, "xs", False):
+            pinned = x.place(on_card, counts)
+            routers = {}
+            for l in range(self.L):
+                name = "blk.%d.ffn_gate_inp.weight" % l
+                if name in W.t:
+                    routers[l] = W.get(name).float().numpy().copy()
+                    W.cache.pop(name, None)
+            # the next-layer read-ahead: opt-in (KINDI_XS_PREDICT=1). 3090 12-12, 10 GB: 70-85% of its reads went
+            # unused and evicted used experts; write 38.4 with it, 43.4 without (5.1 GB store), 38.4 / 49.0 (7 GB)
+            ahead = x.set_read_ahead(routers) if os.environ.get("KINDI_XS_PREDICT", "0") == "1" else 0
+            self.log("expert tier: store over %d layers, %d experts pinned in RAM, read-ahead on %d layers" % (
+                len(x.xs_layer), pinned, ahead))
+        if counts and not self.tier.get("learn_only"):
+            n_card = {l: v for l, v in on_card.items()}
+            eb = max(self.eb.values())
+            self.tier["final"] = XT.plan(sum(self.eb[l] * m.n_exp for l in range(self.L)), eb, self.L, m.n_used,
+                                         counts, n_card, XT.measure(path, eb, log=self.log), self.tier["ram_seen"],
+                                         self.tier["ram_engine"], cpu_gbs=getattr(self, "cache_cal", {}).get("cpu_gbs"),
+                                         swap=self.tier.get("swap", False), ws=self.tier.get("ws"))
+            fp = self.tier["final"]["predicted"]
+            self.log("expert tier: predicted decode picks card %.0f%% / RAM %.0f%% / drive %.0f%%" % (
+                100 * fp["hit_card"], 100 * fp["hit_ram"], 100 * fp["hit_disk"]))
+        if os.environ.get("KINDI_EXPERT_LEARN", "") != "0":
+            for l in x.layer:
+                x.picks(l, reset=True)                # the calibration's random picks are not usage
+            store = int(self.tier.get("ram_gb", 0.0) * 1e9) if self.tier.get("mode") == "nvme" else 0
+            self.learner = XT.Learner(x, path, m.n_exp, log=self.log, store_bytes=store)
+            self._tier_observe = True
 
     # ---------------------------------------------------------------- setup helpers
     @staticmethod
@@ -959,18 +1384,20 @@ class Model(object):
         return total >= need + (3 << 30)
 
     def _auto_pin(self, m, devices, cpu_experts, path):
-        """1.1.1: KINDI_QXG_PIN=auto (default). Qwen4-35B-A3B on one NVIDIA sm_80+ card that cannot hold every expert
+        """1.2: KINDI_QXG_PIN=auto (default). Qwen4-35B-A3B on one NVIDIA sm_80+ card that cannot hold every expert
         (a 12 GB card), CPU experts in this process: when the RAM allows the lock (kindi.memfit.plan_pin, swap-aware),
         page-lock the experts (KINDI_QXG_PIN=1, which turns on the streamed prompt and its read profile), and turn on
         the mailbox pass (KINDI_QXG_PASS=1, which also enables MTP drafting) and the adaptive card cache
         (KINDI_QXG_ADAPT=1). 1.1 left them off: an RTX 3060 host with 62 GB read and wrote at 25-31 tok/s, against
         57 write with them. KINDI_QXG_PIN=0 keeps the 1.1 behaviour; any of the three set in the environment wins.
-        Returns the decision (logged)."""
-        for k in os.environ.pop("_KINDI_AUTOPIN_SET", "").split(","):    # an earlier load's choice: not given
-            if k:
-                os.environ.pop(k, None)
+        Returns the decision (logged; kindi plan --tiers shows the same rule)."""
+        self._q4_part_undo()
+        _autopin_unset()                                     # an earlier load's choice: not given
         if os.environ.get("KINDI_QXG_PIN", "auto") != "auto":
-            return {"pin": os.environ.get("KINDI_QXG_PIN") == "1", "why": "KINDI_QXG_PIN=%s set" % os.environ["KINDI_QXG_PIN"]}
+            d = {"pin": os.environ.get("KINDI_QXG_PIN") == "1", "why": "KINDI_QXG_PIN=%s set" % os.environ["KINDI_QXG_PIN"]}
+            if d["pin"]:
+                self._explicit_pin(m, devices, d)
+            return d
         why = None
         if getattr(m, "n_exp", 0) != 256 or getattr(m, "arch", "qwen4exp") != "qwen4exp":
             why = "not Qwen4-35B-A3B"
@@ -982,28 +1409,191 @@ class Model(object):
             why = "every expert fits on the card"
         if why:
             os.environ.pop("KINDI_QXG_PIN", None)              # ("auto": off, as 1.1)
-            return {"pin": False, "why": why}
-        from kindi import hostram, memfit
+            d = {"pin": False, "why": why}
+            if why == "needs one NVIDIA sm_80+ card":
+                if self._maxwell_pass(m, devices, cpu_experts, path):
+                    d["pass"] = True
+                if "KINDI_QXG_PIN" in os.environ.get("_KINDI_AUTOPIN_SET", "").split(","):
+                    d["pin"] = True                    # (the fast mode's streamed prompt: B6 checks the lock)
+            return d
+        from kindi import hostram, memfit, expert_tier
         exp = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in m.w.t.items() if "_exps." in name)
         avail = hostram.available() or 0
-        d = memfit.plan_pin(avail, exp, swap=memfit.swap_on())
+        d = memfit.plan_pin(avail, exp, swap=expert_tier.swap_on(), ws=expert_tier.engine_ws(path))
         os.environ.pop("KINDI_QXG_PIN", None)
         if d["pin"]:
-            # page-locking file pages can be refused (CUDA error 801 in some rented containers): try one page first,
-            # and on a refusal keep the 1.1.0 behaviour (nothing set, nothing left locked)
-            err = self._pin_probe(m, devices[0])
+            # page-locking file pages can be refused (CUDA error 801 in some rented containers) while anonymous
+            # memory locks fine: try one page of the mapped file first; on a refusal nothing stays locked and the
+            # staged stream below takes over (its stages are anonymous); KINDI_QXG_STAGE_AUTO=0: the 1.1.0 settings
+            # CU_DEVICE_ATTRIBUTE_HOST_REGISTER_READ_ONLY_SUPPORTED (113) = 0: every READ_ONLY registration fails
+            # with 801, the file's read-only mapping included (rented hosts 24747 / 62706 / 34040 / 159904), so go
+            # straight to the copy; otherwise the one-page probe of the file decides
+            err, refused, copied = self._k0_lock(m, devices[0])
+            if copied:
+                d["note"] = ("page-locking the model file is refused here (%s): the %.1f GB of routed experts "
+                             "copied into anonymous memory, %s" % (refused, copied / memfit.GB, d["note"]))
+                d["copied_gb"] = copied / memfit.GB
             if err:
-                self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): page-locking is not available here (CUDA error "
-                         "%d): the 1.1.0 settings" % err)
-                return {"pin": False, "why": "page-locking refused (CUDA error %d)" % err}
-        if d["pin"]:
-            set_ = [k for k in ("KINDI_QXG_PIN", "KINDI_QXG_PASS", "KINDI_QXG_ADAPT") if k not in os.environ]
-            for k in set_:
-                os.environ[k] = "1"
-            os.environ["_KINDI_AUTOPIN_SET"] = ",".join(set_)
-        self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): %s" % d["note"])
+                d = {"pin": False, "stage": d["stage"], "need_gb": d.get("need_gb"),
+                     "note": "page-locking the model file is not available here (CUDA error %d; %.0f GB available)" % (
+                         err, avail / memfit.GB)}
+                if os.environ.get("KINDI_QXG_STAGE_AUTO", "1") == "0" or not d["stage"]:
+                    self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): %s: the 1.1.0 settings" % d["note"])
+                    return {"pin": False, "staged": False, "why": "page-locking refused (CUDA error %d)" % err}
+        # K0: without the lock, the staged stream (bounded page-locked host stages, KINDI_QXG_STREAM_STAGE=1) still
+        # puts the prompt's experts on the card, instead of the CPU (1.1: "streamed off")
+        keys = ("KINDI_QXG_PIN" if d["pin"] else "KINDI_QXG_STREAM_STAGE", "KINDI_QXG_PASS", "KINDI_QXG_ADAPT")
+        if not d["pin"] and (os.environ.get("KINDI_QXG_STAGE_AUTO", "1") == "0" or not d.get("stage")):
+            keys = ()             # (below the staged stream's RAM: its reads and the expert tier's store thrash)
+        set_ = [k for k in keys if k not in os.environ]
+        for k in set_:
+            os.environ[k] = "1"
+        d["staged"] = bool(keys) and not d["pin"]
+        extra, extra_text = self._q4_part_extras() if keys and d["pin"] else ([], "")
+        set_ += extra
+        os.environ["_KINDI_AUTOPIN_SET"] = ",".join(set_)
+        self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): %s%s%s" % (
+            d["note"], "; the prompt's experts streamed through page-locked host stages instead"
+            if d["staged"] else "", extra_text))
         d["why"] = d["note"]
         return d
+
+    def _maxwell_pass(self, m, devices, cpu_experts, path=None):
+        """1.2: Qwen4-35B-A3B on one Maxwell card (sm_5x) that cannot hold every expert, CPU experts in this process:
+        the mailbox pass (KINDI_QXG_PASS=1, which also enables MTP drafting) on by default. Quadro M4000 8 GB, 16K
+        context, 12-14: write 15.2-16.9 tok/s against 13.5-14.6, read 74 / 83 / 39-40 (512 / 4K / 76 tokens) against
+        66-73 / 78 / 29-39, kindi verify fast and exact 186/194 (with the adaptive cache too; the placement does not
+        change the bits). The adaptive card cache stays off here: with the pass it read a 512-token prompt at 60-64.
+        1.2 (f12-m4000) adds 4 rows a warp in the dense decode products and, when the RAM allows the lock, the streamed
+        prompt (below). All of it is fast mode only: with KINDI_FAST=0 nothing is set (exact mode keeps 1.1). A
+        KINDI_QXG_PASS set in the environment wins (the rest still applies); KINDI_QXG_PIN=0 keeps the 1.1 behaviour. Returns True when it set the pass."""
+        if len(devices) != 1 or _qxg.is_hip() or cpu_experts.startswith("tcp:"):
+            return False
+        try:
+            major = torch.cuda.get_device_capability(torch.device("cuda", devices[0]))[0]
+        except (AssertionError, RuntimeError):                # no CUDA device or a CPU-only torch: not a Maxwell card
+            return False
+        if major != 5 or self._q4_one_card(m, devices):
+            return False
+        if os.environ.get("KINDI_FAST", "1") != "1":
+            # exact mode keeps 1.1's kernels and summation order: no pass, no 4-row products, no stream (12-17: the
+            # bq8 gate's exact half with PASS=1 and RW4 answered the needle differently from the 1.1 settings). A
+            # KINDI_QXG_PASS or KINDI_QXG_DV8RW* given in the environment still applies, as in 1.1
+            return False
+        set_ = {} if "KINDI_QXG_PASS" in os.environ else {"KINDI_QXG_PASS": "1"}   # (a given pass wins)
+        # 1.2 (f12-m4000): k_dv8 with 4 rows a warp for the dense decode products (fast mode only, above): Q8R and
+        # BF16 rows keep their bits at any RW, Q8_0 rows (with the MTP head, no Q8R copies) do not
+        # (tests/test_qx_gpu_dv8_rw.py); M4000 1.3-1.4x on the products, write 16.8 -> 18.4 tok/s (short prompt, 16K)
+        for k in ("KINDI_QXG_DV8RW", "KINDI_QXG_DV8RW_MID", "KINDI_QXG_DV8RW_SHORT", "KINDI_QXG_DV8RW_SPLIT"):
+            set_[k] = "4"
+        stream = ""
+        if os.environ.get("KINDI_FAST", "1") == "1" and FAST.get("simt") == "1" and "KINDI_QXG_STREAM" not in os.environ:
+            # the fast mode: the prompt's experts streamed to the card from page-locked experts and multiplied on
+            # fp32 FMA (k_xf_f32c; other sums than the CPU's, so fast only), 4,096-token chunks, chunks under 512
+            # tokens on the 1.1 path. M4000 (12-15): read 4K 82 -> 173, 16K 78 -> 157 tok/s; llama.cpp 70 / 65
+            from kindi import hostram, memfit, expert_tier
+            exp = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in m.w.t.items() if "_exps." in name)
+            d = memfit.plan_pin(hostram.available() or 0, exp, swap=expert_tier.swap_on(),
+                                ws=expert_tier.engine_ws(path))
+            if d["pin"] and self._ro_register(devices[0]) != 0 and not self._pin_probe(m, devices[0]):
+                set_["KINDI_QXG_PIN"] = "1"
+                set_["KINDI_QXG_STREAM_MIN"] = "512"
+                if not getattr(self, "_chunk_given", "KINDI_QXG_CHUNK" in os.environ):
+                    os.environ.pop("KINDI_QXG_CHUNK", None)       # (the 1,024 default set above)
+                    set_["KINDI_QXG_CHUNK"] = "4096"
+                stream = ", the prompt's experts streamed to the card (page-locked, 4,096-token chunks)"
+            else:
+                stream = ", the prompt's experts not streamed (%s)" % (
+                    "page-locking refused" if d["pin"] else "too little RAM to page-lock the experts")
+        done = [k for k, v in set_.items() if k not in os.environ]
+        for k in done:
+            os.environ[k] = set_[k]
+        os.environ["_KINDI_AUTOPIN_SET"] = ",".join(done)
+        os.environ["_KINDI_AUTOPIN_VALS"] = ";".join("%s=%s" % (k, set_[k]) for k in done)
+        self.log("Maxwell card fast path (KINDI_QXG_PIN=auto): %s4 rows a warp in the dense decode products%s "
+                 "(KINDI_QXG_PIN=0: the 1.1 settings)" % (
+                     "the mailbox pass for the CPU experts (KINDI_QXG_PASS=1), " if "KINDI_QXG_PASS" in set_ else "",
+                     stream))
+        return "KINDI_QXG_PASS" in set_
+
+    @staticmethod
+    def _q4_part_undo():
+        """the items _q4_part_extras set outside the environment back as they were (the next load, or B6)"""
+        global _Q4PART_PREV
+        if _Q4PART_PREV is not None:
+            from kindi.qx_gpu import Kernels as _K
+            _K.GDN4, FAST["attn"], FAST["tail"] = _Q4PART_PREV
+            _Q4PART_PREV = None
+
+    def _q4_part_extras(self):
+        """the fast-mode items of the RC12 edge profile (12 GB RTX 3060, UD-Q4_K_XL, 8K prompts; the edge author read
+        Strata's source for design, no code was copied), on top of the decision above, never a second one, and only
+        when it chose the page lock: Gated DeltaNet on k_gdn4 and the prompt attention on k_qsa_fa (as the one-card
+        profile), every routed expert kept at decode (no CPU tail drop), and no early expert uploads (the direct
+        stream fetches on demand as fast: 1,139 vs 1,149 tok/s at 4K). They apply also when every key above was
+        given in the environment (the lock chosen there). Not on the staged stream (its gate ran without them) and
+        not the edge's forced dense reuse (KINDI_QXG_DEQ_REUSE stays auto: its card-memory check). The exact mode
+        (KINDI_FAST=0) keeps its settings. Off by default (KINDI_QXG_Q4PART=1: on) until verify and kbench run with
+        them on a host that allows the page lock (12-14: the 3060 host refused it, so its gate ran staged). Returns (the variables set here, dropped again
+        on the next load and by B6; the log text)."""
+        if os.environ.get("KINDI_FAST", "1") != "1" or os.environ.get("KINDI_QXG_Q4PART", "0") != "1":
+            return [], ""
+        from kindi.qx_gpu import Kernels as _K
+        global _Q4PART_PREV
+        _Q4PART_PREV = (_K.GDN4, FAST["attn"], FAST["tail"])
+        if "KINDI_QXG_GDN4" not in os.environ:
+            _K.GDN4 = True
+        if "KINDI_FAST_ATTN" not in os.environ:
+            FAST["attn"] = "qsafa"
+        if "KINDI_FAST_TAIL" not in os.environ:
+            FAST["tail"] = 0
+        set_ = [] if "KINDI_QXG_PREFETCH_PREFIX" in os.environ else ["KINDI_QXG_PREFETCH_PREFIX"]
+        for k in set_:
+            os.environ[k] = "0"
+        return set_, "; fast mode: k_gdn4, k_qsa_fa prompt attention, every routed expert at decode (KINDI_QXG_Q4PART=1)"
+
+    def _k0_lock(self, m, device):
+        """Can the routed experts be page-locked on this host? One page of the model file is tried (or none: card
+        attribute 113 = 0 means every READ_ONLY registration fails with 801); where the file's pages are refused,
+        K0 (1.2): the routed experts copied into anonymous memory (the same bytes, so every result is the same),
+        which pins where the file's pages do not; the file's expert pages are then dropped from this process, so the
+        RAM the lock needs is the same experts + headroom (plan_pin). KINDI_QXG_PIN_COPY=0: no copy.
+        -> (err, refused, copied): err 0 when the experts can be locked (from the file, or from the copy when copied
+        > 0 bytes; refused says why the file was not), else the file's CUDA error (the copy undone)"""
+        ro = self._ro_register(device)
+        err = 801 if ro == 0 else self._pin_probe(m, device)
+        if err and os.environ.get("KINDI_QXG_PIN_COPY", "1") != "0":
+            copied = self._pin_copy(m)
+            err2 = self._pin_probe(m, device) if copied else err
+            if copied and not err2:
+                return 0, ("the driver has no read-only page-locking" if ro == 0 else "CUDA error %d" % err), copied
+            if copied:
+                self.log("KINDI_QXG_PIN_COPY: the copied experts did not page-lock either (CUDA error %d); "
+                         "back to the file's pages" % err2)
+                self._pin_uncopy(m)
+        return err, None, 0
+
+    def _explicit_pin(self, m, devices, d):
+        """KINDI_QXG_PIN=1 set by hand: the same check as KINDI_QXG_PIN=auto (_k0_lock), so a host that refuses the
+        model file's pages (CUDA error 801) locks the K0 copy instead of falling to staging copies and the 1.1.0
+        settings (1.2, 12-18: rented RTX 3060 host 160824); staging copies only when the copy does not lock either.
+        One NVIDIA card with routed experts, as the auto rule; elsewhere the lock is tried as before. One log line:
+        the path taken (d["path"]: "file", "copy" or "staging")."""
+        if (_qxg.is_hip() or len(devices) != 1 or not any("_exps." in n for n in m.w.t)
+                or not torch.cuda.is_available()):
+            return
+        err, refused, copied = self._k0_lock(m, devices[0])
+        if copied:
+            d["path"], d["copied_gb"] = "copy", copied / 1e9
+            self.log("KINDI_QXG_PIN=1: page-locking the model file is refused here (%s): the %.1f GB of routed experts "
+                     "copied into anonymous memory (K0) and page-locked from there" % (refused, copied / 1e9))
+        elif err:
+            d["path"] = "staging"
+            self.log("KINDI_QXG_PIN=1: page-locking is refused here (CUDA error %d), the anonymous copy too or "
+                     "KINDI_QXG_PIN_COPY=0: staging copies" % err)
+        else:
+            d["path"] = "file"
+            self.log("KINDI_QXG_PIN=1: the experts page-lock from the model file's pages")
 
     def _autopin_verify(self):
         """B6: KINDI_QXG_PIN=auto chose the lock and the one-page probe passed, but locking the experts themselves
@@ -1028,12 +1618,102 @@ class Model(object):
         self.profile = False
         _PROFILE.clear()
         PGEMM, PFUSE, CAUSAL_PREFILL = self._pre_g
-        for k in os.environ.pop("_KINDI_AUTOPIN_SET", "").split(","):
-            if k:
-                os.environ.pop(k, None)
+        _autopin_unset()
+        self._q4_part_undo()
         self.autopin = {"pin": False, "why": "page-locking the experts failed after the probe"}
         self.log("12 GB-card fast path (KINDI_QXG_PIN=auto): page-locking the experts failed after the probe passed: "
                  "streamed prompt off, the 1.1.0 settings")
+
+    def _pin_copy(self, m):
+        """K0: copy every routed-expert tensor ("_exps.") out of the model file's mapping into one anonymous mapping
+        (page-aligned per tensor, transparent huge pages asked for) and point m.w.t at the copy, so the prompt
+        stream, the card cache, the CPU experts and the page-lock all use it; the file's pages of those tensors are
+        released from this process (MADV_DONTNEED: clean file pages, the kernel may drop them). The bytes are the
+        file's, so every result is the same. -> bytes copied, or 0 (nothing changed)"""
+        import mmap
+        names = [n for n in m.w.t if "_exps." in n]
+        if not names:
+            return 0
+        page = mmap.PAGESIZE
+        sizes = {n: Q.nbytes(m.w.t[n][3], int(np.prod(m.w.t[n][2]))) for n in names}
+        offs, total = {}, 0
+        for n in names:
+            offs[n] = total
+            total += (sizes[n] + page - 1) // page * page
+        t0 = time.time()
+        try:
+            # private anonymous memory (a plain mmap(-1) is MAP_SHARED: shmem pages), locked without READ_ONLY
+            # (pin_flags)
+            if hasattr(mmap, "MAP_PRIVATE") and hasattr(mmap, "MAP_ANONYMOUS"):
+                anon = _AnonCopy(-1, total, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            else:
+                anon = _AnonCopy(-1, total)
+        except (OSError, ValueError, OverflowError) as e:
+            self.log("KINDI_QXG_PIN_COPY: no anonymous mapping of %.1f GB (%s)" % (total / 1e9, e))
+            return 0
+        if hasattr(anon, "madvise") and hasattr(mmap, "MADV_HUGEPAGE"):
+            try:
+                anon.madvise(mmap.MADV_HUGEPAGE)
+            except OSError:
+                pass
+        dst = np.frombuffer(anon, np.uint8)
+
+        def copy(n):                                      # (numpy copies release the GIL: 8 threads)
+            mm, base, ne, ty = m.w.t[n]
+            dst[offs[n]:offs[n] + sizes[n]] = np.frombuffer(mm, np.uint8, sizes[n], base)
+
+        with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as ex:
+            list(ex.map(copy, names))
+        old = {n: m.w.t[n] for n in names}
+        for n in names:
+            mm, base, ne, ty = old[n]
+            m.w.t[n] = (anon, offs[n], ne, ty)
+        self._pin_copy_mm = anon                          # (kept for the process's life)
+        self._pin_copy_old = old                          # (_pin_uncopy: back to the file's pages)
+        released = 0
+        for n in names:                                    # the file's pages of the experts: not needed any more
+            mm, base, ne, ty = old[n]
+            if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+                lo = (base + page - 1) // page * page
+                hi = (base + sizes[n]) // page * page
+                if hi > lo:
+                    try:
+                        mm.madvise(mmap.MADV_DONTNEED, lo, hi - lo)
+                        released += hi - lo
+                    except (OSError, ValueError):
+                        pass
+        self.log("KINDI_QXG_PIN_COPY: %d expert tensors (%.1f GB) copied into anonymous memory in %.1f s; %.1f GB of "
+                 "the file's pages released" % (len(names), total / 1e9, time.time() - t0, released / 1e9))
+        return total
+
+    @staticmethod
+    def _ro_register(device):
+        """CU_DEVICE_ATTRIBUTE_HOST_REGISTER_READ_ONLY_SUPPORTED of the card (an index or a torch.device): 1, 0, or
+        None (not known)"""
+        try:
+            index = device.index if isinstance(device, torch.device) else int(device)
+            if index is None:
+                index = torch.cuda.current_device()
+            torch.zeros(1, device=torch.device("cuda", index))
+            cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+            v, dev = ctypes.c_int(), ctypes.c_int()
+            if cu.cuDeviceGet(ctypes.byref(dev), index) or cu.cuDeviceGetAttribute(ctypes.byref(v), 113, dev):
+                return None
+            return int(v.value)
+        except Exception:                                  # (never fatal: the probe or the lock decides)
+            return None
+
+    def _pin_uncopy(self, m):
+        """undo _pin_copy: m.w.t back on the file's mapping, the anonymous copy released"""
+        old = getattr(self, "_pin_copy_old", None)
+        if not old:
+            return
+        m.w.t.update(old)
+        anon, self._pin_copy_mm, self._pin_copy_old = self._pin_copy_mm, None, None
+        try:
+            anon.close()
+        except (BufferError, OSError):
+            pass                                          # (a view still holds it: freed with the process)
 
     @staticmethod
     def _pin_probe(m, device):
@@ -1050,7 +1730,7 @@ class Model(object):
         try:
             torch.zeros(1, device=torch.device("cuda", device))      # the primary context current on this thread
             cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
-            r = cu.cuMemHostRegister_v2(ctypes.c_void_p(lo), ctypes.c_size_t(page), 0x08 | 0x02)
+            r = cu.cuMemHostRegister_v2(ctypes.c_void_p(lo), ctypes.c_size_t(page), pin_flags(mm))
         except (OSError, AttributeError, RuntimeError):
             return -1
         if r == 0:
@@ -1176,7 +1856,8 @@ class Model(object):
         self.tcx = (all(_qxg.tensor_cores(d) or _qxg.wmma(d) for d in self.devices) if tcx == "auto"
                     else tcx == "1")
         stream = os.environ.get("KINDI_QXG_STREAM", "auto")
-        can_stream = sm80 and local and len(self.devices) == 1
+        simt = len(self.devices) == 1 and _simt_stream_card(self.devices[0])
+        can_stream = (sm80 or simt) and local and len(self.devices) == 1
         self._staged_stream = can_stream and os.environ.get("KINDI_QXG_STREAM_STAGE", "0") == "1"
         direct = os.environ.get("KINDI_QXG_PIN", "0") == "1"
         self.stream = can_stream and (direct or self._staged_stream) if stream == "auto" else stream == "1"
@@ -1192,7 +1873,8 @@ class Model(object):
         # on (the default) it also takes the fp16 prompt GEMMs, the fused prompt kernels and the causal key prefix
         # (KINDI_QXG_PGEMM, KINDI_QXG_PFUSE, KINDI_QXG_CAUSAL_PREFILL; they change the prompt's rounding, as TF32 does)
         global PGEMM, PFUSE, CAUSAL_PREFILL
-        self.profile = bool(self.stream) and os.environ.get("KINDI_QXG_PROFILE", "1") != "0"
+        # (not with the fp32 stream of a card without tensor cores: its PGEMM fp16 / fused kernels are sm_80+ work)
+        self.profile = bool(self.stream) and sm80 and os.environ.get("KINDI_QXG_PROFILE", "1") != "0"
         if self.profile:
             _PROFILE.update(PROFILE_BASE)
             if os.environ.get("KINDI_FAST", "1") == "1":
@@ -1221,14 +1903,8 @@ class Model(object):
                 mm, base, ne, ty = self.ref.w.t[name]
                 tabs.append((mm, base, Q.nbytes(ty, int(np.prod(ne)))))
         need = sum(n for _, _, n in tabs)
-        avail = 0
-        try:
-            with open("/proc/meminfo") as f:
-                for line in f:
-                    if line.startswith("MemAvailable:"):
-                        avail = int(line.split()[1]) * 1024
-        except OSError:
-            pass
+        from kindi import hostram
+        avail = hostram.available() or 0           # (cgroup-aware: a container's /proc/meminfo is the host's)
         # auto: only when the RAM that is available covers the tables with room to spare (16 GB + a quarter of the
         # tables); otherwise the read-ahead would push out pages worth more than these rows
         if mode == "auto" and avail < need * 1.25 + 16e9:
@@ -1282,6 +1958,16 @@ class Model(object):
             torch.cuda.set_device(dv0)                   # the primary context current on this thread
             torch.cuda.synchronize(dv0)
             cu, done, t0 = lib().cu, 0, time.time()
+            # the rows are read by the host only, so where the driver cannot page-lock a read-only file mapping
+            # (READ_ONLY registration unsupported: CUDA error 801 on every such host) mlock() keeps the same file
+            # pages resident instead: no copy and no second 12 GB of RAM
+            ro = self._ro_register(dv0)
+            libc = None
+            if ro == 0 and os.name != "nt":
+                try:
+                    libc = ctypes.CDLL(None, use_errno=True)
+                except OSError:
+                    libc = None
             for mm, base, n in tabs:
                 a0 = np.frombuffer(mm, np.uint8).ctypes.data
                 # the whole pages inside the table only: a page it shares with a neighbouring tensor may be locked by
@@ -1292,14 +1978,21 @@ class Model(object):
                 hi = min(len(mm), (base + n) // _mm.PAGESIZE * _mm.PAGESIZE)
                 if hi <= lo:
                     continue
+                if libc is not None:
+                    if libc.mlock(ctypes.c_void_p(a0 + lo), ctypes.c_size_t(hi - lo)) == 0:
+                        done += hi - lo
+                    else:
+                        self.log("embedding tables: mlock failed (%s; ulimit -l); read ahead only"
+                                 % os.strerror(ctypes.get_errno()))
+                    continue
                 r = cu.cuMemHostRegister_v2(ctypes.c_void_p(a0 + lo), ctypes.c_size_t(hi - lo), 0x08 | 0x02)
                 if r == 0:
                     done += hi - lo
                 else:
                     self.log("embedding tables: page-locking failed (CUDA error %d); read ahead only" % r)
             if done:
-                self.log("embedding tables: %.1f GB locked in RAM in %.0f s (KINDI_QXG_PLE_LOCK)" % (
-                    done / 1e9, time.time() - t0))
+                self.log("embedding tables: %.1f GB locked in RAM in %.0f s (KINDI_QXG_PLE_LOCK%s)" % (
+                    done / 1e9, time.time() - t0, ", mlock" if libc is not None else ""))
         self._ple_lock = threading.Thread(target=run, daemon=True)
         self._ple_lock.start()
 
@@ -1322,27 +2015,49 @@ class Model(object):
         return lm_tok
 
     def _fit_context(self, layers, room_bytes, dv):
-        """the context fit (1.1.5): when the context's caches leave less than KINDI_QXG_CTX_MIN_EXPERT_GB (0.5) of
+        """the context fit (1.2): when the context's caches leave less than KINDI_QXG_CTX_MIN_EXPERT_GB (0.5) of
         room_bytes (free card memory less the reserve) for the experts, KINDI_QXG_LMAX comes down to the largest
-        multiple of 1,024 that leaves it, with a message naming it and the setting; below 4,096 positions the engine
-        stops with that message. 1.1.4 planned 0 hot experts and ran out of card memory at start-up (Qwen4-35B-A3B,
-        Quadro M4000 8 GB, 128K context: 6.1 GB of fp32 caches beside 2.16 GB of dense layers). Returns the context."""
+        multiple of 1,024 that leaves it, with a message; below 4,096 positions the engine stops. 1.1.4 planned 0 hot
+        experts and ran out of card memory at the first decode or prompt (M4000 8 GB at 128K: fp32 caches 6.1 GB
+        beside 2.16 GB of dense layers). Returns the context."""
         lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         keep = float(os.environ.get("KINDI_QXG_CTX_MIN_EXPERT_GB", "0.5")) * 1e9
         need = self._context_bytes(layers, lmax=lmax)
-        if room_bytes - need >= keep:
+        if room_bytes - need >= keep and os.environ.get("KINDI_QXG_KV_HOST") != "1":
             return lmax
-        b0 = self._context_bytes(layers, lmax=0)
-        slope = (self._context_bytes(layers, lmax=1 << 20) - b0) / float(1 << 20)
-        fit = int((room_bytes - keep - b0) / slope) // 1024 * 1024 if slope > 0 else 0
-        fit = min(fit, lmax)
-        while fit >= 4096 and room_bytes - self._context_bytes(layers, lmax=fit) < keep:
-            fit -= 1024
+        host = self._kv_host_bytes(layers, lmax)
+        if self._kv_host_ok(host):
+            # the host tier (KINDI_QXG_KV_HOST): the K/V caches in page-locked host memory, read by the card's QSA
+            # kernels over PCIe (the decode reads each token's ~2,051 selected positions; the prompt copies a layer's
+            # K/V to the card for its attention)
+            self.kv_host = True
+            hneed = self._context_bytes(layers, lmax=lmax)
+            if room_bytes - hneed >= keep:
+                self.log("attention K/V caches in host memory (KINDI_QXG_KV_HOST): %.2f GB page-locked for %d "
+                         "positions; %.2f GB on the card (was %.2f GB)" % (host / 1e9, lmax, hneed / 1e9, need / 1e9))
+                return lmax
+            self.kv_host = False
+        fit = self._shrink_fit(layers, lmax, room_bytes, keep)
+        # and with the host tier, where it allows a longer context than the card's caches (1.2: the shrink once
+        # tried the card's caches alone, so a 40K exact context on 1.2 GB of room fell to 11K when 32K fits with
+        # host K/V)
+        if fit < lmax and self._kv_host_ok(self._kv_host_bytes(layers, 4096)):
+            self.kv_host = True
+            hfit = self._shrink_fit(layers, lmax, room_bytes, keep)
+            while hfit >= 4096 and not self._kv_host_ok(self._kv_host_bytes(layers, hfit)):
+                hfit -= 1024
+            if hfit > fit:
+                fit = hfit
+            else:
+                self.kv_host = False
+        kvnote = ("" if getattr(self, "kv_dtype", torch.float32) == torch.float16 else
+                  "; the fast mode keeps them in fp16 above 32,768 positions (KINDI_QXG_KV16), half the memory"
+                  if FAST.get("kv16", "0") == "0" else "")
         if fit < 4096:
             raise SystemExit("kindi: a %d-token context needs %.2f GB of card memory on %s for its attention caches "
                              "and state, and %.2f GB is free after the dense layers and the reserve: less than 4,096 "
-                             "tokens fit. Free card memory or use a card with more" % (lmax, need / 1e9, dv,
-                                                                                    room_bytes / 1e9))
+                             "tokens fit%s. Free card memory or use a card with more" % (
+                                 lmax, need / 1e9, dv, room_bytes / 1e9, kvnote))
         from_env = LMAX_FROM_ENV if LMAX_FROM_ENV is not None else "KINDI_QXG_LMAX" in os.environ
         if from_env:   # the installer's service units set KINDI_QXG_LMAX, and it wins over KINDI_CTX and --ctx
             how = ("Set KINDI_QXG_LMAX=%d in the server's environment to start with it (for a service that the "
@@ -1351,10 +2066,55 @@ class Model(object):
         else:
             how = "Set KINDI_CTX=%d (kindi serve --ctx %d) to start with it" % (fit, fit)
         self.log("context reduced from %d to %d tokens, the largest that fits the card (%s): the %d-token caches need "
-                 "%.2f GB of the %.2f GB free after the dense layers and the reserve. %s" % (
-                     lmax, fit, dv, lmax, need / 1e9, room_bytes / 1e9, how))
+                 "%.2f GB of the %.2f GB free after the dense layers and the reserve%s%s. %s" % (
+                     lmax, fit, dv, lmax, need / 1e9, room_bytes / 1e9, kvnote,
+                     "; attention K/V caches in host memory (KINDI_QXG_KV_HOST)" if getattr(self, "kv_host", False) else "", how))
         os.environ["KINDI_QXG_LMAX"] = str(fit)
         return fit
+
+    def _shrink_fit(self, layers, lmax, room_bytes, keep):
+        """the largest context (a multiple of 1,024, at most lmax) whose plan leaves keep of room_bytes for the
+        experts, with the current placement of the K/V caches; below 4,096 when none does"""
+        b0 = self._context_bytes(layers, lmax=0)
+        slope = (self._context_bytes(layers, lmax=1 << 20) - b0) / float(1 << 20)
+        fit = int((room_bytes - keep - b0) / slope) // 1024 * 1024 if slope > 0 else 0
+        fit = min(fit, lmax)
+        # (the scores' query step halves past KINDI_QXG_QCHUNK_LONG positions: not linear there, so checked)
+        while fit >= 4096 and room_bytes - self._context_bytes(layers, lmax=fit) < keep:
+            fit -= 1024
+        return fit
+
+    def _kv_host_bytes(self, layers, lmax):
+        """page-locked host bytes of the host tier: the K/V caches of these layers' attention layers"""
+        m = self.ref
+        kvb = 2 if getattr(self, "kv_dtype", torch.float32) == torch.float16 else 4
+        return len([l for l in layers if (l + 1) % m.interval == 0]) * 2 * lmax * m.nkv * m.hd * kvb
+
+    def _kv_host_ok(self, nbytes):
+        """may the K/V caches go to host memory? KINDI_QXG_KV_HOST=auto (default): one CUDA card, the shared caches
+        (KINDI_QXG_KVSHARE), the decode's QSA kernels (KINDI_QXG_QSAK), Qwen4-35B-A3B, and the page-locked bytes
+        under MemAvailable less KINDI_QXG_KV_HOST_SPARE_GB (8); 1: the same rules, also when the card has room; 0:
+        never. The same kernels read the same values: the same bits as card caches (exact mode too)"""
+        mode = os.environ.get("KINDI_QXG_KV_HOST", "auto")
+        if mode == "0" or len(self.devices) != 1 or _qxg.is_hip() or not getattr(self, "kv_share", False):
+            return False
+        if not getattr(self, "KV16_PROMPT_COPY", True) or not _qxg.Kernels.QSAK:
+            return False
+        spare = float(os.environ.get("KINDI_QXG_KV_HOST_SPARE_GB", "8")) * 1e9
+        return nbytes + spare <= _mem_available()
+
+    def _kv_stage(self, k, v, dv):
+        """the host tier: a layer's K/V (host views) copied to one reusable card buffer pair for the prompt's
+        attention; returns the card views"""
+        n = k.shape[0]
+        b = getattr(self, "_kvstage", None)
+        if b is None or b[0].shape[0] < n or b[0].dtype != k.dtype:
+            lm = max(n, int(os.environ.get("KINDI_QXG_LMAX", "8192")))
+            b = self._kvstage = (torch.empty((lm,) + tuple(k.shape[1:]), dtype=k.dtype, device=dv),
+                                 torch.empty((lm,) + tuple(v.shape[1:]), dtype=v.dtype, device=dv))
+        b[0][:n].copy_(k, non_blocking=True)
+        b[1][:n].copy_(v, non_blocking=True)
+        return b[0][:n], b[1][:n]
 
     def _context_bytes(self, layers, chunk=256, lmax=None):
         """VRAM that grows with the context for these layers: per attention layer the decoder's K/V and indexer
@@ -1365,10 +2125,46 @@ class Model(object):
             lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         att = [l for l in layers if (l + 1) % m.interval == 0]
         kvb = 2 if getattr(self, "kv_dtype", torch.float32) == torch.float16 else 4
-        per_att = (1 if getattr(self, "kv_share", False) else 2) * (2 * lmax * m.nkv * m.hd * kvb + lmax * 128 * 4 * 1.25)
+        # (the raw indexer keys in the K/V's dtype, the block keys fp32)
+        ikb = kvb if getattr(self, "KV16_PROMPT_COPY", True) else 4      # (the A3B plan as in 1.1)
+        kvc = 0 if getattr(self, "kv_host", False) else 2 * lmax * m.nkv * m.hd * kvb   # (host tier: off the card)
+        per_att = (1 if getattr(self, "kv_share", False) else 2) * (kvc + lmax * 128 * ikb + lmax * 128 * 4 * 0.25)
         # one query sub-chunk's scores over the whole context, three times: the scores, the masked copy and the softmax
         # (B5: the 16K prompt ran out of card memory in attn once the stream's reserve shrank)
-        scores = 3 * m.nh * min(chunk, QCHUNK) * lmax * 4 if att else 0
+        # (qchunk_for: the steps take half as many queries past KINDI_QXG_QCHUNK_LONG positions)
+        # (the fast attention steps qchunk_for(lmax) queries; attn()'s exact loop QCHUNK at every length)
+        scores = 3 * m.nh * min(chunk, qchunk_for(lmax) if FAST["attn"] else QCHUNK) * lmax * 4 if att else 0
+        # fp16 caches (KINDI_QXG_KV16): the prompt's attention reads fp32 copies of one layer's K and V (made per
+        # chunk, freed after the layer), and the chunk's mask over the whole context
+        if att and getattr(self, "KV16_PROMPT_COPY", True) and prompt_sel_on(self.devices[0]):
+            # the selected-position prompt attention (KINDI_QXG_PROMPT_SEL): the indexer's block scores [chunk,
+            # blocks] and their top-k, the positions, and one launch's partials; no scores over the context
+            pc = getattr(self, "prompt_chunk", 1024)
+            nb = lmax // R.QSA_RATIO
+            # (_qsa_top: the row blocks' scores and their join, then the scaled and masked copies one at a time: two
+            # [chunk, blocks] arrays at once)
+            scores = 2 * pc * nb * 4 + pc * (R.QSA_TOKENS + R.QSA_RATIO) * 8 + QSEL_TB * m.nh * 16 * (m.hd + 2) * 4
+            # and below KINDI_QXG_PROMPT_SEL_MIN positions PyTorch's score blocks (with fp16 caches their fp32 copy
+            # and the mask)
+            pm = min(lmax, QSEL_MIN)
+            torch_b = 3 * m.nh * min(chunk, qchunk_for(pm)) * pm * 4
+            if kvb == 2:
+                torch_b += 2 * pm * m.nkv * m.hd * 4 + 2 * pc * pm
+            scores = max(scores, torch_b)
+        elif att and self._exact_parts_plan(lmax, kvb):
+            # KINDI_QXG_EXACT_PARTS: one block of scores of QCHUNK queries (scaled, masked and normalised in place) and
+            # the query block's mask and its parts (bool), or before them the indexer's block scores of the chunk and
+            # QSA_BLOCK_BYTES of products
+            pc = getattr(self, "prompt_chunk", 1024)
+            scores = max(m.nh * QCHUNK * lmax * 4 + 4 * QCHUNK * lmax,
+                         pc * (lmax // R.QSA_RATIO) * 4 + R.QSA_BLOCK_BYTES + pc * (lmax // R.QSA_RATIO) // 8)
+        elif att and kvb == 2 and getattr(self, "KV16_PROMPT_COPY", True):
+            scores += 2 * lmax * m.nkv * m.hd * 4
+            if not getattr(self, "stream", False):          # (the stream's own count below holds its chunk's mask)
+                scores += 2 * getattr(self, "prompt_chunk", 1024) * lmax
+        if att and getattr(self, "kv_host", False):
+            # the host tier's card copy of one layer's K/V (prompt), the decode's gathered rows (windows of <= 8)
+            scores += 2 * lmax * m.nkv * m.hd * kvb + 2 * 8 * (R.QSA_TOKENS + R.QSA_RATIO) * m.nkv * m.hd * kvb
         gdn = (len(layers) - len(att)) * m.ssm_heads * m.ssm_state * m.ssm_state * 4
         extra = 0
         if getattr(self, "mtp", None) and self.L in getattr(self, "hot", {}):
@@ -1387,6 +2183,17 @@ class Model(object):
             # here (self._draft_bytes) and placed by the plan
             self._draft_bytes = (tw * gdn + 2 * tw * nsel * H * 4 * len(layers) + 64e6
                                  + float(os.environ.get("KINDI_MTP_RESERVE_GB", "0.6")) * 1e9)
+        elif _resident_window_planned(self.devices):
+            # the resident windows without the MTP head (suffix drafting, 1.2): the window buffers for the longest
+            # window (KINDI_SUFFIX_K + 1 tokens: the delta-rule state after each token, the value rows of every
+            # pick) and the window graphs' pool (KINDI_QXG_WIN_GRAPH_GB, 0.35: the 3090 window check, windows of
+            # 2-8 tokens, 0.84 GB in all with 0.55 GB of buffers). Decode-time memory like the drafter's: freed
+            # before a long prompt read (ext_off), so it shares the layer-major prompt's reserve (_draft_bytes).
+            # Uncounted, the 3090 window check's 8K read after its windows ran out of card memory (moe12 round 12).
+            tw, nsel = _window_tokens(), m.n_used
+            self._draft_bytes = (tw * gdn + 2 * tw * nsel * H * 4 * len(layers)
+                                 + float(os.environ.get("KINDI_QXG_WIN_GRAPH_GB", "0.35")) * 1e9)
+            self._draft_window = True
         if getattr(self, "stream", False):
             # the prompt stream (phase G) works on whole chunks of prompt_chunk tokens: per pick the gate, up and h rows
             # (fp32), h quantized, and the value rows, plus the chunk's QSA mask over the context and a margin (B4:
@@ -1477,7 +2284,10 @@ class Model(object):
             dv = self.devices[self.dev_of[l]]
             shp = (n, self.ref.nkv, self.ref.hd)
             kvd = getattr(self, "kv_dtype", torch.float32)
-            b = self._kvbuf[l] = (torch.zeros(shp, dtype=kvd, device=dv), torch.zeros(shp, dtype=kvd, device=dv))
+            if getattr(self, "kv_host", False):            # the host tier: page-locked, read by the card over PCIe
+                b = self._kvbuf[l] = (torch.zeros(shp, dtype=kvd).pin_memory(), torch.zeros(shp, dtype=kvd).pin_memory())
+            else:
+                b = self._kvbuf[l] = (torch.zeros(shp, dtype=kvd, device=dv), torch.zeros(shp, dtype=kvd, device=dv))
         return b
 
     def ik_buffer(self, l, n):
@@ -1486,7 +2296,8 @@ class Model(object):
         if b is None or b.shape[0] < n:
             dv = self.devices[self.dev_of[l]]
             di = self.mat["blk.%d.indexer.k_proj.weight" % l][2]
-            b = self._ikbuf[l] = torch.zeros((n, di), dtype=torch.float32, device=dv)
+            # (fp16 with the K/V caches: KINDI_QXG_KV16)
+            b = self._ikbuf[l] = torch.zeros((n, di), dtype=getattr(self, "kv_dtype", torch.float32), device=dv)
         return b
 
     def _share_rows(self, l, st, p0, k, v, kr):
@@ -1515,8 +2326,9 @@ class Model(object):
         return True
 
     # ---------------------------------------------------------------- pieces
-    def mv(self, name, x):
-        """x [T, cols] fp32 on the tensor's card -> [T, rows]"""
+    def mv(self, name, x, xh=None):
+        """x [T, cols] fp32 on the tensor's card -> [T, rows]. xh: x already as fp16 (the same values rounded to
+        nearest even), used by the fp16 prompt GEMMs (KINDI_QXG_PGEMM=fp16) instead of a cast of x"""
         w, ty, rows, cols = self.mat[name]
         x = x.contiguous()
         dv, st = _st(w)
@@ -1631,7 +2443,9 @@ class Model(object):
                 # router and the shared expert): its fp16 copy is made once
                 key = (x.data_ptr(), tuple(x.shape), x._version)
                 memo = getattr(self, "_xh", None)
-                if memo is not None and memo[0] == key:
+                if xh is not None and xh.shape == x.shape and xh.dtype == torch.float16:
+                    xh = xh.contiguous()
+                elif memo is not None and memo[0] == key:
                     xh = memo[1]
                 else:
                     xh = x.half()
@@ -1724,7 +2538,24 @@ class Model(object):
         # below sm_70: k_dense8mT2_1 (k_dense8m's bits, faster there) for the lists k_dv8m does not take; a Pascal card
         # (sm_61) runs a Q8_0 list on k_dv8m about 4 times faster
         t1 = not tc and not dv8 and lib().t1_on(x.device.index)
-        key = (tuple(names), x.device, tc, t1, dv8)
+        # KINDI_QXG_DV8I: the list's Q8R matrices on k_dv8im, the others (BF16 / F32: the ssm_beta / alpha pieces, the
+        # router) on k_dv8m; each row is made by its own lanes either way, so the grouping does not change its bits
+        dv8i = dv8 and lib().dv8i and any(self.mat[n][1] == Q8R for n in names)
+        key = (tuple(names), x.device, tc, t1, dv8, dv8i)
+        if key not in cache and dv8i:
+            from kindi.qx_gpu import Kernels
+            outs, parts = [], {True: ([], 0, 0), False: ([], 0, 0)}
+            for n in names:
+                w, ty, rows, cols = self.mat[n]
+                split, rpb = Kernels.dv8_plan(ty, rows, cols)
+                y = torch.empty((1, rows), dtype=torch.float32, device=x.device)
+                outs.append(y)
+                r8, f, nm = parts[ty == Q8R]
+                parts[ty == Q8R] = (r8 + [w.data_ptr(), y.data_ptr(), Q.nbytes(ty, cols), ty, rows, cols, split, f],
+                                    f + (rows + rpb - 1) // rpb, nm + 1)
+            launches = [(isq, torch.tensor(r8, dtype=torch.int64).to(x.device), nm, f)
+                        for isq, (r8, f, nm) in sorted(parts.items(), reverse=True) if nm]
+            cache[key] = (outs, launches, 0)
         if key not in cache:
             from kindi.qx_gpu import Kernels
             outs, rows8, first = [], [], 0
@@ -1739,7 +2570,11 @@ class Model(object):
             desc = torch.tensor(rows8, dtype=torch.int64).to(x.device)
             cache[key] = (outs, desc, first)
         outs, desc, nblocks = cache[key]
-        if tc:
+        if dv8i:
+            xc = x.contiguous()
+            for isq, d_, nm, nb in desc:
+                lib().dense8m(*_st(x), _p(d_), nm, nb, _p(xc), x.shape[-1], dv8=True, dv8i=isq)
+        elif tc:
             lib().dense_tcm(*_st(x), _p(desc), len(names), nblocks, _p(x.contiguous()), 1)
         elif t1:
             lib().dense8mT(*_st(x), _p(desc), len(names), nblocks, _p(x.contiguous()), 1, x.shape[-1])
@@ -1753,13 +2588,22 @@ class Model(object):
         if PFUSE:
             return self._mixer_fused(h, pre, inject)
         hn = rms(h, self.vec[pre + "_norm.weight"], m.eps, group=H)
-        x = F.silu(self.mv(pre + "_down.weight", hn) / m.hc)
+        # the fp16 prompt GEMMs: hn's fp16 copy made once for _down and _inject (the _up call between them would
+        # replace mv's one-entry memo, and hn was cast twice)
+        hn16 = hn.half() if inject and self._half_gemm(T) else None
+        x = F.silu(self.mv(pre + "_down.weight", hn, xh=hn16) / m.hc)
         x = torch.sigmoid(self.mv(pre + "_up.weight", x)).view(T, m.hc, H)
         x = (x * hn.view(T, m.hc, H)).mean(1)
         if not inject:
             return x
-        wr = 2 * torch.sigmoid(self.mv(pre + "_inject.weight", hn) / m.hc)
+        wr = 2 * torch.sigmoid(self.mv(pre + "_inject.weight", hn, xh=hn16) / m.hc)
         return x, h, wr
+
+    @staticmethod
+    def _half_gemm(T):
+        """do T-row products go through the fp16 prompt GEMM (mv: PGEMM fp16 on CUDA, T >= GEMM_MIN_T)?"""
+        return (PGEMM == "fp16" and T >= GEMM_MIN_T and not _qxg.is_hip()
+                and os.environ.get("KINDI_QXG_HN16", "1") != "0")    # (dev A/B, read at each call: 0 = the casts)
 
     def _mixer_fused(self, h, pre, inject=True):
         """mixer() on the fused T-row kernels (KINDI_QXG_PFUSE=1)"""
@@ -1768,15 +2612,20 @@ class Model(object):
         h = h.contiguous()
         d_, st = _st(h)
         hn = torch.empty_like(h)
-        L.rms_gT(d_, st, _p(h), _p(self.vec[pre + "_norm.weight"]), _p(hn), hc, H, m.eps, T)
-        dd = self.mv(pre + "_down.weight", hn).contiguous()
+        # the fp16 prompt GEMMs: the norm writes hn as fp16 too (k_rms_gT16, the bits of hn.half()), the input of
+        # _down and _inject: no cast reading hn again (twice: the _up call between them replaced mv's memo).
+        # 3060 4K read: the casts of hn were 97% of the float16 copy traffic (145 ms of 2.25 s busy)
+        hn16 = torch.empty(h.shape, dtype=torch.float16, device=h.device) if self._half_gemm(T) else None
+        L.rms_gT(d_, st, _p(h), _p(self.vec[pre + "_norm.weight"]), _p(hn), hc, H, m.eps, T,
+                 out16=_p(hn16) if hn16 is not None else 0)
+        dd = self.mv(pre + "_down.weight", hn, xh=hn16).contiguous()
         L.silu_s(d_, st, _p(dd), dd.numel(), 1.0 / hc)
         u = self.mv(pre + "_up.weight", dd).contiguous()
         x = torch.empty((T, H), dtype=torch.float32, device=h.device)
         if not inject:
             L.mix_outT(d_, st, _p(u), _p(hn), 0, _p(x), 0, hc, H, hc, T, hc * H, hc * H, 0, H, 0)
             return x
-        j = self.mv(pre + "_inject.weight", hn).contiguous()
+        j = self.mv(pre + "_inject.weight", hn, xh=hn16).contiguous()
         wr = torch.empty((T, hc), dtype=torch.float32, device=h.device)
         L.mix_outT(d_, st, _p(u), _p(hn), _p(j), _p(x), _p(wr), hc, H, hc, T, hc * H, hc * H, hc, H, hc)
         return x, h, wr
@@ -1840,6 +2689,9 @@ class Model(object):
         x = torch.cat([torch.zeros(pad, gvn.shape[1], device=h.device) if prev is None else prev, gvn])
         if st is not None:
             st["ple"][l] = x[-pad:].clone()
+        cut = getattr(self, "_cut", None)
+        if cut is not None and st is not None:              # the state after the cut's first rows (_logits_lm)
+            cut[1]["ple"][l] = x[cut[0]:cut[0] + pad].clone()
         if PFUSE and _qxg.is_hip():
             # AMD fast mode: the dilated depthwise convolution as k shifted multiply-adds on the [T, C] rows (the
             # conv1d output is [C, T]: the transposed add after it took 177 ms of a 780M 4K read)
@@ -1868,6 +2720,9 @@ class Model(object):
         qkv = torch.cat([torch.zeros(k - 1, qkv.shape[1], device=x.device) if prev is None else prev, qkv])
         if st is not None:
             st["conv"][l] = qkv[-(k - 1):].clone()
+        cut = getattr(self, "_cut", None) if st is not None else None
+        if cut is not None:
+            cut[1]["conv"][l] = qkv[cut[0]:cut[0] + k - 1].clone()
         if _qxg.is_hip() and os.environ.get("KINDI_QXG_CONVSHIFT") == "1":
             # opt-in: the depthwise causal convolution as k shifted multiply-adds (MIOpen's depthwise conv1d is a
             # naive kernel on AMD, 6% of a 780M prompt read); its rounding tipped Ornith's fast gate (195/206, one
@@ -1891,13 +2746,20 @@ class Model(object):
         out = torch.empty(T, nv, dv, device=x.device)
         q, kk, v = q.contiguous(), kk.contiguous(), v.contiguous()
         gc = gdn_chunk(x.device.index or 0)
-        if T > 1 and dk == 128 and dv == 128 and gdn_fused(x.device.index or 0):
-            from kindi import pf_core
-            pf_core.gdn_chunk(*_st(out), T, nk, nv, q, kk, v, g, beta, S, out)
-        elif gc > 0 and T > 1:
-            gdn_chunked(q, kk, v.view(T, nv, -1), g, beta, S, out, gc)
-        else:
-            lib().gdn(*_st(out), T, nk, nv, _p(q), _p(kk), _p(v), _p(g), _p(beta), _p(S), _p(out))
+        # the recurrence in pieces at a cut (_logits_lm): the rows before it, the state copied, the rest; each piece
+        # as its own read of those rows would run it
+        for r0, r1 in ((0, cut[0]), (cut[0], T)) if cut is not None else ((0, T),):
+            n_ = r1 - r0
+            q_, k_, v_, g_, b_, o_ = q[r0:r1], kk[r0:r1], v[r0:r1], g[r0:r1], beta[r0:r1], out[r0:r1]
+            if n_ > 1 and dk == 128 and dv == 128 and gdn_fused(x.device.index or 0):
+                from kindi import pf_core
+                pf_core.gdn_chunk(*_st(out), n_, nk, nv, q_, k_, v_, g_, b_, S, o_)
+            elif gc > 0 and n_ > 1:
+                gdn_chunked(q_, k_, v_.view(n_, nv, -1), g_, b_, S, o_, gc)
+            else:
+                lib().gdn(*_st(out), n_, nk, nv, _p(q_), _p(k_), _p(v_), _p(g_), _p(b_), _p(S), _p(o_))
+            if cut is not None and r0 == 0:
+                cut[1]["S"][l] = S.clone()
         if st is not None:
             st["S"][l] = S
         o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + m.eps) * self.vec[p + "ssm_norm.weight"]
@@ -1926,20 +2788,31 @@ class Model(object):
                   _p(self.vec[p + "ssm_dt.bias"]), _p(beta), _p(g), nv)
         if st is not None:
             st["conv"][l] = state
+        cut = getattr(self, "_cut", None) if st is not None else None
+        if cut is not None:                                  # the raw rows before the cut's state (_logits_lm)
+            pre = torch.zeros((kw - 1, C), dtype=torch.float32, device=dvc) if prev is None else prev
+            cut[1]["conv"][l] = torch.cat([pre, qkv[:cut[0]]])[-(kw - 1):].clone()
         S = st["S"].get(l) if st else None
         if S is None:
             S = torch.zeros(nv, 128, 128, device=dvc)
         out = torch.empty(T, nv, 128, device=dvc)
         gc = gdn_chunk(dvc.index or 0)
-        if T > 1 and gdn_fused(dvc.index or 0):
-            from kindi import pf_core
-            pf_core.gdn_chunk(d_, s_, T, nk, nv, _p(qk), _p(qk) + T * nk * 128 * 4, v, g, beta, S, out)
-        elif gc > 0 and T > 1:
-            qf = qk.view(-1)
-            gdn_chunked(qf[:T * nk * 128].view(T, nk, 128), qf[T * nk * 128:].view(T, nk, 128), v.view(T, nv, 128),
-                        g, beta, S, out, gc)
-        else:
-            L.gdn(d_, s_, T, nk, nv, _p(qk), _p(qk) + T * nk * 128 * 4, _p(v), _p(g), _p(beta), _p(S), _p(out))
+        qf = qk.view(-1)
+        qv, kv_ = qf[:T * nk * 128].view(T, nk, 128), qf[T * nk * 128:].view(T, nk, 128)
+        for r0, r1 in ((0, cut[0]), (cut[0], T)) if cut is not None else ((0, T),):
+            n_ = r1 - r0
+            if n_ > 1 and gdn_fused(dvc.index or 0):
+                from kindi import pf_core
+                pf_core.gdn_chunk(d_, s_, n_, nk, nv, _p(qv[r0:r1]), _p(kv_[r0:r1]), v[r0:r1], g[r0:r1],
+                                  beta[r0:r1], S, out[r0:r1])
+            elif gc > 0 and n_ > 1:
+                gdn_chunked(qv[r0:r1], kv_[r0:r1], v[r0:r1].view(n_, nv, 128), g[r0:r1], beta[r0:r1], S,
+                            out[r0:r1], gc)
+            else:
+                L.gdn(d_, s_, n_, nk, nv, _p(qv[r0:r1]), _p(kv_[r0:r1]), _p(v[r0:r1]), _p(g[r0:r1]),
+                      _p(beta[r0:r1]), _p(S), _p(out[r0:r1]))
+            if cut is not None and r0 == 0:
+                cut[1]["S"][l] = S.clone()
         if st is not None:
             st["S"][l] = S
         o = torch.empty((T, nv * 128), dtype=torch.float32, device=dvc)
@@ -1972,6 +2845,20 @@ class Model(object):
                 if l in st["ik"]:
                     kr = torch.cat([st["ik"][l], kr])
                 st["ik"][l] = kr
+        if k.device != x.device:                      # the host tier: this layer's K/V on the card for the attention
+            k, v = self._kv_stage(k, v, x.device)
+        parts = self._exact_parts_ok(x, k, kr)
+        if (kr.shape[0] > max(R.QSA_TOKENS, QSEL_MIN) and prompt_sel_on(x.device) and k.is_contiguous()
+                and v.is_contiguous()):
+            sel, ok = R.qsa_positions(self._index_q(l, x, pos), kr, pos, self.vec[p + "indexer.k_norm.weight"], m.eps,
+                                      self._rope, rows="auto")
+            o = self._attn_sel(q.contiguous(), qg, k, v, sel, ok, pos)
+            return self.mv(p + "attn_output.weight", o)
+        if k.dtype != torch.float32 and not (FAST["attn"] == "qsafa" and hd == 256 and nh == 8 * nkv
+                                             and _qxg.tensor_cores(x.device)):
+            # fp16 caches (KINDI_QXG_KV16): one fp32 copy of the rounded values for this layer's attention (k_qsa_fa
+            # reads fp16 itself)
+            k, v = k.float(), v.float()
         if (env("KINDI_QXG_TENSOR_QSA") == "fp16" and kr.shape[0] >= 2 * R.QSA_TOKENS
                 and hd in (128, 256) and nh // nkv <= 16 and _qxg.tensor_cores(x.device.index)):
             try:
@@ -1999,6 +2886,13 @@ class Model(object):
                                      q_strides=(nh * hd, hd), kv_strides=(nkv * hd, hd), o_strides=(nh * hd, hd),
                                      kv_fp32=kc.dtype == torch.float32, gate=gc, gate_stride_t=nh * hd)
                 return self.mv(p + "attn_output.weight", o.view(T, -1))
+        if parts:
+            # (the indexer's picks as qsa_mask makes them: the same rows at a time)
+            rows = max(1, R.QSA_BLOCK_BYTES // max(1, self._index_heads(l) * (kr.shape[0] // R.QSA_RATIO) * 4))
+            top, nvis = R._qsa_top(self._index_q(l, x, pos), kr, pos, self.vec[p + "indexer.k_norm.weight"], m.eps,
+                                   self._rope, R.QSA_TOKENS, R.QSA_RATIO, rows=rows)
+            o = self._attn_exact_parts(q.reshape(T, nkv, nh // nkv, hd), k, v, top, nvis, pos, hd, x.device)
+            return self.mv(p + "attn_output.weight", o.reshape(T, -1) * torch.sigmoid(gate))
         if CAUSAL_PREFILL and kr.shape[0] <= R.QSA_TOKENS:
             # Every visible key fits. Keep the raw index keys above for future chunks.
             mask = torch.arange(kr.shape[0], device=x.device)[None, :] <= pos[:, None]
@@ -2022,6 +2916,99 @@ class Model(object):
             outs.append(torch.einsum("grts,sgd->tgrd", torch.softmax(s, -1), v[:end]))
         o = torch.cat(outs).reshape(T, -1)
         return self.mv(p + "attn_output.weight", o * torch.sigmoid(gate))
+
+    def _exact_parts_from(self):
+        """KINDI_QXG_EXACT_PARTS: the cache positions past which the exact prompt attention runs in parts (None:
+        never)"""
+        return None if EXACT_PARTS == "0" else max(R.QSA_TOKENS, EXACT_PARTS_MIN)
+
+    def _exact_parts_ok(self, x, k, kr):
+        """KINDI_QXG_EXACT_PARTS: does this prompt chunk's attention take the PyTorch score blocks (no fast attention,
+        fp32 caches, CUDA) over more than _exact_parts_from() positions?"""
+        P, start = kr.shape[0], self._exact_parts_from()
+        if start is None or P <= max(R.QSA_TOKENS, start) or FAST["attn"] or CAUSAL_PREFILL:
+            return False
+        if k.dtype != torch.float32 or _qxg.is_hip() or env("KINDI_QXG_TENSOR_QSA") == "fp16":
+            return False
+        return not (P > max(R.QSA_TOKENS, QSEL_MIN) and prompt_sel_on(x.device))
+
+    def _exact_parts_able(self, lmax, kvb):
+        """could a lmax-position prompt take KINDI_QXG_EXACT_PARTS at all (exact attention, fp32 caches, CUDA)?"""
+        if not getattr(self, "KV16_PROMPT_COPY", True) or kvb != 4 or EXACT_PARTS == "0":
+            return False
+        if lmax <= R.QSA_TOKENS or FAST["attn"] or CAUSAL_PREFILL or _qxg.is_hip():
+            return False
+        return not (lmax > max(R.QSA_TOKENS, QSEL_MIN) and prompt_sel_on(self.devices[0]))
+
+    def _exact_parts_plan(self, lmax, kvb):
+        """will a lmax-position prompt take KINDI_QXG_EXACT_PARTS (the plan's view of _exact_parts_ok)?"""
+        start = self._exact_parts_from()
+        return start is not None and lmax > start and self._exact_parts_able(lmax, kvb)
+
+    def _index_heads(self, l):
+        """the indexer's query heads (qsa_mask's rows at a time count them)"""
+        p = "blk.%d." % l
+        di = self.mat[p + "indexer.k_proj.weight"][2]
+        return self.mat[p + "indexer.q_proj.weight"][2] // di
+
+    def _attn_exact_parts(self, qg, k, v, top, nvis, pos, hd, dv):
+        """KINDI_QXG_EXACT_PARTS: the PyTorch prompt attention of the loop in attn() (QCHUNK queries, every key,
+        the QSA mask, softmax) with the same products in the same calls, but the mask rows of each query block made
+        from the indexer's picks (top, nvis from R._qsa_top, as qsa_mask) instead of one [T, P] mask, and the scores
+        scaled, masked and normalised in place (one [nkv, rep, QCHUNK, P] block instead of three; the values' product
+        on a view of it). Splitting the products by K/V head changed the last bits for small query blocks (cuBLAS
+        picks other kernels for one head: K1200), so both heads stay in one batched product. qg [T, nkv, rep, hd];
+        k / v [P, nkv, hd] fp32 on the card. Returns [T, nkv, rep, hd]"""
+        T, nkv, rep, _ = qg.shape
+        P = k.shape[0]
+        ra = R.QSA_RATIO
+        nb = P // ra
+        ar = torch.arange(P, device=dv)
+        keep = top.values > float("-inf")
+        vt = v.permute(1, 0, 2)                                         # [nkv, P, hd] (a view)
+        outs = []
+        for a in range(0, T, QCHUNK):
+            b = min(T, a + QCHUNK)
+            sel = torch.zeros(b - a, nb, dtype=torch.bool, device=dv)
+            sel.scatter_(1, top.indices[a:b], keep[a:b])
+            mk = torch.zeros(b - a, P, dtype=torch.bool, device=dv)
+            mk[:, :nb * ra] = sel.repeat_interleave(ra, dim=1)
+            mk |= ar[None, :] >= (nvis[a:b] * ra)[:, None]              # the tail after the last complete block
+            mk &= ar[None, :] <= pos[a:b, None]                          # causal
+            s = torch.einsum("tgrd,sgd->grts", qg[a:b], k)
+            s.div_(math.sqrt(hd))
+            s.masked_fill_(~mk[None, None], float("-inf"))
+            del mk, sel
+            torch.ops.aten._softmax.out(s, -1, False, out=s)
+            o = torch.bmm(s.view(nkv, rep * (b - a), P), vt)             # [nkv, rep t, hd]
+            outs.append(o.view(nkv, rep, b - a, hd).permute(2, 0, 1, 3))
+            del s
+        return torch.cat(outs)
+
+    def _attn_sel(self, q, qg, k, v, sel, ok, pos):
+        """KINDI_QXG_PROMPT_SEL: q [T, nh, hd] (normed, RoPE), qg [T, nh, 2 hd] (the gate in the second half), k / v the
+        contiguous caches [P, nkv, hd] (fp16 or fp32), sel / ok [T, S] from qsa_positions, pos [T] -> the gated
+        attention [T, nh * hd], QSEL_TB queries a launch"""
+        T, nh, hd = q.shape
+        nkv = k.shape[1]
+        S = sel.shape[1]
+        ra = R.QSA_RATIO
+        K = (S - (ra - 1)) // ra
+        dv = q.device
+        sel, ok = sel.to(torch.int32).contiguous(), ok.to(torch.uint8).contiguous()
+        pos = pos.to(torch.long).contiguous()
+        qg = qg.contiguous()
+        out = torch.empty((T, nh * hd), dtype=torch.float32, device=dv)
+        tb = min(QSEL_TB, T)
+        part = torch.empty((tb, nh, 16, hd + 2), dtype=torch.float32, device=dv)
+        L = lib()
+        d_, st = _st(q)
+        for a in range(0, T, tb):
+            n = min(tb, T - a)
+            L.qsa_sel_attn(d_, st, n, _p(sel) + 4 * a * S, _p(ok) + a * S, S, K, ra, _p(q) + 4 * a * nh * hd,
+                           _p(qg) + 4 * a * nh * 2 * hd, _p(k), _p(v), nh, nkv, hd, _p(pos) + 8 * a, _p(part),
+                           _p(out) + 4 * a * nh * hd, kv16=k.dtype == torch.float16)
+        return out
 
     def _attn_precise(self, qg, k, v, mask, hd, p0):
         """the exact path's attention on AMD WMMA (KINDI_QXG_HXXATT): the same blocks as the PyTorch loop (QCHUNK
@@ -2134,7 +3121,8 @@ class Model(object):
         if not getattr(self, "stream", False) or T < int(os.environ.get("KINDI_QXG_STREAM_MIN", "64")):
             return None
         cc = self.cache_of.get(l)
-        if cc is None or len(self.devices) != 1 or not _qxg.tensor_cores(self.devices[0]):
+        if cc is None or len(self.devices) != 1 or not (_qxg.tensor_cores(self.devices[0])
+                                                        or _simt_stream_card(self.devices[0])):
             return None
         if self._staged_stream:
             if not hasattr(self, "_stream_host_ring"):
@@ -2328,15 +3316,31 @@ class Model(object):
             packed_start = np.concatenate(boundaries)
         else:
             packed_start = pstart
-        if L.XTILE:                                          # the tiled expert GEMM's tile list
-            tl, tstart = xtiles(pstart, L.XT_BN)
+        simt = _simt_stream_card(dv) and gty == 12 and dty == 12 and K % 256 == 0 and Fd % 256 == 0
+        if simt and not compact:                             # k_xf_f32's tiles: 64 pairs of one expert
+            tl, tstart = xtiles(pstart, 64)
+            mats_d, pstart_d, ptok_d, pslot_d, tl_d = _upload(dv, mats, packed_start, ptok, pslot, tl)
+            xt = (tl_d, tstart, 64)
+        elif L.XTILE:                                        # the tiled expert GEMM's tile list
+            # KINDI_QXG_STREAM_BN (dev, default 16): the float expert products' pairs per tile on streamed reads
+            # (16 / 32: k_xf_q4k_*_n16 / _n32, the same bits; 64: the old tiles; "auto": 16 when the experts average
+            # at most 24 pairs). A 512-token read averages 16 pairs an expert, so 64-pair tiles were three quarters
+            # padding. 3060 170 W, PCIe 4.0, 16 against 64, logits identical: fast 512 735 -> 811 tok/s, 768
+            # 910 -> 1,037; exact 512 534 -> 567, 768 617 -> 667, 1024 666 -> 734, 2048 743 -> 818, 4096 763 -> 805
+            bn = L.XT_BN
+            sbn = os.environ.get("KINDI_QXG_STREAM_BN", "16")
+            if (sbn != "64" and L.FACT and gty == 12 and dty == 12 and getattr(self, "tcx", True)
+                    and not _stream_half_on(l, m.L, T, dv) and not _qxg.is_hip()):
+                avg = T * n / float(max(1, len(order)))
+                bn = 16 if sbn == "16" or (sbn == "auto" and avg <= 24) else 32 if sbn == "32" else bn
+            tl, tstart = xtiles(pstart, bn)
             if compact:
                 for u0, u1 in groups:
                     tiles = tl[tstart[u0]:tstart[u1]]
                     tiles[:, 0] -= u0
                     tiles[:, 1:3] -= pstart[u0]
             mats_d, pstart_d, ptok_d, pslot_d, tl_d = _upload(dv, mats, packed_start, ptok, pslot, tl)
-            xt = (tl_d, tstart)
+            xt = (tl_d, tstart) if bn == L.XT_BN else (tl_d, tstart, bn)
         else:
             mats_d, pstart_d, ptok_d, pslot_d = _upload(dv, mats, packed_start, ptok, pslot)
         xc = x.contiguous()
@@ -2349,11 +3353,23 @@ class Model(object):
         hd = torch.empty((npair, Fd // L.DN), dtype=torch.float32, device=dv)
         main = torch.cuda.current_stream(dv)
         d_, st = _st(xc)
-        fact = L.FACT and gty == 12 and dty == 12 and xt is not None and getattr(self, "tcx", True)
-        if fact:                                             # float activations: hi / lo / sums of x and of h
+        simt = simt and not compact and xt is not None
+        fact = not simt and L.FACT and gty == 12 and dty == 12 and xt is not None and getattr(self, "tcx", True)
+        half16 = fact and len(xt) == 2 and _stream_half_on(l, m.L, T, dv)
+        if simt and not getattr(self, "_reported_simt", False):
+            self.log("streamed prompt experts on fp32 FMA (k_xf_f32, KINDI_QXG_STREAM_SIMT=1, fast mode)")
+            self._reported_simt = True
+        if half16:                                           # fp16 activations, one product (fast mode)
+            x16 = xc.half()
+            h16 = torch.empty((npair, Fd), dtype=torch.float16, device=dv)
+            if not getattr(self, "_reported_stream_half", False):
+                self.log("streamed prompt experts: fp16 activations from layer %d (KINDI_QXG_STREAM_HALF=%s)"
+                         % (l, FAST.get("half", "0")))
+                self._reported_stream_half = True
+        elif fact:                                           # float activations: hi / lo / sums of x and of h
             fx = L.fpack(d_, st, _p(xc), T, K)
             fh = L.fpack_alloc(d_, npair, Fd)
-        else:
+        elif not simt:
             L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
 
         def run(u0, u1, down_ready=None):                    # experts u0 .. u1 - 1 (their pairs are contiguous)
@@ -2370,9 +3386,27 @@ class Model(object):
                 tk, sk = ptok_d[p0:], pslot_d[p0:]
                 if xt is not None:
                     first_tile = int(xt[1][u0])
-                    tiles = (xt[0][first_tile:], xt[1][u0:u1 + 1] - first_tile)
+                    tiles = (xt[0][first_tile:], xt[1][u0:u1 + 1] - first_tile) + tuple(xt[2:])
                 lo, hi = 0, u1 - u0
                 gp, vp, hp, hqp, hdp = gg, vv, h, hq, hd
+            if simt:                                         # fp32 FMA (k_xf_f32), every row in place
+                for part, o in ((0, gg), (1, vv)):
+                    _xmms(L, d_, st, K, Fd, part, md, tk, sk, n, 0, _p(xc), _p(o), Fd, tiles, lo, hi)
+                L.silu_mul(d_, st, _p(gp), _p(vp), _p(hp), count)
+                if down_ready is not None:
+                    main.wait_event(down_ready)
+                _xmms(L, d_, st, Fd, K, 2, md, tk, sk, n, 1, _p(h), _p(parts), K, tiles, lo, hi)
+                return
+            if half16:
+                q0 = 0 if compact else p0
+                for part, o in ((0, gg), (1, vv)):
+                    _xmmh(L, d_, st, K, Fd, part, md, tk, sk, n, 0, _p(x16), _p(o), Fd, tiles, lo, hi)
+                L.silu_mul(d_, st, _p(gp), _p(vp), _p(hp), count)
+                h16[q0:q0 + p1 - p0].copy_(hp[:p1 - p0])
+                if down_ready is not None:
+                    main.wait_event(down_ready)
+                _xmmh(L, d_, st, Fd, K, 2, md, tk, sk, n, 1, _p(h16), _p(parts), K, tiles, lo, hi)
+                return
             if fact:
                 q0 = 0 if compact else p0
                 for part, o in ((0, gg), (1, vv)):
@@ -2532,7 +3566,13 @@ class Model(object):
             r = self._experts_dev(l, x, idx, top, K, Fd)
             if r is not None:
                 return (lambda: r) if defer else r
-        idx_h = idx.int().cpu().numpy()
+        xh_pre = None
+        if idx_h is None:
+            if self.hot_count.get(l, 0) < m.n_exp and T <= XH_PRE:
+                # the layer has experts on the CPU: its input comes down with the routing, in the same wait
+                idx_h, xh_pre = _download(idx.int(), x.float())
+            else:
+                idx_h, = _download(idx.int())
         hot = self.slot[l][idx_h] >= 0                         # [T, n]
         parts = torch.empty((T, n, K), dtype=torch.float32, device=dv)
         L = lib()
@@ -2564,9 +3604,18 @@ class Model(object):
             mxf = _qxg.mxf_experts_on(dv, tcx)
             xt = None
             if tcx and ((L.XTILE and _qxg.tensor_cores(dv)) or (L.XWT and _qxg.wmma(dv))):   # the tiled GEMM's tiles
-                tl, tstart = xtiles(pstart, L.XT_BN)
+                # a short read's float product (k_xf_q4k, NVIDIA) in 16-pair tiles, as the card path's compact-auto
+                # (KINDI_QXG_XF_N32) takes them when the read averages at most 16 routes an expert: an agent turn has
+                # 2-3 pairs an expert, so 64-pair tiles were mostly padding. The same bits as the 64-pair tiles.
+                # Longer reads keep 64
+                xbn = L.XT_BN
+                if (L.FACT and gty == 12 and dty == 12 and L.XTILE and _qxg.tensor_cores(dv) and not _qxg.wmma(dv)
+                        and not (L.FRES or L.FR8 or L.FR24) and K % 256 == 0 and Fd % 256 == 0
+                        and T * n <= 16 * m.n_exp and env("KINDI_QXG_XF_N32", L.XF_N32) == "compact-auto"):
+                    xbn = 16
+                tl, tstart = xtiles(pstart, xbn)
                 mats_d, pstart_d, ptok_d, pslot_d, tl_d = _upload(dv, mats, pstart, ptok, pslot, tl)
-                xt = (tl_d, tstart)
+                xt = (tl_d, tstart, xbn)
             else:
                 mats_d, pstart_d, ptok_d, pslot_d = _upload(dv, mats, pstart, ptok, pslot)
             xc = x.contiguous()
@@ -2634,6 +3683,8 @@ class Model(object):
                 else:
                     L.down(d_, st, dty, K, Fd, n, len(uexp), _p(mats_d), _p(pstart_d), _p(ptok_d), _p(pslot_d),
                            _p(hq), _p(hd), _p(parts))
+        if T <= 8 and getattr(self, "_tier_observe", False) and hot.all():
+            self.cpu.observe(l, x.float().cpu().numpy(), idx_h)        # 4A: counts and read-ahead (no CPU work)
         if not hot.all() and os.environ.get("KINDI_QXG_PROMPT_SUM") == "1" and hasattr(self.cpu, "forward_sum"):
             # tracing: the CPU's slots come back summed per token (not the exact slot-order combine)
             out = torch.empty((T, K), dtype=torch.float32, device=dv)
@@ -2646,7 +3697,7 @@ class Model(object):
         if not hot.all() and defer:
             import threading
             import time
-            xh = x.float().cpu().numpy()
+            xh = xh_pre if xh_pre is not None else x.float().cpu().numpy()
             ph = np.zeros((T, n, K), np.float32)
             t0 = time.time()
             # P5: a helper card takes the routed experts with the most picks, up to its share of the cold picks; the
@@ -2674,8 +3725,7 @@ class Model(object):
                         raise r_["err"]
                 self.times["cpu_experts"] += t_cpu
                 with torch.cuda.device(dv):
-                    cold = torch.from_numpy(~skip).to(dv)
-                    parts[cold] = torch.from_numpy(ph[~skip]).to(dv)
+                    _put_rows(parts, ph, ~skip)
                     for r_ in ress:
                         parts.view(T * n, K)[torch.from_numpy(r_["picks"]).to(dv)] = r_["rows"].to(dv)
                     if sides:
@@ -2689,9 +3739,9 @@ class Model(object):
             import time
             t0 = time.time()
             ph = np.zeros((T, n, K), np.float32)
-            self.cpu.forward_parts(l, x.float().cpu().numpy(), idx_h, hot.astype(np.uint8), ph)
-            cold = torch.from_numpy(~hot).to(dv)
-            parts[cold] = torch.from_numpy(ph[~hot]).to(dv)   # only the CPU's rows cross the link
+            self.cpu.forward_parts(l, xh_pre if xh_pre is not None else x.float().cpu().numpy(), idx_h,
+                                   hot.astype(np.uint8), ph)
+            _put_rows(parts, ph, ~hot)                           # only the CPU's rows cross the link
             self.times["cpu_experts"] += time.time() - t0
         out = torch.empty((T, K), dtype=torch.float32, device=dv)
         w = top.float().contiguous()
@@ -2870,7 +3920,16 @@ class Model(object):
                                 and env("KINDI_QXG_INT8_SILU_QUANT", "0") == "1")
         half_input = float_up and float_down and not wm and not (L.FRES or L.FR8 or L.FR24)
         gate_up = env("KINDI_QXG_XF_GATE_UP", "0") if half_input and T >= 32 else "0"
-        compact = env("KINDI_QXG_XF_N32", "0") if half_input else "0"
+        # KINDI_QXG_XF_N32 (1.2 default compact-auto): precise expert tiles of 16 pairs when the prompt averages at
+        # most 16 routes an expert, else the compact 32-pair product; the same bits as the 64-pair tiles. 3090 at
+        # 310 W, fast: read 512 1,869 -> 2,766, 2K 3,153 -> 3,753, 8K 3,418 -> 3,763 tok/s; logits max|d| 0
+        compact = env("KINDI_QXG_XF_N32", L.XF_N32) if half_input else "0"
+        # the fast item KINDI_QXG_STREAM_HALF on the all-hot path too: batches of 1,024+ tokens through the inline fp16
+        # products (_experts_half_layer: header reuse, the SiLU fused into up) on 64-pair tiles
+        fast_half = (half_input and T >= 1024 and _stream_half_on(l, m.L, T, dv)
+                     and env("KINDI_QXG_EXPERT_HALF_LAYER", "0") == "0")
+        if fast_half:
+            compact = "0"
         fuse_width = {"1": 32, "64": 64, "pack64": 64}.get(gate_up)
         if fact and wm and bn == 64 and "KINDI_QXG_XR_BN" not in os.environ:
             # AMD float experts: 32-pair tiles, 16 when the experts have few pairs each (512 tokens: 16 an expert on
@@ -2913,11 +3972,11 @@ class Model(object):
         pf_core.moe_sort(d_, st, ix, T, n, m.n_exp, bn, maxt, pstart, ptok, pslot, tiles, info)
         strips = None
         expert_mats = mats_d
-        half_layer = env("KINDI_QXG_EXPERT_HALF_LAYER", "0")
+        half_layer = "inline-fast" if fast_half else env("KINDI_QXG_EXPERT_HALF_LAYER", "0")
         if half_layer in ("inline-last-half", "inline-last-three-quarters"):
             start = m.L // (2 if half_layer == "inline-last-half" else 4)
             half_layer = "inline" if l >= start else "0"
-        half_layer_modes = ("1", "inline", "inline-residual", "inline-gate-up", "inline-down-only")
+        half_layer_modes = ("1", "inline", "inline-residual", "inline-gate-up", "inline-down-only", "inline-fast")
         precise_strips = (half_input and bn == 64 and not fuse_width and half_layer not in half_layer_modes
                           and env("KINDI_QXG_XF_EXPERT_STRIPS", "0") == "1")
         int8_strips = (prompt_i8 == "both" and up_block == 64 and not wide_pairs
@@ -3049,8 +4108,11 @@ class Model(object):
         precise_up = mode == "inline-down-only"
         precise_down = mode == "inline-gate-up"
         elements = experts * hidden * width if mode == "1" else 0
-        fuse_silu = (mode == "inline" and env("KINDI_QXG_XF_HALF_REUSE_CODES", "0") == "header"
-                     and env("KINDI_QXG_XF_HALF_FUSE_SILU", "0") == "1")
+        reuse = "header" if mode == "inline-fast" else None
+        if mode == "inline-fast":
+            mode = "inline"
+        fuse_silu = (mode == "inline" and (reuse or env("KINDI_QXG_XF_HALF_REUSE_CODES", "0")) == "header"
+                     and (reuse is not None or env("KINDI_QXG_XF_HALF_FUSE_SILU", "0") == "1"))
         activation_bytes = (6 if fuse_silu else 12) * pairs * width
         workspace = 2 * elements + activation_bytes + 4 * pairs * hidden + 6 * tokens * hidden
         if use_residual:
@@ -3100,7 +4162,7 @@ class Model(object):
                 kernels.xf_half_layer(dev, stream, experts, hidden, width, _p(weights), part, _p(tiles), count,
                                       _p(ptok), _p(pslot), routes, packed, _p(inp), _p(target),
                                       gate=_p(gate) if fuse_silu and part == 1 else None,
-                                      activation_residual=residual_ptr)
+                                      activation_residual=residual_ptr, reuse=reuse)
         del projections, target, inp, inp_residual
         down_residual = None
         if fuse_silu:
@@ -3123,7 +4185,7 @@ class Model(object):
         else:
             kernels.xf_half_layer(dev, stream, experts, width, hidden, _p(weights), 2, _p(tiles), count, _p(ptok),
                                   _p(pslot), routes, packed, _p(down_input), _p(parts),
-                                  activation_residual=_p(down_residual) if use_residual else None)
+                                  activation_residual=_p(down_residual) if use_residual else None, reuse=reuse)
         out = torch.empty((tokens, hidden), dtype=torch.float32, device=device)
         kernels.combine(dev, stream, tokens, routes, hidden, _p(top.float().contiguous()), _p(parts), _p(out))
         return out, parts
@@ -3199,19 +4261,38 @@ class Model(object):
         lib().deq(d_, st, ty, _p(raw), len(ids), ne[0], rb, _p(out))
         return out
 
-    def ext_off(self, keep_windows=None):
+    def ext_off(self, keep_windows=None, n=0):
         """the elastic tails' memory back to the driver (a long prompt read is next), and the drafter's window
         buffers and graphs with it (KINDI_QXG_WIN_FREE, 1): the plan gives the layer-major prompt and the drafter's
         windows the same reserve, so they must not be held at once (B51, 3060: the second drafted long prompt read
         with the windows still allocated, 4K 360 / 16K 319 against 400 / 351 plain, peak 11.54 GB). Staged short
-        reads can keep warm graphs when there is enough room. Freed windows are captured before the next decode."""
+        reads can keep warm graphs when there is enough room. Freed windows are captured before the next decode.
+        KINDI_QXG_WIN_FREE=auto (default, 1.2): the windows stay when the card has the layer-major read's memory
+        (and KINDI_QXG_WIN_KEEP_MARGIN_GB, 1.0) beside them. Freeing them cost suffix drafting a capture of every
+        window size (2-8 tokens) after each long read, about 1.7 s a request on a 3090 with Qwen4 (betel12, 12-14:
+        reads of 512 / 4K / 16K tokens at 261 / 1342 / 2549 tok/s against 1952 / 3168 / 3435 plain)."""
         dec = getattr(self, "_dec", None)
         for cc in set(self.cache_of.values()):
             cc.ext_off(dec)
         if keep_windows is None:
-            keep_windows = os.environ.get("KINDI_QXG_WIN_FREE", "1") != "1"
+            mode = os.environ.get("KINDI_QXG_WIN_FREE", "auto")
+            keep_windows = mode == "0" or (mode == "auto" and self._room_for_windows(dec, n))
         if dec is not None and not keep_windows:
             dec.free_windows()
+
+    def _room_for_windows(self, dec, n):
+        """can a long prompt read of n tokens run with the decoder's windows held (KINDI_QXG_WIN_FREE=auto)? One card
+        and the layer-major read: the free memory (the driver's and the allocator's cached blocks) covers that read's
+        buffers (_lm_bytes at n rows) and KINDI_QXG_WIN_KEEP_MARGIN_GB (1.0, the margin _lm_fit keeps before it
+        halves the read's expert batch)"""
+        if dec is None or not getattr(dec, "_wins", None) or len(self.devices) != 1 or self.layer_major is not True:
+            return False
+        dv = self.devices[0]
+        Fd = self.ref.w.t["blk.0.ffn_gate_exps.weight"][2][1]
+        need = self._lm_bytes(getattr(self, "prompt_chunk", 1024), Fd, n)
+        free, _ = torch.cuda.mem_get_info(dv)
+        room = free + torch.cuda.memory_reserved(dv) - torch.cuda.memory_allocated(dv)
+        return room >= need + float(os.environ.get("KINDI_QXG_WIN_KEEP_MARGIN_GB", "1.0")) * 1e9
 
     def logits(self, ids, last_n=None, state=None, tap=None, draft_prefill_retry=False, *, _emit_head=True,
                _draft_prefix=None, _prompt_checkpoints=()):
@@ -3220,15 +4301,30 @@ class Model(object):
         if len(ids) > int(os.environ.get("KINDI_QXG_EXT_PROMPT", "256")):
             keep_windows = False if draft_prefill_retry else None
             if (not draft_prefill_retry and tap is not None and state is not None and state["pos"] + len(ids) <= 4096
-                    and env("KINDI_MTP_STAGE_PROMPT") == "1" and "KINDI_QXG_WIN_FREE" not in os.environ
+                    and env("KINDI_MTP_STAGE_PROMPT") == "1"
+                    and os.environ.get("KINDI_QXG_WIN_FREE", "auto") == "auto"
                     and getattr(getattr(self, "_dec", None), "_wins", None)):
                 dv = self.devices[0]
                 free, _ = torch.cuda.mem_get_info(dv)
                 keep_windows = free + torch.cuda.memory_reserved(dv) - torch.cuda.memory_allocated(dv) >= (2 << 30)
-            self.ext_off(keep_windows)
+            self.ext_off(keep_windows, n=len(ids) + int((state or {}).get("pos", 0)))
+            if os.environ.get("KINDI_QXG_WIN_MEMLOG") == "1":     # (calibration of the card plan)
+                dv = self.devices[0]
+                torch.cuda.synchronize(dv)
+                torch.cuda.reset_peak_memory_stats(dv)
+                self._read_memlog = len(ids)
+                self.log("prompt read of %d tokens at position %d: windows %s, card memory %.2f GB allocated, %.2f GB "
+                         "reserved, %.2f GB free" % (
+                             len(ids), (state or {}).get("pos", 0),
+                             "kept" if getattr(getattr(self, "_dec", None), "_wins", None) else "freed",
+                             torch.cuda.memory_allocated(dv) / 1e9, torch.cuda.memory_reserved(dv) / 1e9,
+                             torch.cuda.mem_get_info(dv)[0] / 1e9))
         st = state
         pc = getattr(self, "prompt_chunk", 0)
-        if st is not None and pc and len(ids) > pc and last_n and last_n <= pc and getattr(self, "layer_major", False) \
+        # (a short read with a copy of the state inside it, an agent's turn: layer by layer too, so the copy costs
+        # one more mixer/attention piece per layer, not a second pass over the experts)
+        if st is not None and pc and (len(ids) > pc or _prompt_checkpoints and len(ids) > 1) and last_n \
+                and last_n <= pc and getattr(self, "layer_major", False) \
                 and len(self.devices) == 1 and len(ids) <= getattr(self, "lm_cap", 1 << 30):
             if getattr(self, "profile", False):
                 _PROFILE.update((PROFILE_DRAFT if tap is not None else PROFILE_PLAIN)[
@@ -3239,10 +4335,16 @@ class Model(object):
                 if getattr(self, "profile", False):
                     _PROFILE.clear()
                     _PROFILE.update(PROFILE_BASE)
+                if getattr(self, "_read_memlog", None):
+                    self.log("prompt read of %d tokens: peak %.2f GB allocated" % (
+                        self._read_memlog, torch.cuda.max_memory_allocated(self.devices[0]) / 1e9))
+                    self._read_memlog = None
                 self._dq = None
                 self._prefetched = None
                 self._prefetch_bank = None
                 self._prefetch_reusable = None
+        if st is not None and tap is None and pc and len(ids) > 64 and last_n and last_n <= 64:
+            pc = self._fit_chunk(pc, len(ids))
         if st is not None and tap is None and pc and len(ids) > pc and last_n and last_n <= pc:
             # a long prompt in the engine's chunks (the memory plan reserves one chunk's buffers), whatever the caller
             # passes; the state carries over, the last chunk's rows are returned
@@ -3268,6 +4370,43 @@ class Model(object):
             st["ids"] = np.asarray((prev + ids)[-ctx:], np.int64)
         return out
 
+    def _fit_chunk(self, pc, n):
+        """the prompt chunk for a read of n tokens on the plain (chunk by chunk) path: pc, or half of it until one
+        chunk's buffers fit in what the card can still give (free memory plus the allocator's unused cache; when
+        that is short, the cache is released, free memory measured again and a tenth plus 32 MB kept spare).
+
+        A chunk's own buffers do not grow with the context: on a K1200 (Qwen4-35B-A3B-TableFree, one card, CPU
+        experts) the read's peak reserved memory was 201 / 287 / 424 MB for chunks of 256 / 512 / 1024 tokens at
+        8K and at 16K alike, about 150 MB plus 267 KB a token (H 2048: 130 bytes per token per unit of H). The
+        decoder's caches do grow with KINDI_QXG_LMAX and are made by the first decode, so at 32K a 4 GB card had
+        about 0.4 GB left and the 1024-token chunk ran out of memory in gdn(). A card with room keeps pc, so its
+        tokens do not change. KINDI_QXG_CHUNK_FIT=0 turns this off."""
+        if os.environ.get("KINDI_QXG_CHUNK_FIT", "1") == "0" or not torch.cuda.is_available():
+            return pc
+        avail = None
+        for dv in self.devices:
+            free, _ = torch.cuda.mem_get_info(dv)
+            a = free + torch.cuda.memory_reserved(dv) - torch.cuda.memory_allocated(dv)
+            avail = a if avail is None else min(avail, a)
+        need = lambda t: 150e6 + 130.0 * H * t                    # noqa: E731
+        t = min(pc, n)
+        if need(t) <= avail:
+            return pc
+        # short of room: give the allocator's unused cache back (at 32K on the K1200, 125 MB of it was too broken up
+        # for a 32 MB block and the 512-token chunk failed in experts() with 0.30 GB counted as left), measure again,
+        # and keep a tenth plus 32 MB spare
+        torch.cuda.empty_cache()
+        avail = min(torch.cuda.mem_get_info(dv)[0] for dv in self.devices)
+        fits = lambda t: need(t) * 1.1 + 32e6 <= avail              # noqa: E731
+        while t > 64 and not fits(t):
+            t //= 2
+        t = max(64, t)
+        if getattr(self, "_fit_logged", None) != t:
+            self._fit_logged = t
+            self.log("prompt chunk %d -> %d tokens: %.2f GB of the card left (one chunk of %d needs about %.2f GB)"
+                     % (pc, t, avail / 1e9, min(pc, n), need(min(pc, n)) / 1e9))
+        return t
+
     def _logits_lm(self, ids, last_n, st, pc, tap=None, draft_prefill_retry=False, draft_prefix=None,
                    prompt_checkpoints=()):
         """the prompt layer by layer (KINDI_QXG_LAYER_MAJOR, phase G): for each layer every chunk of pc tokens runs its
@@ -3277,6 +4416,7 @@ class Model(object):
         does not depend on its batch), then each chunk's combine and write. So the logits have the chunked path's
         bits. tap(l, h) sees each chunk's rows (as the chunked path's calls would)."""
         m = self.ref
+        self._cut = None
         dv = self.devices[0]
         ctx = m.ple_n - 1
         chunks, pos, prev = [], st["pos"], list(st["ids"]) if st["ids"] is not None else None
@@ -3289,13 +4429,29 @@ class Model(object):
         starts = list(range(0, len(ids), pc))
         nominal_chunks = len(starts)
         last_chunk = starts[-1]
-        starts.extend(sorted(prefix - pos for prefix in checkpoints if last_chunk < prefix - pos < len(ids)))
+        # KINDI_FN_CUT (auto: fast mode): an agent turn's one checkpoint inside the last chunk (the copy at the reply
+        # header) taken without splitting the chunk: every product runs on all its rows, and only the recurrent
+        # states (Gated DeltaNet, its convolution, the per-layer embedding's convolution) are kept at the cut. 0: the
+        # chunk is split there (the two-pass read's bits; on in exact mode)
+        cut = None
+        cut_env = os.environ.get("KINDI_FN_CUT", "auto")
+        if ((cut_env == "1" or (cut_env == "auto" and os.environ.get("KINDI_FAST", "1") != "0"))
+                and len(prompt_checkpoints) == 1 and draft_prefix is None and tap is None
+                and len(self.devices) == 1):
+            (cp_pos, cp_state), = checkpoints.items()
+            if last_chunk < cp_pos - pos < len(ids):
+                cut = (cp_pos - pos - last_chunk, cp_state)
+        starts.extend(sorted(prefix - pos for prefix in checkpoints if last_chunk < prefix - pos < len(ids)
+                             and cut is None))
         split_tail = len(starts) > nominal_chunks
         for i, end in zip(starts, starts[1:] + [len(ids)]):
             c = ids[i:end]
             chunks.append((c, pos, None if prev is None else np.asarray(prev, np.int64)))
             if pos in checkpoints:
                 checkpoints[pos]["ids"] = chunks[-1][2]
+            if cut is not None and i == last_chunk:
+                cut[1]["ids"] = np.asarray(((prev if prev is not None else [m.ple_eos] * ctx) + list(c[:cut[0]]))[-ctx:],
+                                           np.int64)
             pos += len(c)
             prev = ((prev if prev is not None else [m.ple_eos] * ctx) + c)[-ctx:]
         # a drafted read (tap: the drafter's head rows) holds the drafter's head and its buffers beside layer-major's,
@@ -3405,6 +4561,7 @@ class Model(object):
                     for ci in range(b0, b1):
                         c, p0, ctx_ids = chunks[ci]
                         st["pos"], st["ids"] = p0, ctx_ids
+                        self._cut = cut if cut is not None and ci == len(chunks) - 1 else None
                         h = hs[ci]
                         if tap is not None:
                             tap(l, h)
@@ -3412,6 +4569,7 @@ class Model(object):
                             h = h + self.ple(l, h, c, st, emb=None if ple_inputs is None else ple_inputs[ci])
                         x, hin, wr = self.mixer(h, "blk.%d.hc_attn" % l)
                         y = self.attn(l, x, st) if (l + 1) % m.interval == 0 else self.gdn(l, x, st)
+                        self._cut = None
                         checkpoint = checkpoints.get(p0 + len(c))
                         if checkpoint is not None:
                             # The next chunk updates the recurrent state in place. Attention rows are append-only.
@@ -3621,7 +4779,8 @@ class GraphDecoder(object):
         # per layer. One card and the in-process CPU experts (kindi.qx_cpu.Experts) only.
         self.passmode = (os.environ.get("KINDI_QXG_PASS", "0") == "1" and len(gm.devices) == 1
                          and gm.cpu is not None and hasattr(gm.cpu, "layer") and not self.coldsum)
-        self.resident_window = (os.environ.get("KINDI_QXG_RESIDENT_WINDOW") == "1" and len(gm.devices) == 1
+        self.resident_window = (os.environ.get("KINDI_QXG_RESIDENT_WINDOW", "1") == "1" and len(gm.devices) == 1
+                                and not getattr(gm, "_windows_dropped", False)
                                 and getattr(gm, "all_on_cards", False) and not _qxg.is_hip() and not self.passmode)
         self.top_h, self.csum, self.csum_h = {}, {}, {}
         nv, dk = m.ssm_heads, m.ssm_state
@@ -3638,7 +4797,7 @@ class GraphDecoder(object):
                     self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd, dt=kvd), z(lmax, m.nkv, m.hd, dt=kvd)
                 if "blk.%d.indexer.k_proj.weight" % l in gm.mat:      # QSA (qwen4exp); qwen35moe has none
                     di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
-                    self.rk[l] = gm.ik_buffer(l, lmax)[:lmax] if getattr(gm, "kv_share", False) else z(lmax, di)
+                    self.rk[l] = gm.ik_buffer(l, lmax)[:lmax] if getattr(gm, "kv_share", False) else z(lmax, di, dt=kvd)
                     self.bk[l] = z(lmax // R.QSA_RATIO, di)
             else:
                 dvv = gm.vec["blk.%d.ssm_norm.weight" % l].numel()
@@ -3667,7 +4826,7 @@ class GraphDecoder(object):
             self.kc[l], self.vc[l] = z(lmax, m.nkv, m.hd, dt=kvd), z(lmax, m.nkv, m.hd, dt=kvd)
             if "blk.%d.indexer.k_proj.weight" % l in gm.mat:
                 di = gm.mat["blk.%d.indexer.k_proj.weight" % l][2]
-                self.rk[l], self.bk[l] = z(lmax, di), z(lmax // R.QSA_RATIO, di)
+                self.rk[l], self.bk[l] = z(lmax, di, dt=kvd), z(lmax // R.QSA_RATIO, di)
             self.idx[l], self.top[l] = z(self.nsel, dt=torch.int32), z(self.nsel)
             self.hotp[l], self.coldp[l] = z(self.nsel, H), z(self.nsel, H)
             self.slotmap[l] = torch.from_numpy(gm.slot[l]).to(dv)
@@ -3713,7 +4872,8 @@ class GraphDecoder(object):
         lib().qsa_update(*_st(key), _p(self.hpos[dv]), _p(key), _p(value), _p(index_key),
                          _p(g.vec[p + "attn_k_norm.weight"]), _p(g.vec[p + "indexer.k_norm.weight"]), _p(g._inv[dv]),
                          m.rope_dim // 2, m.eps, m.nkv, m.hd, self.rk[l].shape[1], R.QSA_RATIO,
-                         _p(self.kc[l]), _p(self.vc[l]), _p(self.rk[l]), _p(self.bk[l]))
+                         _p(self.kc[l]), _p(self.vc[l]), _p(self.rk[l]), _p(self.bk[l]),
+                         kv16=self.kc[l].dtype == torch.float16)
 
     # ------------------------------------------------------------ the draft chain as one graph per accepted count
     def _capture_chain(self, k):
@@ -3975,8 +5135,24 @@ class GraphDecoder(object):
                   _p(g.vec[p + "attn_k_norm.weight"]), _p(g.vec[p + "indexer.q_norm.weight"]),
                   _p(g.vec[p + "indexer.k_norm.weight"]), _p(inv), m.rope_dim // 2, m.eps, nh, nkv, nih, hd, di, ra,
                   nk, nb, self.lmax, _p(self.kc[l]), _p(self.vc[l]), _p(self.rk[l]), _p(self.bk[l]), _p(qo), _p(qi),
-                  _p(sc), _p(sel), _p(ok), _p(part), _p(out))
+                  _p(sc), _p(sel), _p(ok), _p(part), _p(out), kv16=self.kc[l].dtype == torch.float16,
+                  gather=self._kv_gather(T, S, l, dv) if self.kc[l].device.type == "cpu" else None)
         return out
+
+    def _kv_gather(self, T, S, l, dv):
+        """KINDI_QXG_KV_HOST: the card buffers for T tokens' selected K/V rows (shared by the layers: one layer at a
+        time) -> (kg, vg, gid, row16) for Kernels.qsa"""
+        g = getattr(self, "_gath", None)
+        if g is None:
+            g = self._gath = {}
+        if T not in g:
+            kc = self.kc[l]
+            shp = (T * S,) + tuple(kc.shape[1:])
+            kg, vg = torch.empty(shp, dtype=kc.dtype, device=dv), torch.empty(shp, dtype=kc.dtype, device=dv)
+            gid = torch.arange(T * S, dtype=torch.int32, device=dv).view(T, S)
+            g[T] = (kg, vg, gid, kc[0].numel() * kc.element_size() // 16)
+        kg, vg, gid, row16 = g[T]
+        return _p(kg), _p(vg), _p(gid), row16
 
     def _attn_rest(self, l, x, qg, kx, vx, pos):
         """one token's attention after its projections: norms, RoPE, the caches at pos, the QSA selection, the
@@ -3993,10 +5169,10 @@ class GraphDecoder(object):
         v = vx.view(1, nkv, hd)
         pv = pos.view(1)
         q, k = g._rope(q, pv), g._rope(k, pv)
-        self.kc[l].index_copy_(0, pv, k)
-        self.vc[l].index_copy_(0, pv, v)
+        self.kc[l].index_copy_(0, pv, k.to(self.kc[l].dtype))
+        self.vc[l].index_copy_(0, pv, v.to(self.vc[l].dtype))
         sel, ok = self._select(l, x, pos, pv)                  # at most budget + ratio - 1 positions
-        kk, vv = self.kc[l].index_select(0, sel), self.vc[l].index_select(0, sel)
+        kk, vv = self.kc[l].index_select(0, sel).float(), self.vc[l].index_select(0, sel).float()
         rep = nh // nkv
         qr = q.view(nkv, rep, hd)
         s = torch.einsum("grd,sgd->grs", qr, kk) / math.sqrt(hd)
@@ -4015,14 +5191,14 @@ class GraphDecoder(object):
         ra = R.QSA_RATIO
         dev = x.device
         if self._ik is not None:
-            self.rk[l].index_copy_(0, pv, self._ik)
+            self.rk[l].index_copy_(0, pv, self._ik.to(self.rk[l].dtype))
             di = self._ik.shape[1]
             qi = g._rope(rms(self._iq.view(1, -1, di), g.vec[p + "indexer.q_norm.weight"], m.eps), pv)[0]
         else:
-            self.rk[l].index_copy_(0, pv, g.mv(p + "indexer.k_proj.weight", x))
+            self.rk[l].index_copy_(0, pv, g.mv(p + "indexer.k_proj.weight", x).to(self.rk[l].dtype))
             qi = g._index_q(l, x, pv)[0]                               # [heads, d]
         b = torch.div(pos, ra, rounding_mode="floor")
-        pooled = self.rk[l].index_select(0, b * ra + torch.arange(ra, device=dev)).mean(0, keepdim=True)
+        pooled = self.rk[l].index_select(0, b * ra + torch.arange(ra, device=dev)).float().mean(0, keepdim=True)
         bkey = g._rope(rms(pooled, g.vec[p + "indexer.k_norm.weight"], m.eps)[:, None, :], (b * ra).view(1))[:, 0, :]
         self.bk[l].index_copy_(0, b.view(1), bkey)
         nb = self.bk[l].shape[0]
@@ -4060,15 +5236,17 @@ class GraphDecoder(object):
         taps = full[torch.arange(0, full.shape[0], m.ple_n, device=h.device)]
         return gv + F.silu((taps * cw.T).sum(0, keepdim=True))
 
-    def _mixer(self, h, pre, inject=True):
-        """the gated-residual mixer (Model.mixer) with the fused kernels"""
+    def _mixer(self, h, pre, inject=True, hn=None):
+        """the gated-residual mixer (Model.mixer) with the fused kernels (hn: the normed streams, already made by
+        k_write_rms)"""
         g, m = self.g, self.m
         if not self.fused:
             return g.mixer(h, pre, inject)
         L = lib()
         d_, st = _st(h)
-        hn = torch.empty_like(h)
-        L.rms_g(d_, st, _p(h), _p(g.vec[pre + "_norm.weight"]), _p(hn), m.hc, H, m.eps)
+        if hn is None:
+            hn = torch.empty_like(h)
+            L.rms_g(d_, st, _p(h), _p(g.vec[pre + "_norm.weight"]), _p(hn), m.hc, H, m.eps)
         if inject:
             dd, j = g.mv_multi([pre + "_down.weight", pre + "_inject.weight"], hn)
         else:
@@ -4083,8 +5261,15 @@ class GraphDecoder(object):
         L.mix_out(d_, st, _p(u), _p(hn), _p(j), _p(x), _p(wr), m.hc, H, m.hc)
         return x, h, wr
 
-    def _write(self, hin, y, wr, y2=None, sdot=None):
-        """the residual write (Model.write), with an optional second term sigmoid(sdot) * y2 (the shared expert)"""
+    def _write(self, hin, y, wr, y2=None, sdot=None, norm=None):
+        """the residual write (Model.write), with an optional second term sigmoid(sdot) * y2 (the shared expert);
+        norm (a mixer's prefix): also that mixer's normed streams, in the same launch (k_write_rms) -> (out, hn)"""
+        if norm is not None and self.fused:
+            out, hn = torch.empty_like(hin), torch.empty_like(hin)
+            lib().write_rms(*_st(hin), _p(hin), _p(y), _p(y2) if y2 is not None else 0,
+                            _p(sdot) if sdot is not None else 0, _p(wr), _p(out), self.m.hc, H,
+                            _p(self.g.vec[norm + "_norm.weight"]), _p(hn), self.m.eps)
+            return out, hn
         if not self.fused:
             if y2 is not None:
                 y = y + torch.sigmoid(sdot)[:, None] * y2
@@ -4094,21 +5279,27 @@ class GraphDecoder(object):
                     _p(wr), _p(out), self.m.hc, H)
         return out
 
-    def _pre(self, l, h):
+    def _pre(self, l, h, hn=None):
         """layer l up to its routed experts: the mixers, attention or Gated DeltaNet, the router (_pre_a);
         then _pre_b: the card's hot experts and the shared expert"""
-        self._pre_a(l, h)
+        self._pre_a(l, h, hn)
         self._pre_b(l)
 
-    def _pre_a(self, l, h):
+    def _pre_a(self, l, h, hn=None):
+        """(hn: the attention mixer's normed streams of h, from the previous layer's k_write_rms)"""
         g, m = self.g, self.m
         L = lib()
         if l in m.ple_layers:
+            assert hn is None
             h = h + self._ple(l, h)
-        x, hin, wr = self._mixer(h, "blk.%d.hc_attn" % l)
+        x, hin, wr = self._mixer(h, "blk.%d.hc_attn" % l, hn=hn)
         y = self._attn(l, x) if (l + 1) % m.interval == 0 or l == m.L else self._gdn(l, x)
-        h = self._write(hin, y, wr)
-        x, hin, wr = self._mixer(h, "blk.%d.hc_ffn" % l)
+        hn = None
+        if _wrms_on() and self.fused:
+            h, hn = self._write(hin, y, wr, norm="blk.%d.hc_ffn" % l)
+        else:
+            h = self._write(hin, y, wr)
+        x, hin, wr = self._mixer(h, "blk.%d.hc_ffn" % l, hn=hn)
         p = "blk.%d." % l
         if self.fused:
             logit, gs, us = g.mv_multi([p + "ffn_gate_inp.weight", p + "ffn_gate_shexp.weight",
@@ -4143,6 +5334,21 @@ class GraphDecoder(object):
         x = self.x2[l]
         if self.fused:
             gs, us = self._gsus[l]
+            # (the card graphs only: there _pre_b and _post are in one graph, so the second stream joins inside it)
+            shx = _shx_branch() and getattr(self, "_cardg", None) is not None
+            if shx:
+                # the shared expert (SwiGLU, its down product, the gate's dot) on a second stream beside the routed
+                # experts; _post joins it before the residual write. The same kernels on the same inputs (the same
+                # bits); in the card graphs they overlap the routed experts' small launches
+                main = torch.cuda.current_stream(x.device)
+                sides = self.__dict__.setdefault("_shx_side", {})
+                side = sides.get(x.device)
+                if side is None:
+                    side = sides[x.device] = torch.cuda.Stream(x.device)
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    self._shared_expert(l, x, gs, us)
+                self.__dict__.setdefault("_shx_join", {})[l] = side
         # the card's hot experts, picked on the card
         if l in g.hot:
             K, Fd = H, m.w.t[p + "ffn_gate_exps.weight"][2][1]
@@ -4175,17 +5381,42 @@ class GraphDecoder(object):
         if not self.fused:
             gs, us = g.mv(p + "ffn_gate_shexp.weight", x), g.mv(p + "ffn_up_shexp.weight", x)
         if self.fused:
-            hs = torch.empty_like(gs)
-            L.swiglu(*_st(gs), _p(gs), _p(us), _p(hs), gs.numel())
-            self.sh[l] = g.mv(p + "ffn_down_shexp.weight", hs)
-            self.sdot[l] = torch.empty(1, device=x.device)
-            L.dot(*_st(x), _p(x), _p(g.vec[p + "ffn_gate_inp_shexp.weight"]), H, _p(self.sdot[l]))
+            if not shx:
+                self._shared_expert(l, x, gs, us)
         else:
             self.sh[l] = g.mv(p + "ffn_down_shexp.weight", F.silu(gs) * us)
             self.sdot[l] = (x @ g.vec[p + "ffn_gate_inp_shexp.weight"]).view(1)
 
-    def _post(self, l):
+    def _shared_expert(self, l, x, gs, us):
+        g, L, p = self.g, lib(), "blk.%d." % l
+        hs = torch.empty_like(gs)
+        L.swiglu(*_st(gs), _p(gs), _p(us), _p(hs), gs.numel())
+        self.sh[l] = g.mv(p + "ffn_down_shexp.weight", hs)
+        self.sdot[l] = torch.empty(1, device=x.device)
+        L.dot(*_st(x), _p(x), _p(g.vec[p + "ffn_gate_inp_shexp.weight"]), H, _p(self.sdot[l]))
+
+    def _post_norm(self, nxt):
+        """the norm _post(l) may fold in when layer nxt follows in the same graph (k_write_rms): nxt's attention
+        mixer, unless nxt adds its n-gram embedding first"""
+        if nxt is None or not (_wrms_on() and self.fused and not self.coldsum) or nxt in self.m.ple_layers:
+            return None
+        return "blk.%d.hc_attn" % nxt
+
+    def _post(self, l, norm=None):
+        """layer l's combine and residual write; norm (from _post_norm): also the next mixer's normed streams in
+        the same launch -> (h, hn)"""
         dv = self.idx[l].device
+        side = self.__dict__.get("_shx_join", {}).pop(l, None)
+        if side is not None:
+            torch.cuda.current_stream(dv).wait_stream(side)
+        if norm is not None:
+            hin = self.hin2[l]
+            out, hn = torch.empty_like(hin), torch.empty_like(hin)
+            lib().write_rms(*_st(hin), _p(hin), 0, _p(self.sh[l]), _p(self.sdot[l]), _p(self.wr2[l]), _p(out),
+                            self.m.hc, H, _p(self.g.vec[norm + "_norm.weight"]), _p(hn), self.m.eps,
+                            comb=(self.nsel, _p(self.top[l]), _p(self.idx[l]), _p(self.slotmap[l]),
+                                  _p(self.hotp[l]), _p(self.coldp[l])))
+            return out, hn
         out = torch.empty((1, H), dtype=torch.float32, device=dv)
         if self.coldsum:
             lib().combine_hot(*_st(out), self.nsel, H, _p(self.top[l]), _p(self.idx[l]), _p(self.slotmap[l]),
@@ -4218,19 +5449,21 @@ class GraphDecoder(object):
                 s = torch.cuda.Stream(dv)
                 s.wait_stream(torch.cuda.current_stream(dv))
                 with torch.cuda.stream(s):                    # warm-up outside the graph
-                    h = self.hin[layers[0]]
-                    for l in layers:
-                        self._pre(l, h)
-                        h = self._post(l)
+                    h, hn = self.hin[layers[0]], None
+                    for i, l in enumerate(layers):
+                        self._pre(l, h, hn)
+                        norm = self._post_norm(layers[i + 1] if i + 1 < len(layers) else None)
+                        h, hn = self._post(l, norm) if norm else (self._post(l), None)
                 torch.cuda.current_stream(dv).wait_stream(s)
                 pools[dv] = torch.cuda.graph_pool_handle()
                 cap = torch.cuda.Stream(dv)
                 gr = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(gr, pool=pools[dv], stream=cap):
-                    h = self.hin[layers[0]]
-                    for l in layers:
-                        self._pre(l, h)
-                        h = self._post(l)
+                    h, hn = self.hin[layers[0]], None
+                    for i, l in enumerate(layers):
+                        self._pre(l, h, hn)
+                        norm = self._post_norm(layers[i + 1] if i + 1 < len(layers) else None)
+                        h, hn = self._post(l, norm) if norm else (self._post(l), None)
                         self.hout[l] = h
                 self._cardg.append((dv, layers[0], gr))
         dv = g.devices[-1]
@@ -4610,17 +5843,38 @@ class GraphDecoder(object):
         w, ty, rows, cols = g.mat[name]
         T = X.shape[0]
         Y = torch.empty((T, rows), dtype=torch.float32, device=X.device)
-        if lib().tc_on(X.device.index, X.shape[0]):
+        if self._dv8T_ok([name], T, X.device) and lib().dv8i_ok([ty]):
+            lib().dv8iT(*_st(X), _p(w), rows, cols, Q.nbytes(ty, cols), _p(X.contiguous()), T, _p(Y))
+        elif self._dv8T_ok([name], T, X.device):
+            lib().dv8T(*_st(X), ty, _p(w), rows, cols, Q.nbytes(ty, cols), _p(X.contiguous()), T, _p(Y))
+        elif lib().tc_on(X.device.index, X.shape[0]):
             lib().dense_tc(*_st(X), ty, _p(w), rows, cols, Q.nbytes(ty, cols), _p(X.contiguous()), T, _p(Y))
         else:
             lib().dense8T(*_st(X), ty, _p(w), rows, cols, Q.nbytes(ty, cols), _p(X.contiguous()), T, _p(Y))
         return Y
 
+    def _dv8T_ok(self, names, T, device):
+        """the window's products on k_dv8T / k_dv8mT: where the one-token step uses k_dv8 / k_dv8m for every matrix
+        of the list (then each token's rows have the bits of its own step; KINDI_QXG_DV8T=0: the k_dense8T path)"""
+        if os.environ.get("KINDI_QXG_DV8T", "1") == "0" or not 1 <= T <= 8 or lib().tc_on(device.index):
+            return False
+        L = lib()
+        return all(L.dv8_on(self.g.mat[n][1]) and L.dv8_shape_ok(self.g.mat[n][1], self.g.mat[n][3]) for n in names)
+
     def mv_multiT(self, names, X):
         self._prep_multiT(names, X.shape[0], X.device)
         tc = lib().tc_on(X.device.index, X.shape[0])
-        outs, desc, nblocks = self._mvmT[(tuple(names), X.shape[0], X.device, tc)][:3]
-        if tc:
+        dv8 = self._dv8T_ok(names, X.shape[0], X.device)
+        dv8i = dv8 and lib().dv8i and any(self.g.mat[n][1] == Q8R for n in names)
+        ent = self._mvmT[(tuple(names), X.shape[0], X.device, tc, dv8, dv8i)]
+        outs, desc, nblocks = ent[:3]
+        if dv8i:                                     # the one-token step's Q8R members (k_dv8im): k_dv8imT
+            lib().dv8imT(*_st(X), _p(desc), ent[5], nblocks, _p(X.contiguous()), X.shape[0], X.shape[1])
+        if dv8:
+            Xc = X.contiguous()
+            for d_, nm, nb, sm in ent[3]:            # the long Q8R rows on k_dv8mTs, the others on k_dv8mT
+                lib().dv8mT(*_st(X), _p(d_), nm, nb, _p(Xc), X.shape[0], smem=sm)
+        elif tc:
             lib().dense_tcm(*_st(X), _p(desc), len(names), nblocks, _p(X.contiguous()), X.shape[0])
         else:
             lib().dense8mT(*_st(X), _p(desc), len(names), nblocks, _p(X.contiguous()), X.shape[0], X.shape[1])
@@ -4632,18 +5886,49 @@ class GraphDecoder(object):
         g = self.g
         cache = self.__dict__.setdefault("_mvmT", {})
         tc = lib().tc_on(device.index, T)
-        key = (tuple(names), T, device, tc)
+        dv8 = self._dv8T_ok(names, T, device)
+        dv8i = dv8 and lib().dv8i and any(g.mat[n][1] == Q8R for n in names)
+        key = (tuple(names), T, device, tc, dv8, dv8i)
         X = torch.empty(1, device=device)
         if key not in cache:
-            outs, rows8, first = [], [], 0
+            # dv8i: the Q8R members on k_dv8imT (desc, nblocks, count: fields 1, 2, 5), the others in the k_dv8mT /
+            # k_dv8mTs launches below (field 3), as the one-token step splits them
+            outs, rows8, first, ni = [], [], 0, 0
+            grp = {False: ([], 0, 0), True: ([], 0, 0)}     # dv8: the k_dv8mT and k_dv8mTs launches
+            keep = []                                        # (the split rows' partials and counters)
             for n in names:
                 w, ty, rows, cols = g.mat[n]
-                split, rpb = (0, 16) if tc else Kernels.planT(rows, cols, T)
                 y = torch.empty((T, rows), dtype=torch.float32, device=X.device)
                 outs.append(y)
-                rows8 += [w.data_ptr(), y.data_ptr(), Q.nbytes(ty, cols), ty, rows, cols, split, first]
-                first += (rows + rpb - 1) // rpb
-            cache[key] = (outs, torch.tensor(rows8, dtype=torch.int64).to(X.device), first)
+                if dv8i and ty == Q8R:
+                    split, rpb = Kernels.dv8iT_plan(rows, cols)
+                    rows8 += [w.data_ptr(), y.data_ptr(), Q.nbytes(ty, cols), ty, rows, cols, split, first]
+                    first += (rows + rpb - 1) // rpb
+                    ni += 1
+                    continue
+                split, rpb = (Kernels.dv8T_plan(ty, rows, cols, T) if dv8 else (0, 16) if tc
+                              else Kernels.planT(rows, cols, T))
+                if not dv8i:                                # (with dv8i field 1 holds only the k_dv8imT rows)
+                    rows8 += [w.data_ptr(), y.data_ptr(), Q.nbytes(ty, cols), ty, rows, cols, split, first]
+                    first += (rows + rpb - 1) // rpb
+                if dv8:
+                    sm = Kernels.dv8T_smem_ok(ty, rows, cols, T, multi=True)
+                    r8, f, nm = grp[sm]
+                    nb, extra = (rows + rpb - 1) // rpb, []
+                    if sm:                                  # k_dv8mTs rows: 10 fields (split rows' partials, counters)
+                        pc = [0, 0]
+                        if split & 15 > 1:
+                            _, nb, npart, ngroups = Kernels.dv8Ts_split(ty, rows, cols, T)
+                            part = torch.empty(npart, dtype=torch.float32, device=X.device)
+                            cnt = torch.zeros(ngroups, dtype=torch.int32, device=X.device)
+                            keep += [part, cnt]
+                            pc = [part.data_ptr(), cnt.data_ptr()]
+                        extra = pc
+                    grp[sm] = (r8 + [w.data_ptr(), y.data_ptr(), Q.nbytes(ty, cols), ty, rows, cols, split, f] + extra,
+                               f + nb, nm + 1)
+            launches = [(torch.tensor(r8, dtype=torch.int64).to(X.device), nm, f, sm)
+                        for sm, (r8, f, nm) in sorted(grp.items()) if nm]
+            cache[key] = (outs, torch.tensor(rows8, dtype=torch.int64).to(X.device), first, launches, keep, ni)
 
     def _mixerT(self, h, pre, inject=True):
         g, m = self.g, self.m
@@ -4748,13 +6033,24 @@ class GraphDecoder(object):
             hd = torch.empty((n, Fd // L.DN), dtype=torch.float32, device=x.device)
             d_, st = _st(xc)
             buf = g.hot[l]
-            L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
-            L.gate_up_slots(d_, st, gty, K, Fd, n, _p(self.idxT[l]), _p(self.slotmap[l]), _p(buf),
-                            buf.shape[1], _p(xq), _p(xd), _p(hh), tok_nsel=self.nsel)
-            L.quant_dn(d_, st, _p(hh), n * Fd, _p(hq), _p(hd))
-            self._xb[l] = (xq, xd, hh, hq, hd, self.idxT[l], self.hotpT[l], n, self.nsel)
-            L.down_slots(d_, st, gty, dty, K, Fd, n, _p(self.idxT[l]), _p(self.slotmap[l]), _p(buf),
-                         buf.shape[1], _p(hq), _p(hd), _p(self.hotpT[l]))
+            if L.FACT and gty == 12 and dty == 12:
+                # float activations, as the one-token step (_pre_b): every (token, slot) pair on k_gus4f / k_dns4f
+                # with the bits of its own step (a pair's work does not depend on the others)
+                _xh, _xl, xs = L.xsplit(d_, st, _p(xc), T, K)
+                L.gate_up_slots_f(d_, st, K, Fd, n, _p(self.idxT[l]), _p(self.slotmap[l]), _p(buf), buf.shape[1],
+                                  _p(xc), _p(xs), _p(hh), tok_nsel=self.nsel)
+                _hh, _hl, hs = L.xsplit(d_, st, _p(hh), n, Fd)
+                self._xb[l] = ("fact", xc, xs, hh, hs, self.idxT[l], self.hotpT[l], n, self.nsel)
+                L.down_slots_f(d_, st, K, Fd, n, _p(self.idxT[l]), _p(self.slotmap[l]), _p(buf), buf.shape[1],
+                               _p(hh), _p(hs), _p(self.hotpT[l]))
+            else:
+                L.quant256(d_, st, _p(xc), T * K, _p(xq), _p(xd))
+                L.gate_up_slots(d_, st, gty, K, Fd, n, _p(self.idxT[l]), _p(self.slotmap[l]), _p(buf),
+                                buf.shape[1], _p(xq), _p(xd), _p(hh), tok_nsel=self.nsel)
+                L.quant_dn(d_, st, _p(hh), n * Fd, _p(hq), _p(hd))
+                self._xb[l] = (xq, xd, hh, hq, hd, self.idxT[l], self.hotpT[l], n, self.nsel)
+                L.down_slots(d_, st, gty, dty, K, Fd, n, _p(self.idxT[l]), _p(self.slotmap[l]), _p(buf),
+                             buf.shape[1], _p(hq), _p(hd), _p(self.hotpT[l]))
         hs = torch.empty_like(gs)
         L.swiglu(*_st(gs), _p(gs), _p(us), _p(hs), gs.numel())
         self.shT[l] = self.mvT(p + "ffn_down_shexp.weight", hs)
@@ -4779,11 +6075,23 @@ class GraphDecoder(object):
             return g.emb_rows(ids, g.devices[-1], name, min_rows=1)
         return g.ref.w.rows(name, list(ids)).to(g.devices[-1])
 
+    # the windows' views of the shared buffers and the tensors made in their graphs' pool: free_windows drops them all
+    _WINDOW_REFS = ("idxT", "topT", "hotpT", "coldpT", "hin2T", "wr2T", "x2T", "gsusT", "shT", "sdotT", "S_hist",
+                    "conv_hist", "plec_hist", "posw", "hinT", "pleT", "hlastT", "logitsT", "_wpool", "_mvmT")
+
+    def _drop_window_refs(self):
+        """forget the window buffers, graphs and every view of them (1.2: dropping only _wbuf and the graphs left the
+        views (idxT, S_hist, the T-token outputs of _mvmT, ...) holding 0.74 GB on a 3090 with windows of 8, and a
+        12K prompt read after a suffix-drafted reply ran out of card memory at a 16K context)"""
+        self._wbuf = self._wins = self.gwin = None
+        for name in self._WINDOW_REFS:
+            self.__dict__.pop(name, None)
+
     def free_windows(self):
         """the window buffers and graphs back to the driver (captured again on the next window)"""
         if getattr(self, "_wbuf", None) is None and not getattr(self, "_wins", None):
             return
-        self._wbuf = self._wins = self.gwin = None
+        self._drop_window_refs()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
@@ -4811,9 +6119,13 @@ class GraphDecoder(object):
             raise RuntimeError("the multi-token window needs one CUDA card with resident experts or the CPU mailbox")
         dv = g.devices[0]
         if getattr(self, "_wbuf", None) is not None and self.boxT_max < T:   # a longer window: new buffers, new graphs
-            self._wbuf = self._wins = self.gwin = None
+            self._drop_window_refs()
             torch.cuda.empty_cache()
         TW = max(T, getattr(self, "win_max", 4))       # the most tokens a window holds (drafts + 1; 5 at most)
+        memlog = os.environ.get("KINDI_QXG_WIN_MEMLOG") == "1"      # (calibration of the plan's window reserve)
+        if memlog:
+            torch.cuda.synchronize(dv)
+            a0 = torch.cuda.memory_allocated(dv)
         if getattr(self, "_wbuf", None) is None:       # the buffers, made once for TW tokens and shared by all sizes
             z = lambda *s, dt=torch.float32: torch.zeros(s, dtype=dt, device=dv)   # noqa: E731
             wb = self._wbuf = {}
@@ -4925,6 +6237,13 @@ class GraphDecoder(object):
                 self._wins[T] = (gw, self.hlastT, self.logitsT)
         finally:
             self._in_pass = False
+        if memlog:
+            torch.cuda.synchronize(dv)
+            g.log("window T=%d captured (buffers for %d tokens): card memory +%.3f GB, %.2f GB allocated, %.2f GB "
+                  "reserved, %.2f GB peak" % (T, TW, (torch.cuda.memory_allocated(dv) - a0) / 1e9,
+                                             torch.cuda.memory_allocated(dv) / 1e9,
+                                             torch.cuda.memory_reserved(dv) / 1e9,
+                                             torch.cuda.max_memory_allocated(dv) / 1e9))
 
     def window(self, toks):
         """len(toks) tokens at once -> (logits [T, vocab], the streams after the last layer [T, 4 x 2560]); the
@@ -4933,8 +6252,8 @@ class GraphDecoder(object):
         g, m = self.g, self.m
         T = len(toks)
         t_in = time.time()
-        if not 1 <= T <= 5:
-            raise ValueError("a window holds 1 to 5 tokens (k_dense8T)")
+        if not 1 <= T <= 8:
+            raise ValueError("a window holds 1 to 8 tokens (k_dense8T, k_dv8T)")
         if T not in (getattr(self, "_wins", None) or {}):
             self._capture_window(T)
         else:                                         # the graph of this size, and the views of the shared buffers

@@ -22,18 +22,25 @@ _pool = False
 def lib():
     global _lib
     if _lib is None:
+        from kindi import cpu_isa
+        isa = cpu_isa.tier()
         src = open(os.path.join(HERE, "moe_cpu.c"), encoding="utf-8").read()
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
-        tag = hashlib.sha1(src.encode()).hexdigest()[:12]
-        so = os.path.join(cache, "moe_cpu_%s.so" % tag)
+        compat = "".join(open(os.path.join(HERE, h), encoding="utf-8").read() for h in ("avx2_compat.h", "sse_compat.h")
+                         if os.path.exists(os.path.join(HERE, h)))
+        tag = hashlib.sha1((src + compat + " ".join(cpu_isa.cc_flags(isa))).encode()).hexdigest()[:12]
+        so = os.path.join(cache, "moe_cpu_%s%s.so" % (tag, cpu_isa.cache_tag(isa)))
         if not os.path.exists(so):
             c = os.path.join(cache, "moe_cpu_%s.c" % tag)
             open(c, "w").write(src)
-            subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-shared", "-fPIC", "-o", so + ".tmp", c,
-                                   "-lm"])
+            subprocess.check_call(["gcc", "-O3"] + cpu_isa.cc_flags(isa) + (["-DKX_FUSE_OUT=1"] if isa != "avx2" else []) + ["-pthread", "-shared", "-fPIC", "-I", HERE,
+                                                                     "-o", so + ".tmp", c, "-lm"])
             os.replace(so + ".tmp", so)
         _lib = ctypes.CDLL(so)
+        _lib.isa = isa
+        if isa != "avx2":
+            ctypes.c_int.in_dll(_lib, "kx_fast_fma").value = int(os.environ.get("KINDI_CPUX_FASTFMA", "0") == "1")
         V, I, Fl = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
         _lib.moe_pool_init.argtypes = [V, I, I, Fl]
         _lib.moe_pool_init.restype = I

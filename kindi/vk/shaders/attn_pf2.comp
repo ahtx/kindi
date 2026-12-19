@@ -1,0 +1,119 @@
+/* attn_pf2.comp - gated attention of a chunk of n = prm[3] prompt tokens at positions prm[0] + t, tiled: work-group
+   (tile of TQ = QR / REP tokens, KV head g) over the tile's QR query rows (TQ tokens x the REP = NH / NKV Q heads of g).
+   The cached keys and values go through shared memory KC at a time, once for the whole tile: the scores of the 32 rows
+   (each as attn_split.comp computes it: fp32, the head's dims in order), masked past each token's position, then the
+   running max / sum per row (flash-attention style: earlier sums rescaled by exp(old max - new max)), and the output
+   rows, one dim per lane. End: o / l times sigmoid(gate) -> O [t][NH * HD] (as attn_merge.comp). Q: projection rows of
+   ws values (per head [q (HD) | gate (HD)]); Qr: rotated q rows [t][NH][HD]; the caches are fp16 packed in words,
+   [ctx][NKV][HD]. Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and
+   COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define HD 256
+#define KC 32           /* keys per step */
+#define KW4 33          /* 4-word groups per cached row in shared memory (32 + 1: rows start in different banks) */
+#define QW4 65          /* 4-float groups per query row (64 + 1) */
+#define SW4 9           /* 4-score groups per row (KC / 4 + 1) */
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QRB { float Qr[]; };
+layout(std430, binding = 1) readonly buffer KCB { uint Kc[]; };
+layout(std430, binding = 2) readonly buffer VCB { uint Vc[]; };
+layout(std430, binding = 3) readonly buffer PRM { int prm[]; };
+layout(std430, binding = 4) readonly buffer QB { float Q[]; };
+layout(std430, binding = 5) buffer OB { float O[]; };
+layout(push_constant) uniform P { int NH; int NKV; float scale; int ws; } p;
+layout(constant_id = 0) const int QR = 32;     /* query rows per work-group: 32, or 16 where shared memory is 48 KB */
+shared vec4 qs[QR * QW4];
+shared uvec4 kv[KC * KW4];
+shared vec4 sc[QR * SW4];
+shared float mrow[QR], lrow[QR], frow[QR];
+
+void main() {
+    const int g = int(gl_WorkGroupID.y), i = int(gl_LocalInvocationID.x);
+    const int REP = p.NH / p.NKV, TQ = QR / REP, n = prm[3], t0 = int(gl_WorkGroupID.x) * TQ;
+    if (t0 >= n) return;
+    const int pos0 = prm[0];
+    /* query row r: token t0 + r / REP, head g REP + r % REP */
+    for (int e = i; e < QR * HD / 4; e += 256) {
+        const int r = e / (HD / 4), c = e % (HD / 4), t = min(t0 + r / REP, n - 1);
+        const int qo = (t * p.NH + g * REP + r % REP) * HD + 4 * c;
+        qs[r * QW4 + c] = vec4(Qr[qo], Qr[qo + 1], Qr[qo + 2], Qr[qo + 3]) * p.scale;
+    }
+    if (i < QR) { mrow[i] = NEG; lrow[i] = 0.0; }
+    float o[QR];
+    for (int r = 0; r < QR; r++) o[r] = 0.0;
+    const int last = pos0 + min(t0 + TQ, n) - 1;      /* the tile's last position */
+    const int sr = i >> 3, sk = i & 7;                 /* score lane: row sr (< QR), keys sk + 8 m */
+    const int qpos = pos0 + min(t0 + sr / REP, n - 1);
+    barrier();
+    for (int k0 = 0; k0 <= last; k0 += KC) {
+        for (int e = i; e < KC * 32; e += 256) {
+            const int k = e >> 5, c = e & 31, pp = min(k0 + k, last), b = ((pp * p.NKV + g) * HD) / 2 + 4 * c;
+            kv[k * KW4 + c] = uvec4(Kc[b], Kc[b + 1], Kc[b + 2], Kc[b + 3]);
+        }
+        barrier();
+        if (sr < QR) {
+            float acc[KC / 8];
+            for (int m = 0; m < KC / 8; m++) acc[m] = 0.0;
+            for (int c = 0; c < HD / 8; c++) {
+                const vec4 q0 = qs[sr * QW4 + 2 * c], q1 = qs[sr * QW4 + 2 * c + 1];
+                for (int m = 0; m < KC / 8; m++) {
+                    const uvec4 kw = kv[(sk + 8 * m) * KW4 + c];
+                    vec2 kk = unpackHalf2x16(kw.x);
+                    acc[m] += kk.x * q0.x + kk.y * q0.y;
+                    kk = unpackHalf2x16(kw.y);
+                    acc[m] += kk.x * q0.z + kk.y * q0.w;
+                    kk = unpackHalf2x16(kw.z);
+                    acc[m] += kk.x * q1.x + kk.y * q1.y;
+                    kk = unpackHalf2x16(kw.w);
+                    acc[m] += kk.x * q1.z + kk.y * q1.w;
+                }
+            }
+            for (int m = 0; m < KC / 8; m++) {
+                const int k = sk + 8 * m;
+                sc[sr * SW4 + (k >> 2)][k & 3] = k0 + k <= qpos ? acc[m] : NEG;
+            }
+        }
+        barrier();
+        if (i < QR) {
+            float mx = mrow[i];
+            for (int k = 0; k < KC; k++) mx = max(mx, sc[i * SW4 + (k >> 2)][k & 3]);
+            float s = 0.0;
+            for (int k = 0; k < KC; k++) {
+                const float e = exp(sc[i * SW4 + (k >> 2)][k & 3] - mx);
+                sc[i * SW4 + (k >> 2)][k & 3] = e;
+                s += e;
+            }
+            const float f = exp(mrow[i] - mx);
+            frow[i] = f;
+            lrow[i] = lrow[i] * f + s;
+            mrow[i] = mx;
+        }
+        for (int e = i; e < KC * 32; e += 256) {        /* the values over the keys (the scores are in sc) */
+            const int k = e >> 5, c = e & 31, pp = min(k0 + k, last), b = ((pp * p.NKV + g) * HD) / 2 + 4 * c;
+            kv[k * KW4 + c] = uvec4(Vc[b], Vc[b + 1], Vc[b + 2], Vc[b + 3]);
+        }
+        barrier();
+        for (int r = 0; r < QR; r++) o[r] *= frow[r];
+        const int wd = i >> 1, hf = i & 1;               /* this lane's dim i is half hf of word wd */
+        for (int k4 = 0; k4 < KC / 4; k4++) {            /* keys past the tile's last position have zero weight */
+            const float v0 = unpackHalf2x16(kv[(4 * k4) * KW4 + (wd >> 2)][wd & 3])[hf];
+            const float v1 = unpackHalf2x16(kv[(4 * k4 + 1) * KW4 + (wd >> 2)][wd & 3])[hf];
+            const float v2 = unpackHalf2x16(kv[(4 * k4 + 2) * KW4 + (wd >> 2)][wd & 3])[hf];
+            const float v3 = unpackHalf2x16(kv[(4 * k4 + 3) * KW4 + (wd >> 2)][wd & 3])[hf];
+            for (int r = 0; r < QR; r++) {
+                const vec4 w4 = sc[r * SW4 + k4];
+                o[r] += w4.x * v0;
+                o[r] += w4.y * v1;
+                o[r] += w4.z * v2;
+                o[r] += w4.w * v3;
+            }
+        }
+        barrier();
+    }
+    for (int r = 0; r < QR; r++) {
+        const int t = t0 + r / REP, h = g * REP + r % REP;
+        if (t < n) O[(t * p.NH + h) * HD + i] = o[r] / lrow[r] * ksig(Q[t * p.ws + h * 2 * HD + HD + i]);
+    }
+}

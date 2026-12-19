@@ -1,0 +1,159 @@
+/* hq2.comp - hq.comp (the rotation of a block of HB values, then the int8 quantization of its 256-value blocks) with
+   the values in registers: lane i holds the VPT = HB / 256 consecutive values i VPT .. i VPT + VPT - 1. The butterfly
+   stages run inside the lane (h < VPT), across lanes of a subgroup by shuffles, and across subgroups through shared
+   memory; every stage does the same additions as hq.comp, so the results are the same bits. Each 256-value block is
+   NT = 256 / VPT lanes: its absolute max and the integer sums of its two halves reduce across those lanes (shuffles,
+   or subgroup sums and shared memory when the block is wider than a subgroup), all blocks at once.
+   MODE (specialization constant) fuses the step that makes the row: 0 none (x is the row); 1 the rms norm of rms.comp
+   (x = h, aux = the norm weight; also writes the normed row to xf, same bits as rms.comp); 2 swiglu.comp (x = gu rows
+   [gate | up] of 2 n values); 3 vperm.comp (x = the DeltaNet output in the engine's head order; push nv, nk).
+   Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) readonly buffer SB { float sg[]; };
+layout(std430, binding = 2) buffer XQ { uint xq[]; };
+layout(std430, binding = 3) buffer XS { float xs[]; };
+layout(std430, binding = 4) buffer XM { int xm[]; };
+layout(std430, binding = 5) readonly buffer PRM { int prm[]; };       /* BATCH: n = prm[3] rows */
+layout(std430, binding = 6) readonly buffer AUX { float aux[]; };
+layout(std430, binding = 7) buffer XF { float xf[]; };
+layout(push_constant) uniform P { int HB; float eps; int nv; int nk; } p;
+layout(constant_id = 0) const int MODE = 0;
+shared float v[4096];
+shared float pmax[256];
+shared int psum[256];
+shared int sq[512];
+shared float rred[256];
+
+/* the max of m over the gs lanes (a power of 2) of the lane's group */
+float group_max(float m, uint i, uint gs) {
+    if (gs <= gl_SubgroupSize) {
+        for (uint d = 1u; d < gs; d <<= 1) m = max(m, subgroupShuffleXor(m, d));
+        return m;
+    }
+    m = subgroupMax(m);
+    if (subgroupElect()) pmax[gl_SubgroupID] = m;
+    barrier();
+    const uint s0 = (i & ~(gs - 1u)) / gl_SubgroupSize;
+    m = pmax[s0];
+    for (uint s = 1u; s < gs / gl_SubgroupSize; s++) m = max(m, pmax[s0 + s]);
+    return m;
+}
+/* the integer sum of s over the gs lanes of the lane's group (exact in any order) */
+int group_sum(int s, uint i, uint gs) {
+    if (gs <= gl_SubgroupSize) {
+        for (uint d = 1u; d < gs; d <<= 1) s += subgroupShuffleXor(s, d);
+        return s;
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) psum[gl_SubgroupID] = s;
+    barrier();
+    const uint s0 = (i & ~(gs - 1u)) / gl_SubgroupSize;
+    int t = 0;
+    for (uint k = 0u; k < gs / gl_SubgroupSize; k++) t += psum[s0 + k];
+    return t;
+}
+
+void main() {
+    const int blk = int(gl_WorkGroupID.x), HB = p.HB, sb = blk * HB;
+    const uint i = gl_LocalInvocationID.x;
+    const int base = int(gl_WorkGroupID.y) * int(sg.length()) + sb;      /* row y of rows as long as the sign vector */
+#ifdef BATCH
+    if (int(gl_WorkGroupID.y) >= prm[3]) return;
+#endif
+    const int VPT = HB / 256, e0 = int(i) * VPT, N = int(sg.length()), row = int(gl_WorkGroupID.y);
+    float a[16];
+    if (MODE == 1) {        /* rms.comp: lane i sums i, i + 256, .. in order, then the same tree */
+        const int o = row * N;
+        float ss = 0.0;
+        for (int e = int(i); e < N; e += 256) ss += x[o + e] * x[o + e];
+        rred[i] = ss;
+        barrier();
+        for (int st = 128; st > 0; st >>= 1) {
+            if (int(i) < st) rred[i] += rred[i + uint(st)];
+            barrier();
+        }
+        const float rs = inversesqrt(rred[0] / float(N) + p.eps);
+        for (int k = 0; k < VPT; k++) {
+            const float xv = x[base + e0 + k] * rs * aux[sb + e0 + k];
+            xf[base + e0 + k] = xv;
+            a[k] = xv * sg[sb + e0 + k];
+        }
+    } else if (MODE == 2) {     /* swiglu.comp */
+        for (int k = 0; k < VPT; k++) {
+            const int e = sb + e0 + k;
+            a[k] = silu(x[2 * row * N + e]) * x[2 * row * N + N + e] * sg[e];
+        }
+    } else if (MODE == 3) {     /* vperm.comp: element e = head grp, dim hd <- head grp / rep + nk (grp % rep) */
+        const int HK = N / p.nv, rep = p.nv / p.nk;
+        for (int k = 0; k < VPT; k++) {
+            const int e = sb + e0 + k, hd = e % HK, grp = e / HK;
+            a[k] = x[row * N + hd + HK * (grp / rep + p.nk * (grp % rep))] * sg[e];
+        }
+    } else {
+        for (int k = 0; k < VPT; k++) a[k] = x[base + e0 + k] * sg[sb + e0 + k];
+    }
+    for (int h = 1; h < VPT; h <<= 1)
+        for (int k = 0; k < VPT; k++)
+            if ((k & h) == 0) {
+                const float va = a[k], vb = a[k + h];
+                a[k] = va + vb;
+                a[k + h] = va - vb;
+            }
+    for (int h = VPT; h < HB; h <<= 1) {
+        const uint dt = uint(h / VPT);
+        const bool up = (i & dt) != 0u;         /* this lane holds the second element of each pair */
+        if (dt < gl_SubgroupSize) {
+            for (int k = 0; k < VPT; k++) {
+                const float o = subgroupShuffleXor(a[k], dt);
+                a[k] = up ? o - a[k] : a[k] + o;
+            }
+        } else {
+            barrier();
+            for (int k = 0; k < VPT; k++) v[e0 + k] = a[k];
+            barrier();
+            const int o0 = int(i ^ dt) * VPT;
+            for (int k = 0; k < VPT; k++) {
+                const float o = v[o0 + k];
+                a[k] = up ? o - a[k] : a[k] + o;
+            }
+        }
+    }
+    const float sc = inversesqrt(float(HB));
+    float m = 0.0;
+    for (int k = 0; k < VPT; k++) {
+        a[k] *= sc;
+        m = max(m, abs(a[k]));
+    }
+    const uint NT = uint(256 / VPT);
+    const float amax = group_max(m, i, NT);
+    const float id = amax != 0.0 ? 127.0 / amax : 0.0;
+    int q[16];
+    int s = 0;
+    for (int k = 0; k < VPT; k++) {
+        q[k] = clamp(int(roundEven(a[k] * id)), -127, 127);
+        s += q[k];
+    }
+    const int b = (base >> 8) + e0 / 256;                /* the lane's 256-value block */
+    if ((i & (NT - 1u)) == 0u) xs[b] = f2h2f(amax / 127.0);
+    const int hs = group_sum(s, i, NT / 2u);              /* the lane's 128-value half (NT >= 16) */
+    if ((i & (NT / 2u - 1u)) == 0u) xm[(base + e0) >> 7] = hs;
+    if (VPT >= 4) {
+        for (int w = 0; w < VPT / 4; w++)
+            xq[(base + e0) / 4 + w] = uint(q[4 * w] & 255) | (uint(q[4 * w + 1] & 255) << 8) |
+                                      (uint(q[4 * w + 2] & 255) << 16) | (uint(q[4 * w + 3] & 255) << 24);
+    } else {        /* fewer than 4 values a lane (HB 256 or 512): pack through shared memory */
+        barrier();
+        for (int k = 0; k < VPT; k++) sq[e0 + k] = q[k];
+        barrier();
+        if (i < uint(HB / 4))
+            xq[(base >> 2) + int(i)] = uint(sq[4 * i] & 255) | (uint(sq[4 * i + 1] & 255) << 8) |
+                                       (uint(sq[4 * i + 2] & 255) << 16) | (uint(sq[4 * i + 3] & 255) << 24);
+    }
+}

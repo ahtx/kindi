@@ -36,3 +36,69 @@ def cuda_include():
         if os.path.isfile(os.path.join(inc, "cuda_runtime.h")):
             return inc
     return _wheel_include() or cands[-1]
+
+
+def _cuda_h_version(inc):
+    """CUDA_VERSION of inc/cuda.h (for example 10020), or None"""
+    import re
+    try:
+        with open(os.path.join(inc, "cuda.h"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r"#define\s+CUDA_VERSION\s+(\d+)", f.read())
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def matching_include(nvrtc_version, cupy_root=None):
+    """the include folder of a CUDA toolkit whose cuda.h is the version of NVRTC ((major, minor)), or None. CuPy takes
+    its headers from CUDA_PATH or the nvcc on PATH, which need not be the toolkit of its NVRTC: CuPy 9.6 (NVRTC 10.2)
+    with a CUDA 11.8 nvcc on PATH read the 11.8 cuda_fp16.h, which does not compile with NVRTC 10.2 ("cannot overload
+    functions distinguished by return type alone"; tesla-k80, Tesla K80, 2026-12-16). Searched: CUDA_PATH, CuPy's
+    root, /usr/local/cuda-M.m, /usr/local/cuda."""
+    want = nvrtc_version[0] * 1000 + nvrtc_version[1] * 10
+    roots = [os.environ.get("CUDA_PATH"), cupy_root, "/usr/local/cuda-%d.%d" % tuple(nvrtc_version[:2]), "/usr/local/cuda"]
+    for r in roots:
+        if r and _cuda_h_version(os.path.join(r, "include")) == want:
+            return os.path.join(r, "include")
+    return None
+
+
+_dll_handles = {}      # folder -> os.add_dll_directory handle (kept: closing one takes its folder off the search path)
+
+
+def add_dll_dir(path):
+    """os.add_dll_directory(path) once (Windows; elsewhere nothing). True when the folder is on the search path."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory") or not os.path.isdir(path):
+        return False
+    key = os.path.normcase(os.path.abspath(path))
+    if key not in _dll_handles:
+        try:
+            _dll_handles[key] = os.add_dll_directory(path)
+        except OSError:
+            return False
+    return True
+
+
+def win_dll_dirs():
+    """Windows: put the DLL folders of the CUDA 12 pip wheels (site-packages/nvidia/*/bin) and the cuBLAS that Kindi
+    downloads for Nemotron E4B (kindi.wincublas.bin_dir) on the DLL search path, once. CuPy 13 searches only
+    CUDA_PATH/bin and its own wheel folder, and Python 3.8+ ignores PATH for the DLLs an extension module loads, so
+    cuBLAS from nvidia-cublas-cu12 was not found ("DLL load failed while importing cublas"). Returns the folders on
+    the path; elsewhere an empty list."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return []
+    import importlib.util
+    try:
+        spec = importlib.util.find_spec("nvidia")     # a namespace package (no __init__): nothing is imported
+    except (ImportError, ValueError):
+        spec = None
+    cands = []
+    for root in list(getattr(spec, "submodule_search_locations", None) or []):
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        cands += [os.path.join(root, n, "bin") for n in names]
+    from .wincublas import bin_dir
+    cands.append(bin_dir())
+    return [c for c in cands if os.path.isdir(c) and add_dll_dir(c)]

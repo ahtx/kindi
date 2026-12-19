@@ -1,0 +1,64 @@
+/* gdn_scan.comp - the Gated DeltaNet state steps of a chunk of n = prm[3] tokens, column-parallel: the columns of a
+   head's state S [DK][DV] evolve independently given q, k, beta and the decay, so a work-group of 64 lanes keeps 16
+   columns of one V head, four lanes per column (32 rows each, in registers). Per token: S *= exp(g); mem = S^T k;
+   S += k (beta (v - mem))^T; o = S^T q (the raw output, before the gated norm) -> OR [t][NV][DV]. The four lanes of a
+   column add up through a subgroup cluster (or shared memory with -DNOSUB). QK, BG: gdn_qk.comp; X: conv output rows
+   (v at 2 NK DK). Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and
+   COMMERCIAL-LICENSE.md. */
+#version 450
+#ifndef NOSUB
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+#define DK 128
+#define DV 128
+#define RL 32
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer XB { float X[]; };
+layout(std430, binding = 1) readonly buffer QKB { vec4 QK[]; };
+layout(std430, binding = 2) readonly buffer BGB { vec2 BG[]; };
+layout(std430, binding = 3) buffer SB { float S[]; };
+layout(std430, binding = 4) buffer OB { float OR[]; };
+layout(std430, binding = 5) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform Q { int NK; int NV; } p;
+#ifdef NOSUB
+shared float red[64];
+float sum4(float x, uint lid) {
+    red[lid] = x;
+    barrier();
+    const uint b = lid & ~3u;
+    const float s = (red[b] + red[b + 1u]) + (red[b + 2u] + red[b + 3u]);
+    barrier();
+    return s;
+}
+#else
+float sum4(float x, uint lid) { return subgroupClusteredAdd(x, 4); }
+#endif
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const int rg = int(lid & 3u), j = int(gl_WorkGroupID.x) * 16 + int(lid >> 2), hv = int(gl_WorkGroupID.y);
+    const int hk = hv % p.NK, n = prm[3], xstr = 2 * p.NK * DK + p.NV * DV;
+    float s[RL];
+    for (int r = 0; r < RL; r++) s[r] = S[hv * DK * DV + (RL * rg + r) * DV + j];
+    for (int t = 0; t < n; t++) {
+        const int qb = ((t * p.NK + hk) * 2) * (DK / 4) + rg * (RL / 4), kb = qb + DK / 4;
+        const vec2 bg = BG[t * p.NV + hv];
+        const float vj = X[t * xstr + 2 * p.NK * DK + hv * DV + j];
+        float m = 0.0;
+        for (int r4 = 0; r4 < RL / 4; r4++) {
+            const vec4 k = QK[kb + r4];
+            s[4 * r4] *= bg.y; s[4 * r4 + 1] *= bg.y; s[4 * r4 + 2] *= bg.y; s[4 * r4 + 3] *= bg.y;
+            m += s[4 * r4] * k.x + s[4 * r4 + 1] * k.y + s[4 * r4 + 2] * k.z + s[4 * r4 + 3] * k.w;
+        }
+        const float delta = (vj - sum4(m, lid)) * bg.x;
+        float o = 0.0;
+        for (int r4 = 0; r4 < RL / 4; r4++) {
+            const vec4 k = QK[kb + r4], q = QK[qb + r4];
+            s[4 * r4] += k.x * delta; s[4 * r4 + 1] += k.y * delta; s[4 * r4 + 2] += k.z * delta; s[4 * r4 + 3] += k.w * delta;
+            o += s[4 * r4] * q.x + s[4 * r4 + 1] * q.y + s[4 * r4 + 2] * q.z + s[4 * r4 + 3] * q.w;
+        }
+        o = sum4(o, lid);
+        if (rg == 0) OR[(t * p.NV + hv) * DV + j] = o;
+    }
+    for (int r = 0; r < RL; r++) S[hv * DK * DV + (RL * rg + r) * DV + j] = s[r];
+}

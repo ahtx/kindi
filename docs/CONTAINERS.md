@@ -10,7 +10,7 @@ You start a container, and it gets the model, builds the pack once and starts th
 | `ghcr.io/ahtx/kindi:rocm7` | AMD RDNA 3.5 graphics (ROCm 7 in the image; tested: Radeon 840M, Radeon 8060S) |
 
 `cuda`, `rocm6`, `rocm7` and `latest` move to each new release. To keep one release, use the version tag, for
-example `ghcr.io/ahtx/kindi:1.1.6-cuda`. Each release tag points to an image that passed `kindi verify` (the
+example `ghcr.io/ahtx/kindi:1.2.0-cuda`. Each release tag points to an image that passed `kindi verify` (the
 token-for-token check against llama.cpp) on a real card before it was published. Kindi 0.6.0: `0.6.0-cuda` on NVIDIA GeForce RTX 3080; `0.6.0-rocm6` on AMD Radeon Graphics (with HSA_OVERRIDE_GFX_VERSION=11.0.2); `0.6.0-rocm7` on AMD Radeon 780M Graphics (RDNA3, run with HSA_OVERRIDE_GFX_VERSION=11.0.2).
 
 The images are the same as the ones that the [one-command installer](INSTALL.md) builds. The installer also selects
@@ -23,6 +23,7 @@ The cuda image has two paths, and the entry point selects one for each model. Th
 |---|---|---|---|
 | CuPy | Python 3.6, CuPy 9.6, NVRTC 10.2 | Bonsai, Nanbeige, Inkling, Lightning and the other CuPy engines | Kepler and newer, driver 470 or newer |
 | qwen | Python 3.11 and PyTorch 2.6.0 for CUDA 12.4, NVRTC 12.4 | Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-27B dense | Pascal (sm_60) to Hopper (sm_90), a driver for CUDA 12 (525 or newer) |
+| qwen, `cuda118` image | Python 3.11, PyTorch 2.6.0 and CuPy for CUDA 11.8 | the same models and the dense families | Maxwell (sm_50) to Hopper, the 470 driver or newer |
 
 Give a qwen model as a GGUF file in the volume (`KINDI_MODEL=/data/models/<file>.gguf`). The entry point reads the GGUF or the pack and starts the qwen path. It stops with one line that names the reason if the driver or a card cannot run it: a 470 driver, a Kepler or Maxwell card, or an RTX 50 card (sm_120; the CUDA 12.4 build has no kernels for it). Use `install.sh --model flashnext`, `--model a3b` or `--model ornith` on those hosts. Each path logs one line that names its NVRTC, for example `CuPy path: Python 3.6, CuPy; NVRTC 10.2 ...` or `qwen path: Python 3.11, PyTorch; NVRTC 12.4 ...`. The images do not run DeepSeek V4.1 Flash. Its installer sets it up natively. See [QWEN27B-DENSE.md](QWEN27B-DENSE.md) for the 27B. See [DOCKER.md](DOCKER.md).
 

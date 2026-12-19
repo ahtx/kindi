@@ -10,14 +10,21 @@ layout(std430, binding = 1) readonly buffer SB { float sg[]; };
 layout(std430, binding = 2) buffer XQ { uint xq[]; };
 layout(std430, binding = 3) buffer XS { float xs[]; };
 layout(std430, binding = 4) buffer XM { int xm[]; };
+#ifdef BATCH
+layout(std430, binding = 5) readonly buffer PRM { int prm[]; };
+#endif
 layout(push_constant) uniform P { int HB; } p;
 shared float v[4096];
 shared float red[256];
 shared int sq[256];
 
 void main() {
-    const int blk = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x), HB = p.HB, base = blk * HB;
-    for (int e = i; e < HB; e += 256) v[e] = x[base + e] * sg[base + e];
+    const int blk = int(gl_WorkGroupID.x), i = int(gl_LocalInvocationID.x), HB = p.HB, sb = blk * HB;
+    const int base = int(gl_WorkGroupID.y) * int(sg.length()) + sb;      /* row y of rows as long as the sign vector */
+#ifdef BATCH
+    if (int(gl_WorkGroupID.y) >= prm[3]) return;
+#endif
+    for (int e = i; e < HB; e += 256) v[e] = x[base + e] * sg[sb + e];
     barrier();
     for (int h = 1; h < HB; h <<= 1) {
         for (int q = i; q < HB / 2; q += 256) {

@@ -14,21 +14,25 @@ layout(std430, binding = 4) readonly buffer PRM { int prm[]; };
 layout(std430, binding = 5) buffer QR { float Qr[]; };
 layout(std430, binding = 6) buffer KC { uint Kc[]; };
 layout(std430, binding = 7) buffer VC { uint Vc[]; };
-layout(push_constant) uniform P { int koff; int voff; int NH; int NKV; int RD; float eps; } p;
+layout(push_constant) uniform P { int koff; int voff; int NH; int NKV; int RD; float eps; int ws; } p;
 shared float vv[HD], red[128];
 
 void main() {
-    const int u = int(gl_WorkGroupID.x), l = int(gl_LocalInvocationID.x), pos = prm[0];
+    const int u = int(gl_WorkGroupID.x), l = int(gl_LocalInvocationID.x), t = int(gl_WorkGroupID.y), pos = prm[0] + t;
+#ifdef BATCH
+    if (t >= prm[3]) return;
+#endif
+    const int qo = t * p.ws, ro = t * p.NH * HD;       /* token row t (batched prompts; 0 in decode) */
     if (u >= p.NH + p.NKV) {
         const int g = u - p.NH - p.NKV;
-        const float a = Q[p.voff + g * HD + 2 * l], b = Q[p.voff + g * HD + 2 * l + 1];
+        const float a = Q[qo + p.voff + g * HD + 2 * l], b = Q[qo + p.voff + g * HD + 2 * l + 1];
         Vc[((pos * p.NKV + g) * HD) / 2 + l] = packHalf2x16(vec2(a, b));
         return;
     }
     const bool isk = u >= p.NH;
     const int g = isk ? u - p.NH : u;
     const int src = isk ? p.koff + g * HD : g * 2 * HD;
-    const float x0 = Q[src + 2 * l], x1 = Q[src + 2 * l + 1];
+    const float x0 = Q[qo + src + 2 * l], x1 = Q[qo + src + 2 * l + 1];
     red[l] = x0 * x0 + x1 * x1;
     barrier();
     for (int s = 64; s > 0; s >>= 1) {
@@ -52,5 +56,5 @@ void main() {
         }
     }
     if (isk) Kc[((pos * p.NKV + g) * HD) / 2 + l] = packHalf2x16(vec2(o[0], o[1]));
-    else { Qr[g * HD + 2 * l] = o[0]; Qr[g * HD + 2 * l + 1] = o[1]; }
+    else { Qr[ro + g * HD + 2 * l] = o[0]; Qr[ro + g * HD + 2 * l + 1] = o[1]; }
 }

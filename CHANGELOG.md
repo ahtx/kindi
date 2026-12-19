@@ -1,5 +1,123 @@
 # Changelog
 
+## 1.2.0 (2026-12-19)
+
+Each comparison with llama.cpp uses the same card, model file and context for both engines. One request runs at a
+time. [docs/SPEED-1.2.md](docs/SPEED-1.2.md) gives the conditions and the test systems.
+
+- Fast mode is the default for every model file. Before, a file without a reference in Kindi used the exact path
+  until it passed `kindi verify` on the computer. Now it uses the fast paths, and the log tells you. `KINDI_FAST=0`
+  selects the exact path. `kindi verify` checks the exact path.
+- Qwen4-35B-A3B reads and writes faster on NVIDIA cards (tokens/s, prompts of 4,096 and 16,384 tokens; write after a
+  short prompt and after 16,384 tokens):
+
+  | Card | Kindi read | llama.cpp read | Kindi write | llama.cpp write |
+  |---|---|---|---|---|
+  | RTX 3090 24 GB, 350 W | - / 4,338 | - / 3,800 | 127 / 122 | 123 / 116 |
+  | RTX 3060 12 GB, 170 W | - / 1,559 | - / 331 | | |
+
+- Qwen4-35B-A3B writes up to 1.2 times faster on edit requests on an RTX 3090. Kindi drafts by default. The reply
+  stays the same.
+- Qwen4-35B-A3B runs on the Quadro M4000 8 GB. The experts that do not fit on the card stay in the RAM. Tokens/s:
+
+  | Measure | Kindi | llama.cpp |
+  |---|---|---|
+  | Read, prompts of 4,096 and 16,384 tokens | 174 / 156 | 70 / 65 |
+  | Read, prompt of 256,044 tokens (context 262,144) | 62.6 | 25.2 |
+  | Write after a short prompt and after 4,096 tokens | 18.2 / 16.4 | 14.2 / 13.7 |
+
+  We also ran a benchmark of agent tasks twice on each engine. The pass rate was on par with llama.cpp. Kindi used
+  about 25% less time per task.
+- When the context does not fit in the card memory, Qwen4-35B-A3B keeps the attention cache in RAM. Kindi makes the
+  context smaller only when the RAM is not sufficient.
+- When the RAM is smaller than the experts of Qwen4-35B-A3B, Kindi keeps the experts that it uses most in RAM. It
+  reads the other experts from the disk. An RTX 3090 with 10 GiB of RAM for the experts writes 49.0 tokens/s. With the
+  page cache, it writes 30.7 tokens/s. The tokens are the same. Kindi has a usage profile for Qwen4-35B-A3B, and it
+  learns from the requests that it serves.
+- Some computers do not let Kindi lock the model file in memory. Qwen4-35B-A3B on a 12 GB card in such a computer
+  now also gets the fast prompt and decode settings.
+- Dense models read and write faster than llama.cpp on an RTX 3080 10 GB at 190 W. Tokens/s at prompts of 512,
+  4,096 and 16,384 tokens (Gemma 2: 512, 4,096 and 8,192 at a context of 8,192; Phi-3: 512 and 3,000):
+
+  | Model (Q4_K_M) | Kindi read | llama.cpp read | Kindi write | llama.cpp write |
+  |---|---|---|---|---|
+  | Qwen3 8B | 1,954 / 2,702 / 2,568 | 1,002 / 1,289 / 1,191 | 109.9 / 101.4 / 82.1 | 92.2 / 86.5 / 71.2 |
+  | Llama 3.1 8B | 1,712 / 2,681 / 2,667 | 1,187 / 1,425 / 1,302 | 120.4 / 111.6 / 90.1 | 96.4 / 90.9 / 75.9 |
+  | Qwen2.5 7B | 2,315 / 3,053 / 2,903 | 1,911 / 2,156 / 1,909 | 106.0 / 102.9 / 94.0 | 99.1 / 96.7 / 87.5 |
+  | Mistral 7B v0.3 | 2,016 / 2,803 / 2,668 | 1,176 / 1,413 / 1,284 | 127.8 / 118.4 / 93.4 | 110.2 / 103.2 / 84.0 |
+  | Gemma 2 9B | 1,535 / 1,447 / 1,205 | 357 / 348 / 560 | 76.9 / 68.9 / 65.1 | 68.2 / 61.3 / 57.5 |
+  | Gemma 3 4B | 3,491 / 4,009 / 4,032 | 688 / 1,891 / 2,861 | 161.1 / 156.8 / 147.9 | 109.2 / 106.2 / 101.6 |
+  | Phi-3 mini 4K | 3,043 / 4,505 | 543 / 699 | 196.7 / 156.9 | 160.2 / 127.2 |
+
+  Each model passes Kindi's logit check against llama.cpp up to 16,000 tokens of prompt (Gemma 2: 8,000; Phi-3:
+  4,000).
+- DeepSeek-R1-Distill-Qwen-14B runs on Kindi, and it agrees with the llama.cpp reference up to 16,000 tokens of
+  prompt. A Qwen2 K-quant file that is too large for one card now uses the K-quant engine, which splits the layers
+  over the cards. Before, such a file ran out of memory on a 10 GB card. On two RTX 3080 10 GB cards at 190 W, with
+  the same two cards for llama.cpp (Q4_K_M, tokens/s at prompts of 512, 4,096 and 16,384 tokens):
+
+  | Model (Q4_K_M) | Kindi read | llama.cpp read | Kindi write | llama.cpp write |
+  |---|---|---|---|---|
+  | DeepSeek-R1-Distill-Qwen-14B | 1,202 / 2,052 / 2,159 | 633 / 978 / 944 | 69.3 / 65.3 / 54.4 | 60.6 / 57.2 / 48.3 |
+
+- Gemma 2 9B starts with a 16,384-token context on a 10 GB card. By default, Kindi refuses a request that is longer
+  than the context that the model was trained for. llama.cpp does the same.
+- On a GeForce GTX 1080 at 100 W, Qwen3 8B Q4_K_M writes 36.3 tokens/s. llama.cpp writes 28.4 tokens/s.
+- The Vulkan engine is faster. Tokens/s on an AMD Radeon 780M, with the same files for both engines (llama.cpp
+  Vulkan, flash attention on). Read at prompts of 512 and 4,096 tokens; write after them:
+
+  | Model | Kindi read | llama.cpp read | Kindi write | llama.cpp write |
+  |---|---|---|---|---|
+  | Ternary Bonsai 2 2B | 1,581 / 1,389 | 908 / 881 | 128.4 / 87.5 | 85.7 / 70.9 |
+  | Ternary Bonsai 2 4B | 644 / 566 | 334 / 332 | 52.5 / 40.9 | 34.1 / 31.4 |
+  | Ternary Bonsai 2 9B | 355 / 332 | 190 / 186 | 32.8 / 29.8 | 24.3 / 23.0 |
+
+  In 1.1.0, Bonsai 2 2B read at 108 tokens/s on this card. On a GTX 1080, 2B now reads a 512-token prompt at 802
+  tokens/s (1.1.0: 91). On an RTX 3080, it reads at 2,698 tokens/s (1.1.0: 264).
+- Ternary Bonsai 2 9B runs on the Vulkan engine. It agrees with the llama.cpp reference tokens at all 165 checked
+  positions.
+- Intel integrated graphics run the Vulkan engine. On an Intel HD Graphics 630, Bonsai 2 2B agrees with the
+  reference tokens at all 192 checked positions.
+- New native tokenizers give the same token ids as before. They read long prompts faster. Kindi builds them on first
+  use. `KINDI_FASTTOK=0` selects the Python tokenizers. A computer without a C compiler keeps the Python tokenizers.
+- The CPU experts also run on x86 CPUs without AVX2. The output is the same. Before, Kindi stopped with a compiler
+  error on these CPUs.
+- Nemotron E4B runs from the Windows package. Before, it stopped with "DLL load failed", because the package had no
+  NVIDIA cuBLAS and no Jinja2. `kindi use nemotron-e4b` now downloads cuBLAS once (553 MB from PyPI, sha256
+  checked) and keeps only its two DLLs in `~\.kindi\runtime`. Other models download nothing. Without internet,
+  `kindi runtime cublas --from FILE` takes the wheel from another computer. Until you install cuBLAS, E4B runs on
+  Kindi's own GEMM kernel, and it reads prompts more slowly. Kindi also adds the folders of the CUDA wheels to the DLL
+  search path, so a venv with `nvidia-cublas-cu12` works.
+- Inkling 2 Mini on NVIDIA cards: `install.sh` now downloads the DSpark draft head of the model (384 MiB, sha256
+  checked) and puts it beside the model. `--no-dspark` leaves it out. On cards with 24 GB or more, `install.sh` also
+  downloads the DFlash 2 draft model by inco.ai (990 MB, Apache License 2.0). Kindi drafts with DFlash 2 when the
+  context keeps 16,384 tokens, and with DSpark when it does not. `--dflash` gets DFlash 2 on smaller cards too, and
+  `--no-dflash` never gets it. Drafting covers greedy requests.
+- Qwen4-35B-A3B sometimes writes a tool call with the tool name in the tag (`<tool_call>bash>`). Kindi now reads
+  it as a tool call when the name and the parameters are those of a tool in the request. Before, the call was
+  returned as text, and an agent could stop its task.
+- If `uv` is not installed, the native AMD installer (`tools/install_amd_native.sh`, without Docker) installs it.
+  It installs a pinned uv version into `~/.local/bin` and checks the sha256 of the installer. Before, it stopped
+  and showed the command. `--no-uv-install` stops as before.
+
+### Thanks
+
+- Thank you to atimelessrage for the dense CPU+GPU layer split (#77, #78 and #79). We wrote this change again in
+  Kindi's code from their pull requests. It is in the source and is not yet documented.
+- Thank you to escherrer for Bonsai 2.5 27B in the installer (#91 and #93), and to ggeorgovassilis for the HTTP 400
+  error for a prompt longer than the context (#18) and the Tesla K80 user report.
+- Thank you to rojecas for the Quadro M5000 user report, the Quadro K4000 profile and benchmarks (#5), and the
+  report behind blocking sync off by default on 580 and later drivers (#30).
+- Thank you to kvasirasia for the ARM64 ternary kernel proposal (#42), and to Maxritz for the Radeon RX 6700 XT
+  support work (#109).
+- The README lists all contributors.
+
+### Known issues
+
+- On RK3588 boards with a context above 8K, set `KINDI_NPU=0` or `KINDI_NPU_MB=2600`.
+- On Windows without a C compiler, Kindi uses the Python tokenizers. The tokens are the same. Long prompts take
+  more time to tokenize.
+
 ## 1.1.6 (2026-12-19)
 
 - Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B on the CPU alone, with the MTP head: a reply that

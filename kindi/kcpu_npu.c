@@ -57,8 +57,10 @@ static void mem_sync(rk_ctx c, rk_mem* m, int mode){ if(rk.sync(c, m, mode) && !
 
 #define NPART 3
 #define KMAX 3072
-static const int MSH[] = {32, 64, 128, 256, 512};
-#define NMSH 5
+/* Intermediate sizes keep an uneven final prompt chunk from rounding
+   all the way up to the next power of two. Largest buffers stay unchanged. */
+static const int MSH[] = {32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512};
+enum { NMSH = sizeof(MSH) / sizeof(MSH[0]) };
 #define MMAX 512
 
 typedef struct {                       /* one (chunk K, part N) shape: a context and buffers per core */
@@ -330,7 +332,7 @@ static struct {
   rk_mem *aq[NPART], *co[NPART];
   rk_mem **cs[NPART], **ap[NPART];
 } at;
-static struct { int layer, NKV, HD, NH, M, pos0; const uint16_t *Kc, *Vc; const float* QR; float* ATT; int next, next2; } aj;
+static struct { int layer, NKV, HD, NH, M, pos0; const uint16_t *Kc, *Vc; const float* QR; float* ATT; } aj;
 static pthread_mutex_t aj_lock = PTHREAD_MUTEX_INITIALIZER;
 static double aprof[4];                                  /* worker 0: convert, QK, softmax, PV (seconds) */
 void npu_attn_prof(double* out){ for(int i = 0; i < 4; ++i){ out[i] = aprof[i]; aprof[i] = 0; } }
@@ -519,20 +521,12 @@ static void attn_head(int p, int kv, int r0, int r1){
    head's query rows (2 NKV jobs over the three cores) */
 #define ASPLIT 2
 static void attn_run(int p){
-  for(;;){
-    pthread_mutex_lock(&aj_lock);
-    const int kv = aj.next++;
-    pthread_mutex_unlock(&aj_lock);
-    if(kv >= aj.NKV) break;
-    attn_convert(kv);
-  }
+  /* Keep each query range on the same NPU core across calls. On the RK3588
+     dynamic assignment can change low bits of the fp16 attention products. */
+  for(int kv = p; kv < aj.NKV; kv += NPART) attn_convert(kv);
   pthread_barrier_wait(&bar_q);
   const int MG = aj.M * (aj.NH / aj.NKV);
-  for(;;){
-    pthread_mutex_lock(&aj_lock);
-    const int j = aj.next2++;
-    pthread_mutex_unlock(&aj_lock);
-    if(j >= aj.NKV * ASPLIT) break;
+  for(int j = p; j < aj.NKV * ASPLIT; j += NPART){
     const int kv = j / ASPLIT, h = j % ASPLIT;
     const int r0 = (int)((long long)MG * h / ASPLIT), r1 = (int)((long long)MG * (h + 1) / ASPLIT);
     if(r1 > r0) attn_head(p, kv, r0, r1);
@@ -552,7 +546,7 @@ int npu_attn(int layer, int nlayers, const uint16_t* Kc, const uint16_t* Vc, int
   }
   start_workers();
   aj.layer = layer; aj.NKV = NKV; aj.HD = HD; aj.NH = NH; aj.M = M; aj.pos0 = pos0;
-  aj.Kc = Kc; aj.Vc = Vc; aj.QR = QR; aj.ATT = ATT; aj.next = 0; aj.next2 = 0;
+  aj.Kc = Kc; aj.Vc = Vc; aj.QR = QR; aj.ATT = ATT;
   job.kind = 1; job.rc = 0;
   pthread_barrier_wait(&bar_go);
   pthread_barrier_wait(&bar_done);

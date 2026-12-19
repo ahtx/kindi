@@ -13,6 +13,9 @@ the 29.1 GB table lock, and the engine stalled after the lock (rc3). The copies 
 import sys
 
 GB = 1e9
+STAGE_KEEP = 1.1 * GB              # the staged stream: kindi.expert_tier HEADROOM + GROWTH
+STAGE_FLOOR = 34 * GB              # ... and never below the lowest RAM measured clean (RTX 3060, 32 GB cap: 34-35 GB
+                                   # available, 12-13); lowered only by a clean row in between
 HEADROOM = 16 * GB                 # the OS, the server, the dense mmaps and the page cache of other files
 FILE_GB, EXPERTS_GB, TABLES_GB = 83.6, 50.0, 29.0           # the IQ3_S release file, docs/FLASHNEXT.md
 NIB_GB, DOWN_GB = 45.0, 20.5       # its qx_cpu copies: the nibble gate/up and the down matrices (coverage09, rc3)
@@ -55,42 +58,34 @@ def plan_flashnext(avail, experts=EXPERTS_GB * GB, tables=TABLES_GB * GB, pinned
                     "GB of RAM or more" % (avail / GB, need_ram / GB, need_ram / GB)}
 
 
-def swap_on():
-    """swap can take this process's pages: swap configured on the host and not set to 0 for the cgroup
-    (memory.swap.max, cgroup v2)"""
-    try:
-        with open("/proc/meminfo") as f:
-            total = next((int(l.split()[1]) for l in f if l.startswith("SwapTotal:")), 0)
-    except OSError:
-        return False
-    if total <= 0:
-        return False
-    try:
-        cg = open("/proc/self/cgroup").read().strip().split("::")[-1]
-        with open("/sys/fs/cgroup%s/memory.swap.max" % cg) as f:
-            return f.read().strip() != "0"
-    except (OSError, ValueError, IndexError):
-        return True
-
-
 def plan_pin(avail, experts, swap=False, ws=0.0):
-    """1.1.1: the 12 GB-card fast path of Qwen4-35B-A3B (its experts do not all fit on the card): page-lock every routed
+    """1.2: the 12 GB-card fast path of Qwen4-35B-A3B (its experts do not all fit on the card): page-lock every routed
     expert (KINDI_QXG_PIN=1) with the mailbox pass and the adaptive card cache, or leave them in the page cache
     (1.1: "streamed off", 25-31 tok/s on an RTX 3060 against 57 with the fast path). -> dict(pin, need_gb, note).
     avail: bytes of RAM available (hostram.available()); experts: the routed experts' bytes. The lock needs the
-    experts plus HEADROOM; with swap on (swap_on) also the engine's working set (ws, else 4.7 GB, measured on
-    the 3090 rows of 1.2's expert tiers), since locked pages push the engine's own pages to swap instead of being evicted."""
+    experts plus HEADROOM; with swap on (kindi.expert_tier.swap_on) also the engine's working set (ws: learned, else
+    expert_tier.ENGINE_WS), since locked pages push the engine's own pages to swap instead of being evicted."""
     keep = HEADROOM + (max(ws or 0.0, 4.7 * GB) if swap else 0.0)
     need = experts + keep
     if avail >= need:
-        return {"pin": True, "need_gb": need / GB,
+        return {"pin": True, "stage": True, "need_gb": need / GB,
                 "note": "%.0f GB available covers the %.1f GB of experts page-locked plus %.0f GB kept%s: the "
                         "experts page-locked, mailbox pass, adaptive card cache" % (
                             avail / GB, experts / GB, keep / GB, " (swap on)" if swap else "")}
-    return {"pin": False, "need_gb": need / GB,
+    # without the lock: the staged stream (bounded anonymous page-locked stages) reads the experts through the page
+    # cache, so it needs them all to stay there (the expert tier's page mode: experts + its 1.1 GB margins, plus the
+    # working set with swap on). Below that the tier's RAM store and the stream's reads evict each other: RTX 3060,
+    # 16 GB, read 75 / 296 and write 27-45 tok/s with heavy swap, against 126 / 136 and 45-52 without (12-13);
+    # STAGE_FLOOR keeps it to RAM measured clean
+    skeep = STAGE_KEEP + (max(ws or 0.0, 4.7 * GB) if swap else 0.0)
+    sneed = max(experts + skeep, STAGE_FLOOR)
+    stage = avail >= sneed
+    return {"pin": False, "stage": stage, "need_gb": need / GB, "stage_need_gb": sneed / GB,
             "note": "%.0f GB available is less than the %.0f GB the page lock needs (%.1f GB of experts + %.0f GB "
-                    "kept%s): the experts stay in the page cache (slower; KINDI_QXG_PIN=1 forces the lock)" % (
-                        avail / GB, need / GB, experts / GB, keep / GB, " with swap on" if swap else "")}
+                    "kept%s): the experts stay in the page cache (slower; KINDI_QXG_PIN=1 forces the lock)%s" % (
+                        avail / GB, need / GB, experts / GB, keep / GB, " with swap on" if swap else "",
+                        "" if stage else "; less than the %.0f GB the staged stream needs: the 1.1.0 settings" % (
+                            sneed / GB))}
 
 
 def main(argv=None):

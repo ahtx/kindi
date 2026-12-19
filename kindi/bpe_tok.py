@@ -17,6 +17,7 @@ Unlike the Qwen3.5 pattern (kindi/tokenizer.py), \\p{L} is letters only: a combi
 here. Text is split on the control and user-defined tokens (types 3 and 4) first."""
 import re
 
+from . import fasttok as _fasttok
 from .tokenizer import _B2U, _cat, bpe, gpt2_bytes
 
 
@@ -124,9 +125,14 @@ def _digit_split(text):
     return out
 
 
+PRE_ALIAS = {"deepseek-r1-qwen": "qwen2"}
+
+
 class BPETokenizer(object):
     def __init__(self, kv):
         self.pre = kv.get("tokenizer.ggml.pre", "")
+        # DeepSeek-R1-Distill-Qwen ("deepseek-r1-qwen"): its tokenizer.json has Qwen2.5's split pattern
+        self.pre = PRE_ALIAS.get(self.pre, self.pre)
         if self.pre not in ("minicpm5", "lfm2", "llama-bpe", "qwen2"):
             raise ValueError("no Kindi tokenizer for the GGUF pre-tokenizer %r" % self.pre)
         self.vocab = kv["tokenizer.ggml.tokens"]
@@ -167,6 +173,12 @@ class BPETokenizer(object):
         return out
 
     def encode(self, text, special=True, add_bos=None):
+        nat = _fasttok.native_for(self, "bpe", len(text)) if type(text) is str else None
+        if nat is not None:
+            want = self.add_bos if add_bos is None else add_bos
+            r = nat.encode(text, bool(special), int(self.bos) if want and self.bos is not None else -1)
+            if r is not None:
+                return r
         out = [int(self.bos)] if (self.add_bos if add_bos is None else add_bos) and self.bos is not None else []
         parts = self.split_re.split(text) if special else [text]
         for k, part in enumerate(parts):

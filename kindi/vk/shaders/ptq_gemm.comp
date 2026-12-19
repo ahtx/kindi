@@ -1,0 +1,168 @@
+/* ptq_gemm.comp - Kindi Vulkan path: PTQ1_0 (Ternary-Bonsai) matrix products for prompts: Y [n][R] (+)= W [R][K] . X^T
+   for the n (<= the recorded chunk) token rows of the int8 activations. Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
+
+   Original Kindi code, written from Kindi's own format notes (ptq_gemv.comp header) and the Vulkan / GLSL
+   specifications. Same arithmetic per 128-value block as ptq_gemv: the exact integer dot product sum(t x) - sum(x)
+   (t in {0, 1, 2}), times the block scale d and the activation scale, accumulated in fp32 over the blocks in order.
+
+   Work-group: a tile of RT weight rows x TT token rows, 256 lanes; lane (ri, tj) owns the rows ri + 16 a and the tokens
+   tj + 16 b (a < RT / 16, b < TT / 16). Per 128-value block the work-group copies the rows' 28-byte blocks to shared
+   memory, decodes them there to trit bytes (one word = 4 weights, in the activation word order of ptq_gemv), copies the
+   tokens' 32 activation words, and every lane does its (RT / 16) x (TT / 16) word products. A tile that starts past
+   the chunk's n tokens exits; n = prm[3]. Build with -DDOT for VK_KHR_shader_integer_dot_product (Vulkan 1.3).
+   Build with -DFLT for devices without it: the trits and the activations are decoded once into shared memory (as fp16
+   pairs, exact for these small integers: half the shared-memory traffic) and the block sums are fp32 fused products. Every product and partial sum is an integer below 2^24 in magnitude
+   (|sum t x| <= 2 * 128 * 128), so the sums are exact and equal the integer path's bit for bit. */
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#ifdef DOT
+#extension GL_EXT_integer_dot_product : require
+#endif
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WB { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(std430, binding = 2) readonly buffer XS { float xs[]; };
+layout(std430, binding = 3) readonly buffer XM { int xm[]; };
+layout(std430, binding = 4) buffer YB { float y[]; };
+layout(std430, binding = 5) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform P { int R; int K; int ystride; int acc; int yoff; } p;
+
+layout(constant_id = 0) const int RT = 64;     /* weight rows per work-group (a multiple of 16) */
+layout(constant_id = 1) const int TT = 64;     /* token rows per work-group (a multiple of 16) */
+const int RA = RT / 16, TB = TT / 16;
+
+shared uint raw[RT * 7];
+#ifdef FLT
+shared uvec2 wt[32 * RT];      /* [word][row]: the word's four trits as fp16 */
+shared uvec2 xt[32 * TT];      /* [word][token]: the word's four activations as fp16 */
+vec4 h4(uvec2 u) { return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)); }
+uvec2 p4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+#else
+shared uvec4 wt[8 * RT];       /* [word / 4][row]: four trit words */
+shared uvec4 xt[8 * TT];       /* [word / 4][token]: four activation words */
+#endif
+shared float dsh[RT], ssh[TT];
+shared int msh[TT];
+
+uint trit(uint b, uint n) {
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    return (((b * pw) & 255u) * 3u) >> 8;
+}
+uint digits4(uint v, uint n) {
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    const uint e = (((v & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    const uint o = ((((v >> 8) & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    return ((e >> 8) & 0x00030003u) | (((o >> 8) & 0x00030003u) << 8);
+}
+int dot4(uint a, uint b) {
+#ifdef DOT
+    return dotPacked4x8EXT(int(a), int(b));
+#else
+    const int x0 = int(b << 24) >> 24, x1 = int(b << 16) >> 24, x2 = int(b << 8) >> 24, x3 = int(b) >> 24;
+    return int(a & 255u) * x0 + int((a >> 8) & 255u) * x1 + int((a >> 16) & 255u) * x2 + int(a >> 24) * x3;
+#endif
+}
+/* c + the dot product (the sums stay far inside int32, so the saturating form never saturates) */
+int dot4a(uint a, uint b, int c) {
+#ifdef DOT
+    return dotPacked4x8AccSatEXT(int(a), int(b), c);
+#else
+    return c + dot4(a, b);
+#endif
+}
+/* trit word wd (0 .. 31) of a block whose 7 words start at raw[o] */
+uint tword(uint o, uint wd) {
+    if (wd < 20u) return digits4(raw[o + (wd & 3u)], wd >> 2);
+    if (wd < 30u) return digits4(raw[o + 4u + ((wd - 20u) & 1u)], (wd - 20u) >> 1);
+    const uint q6 = raw[o + 6u], h0 = q6 & 255u, h1 = (q6 >> 8) & 255u, n0 = wd == 30u ? 0u : 2u;
+    return trit(h0, n0) | (trit(h1, n0) << 8) | (trit(h0, n0 + 1u) << 16) | (trit(h1, n0 + 1u) << 24);
+}
+
+void main() {
+    const int n = prm[3];
+    const int r0 = int(gl_WorkGroupID.x) * RT, t0 = int(gl_WorkGroupID.y) * TT;
+    if (t0 >= n) return;
+    const uint lid = gl_LocalInvocationID.x;
+    const int ri = int(lid & 15u), tj = int(lid >> 4);
+    const int nb = p.K / 128, kw = p.K / 4, ks = p.K / 256;
+    float a[RA][TB];
+    [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++) a[i][j] = 0.0;
+    for (int b = 0; b < nb; b++) {
+        for (int e = int(lid); e < RT * 7; e += 256) {
+            const int r = min(r0 + e / 7, p.R - 1);
+            raw[e] = w[(r * nb + b) * 7 + e % 7];
+        }
+#ifdef FLT
+        for (int e = int(lid); e < 32 * TT; e += 256) {
+            const int t = e >> 5, q = e & 31;
+            const uint v = xq[(t0 + t) * kw + b * 32 + q];
+            xt[q * TT + t] = p4(vec4(float(int(v << 24) >> 24), float(int(v << 16) >> 24), float(int(v << 8) >> 24),
+                                     float(int(v) >> 24)));
+        }
+#else
+        for (int e = int(lid); e < 8 * TT; e += 256) {
+            const int t = e >> 3, q4 = e & 7, xo = (t0 + t) * kw + b * 32 + 4 * q4;
+            xt[q4 * TT + t] = uvec4(xq[xo], xq[xo + 1], xq[xo + 2], xq[xo + 3]);
+        }
+#endif
+        if (lid < uint(TT)) {
+            ssh[lid] = xs[(t0 + int(lid)) * ks + (b >> 1)];
+            msh[lid] = xm[(t0 + int(lid)) * nb + b];
+        }
+        barrier();
+#ifdef FLT
+        for (int e = int(lid); e < 32 * RT; e += 256) {
+            const int r = e % RT, q = e / RT;
+            const uint v = tword(uint(r * 7), uint(q));
+            wt[q * RT + r] = p4(vec4(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u), float(v >> 24)));
+        }
+#else
+        for (int e = int(lid); e < 8 * RT; e += 256) {
+            const int r = e % RT, q4 = e / RT;
+            const uint o = uint(r * 7), w0 = uint(4 * q4);
+            wt[q4 * RT + r] = uvec4(tword(o, w0), tword(o, w0 + 1u), tword(o, w0 + 2u), tword(o, w0 + 3u));
+        }
+#endif
+        if (lid < uint(RT)) dsh[lid] = unpackHalf2x16(raw[lid * 7u + 6u]).y;
+        barrier();
+#ifdef FLT
+        float s[RA][TB];
+        [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++) s[i][j] = 0.0;
+        for (int q = 0; q < 32; q++) {
+            vec4 wv[RA], xv[TB];
+            [[unroll]] for (int i = 0; i < RA; i++) wv[i] = h4(wt[q * RT + ri + 16 * i]);
+            [[unroll]] for (int j = 0; j < TB; j++) xv[j] = h4(xt[q * TT + tj + 16 * j]);
+            [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++)
+                s[i][j] = fma(wv[i].w, xv[j].w, fma(wv[i].z, xv[j].z, fma(wv[i].y, xv[j].y, fma(wv[i].x, xv[j].x, s[i][j]))));
+        }
+        [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++)
+            a[i][j] += dsh[ri + 16 * i] * ssh[tj + 16 * j] * (s[i][j] - float(msh[tj + 16 * j]));
+#else
+        int s[RA][TB];
+        [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++) s[i][j] = 0;
+        [[unroll]] for (int q4 = 0; q4 < 8; q4++) {
+            uvec4 wv[RA], xv[TB];
+            [[unroll]] for (int i = 0; i < RA; i++) wv[i] = wt[q4 * RT + ri + 16 * i];
+            [[unroll]] for (int j = 0; j < TB; j++) xv[j] = xt[q4 * TT + tj + 16 * j];
+            [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++)
+            {   /* one accumulate per product (the dot instruction's own addend) */
+                s[i][j] = dot4a(wv[i].x, xv[j].x, s[i][j]);
+                s[i][j] = dot4a(wv[i].y, xv[j].y, s[i][j]);
+                s[i][j] = dot4a(wv[i].z, xv[j].z, s[i][j]);
+                s[i][j] = dot4a(wv[i].w, xv[j].w, s[i][j]);
+            }
+        }
+        [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++)
+            a[i][j] += dsh[ri + 16 * i] * ssh[tj + 16 * j] * float(s[i][j] - msh[tj + 16 * j]);
+#endif
+        barrier();
+    }
+    [[unroll]] for (int i = 0; i < RA; i++) [[unroll]] for (int j = 0; j < TB; j++) {
+        const int r = r0 + ri + 16 * i, t = t0 + tj + 16 * j;
+        if (r < p.R && t < n) {
+            const int o = p.yoff + t * p.ystride + r;
+            y[o] = p.acc != 0 ? y[o] + a[i][j] : a[i][j];
+        }
+    }
+}

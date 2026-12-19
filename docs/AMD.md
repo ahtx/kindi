@@ -39,6 +39,12 @@ with HIP 7.16 and CuPy 14.2.0) for RDNA 3.5 graphics. The computer needs only:
 
 You do not install ROCm on the computer. To run the image by hand, see [DOCKER.md](DOCKER.md).
 
+Without Docker, `tools/install_amd_native.sh --model a3b|ornith|qwen38-27b|inkling` installs the 1.0 models in a
+Python environment with PyTorch for ROCm. It makes that environment with `uv`. When `uv` is missing, the installer
+says so and installs uv 0.13.15 into `~/.local/bin` with Astral's standalone installer. It checks the installer's
+sha256, and the installer checks the sha256 of the uv download. Your shell profile does not change.
+`--no-uv-install` stops instead and prints the command to install uv yourself.
+
 ## The kernel option `amdgpu.cwsr_enable=0`
 
 On the Radeon 780M, the driver can stop a running GPU program to let another one run (compute wave save and restore,

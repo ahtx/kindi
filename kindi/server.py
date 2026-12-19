@@ -267,15 +267,22 @@ class Kindi(object):
             self.sample = None
         else:
             self.variant = chat.template_variant(pack)      # qwen35 (2B/4B/9B) or bonsai27 (the 27B template)
+            tandem = str(cfg.get("tandem", "off") or "off").strip().lower().replace("_", "-")
             clusters = None
-            cl_path = os.path.join(pack, "head_clusters.npz")
-            if os.path.exists(cl_path):
-                clusters = dict(np.load(cl_path))
+            if tandem == "off":
+                cl_path = os.path.join(pack, "head_clusters.npz")
+                if os.path.exists(cl_path):
+                    clusters = dict(np.load(cl_path))
             from . import lora as _lora
             self.eng = make_engine(pack, ctx=cfg["ctx"], clusters=clusters, log=log,
-                                   lora=_lora.resolve(cfg.get("lora", ""), pack, log=log))
+                                   lora=_lora.resolve(cfg.get("lora", ""), pack, log=log), tandem=tandem,
+                                   cpu_layers=cfg.get("tandem_cpu_layers"), gpu=cfg.get("tandem_gpu"))
             self.tok = Tok(self.eng.vocab, os.path.join(pack, "merges.txt"))
-            self.runner = Runner(self.eng, cfg, self.pack_id, log, progress=self.busy)
+            if tandem != "off":
+                from .tandem import TandemRunner
+                self.runner = TandemRunner(self.eng, log=log, progress=self.busy)
+            else:
+                self.runner = Runner(self.eng, cfg, self.pack_id, log, progress=self.busy)
             self.sample = Sampler(self.eng)
         # The dense and Gemma 4 paths implement constrained sampling. Lightning and Nanbeige
         # still need a token filter in their backend adapters; until then the route refuses
@@ -643,6 +650,8 @@ class Kindi(object):
             m = [n for n, on in (("lookup", int(self.cfg.get("lookup") or 0) > 0),
                                  ("mtp", bool(self.cfg.get("mtp_head")))) if on]
             out.update(enabled=bool(m), method="+".join(m) or None)
+        elif getattr(self.eng, "arm_lookup_enabled", lambda: False)():
+            out.update(enabled=True, method="arm-lookup")
         elif not self.native and hasattr(self.eng, "spec_begin"):
             mode = os.environ.get("KINDI_SPEC", "0")
             if mode not in ("0", "", "off"):
@@ -793,6 +802,9 @@ class Kindi(object):
             if grammar.done(gstate):
                 allowed = np.concatenate([allowed, np.array(EOS, dtype=np.int64)])
         tok = self.sample(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
+        draft = None
+        if temperature <= 0 and not fast and not pen and grammar is None and hasattr(self.eng, "arm_lookup"):
+            draft = self.eng.arm_lookup(self.runner.tokens)
         try:
             while True:
                 if cancel is not None and cancel.is_set():
@@ -825,7 +837,7 @@ class Kindi(object):
                     self.log("stopped a repeating loop after %d tokens" % len(gen))
                     finish = "length"
                     break
-                nxt = self.runner.step(tok)
+                nxt = draft.step(tok, max_new - len(gen)) if draft else self.runner.step(tok)
                 if loop and st["think"] and not st["forced"]:
                     budget = len(gen)                         # a loop in the thinking: close it now, then answer
                 if st["think"] and budget and len(gen) >= budget and not st["forced"]:
@@ -838,7 +850,7 @@ class Kindi(object):
                         text += piece
                         for item in route(piece):
                             yield item
-                        nxt = self.runner.step(ft)
+                        nxt = draft.step(ft, 1) if draft else self.runner.step(ft)
                 allowed = None
                 if grammar is not None:
                     allowed = grammar.vocab_allowed(gstate, self._grammar_texts)
@@ -847,6 +859,8 @@ class Kindi(object):
                 tok = self._pick(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
         finally:
             sp = self.eng.spec_end() if hasattr(self.eng, "spec_end") else None
+            if draft:
+                sp = draft.close()
             self.busy["active"] = False
             if hasattr(self.runner, "idle"):
                 self.runner.idle()                            # (KINDI_CKPT_VRAM: checkpoint host copies now)

@@ -31,6 +31,7 @@
 #define IK_V_UNPAD     200058
 #define IK_MAXB        4096  /* (= IK_MAXB of inkling2.py and of the CPU build the whole-GPU modes use) */
 #define IK_MAX_LOGIT_T 4
+#define IK_LOGIT_ROWS 8          /* logits rows one forward returns (sampled drafting checks up to 8 tokens) */
 #define IK_CHSCONV     (IK_GQADIM + IK_GQADIM + IK_D + IK_D)
 
 #define IK_RMS_EPS     1e-6f
@@ -9478,9 +9479,9 @@ static int gpu_forward_head(GpuState* G, int cur_d, int nblk, int visit, int T,
                 cudaMemcpyAsync(&G->h_pin_top2[s * IK_MAXB], G->d_top2_res[s], sizeof(IkTop2), cudaMemcpyDeviceToHost, G->stream[s]);
             }
         } else if (need_logits) {
-            for (int tc0 = 0; tc0 < T; tc0 += IK_MAX_LOGIT_T) {
+            for (int tc0 = 0; tc0 < T; tc0 += IK_LOGIT_ROWS) {
                 int nt = T - tc0;
-                if (nt > IK_MAX_LOGIT_T) nt = IK_MAX_LOGIT_T;
+                if (nt > IK_LOGIT_ROWS) nt = IK_LOGIT_ROWS;
                 for (int s = 0; s < G->n_dev; s++) {
                     if (G->head_shard[s].rows <= 0) continue;
                     cudaSetDevice(G->devs[s]);
@@ -9490,15 +9491,15 @@ static int gpu_forward_head(GpuState* G, int cur_d, int nblk, int visit, int T,
                     size_t sz = (size_t)nt * G->head_shard[s].rows;
                     void* asc[2] = { &G->d_logits[s], &sz };
                     kl_launch(G->fn[s][FN_SOFTCAP], (unsigned)((sz + 255) / 256), 1, 1, 256, 1, 1, G->stream[s], asc);
-                    cudaMemcpyAsync(G->h_pin_logits + (size_t)s * IK_MAX_LOGIT_T * IK_V_UNPAD, G->d_logits[s], sz * sizeof(float), cudaMemcpyDeviceToHost, G->stream[s]);
+                    cudaMemcpyAsync(G->h_pin_logits + (size_t)s * IK_LOGIT_ROWS * IK_V_UNPAD, G->d_logits[s], sz * sizeof(float), cudaMemcpyDeviceToHost, G->stream[s]);
                 }
-                if (T <= IK_MAX_LOGIT_T) break;       /* one chunk: gpu_forward_finish copies it out */
+                if (T <= IK_LOGIT_ROWS) break;       /* one chunk: gpu_forward_finish copies it out */
                 /* more chunks share the pinned buffer: wait and copy each (never inside a graph) */
                 for (int s = 0; s < G->n_dev; s++) {
                     if (G->head_shard[s].rows <= 0) continue;
                     cudaSetDevice(G->devs[s]);
                     cudaStreamSynchronize(G->stream[s]);
-                    const float* src = G->h_pin_logits + (size_t)s * IK_MAX_LOGIT_T * IK_V_UNPAD;
+                    const float* src = G->h_pin_logits + (size_t)s * IK_LOGIT_ROWS * IK_V_UNPAD;
                     int rows = G->head_shard[s].rows, off = G->head_shard[s].split_off;
                     for (int t = 0; t < nt; t++)
                         memcpy(logits_out + (size_t)(tc0 + t) * IK_V_UNPAD + off, src + (size_t)t * rows, (size_t)rows * sizeof(float));
@@ -9552,13 +9553,13 @@ static int gpu_forward_finish(GpuState* G, int T, float* logits_out, int need_lo
         *out_tok = bt;
         if (out_gap) *out_gap = IK_LOGIT_CAP * (tanhf(m1 / IK_LOGIT_CAP) - tanhf(m2 / IK_LOGIT_CAP));
     } else if (need_logits) {
-        int tc0 = ((T - 1) / IK_MAX_LOGIT_T) * IK_MAX_LOGIT_T;   /* the last chunk (the only one when T <= 4) */
+        int tc0 = ((T - 1) / IK_LOGIT_ROWS) * IK_LOGIT_ROWS;   /* the last chunk (the only one when T <= 8) */
         int nt = T - tc0;
         for (int s = 0; s < G->n_dev; s++) {
             if (G->head_shard[s].rows <= 0) continue;
             cudaSetDevice(G->devs[s]);
             cudaStreamSynchronize(G->stream[s]);
-            const float* src = G->h_pin_logits + (size_t)s * IK_MAX_LOGIT_T * IK_V_UNPAD;
+            const float* src = G->h_pin_logits + (size_t)s * IK_LOGIT_ROWS * IK_V_UNPAD;
             int rows = G->head_shard[s].rows, off = G->head_shard[s].split_off;
             for (int t = 0; t < nt; t++)
                 memcpy(logits_out + (size_t)(tc0 + t) * IK_V_UNPAD + off, src + (size_t)t * rows, (size_t)rows * sizeof(float));
@@ -9650,7 +9651,7 @@ static int gpu_graphs_allowed(GpuState* G, int T, int need_logits) {
     }
     if (g_trace < 0) { const char* e = getenv("KINDI_INKLING_TRACE"); g_trace = (e && *e && *e != '0'); }
     if (g_trace || G->h_dspark_feat) return 0;
-    if (T > 8 || (need_logits && T > IK_MAX_LOGIT_T)) return 0;
+    if (T > 8 || (need_logits && T > IK_LOGIT_ROWS)) return 0;
     return 1;
 }
 
@@ -10396,13 +10397,14 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
         }
     }
 
-    const char* repeat_window = getenv("KINDI_INKLING_REPEAT_WINDOW");
-    G->repeat_window = repeat_window ? *repeat_window == '1' : mode == 1 && n_dev == 1 && G->cc[0] == 86;
     G->nvfp4_gu_warps = 4;
     G->nvfp4_dn_warps = 4;
     const char* kepler_decode = getenv("KINDI_INKLING_KEPLER_DECODE");
     const int dual_kepler_decode = kepler_decode && kepler_decode[0] == '1' && mode != 0 && n_dev == 2 &&
                                   G->cc[0] == 35 && G->cc[1] == 35;
+    const char* repeat_window = getenv("KINDI_INKLING_REPEAT_WINDOW");
+    const int compact_repeat = (mode == 1 && n_dev == 1 && G->cc[0] == 86) || dual_kepler_decode;
+    G->repeat_window = repeat_window ? *repeat_window == '1' : compact_repeat;
     G->attn_swa_decode_splits = g_attn_swa_splits ? g_attn_swa_splits : (dual_kepler_decode ? 8 : 16);
     if (dual_kepler_decode) {
         G->decode_int8_enabled = g_decode_parallel;
@@ -10441,7 +10443,7 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
 
     cudaHostAlloc((void**)&G->h_pin_f, (size_t)G->max_batch * IK_NU * IK_D * sizeof(float), cudaHostAllocDefault);
     cudaHostAlloc((void**)&G->h_pin_exps, (size_t)G->max_batch * IK_NU * IK_D * sizeof(float), cudaHostAllocDefault);
-    cudaHostAlloc((void**)&G->h_pin_logits, (size_t)n_dev * IK_MAX_LOGIT_T * IK_V_UNPAD * sizeof(float), cudaHostAllocDefault);
+    cudaHostAlloc((void**)&G->h_pin_logits, (size_t)n_dev * IK_LOGIT_ROWS * IK_V_UNPAD * sizeof(float), cudaHostAllocDefault);
     if (mode == 0) {
         cudaHostAlloc((void**)&G->h_pin_qkv, (size_t)G->max_batch * (2 * IK_QDIM + 2 * IK_GQADIM) * sizeof(float), cudaHostAllocDefault);
     }
@@ -10846,7 +10848,7 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
         if (split_head < IK_V_UNPAD) {
             upload_dense_slice(G, 0, base + g_offs[2], g_tys[2], split_head, IK_V_UNPAD - split_head, IK_D, &G->head_shard[0]);
             cudaSetDevice(G->devs[0]);
-            cudaMalloc((void**)&G->d_logits[0], (size_t)IK_MAX_LOGIT_T * G->head_shard[0].rows * sizeof(float));
+            cudaMalloc((void**)&G->d_logits[0], (size_t)IK_LOGIT_ROWS * G->head_shard[0].rows * sizeof(float));
         }
         if (G->d_stage[0]) { cudaSetDevice(G->devs[0]); cudaFree(G->d_stage[0]); G->d_stage[0] = NULL; }
     } else {
@@ -10858,7 +10860,7 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
         if (n_dev == 1) {
             upload_dense_slice(G, 0, base + g_offs[2], g_tys[2], 0, IK_V_UNPAD, IK_D, &G->head_shard[0]);
             cudaSetDevice(G->devs[0]);
-            cudaMalloc((void**)&G->d_logits[0], (size_t)IK_MAX_LOGIT_T * IK_V_UNPAD * sizeof(float));
+            cudaMalloc((void**)&G->d_logits[0], (size_t)IK_LOGIT_ROWS * IK_V_UNPAD * sizeof(float));
         } else {
             int mid = ((IK_V_UNPAD / n_dev) + 15) & ~15;
             int off = 0;
@@ -10866,7 +10868,7 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
                 int len = (d == n_dev - 1) ? (IK_V_UNPAD - off) : mid;
                 upload_dense_slice(G, d, base + g_offs[2], g_tys[2], off, len, IK_D, &G->head_shard[d]);
                 cudaSetDevice(G->devs[d]);
-                cudaMalloc((void**)&G->d_logits[d], (size_t)IK_MAX_LOGIT_T * len * sizeof(float));
+                cudaMalloc((void**)&G->d_logits[d], (size_t)IK_LOGIT_ROWS * len * sizeof(float));
                 off += len;
             }
         }

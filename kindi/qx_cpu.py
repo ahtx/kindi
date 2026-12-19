@@ -21,6 +21,7 @@ from .gguf import GGUF
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = ("moe_cpu.c", "xstore.c", "qx_cpu.c", "moeaccel.c", "fncpu.c")
+COMPAT = ("avx2_compat.h", "sse_compat.h")
 _lib = None
 _pool = None
 
@@ -28,20 +29,24 @@ _pool = None
 def lib():
     global _lib
     if _lib is None:
-        srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in SOURCES]
+        from kindi import cpu_isa
+        isa = cpu_isa.tier()
+        files = [f for f in SOURCES if not (isa == "sse" and f == "fncpu.c")]       # fncpu.c (KINDI_FN_FCPU) needs AVX
+        srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in files]
         grids = open(os.path.join(HERE, "nbq_grids.h"), encoding="utf-8").read()
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
         hdr = open(os.path.join(HERE, "moeaccel.h"), encoding="utf-8").read()
-        tag = hashlib.sha1(("qx1" + grids + hdr + "".join(srcs)).encode()).hexdigest()[:12]
-        so = os.path.join(cache, "qx_cpu_%s.so" % tag)
+        compat = "".join(open(os.path.join(HERE, h), encoding="utf-8").read() for h in COMPAT if os.path.exists(os.path.join(HERE, h)))
+        tag = hashlib.sha1(("qx1" + grids + hdr + compat + "".join(srcs) + " ".join(cpu_isa.cc_flags(isa))).encode()).hexdigest()[:12]
+        so = os.path.join(cache, "qx_cpu_%s%s.so" % (tag, cpu_isa.cache_tag(isa)))
         if not os.path.exists(so):
             objs = []
-            for name, src in zip(SOURCES, srcs):
+            for name, src in zip(files, srcs):
                 c = os.path.join(cache, "%s_%s.c" % (name[:-2], tag))
                 with open(c, "w", encoding="utf-8", newline="") as f:
                     f.write(src)
-                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-ffp-contract=off",
+                subprocess.check_call(["gcc", "-O3"] + cpu_isa.cc_flags(isa) + ["-pthread", "-fPIC", "-ffp-contract=off",
                                        "-I", HERE, "-c", "-o", c + ".o", c])
                 objs.append(c + ".o")
             subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
@@ -50,6 +55,9 @@ def lib():
                 os.remove(o)
                 os.remove(o[:-2])
         L = ctypes.CDLL(so)
+        L.isa = isa
+        if isa != "avx2":                    # the fused multiply-add is emulated: KINDI_CPUX_FASTFMA=1 (fast mode) takes mul + add
+            ctypes.c_int.in_dll(L, "kx_fast_fma").value = int(os.environ.get("KINDI_CPUX_FASTFMA", "0") == "1")
         V, I, Fl, D, Lo = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_double, ctypes.c_long
         L.moe_pool_init.argtypes = [V, I, I, Fl]
         L.moe_pool_init.restype = I
@@ -100,16 +108,17 @@ def lib():
             ctypes.c_int.in_dll(L, "qx_verify_expert_pipeline").value = {"1": 1, "auto": -1}.get(pipeline, 0)
         if os.environ.get("KINDI_QX_VDEC"):
             ctypes.c_int.in_dll(L, "qx_vdec").value = int(os.environ["KINDI_QX_VDEC"])
-        L.fc_repack.argtypes = [I, V, I, I, I]
-        L.fc_repack.restype = V
-        L.fc_bytes.argtypes = [V]
-        L.fc_bytes.restype = ctypes.c_size_t
-        L.fc_set_layer.argtypes = [I, V, V, V]
-        L.fc_forward_parts.argtypes = [I, I, V, I, V, V, V]
-        L.fc_forward_parts.restype = I
-        L.fc_fits.argtypes = [I, I]
-        L.fc_fits.restype = I
-        L.fc_stats.argtypes = [V]
+        if hasattr(L, "fc_repack"):                  # not in the SSE tier (fncpu.c needs AVX)
+            L.fc_repack.argtypes = [I, V, I, I, I]
+            L.fc_repack.restype = V
+            L.fc_bytes.argtypes = [V]
+            L.fc_bytes.restype = ctypes.c_size_t
+            L.fc_set_layer.argtypes = [I, V, V, V]
+            L.fc_forward_parts.argtypes = [I, I, V, I, V, V, V]
+            L.fc_forward_parts.restype = I
+            L.fc_fits.argtypes = [I, I]
+            L.fc_fits.restype = I
+            L.fc_stats.argtypes = [V]
         L.qx_ma_ctx_set_fetch.argtypes = [V, V, I]
         L.qx_ma_ctx_set_tail.argtypes = [V, I, I]
         L.qx_ma_ctx_dropped.argtypes = [V]
@@ -134,6 +143,24 @@ def lib():
         L.xs_start.argtypes = [D, I, Lo]
         L.xs_start.restype = I
         L.xs_print_stats.argtypes = [ctypes.c_char_p]
+        # 4A: decode-pick counts, the next-layer read-ahead, the store's placement calls
+        L.qx_layer_set_next.argtypes = [I, V, I, I]
+        L.qx_layer_picks.argtypes = [I, V, I]
+        L.qx_observe.argtypes = [I, I, V, I, V]
+        L.qx_observe.restype = I
+        L.qx_pf_stats.argtypes = [V]
+        L.xs_mark_oncard.argtypes = [I, I]
+        L.xs_seed.argtypes = [I, I, Fl]
+        L.xs_pin.argtypes = [I, I]
+        L.xs_pin.restype = I
+        L.xs_prefetch.argtypes = [I, I, V]
+        L.xs_prefetch.restype = I
+        L.xs_resident.argtypes = [I, I]
+        L.xs_resident.restype = I
+        L.xs_stats.argtypes = [V, V]
+        L.xs_pf_counts.argtypes = [V]
+        ctypes.c_int.in_dll(L, "qx_pf_on").value = int(os.environ.get("KINDI_XS_PREDICT", "0") == "1")
+        ctypes.c_int.in_dll(L, "qx_pf_extra").value = int(os.environ.get("KINDI_XS_PREDICT_EXTRA", "2"))
         _lib = L
     return _lib
 
@@ -170,14 +197,13 @@ def Q_nbytes(ty, ne):
 
 
 def _mem_available():
+    """the RAM free for this process: MemAvailable, capped by a memory cgroup's room (kindi.hostram.available; in a
+    container /proc/meminfo is the host's, and copies sized by it pushed a 10 GB-capped run into its limit)"""
+    from . import hostram
     try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    return 0
+        return int(hostram.available() or 0)
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def _copy_plan(nib, dnc, need, dneed, xs_gb, locked, avail=None, total=None):
@@ -298,7 +324,7 @@ class Experts(object):
             self.numa = (n0, n1) if split else None
         self.threads = _pool
         self.tensors = t                    # name -> (host address in the mapping, shape, type): the P5 card share
-        self.layer, self.types = {}, {}
+        self.layer, self.types, self.xs_layer = {}, {}, {}
         l = 0
         while "blk.%d.ffn_gate_exps.weight" % l in t:
             pre = "blk.%d.ffn_" % l
@@ -314,6 +340,7 @@ class Experts(object):
                 if xl < 0:
                     raise RuntimeError("xstore: layer %d not added (%d)" % (l, xl))
                 L.qx_layer_set_xs(h, xl)
+                self.xs_layer[l] = xl
             self.layer[l] = h
             self.types[l] = (g[2], d[2])
             self.K = K
@@ -326,6 +353,8 @@ class Experts(object):
         # mailbox step and forward_parts use them); the file mapping stays for the card's cache
         self.fc = {}
         # (not with KINDI_QXG_FACT_CPU: fncpu.c has only the int8 activation forms)
+        if os.environ.get("KINDI_FN_FCPU", "0") == "1" and not hasattr(L, "fc_repack"):
+            raise RuntimeError("KINDI_FN_FCPU=1 needs AVX (fncpu.c); this CPU runs the SSE tier of the CPU experts")
         if os.environ.get("KINDI_FN_FCPU", "0") == "1" and not self.xs and                 os.environ.get("KINDI_QXG_FACT_CPU", "0") != "1":
             import time as _t
             t0, fb = _t.time(), 0
@@ -386,6 +415,89 @@ class Experts(object):
         if r < 0:
             raise ValueError("qx_cpu: layer %d call failed (%d)" % (l, r))
         return r
+
+    # ---- 4A: the tiers (kindi/expert_tier.py)
+    def picks(self, l, reset=False):
+        """layer l's decode-pick counts since the start or the last reset (int64 [E]; the card's picks included)"""
+        E = self.E_of(l)
+        out = np.zeros(E, np.int64)
+        lib().qx_layer_picks(self.layer[l], out.ctypes.data, 1 if reset else 0)
+        return out
+
+    def E_of(self, l):
+        return int(self.tensors["blk.%d.ffn_gate_exps.weight" % l][1][2])
+
+    def observe(self, l, x, ids):
+        """a decode call that the CPU does not run (every pick on the card): its counts and read-ahead"""
+        x = np.ascontiguousarray(x, np.float32)
+        ids = np.ascontiguousarray(ids, np.int32)
+        lib().qx_observe(self.layer[l], ids.shape[0], x.ctypes.data, ids.shape[1], ids.ctypes.data)
+
+    def set_read_ahead(self, routers):
+        """routers: {layer: fp32 [E, K] router}; layer l reads ahead the experts that layer l + 1's router picks on l's
+        input (only with the store). The arrays are kept here."""
+        if not self.xs:
+            return 0
+        self._routers = {}
+        n = 0
+        for l in sorted(self.layer):
+            r = routers.get(l + 1)
+            if r is None or (l + 1) not in self.xs_layer:
+                continue
+            r = np.ascontiguousarray(r, np.float32)
+            if r.shape[1] != self.K:
+                continue
+            self._routers[l + 1] = r
+            lib().qx_layer_set_next(self.layer[l], r.ctypes.data, r.shape[0], self.xs_layer[l + 1])
+            n += 1
+        return n
+
+    def place(self, on_card, counts, pin=True):
+        """the store's view of the placement: on_card {layer: experts a card holds} (never cached in RAM), counts
+        {layer: counts} (the aged use counts start from them, scaled to at most 64 a layer) and, with pin, the most used
+        other experts pinned (most used first over all layers, up to the store's pin share). -> experts pinned"""
+        if not self.xs:
+            return 0
+        L = lib()
+        for l, es in on_card.items():
+            if l in self.xs_layer:
+                for e in es:
+                    L.xs_mark_oncard(self.xs_layer[l], int(e))
+        order = []
+        for l, c in counts.items():
+            if l not in self.xs_layer:
+                continue
+            c = np.asarray(c, np.float64)
+            s = 64.0 / max(float(c.max()), 1e-9)
+            oc = set(int(e) for e in on_card.get(l, ()))
+            for e in range(len(c)):
+                L.xs_seed(self.xs_layer[l], e, float(c[e] * s))
+                if e not in oc and c[e] > 0:
+                    order.append((c[e] / max(float(c.sum()), 1e-9), l, e))
+        n = 0
+        if pin:
+            order.sort(key=lambda t: -t[0])
+            for _, l, e in order:
+                if not L.xs_pin(self.xs_layer[l], e):
+                    break
+                n += 1
+        return n
+
+    def tier_stats(self):
+        """the store's counters and the read-ahead's (calls, reads started)"""
+        out = {}
+        if self.xs:
+            v = np.zeros(16, np.int64)
+            sec = np.zeros(2, np.float64)
+            lib().xs_stats(v.ctypes.data, sec.ctypes.data)
+            keys = ["acquires", "hits", "pf_hits", "misses", "waits_pf", "fallbacks", "pf_issued", "pf_wasted",
+                    "evictions", "reads", "read_fail", "bytes", "chunks", "slots", "pinned", "resident"]
+            out.update(dict(zip(keys, v.tolist())))
+            out["wait_s"], out["read_s"] = round(float(sec[0]), 3), round(float(sec[1]), 3)
+        a = np.zeros(2, np.int64)
+        lib().qx_pf_stats(a.ctypes.data)
+        out["ahead_calls"], out["ahead_reads"] = int(a[0]), int(a[1])
+        return out
 
     def pool_profile(self, reset=True):
         """the pool's phase timers since the last call: per call (ms) the host's wall time and its wait for the last

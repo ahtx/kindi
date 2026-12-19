@@ -378,12 +378,40 @@ static const char* kc_kernel = "scalar";
 static void q2_quant(const float* x, int8_t* xq, float* dx, int32_t* xs, int g0, int g1){
   for(int g = g0; g < g1; ++g){
     const float* v = x + (size_t)g * 128;
+#if defined(__aarch64__)
+    /* Four independent maximum chains. Keep the scalar scale calculation and
+       nearbyint's active rounding mode, including halfway cases. */
+    float32x4_t m0 = vdupq_n_f32(0), m1 = m0, m2 = m0, m3 = m0;
+    for(int j = 0; j < 128; j += 16){
+      m0 = vmaxnmq_f32(m0, vabsq_f32(vld1q_f32(v + j)));
+      m1 = vmaxnmq_f32(m1, vabsq_f32(vld1q_f32(v + j + 4)));
+      m2 = vmaxnmq_f32(m2, vabsq_f32(vld1q_f32(v + j + 8)));
+      m3 = vmaxnmq_f32(m3, vabsq_f32(vld1q_f32(v + j + 12)));
+    }
+    const float a = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    const float id = a > 0.0f ? 127.0f / a : 0.0f;
+    int16x8_t sums = vdupq_n_s16(0);
+    for(int j = 0; j < 128; j += 16){
+      int16x4_t half[4];
+      for(int k = 0; k < 4; ++k){
+        const float32x4_t scaled = vmulq_n_f32(vld1q_f32(v + j + 4*k), id);
+        half[k] = vmovn_s32(vcvtq_s32_f32(vrndiq_f32(scaled)));
+      }
+      const int16x8_t lo = vcombine_s16(half[0], half[1]), hi = vcombine_s16(half[2], half[3]);
+      vst1q_s8(xq + (size_t)g * 128 + j, vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+      /* A directed rounding mode can give 128. Sum before narrowing, as in C. */
+      sums = vaddq_s16(sums, vaddq_s16(lo, hi));
+    }
+    dx[g] = a / 127.0f;
+    xs[g] = vaddlvq_s16(sums);
+#else
     float a = 0.0f;
     for(int j = 0; j < 128; ++j){ const float f = fabsf(v[j]); a = f > a ? f : a; }
     const float d = a / 127.0f, id = a > 0.0f ? 127.0f / a : 0.0f;
     int32_t sum = 0;
     for(int j = 0; j < 128; ++j){ const int q = (int)nearbyintf(v[j] * id); xq[(size_t)g * 128 + j] = (int8_t)q; sum += q; }
     dx[g] = d; xs[g] = sum;
+#endif
   }
 }
 static void rows8_q2_c(const Mat* A, float* y, const int8_t* xq, const float* dx, const int32_t* xs, int b0, int b1){
@@ -455,41 +483,57 @@ static void rows8_q2_sdot(const Mat* A, float* y, const int8_t* xq, const float*
    so a token costs about one sdot per 16 weights against two vector ops in the GEMV. Integer sums are exact and the
    float update per (token, group, row) is the GEMV's, so every token's row equals rows8_q2_* bit for bit. */
 #if defined(__ARM_FEATURE_DOTPROD)
-static void gemm_q2_sdot(const Mat* A, float* Y, int ldY, const int8_t* xq, const float* dx, const int32_t* xs, int M,
-                         int b0, int b1){
+static inline __attribute__((always_inline)) void q2_tile_sdot(
+    const Mat* A, float* Y, int ldY, const int8_t* xq, const float* dx, const int32_t* xs, int rb, int t0, int nt){
   const int G = A->C / 128, C = A->C;
   const uint8x16_t m3 = vdupq_n_u8(3);
-  for(int rb = b0; rb < b1; ++rb){
-    for(int t = 0; t < M; ++t){ vst1q_f32(Y + (size_t)t * ldY + rb * 8, vdupq_n_f32(0.0f)); vst1q_f32(Y + (size_t)t * ldY + rb * 8 + 4, vdupq_n_f32(0.0f)); }
-    const uint8_t* w0 = A->W + (size_t)rb * G * 256;
-    const float* S0 = A->S + (size_t)rb * G * 8;
-    for(int t0 = 0; t0 < M; t0 += 4){
-      const int nt = M - t0 < 4 ? M - t0 : 4;
-      for(int g = 0; g < G; ++g){
-        const uint8_t* w = w0 + (size_t)g * 256;
-        int32x4_t c[4][2];
-        for(int i = 0; i < 4; ++i){ c[i][0] = vdupq_n_s32(0); c[i][1] = c[i][0]; }
-        for(int k = 0; k < 8; ++k){
-          const uint8x16_t p0 = vld1q_u8(w + 32 * k), p1 = vld1q_u8(w + 32 * k + 16);
-          const int8x16_t a0 = vreinterpretq_s8_u8(vandq_u8(p0, m3)), a1 = vreinterpretq_s8_u8(vandq_u8(p1, m3));
-          const int8x16_t b0v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 2), m3)), b1v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 2), m3));
-          const int8x16_t e0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 4), m3)), e1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 4), m3));
-          const int8x16_t f0 = vreinterpretq_s8_u8(vshrq_n_u8(p0, 6)), f1 = vreinterpretq_s8_u8(vshrq_n_u8(p1, 6));
-#define Q2T(i) if(i < nt){             const int8x16_t xv = vld1q_s8(xq + (size_t)(t0 + i) * C + g * 128 + 16 * k);             c[i][0] = vdotq_laneq_s32(c[i][0], a0, xv, 0); c[i][1] = vdotq_laneq_s32(c[i][1], a1, xv, 0);             c[i][0] = vdotq_laneq_s32(c[i][0], b0v, xv, 1); c[i][1] = vdotq_laneq_s32(c[i][1], b1v, xv, 1);             c[i][0] = vdotq_laneq_s32(c[i][0], e0, xv, 2); c[i][1] = vdotq_laneq_s32(c[i][1], e1, xv, 2);             c[i][0] = vdotq_laneq_s32(c[i][0], f0, xv, 3); c[i][1] = vdotq_laneq_s32(c[i][1], f1, xv, 3); }
-          Q2T(0) Q2T(1) Q2T(2) Q2T(3)
-#undef Q2T
-        }
-        const float32x4_t s0 = vld1q_f32(S0 + (size_t)g * 8), s1 = vld1q_f32(S0 + (size_t)g * 8 + 4);
-        for(int i = 0; i < nt; ++i){
-          const int t = t0 + i;
-          const int32x4_t o = vdupq_n_s32(xs[(size_t)t * G + g]);
-          const float32x4_t d = vdupq_n_f32(dx[(size_t)t * G + g]);
-          float* y = Y + (size_t)t * ldY + rb * 8;
-          vst1q_f32(y, vfmaq_f32(vld1q_f32(y), vcvtq_f32_s32(vsubq_s32(c[i][0], o)), vmulq_f32(s0, d)));
-          vst1q_f32(y + 4, vfmaq_f32(vld1q_f32(y + 4), vcvtq_f32_s32(vsubq_s32(c[i][1], o)), vmulq_f32(s1, d)));
-        }
+  const uint8_t* w0 = A->W + (size_t)rb * G * 256;
+  const float* S0 = A->S + (size_t)rb * G * 8;
+  /* Accumulate the 4-token by 8-row tile across groups before writing Y. */
+  float32x4_t acc[4][2] = {0};
+  for(int g = 0; g < G; ++g){
+    const uint8_t* w = w0 + (size_t)g * 256;
+    int32x4_t c[4][2];
+    for(int i = 0; i < 4; ++i){ c[i][0] = vdupq_n_s32(0); c[i][1] = c[i][0]; }
+    for(int k = 0; k < 8; ++k){
+      const uint8x16_t p0 = vld1q_u8(w + 32 * k), p1 = vld1q_u8(w + 32 * k + 16);
+      const int8x16_t a0 = vreinterpretq_s8_u8(vandq_u8(p0, m3)), a1 = vreinterpretq_s8_u8(vandq_u8(p1, m3));
+      const int8x16_t b0v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 2), m3)), b1v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 2), m3));
+      const int8x16_t e0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 4), m3)), e1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 4), m3));
+      const int8x16_t f0 = vreinterpretq_s8_u8(vshrq_n_u8(p0, 6)), f1 = vreinterpretq_s8_u8(vshrq_n_u8(p1, 6));
+      for(int i = 0; i < nt; ++i){
+        const int8x16_t xv = vld1q_s8(xq + (size_t)(t0 + i) * C + g * 128 + 16 * k);
+        c[i][0] = vdotq_laneq_s32(c[i][0], a0, xv, 0);
+        c[i][1] = vdotq_laneq_s32(c[i][1], a1, xv, 0);
+        c[i][0] = vdotq_laneq_s32(c[i][0], b0v, xv, 1);
+        c[i][1] = vdotq_laneq_s32(c[i][1], b1v, xv, 1);
+        c[i][0] = vdotq_laneq_s32(c[i][0], e0, xv, 2);
+        c[i][1] = vdotq_laneq_s32(c[i][1], e1, xv, 2);
+        c[i][0] = vdotq_laneq_s32(c[i][0], f0, xv, 3);
+        c[i][1] = vdotq_laneq_s32(c[i][1], f1, xv, 3);
       }
     }
+    const float32x4_t s0 = vld1q_f32(S0 + (size_t)g * 8), s1 = vld1q_f32(S0 + (size_t)g * 8 + 4);
+    for(int i = 0; i < nt; ++i){
+      const int t = t0 + i;
+      const int32x4_t o = vdupq_n_s32(xs[(size_t)t * G + g]);
+      const float32x4_t d = vdupq_n_f32(dx[(size_t)t * G + g]);
+      acc[i][0] = vfmaq_f32(acc[i][0], vcvtq_f32_s32(vsubq_s32(c[i][0], o)), vmulq_f32(s0, d));
+      acc[i][1] = vfmaq_f32(acc[i][1], vcvtq_f32_s32(vsubq_s32(c[i][1], o)), vmulq_f32(s1, d));
+    }
+  }
+  for(int i = 0; i < nt; ++i){
+    float* y = Y + (size_t)(t0 + i) * ldY + rb * 8;
+    vst1q_f32(y, acc[i][0]);
+    vst1q_f32(y + 4, acc[i][1]);
+  }
+}
+static void gemm_q2_sdot(const Mat* A, float* Y, int ldY, const int8_t* xq, const float* dx, const int32_t* xs, int M,
+                         int b0, int b1){
+  for(int rb = b0; rb < b1; ++rb){
+    int t = 0;
+    for(; t <= M - 4; t += 4) q2_tile_sdot(A, Y, ldY, xq, dx, xs, rb, t, 4);
+    if(t < M) q2_tile_sdot(A, Y, ldY, xq, dx, xs, rb, t, M - t);
   }
 }
 #endif
@@ -1258,7 +1302,8 @@ static inline void delta_rule(float* Mh, const float* ks, const float* qs, const
                               float* o){
 #if defined(__aarch64__)
   if(!(HK & 15) && HK <= 128){
-    float dd[128];
+    /* Each column has an independent update. Consume its correction while
+       the 16-column state stripe is still hot and the dot products are live. */
     for(int j0 = 0; j0 < HK; j0 += 16){
       float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
       for(int i = 0; i < HK; ++i){
@@ -1267,13 +1312,10 @@ static inline void delta_rule(float* Mh, const float* ks, const float* qs, const
         s0 = vfmaq_n_f32(s0, vmulq_n_f32(vld1q_f32(mr), e), ki); s1 = vfmaq_n_f32(s1, vmulq_n_f32(vld1q_f32(mr + 4), e), ki);
         s2 = vfmaq_n_f32(s2, vmulq_n_f32(vld1q_f32(mr + 8), e), ki); s3 = vfmaq_n_f32(s3, vmulq_n_f32(vld1q_f32(mr + 12), e), ki);
       }
-      vst1q_f32(dd + j0, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0), s0), beta));
-      vst1q_f32(dd + j0 + 4, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 4), s1), beta));
-      vst1q_f32(dd + j0 + 8, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 8), s2), beta));
-      vst1q_f32(dd + j0 + 12, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 12), s3), beta));
-    }
-    for(int j0 = 0; j0 < HK; j0 += 16){
-      const float32x4_t d0 = vld1q_f32(dd + j0), d1 = vld1q_f32(dd + j0 + 4), d2 = vld1q_f32(dd + j0 + 8), d3 = vld1q_f32(dd + j0 + 12);
+      const float32x4_t d0 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0), s0), beta);
+      const float32x4_t d1 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 4), s1), beta);
+      const float32x4_t d2 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 8), s2), beta);
+      const float32x4_t d3 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 12), s3), beta);
       float32x4_t o0 = vdupq_n_f32(0.0f), o1 = o0, o2 = o0, o3 = o0;
       for(int i = 0; i < HK; ++i){
         float* mr = Mh + (size_t)i * HK + j0;
@@ -1381,29 +1423,32 @@ static void gdn(Model* m, Layer* L, int add){
 }
 
 /* attention input stage: q/k norms, rotary, this position's K and V into the cache (fp16); q in m->qr */
-static void attn_pre(Model* m, Layer* L, int pos){
+static inline void attn_pre_head(const Model* m, Layer* L, int pos, int r, const float* qn, const float* kr,
+                                 const float* vv, float* qr, float* kro){
   const int NH = m->NH, NKV = m->NHKV, HD = m->HD, rh = m->rope_half;
   const float* cs = m->cos_t + (size_t)pos * rh;
   const float* sn = m->sin_t + (size_t)pos * rh;
-  #pragma omp for schedule(static)
-  for(int r = 0; r < NH + NKV; ++r){
-    float tmp[512];
-    float* dst;
-    if(r < NH){ rms_rows(m->qn + (size_t)r * 2 * HD, L->q_norm, tmp, 1, HD); dst = m->qr + (size_t)r * HD; }
-    else { rms_rows(m->kr + (size_t)(r - NH) * HD, L->k_norm, tmp, 1, HD); dst = m->kro + (size_t)(r - NH) * HD; }
-    for(int j = 0; j < rh; ++j){
-      const float a = tmp[j], b = tmp[j + rh];
-      dst[j] = a * cs[j] - b * sn[j];
-      dst[j + rh] = a * sn[j] + b * cs[j];
-    }
-    for(int j = 2 * rh; j < HD; ++j) dst[j] = tmp[j];
-    if(r >= NH){
-      const int kv = r - NH;
-      uint16_t* K = L->Kc + ((size_t)pos * NKV + kv) * HD;
-      uint16_t* V = L->Vc + ((size_t)pos * NKV + kv) * HD;
-      for(int j = 0; j < HD; ++j){ K[j] = f2h(dst[j]); V[j] = f2h(m->vv[(size_t)kv * HD + j]); }
-    }
+  float tmp[512];
+  float* dst;
+  if(r < NH){ rms_rows(qn + (size_t)r * 2 * HD, L->q_norm, tmp, 1, HD); dst = qr + (size_t)r * HD; }
+  else { rms_rows(kr + (size_t)(r - NH) * HD, L->k_norm, tmp, 1, HD); dst = kro ? kro + (size_t)(r - NH) * HD : tmp; }
+  for(int j = 0; j < rh; ++j){
+    const float a = tmp[j], b = tmp[j + rh];
+    dst[j] = a * cs[j] - b * sn[j];
+    dst[j + rh] = a * sn[j] + b * cs[j];
   }
+  for(int j = 2 * rh; j < HD; ++j) dst[j] = tmp[j];
+  if(r >= NH){
+    const int kv = r - NH;
+    uint16_t* K = L->Kc + ((size_t)pos * NKV + kv) * HD;
+    uint16_t* V = L->Vc + ((size_t)pos * NKV + kv) * HD;
+    for(int j = 0; j < HD; ++j){ K[j] = f2h(dst[j]); V[j] = f2h(vv[(size_t)kv * HD + j]); }
+  }
+}
+static void attn_pre(Model* m, Layer* L, int pos){
+  #pragma omp for schedule(static)
+  for(int r = 0; r < m->NH + m->NHKV; ++r)
+    attn_pre_head(m, L, pos, r, m->qn, m->kr, m->vv, m->qr, m->kro);
 }
 #if defined(__aarch64__)
 static float* kc_part; static size_t kc_part_n;     /* per-thread partial attention outputs (AArch64 V pass) */
@@ -1653,16 +1698,20 @@ static void fold1(const Model* m, const float* v, const float* sg, float* out, i
 }
 static void pf_gdn_all(Model* m, Layer* L, int nt, const PfView* v){
   const int D = m->D, NV = m->NV, NK = m->NK, HK = m->HK, CC = m->CONV_CH;
+  /* Reuse a head's two weight rows for a short run of consecutive tokens. */
   #pragma omp for schedule(static)
-  for(int u = 0; u < nt * NV; ++u){
-    const int t = u / NV, h = u % NV;
-    const float* xn = PFV(v, t, B_XN);
-    float ab = 0.f, aa = 0.f;
-    gate_dots(L->beta_w + (size_t)h * D, L->alpha_w + (size_t)h * D, xn, D, &ab, &aa);
-    PFV(v, t, B_GB)[h] = sigm(ab);
-    const float a = aa + L->dt_b[h];
-    const float sp = (a > 20.0f) ? a : log1pf(expf(fminf(a, 20.0f)));
-    PFV(v, t, B_GG)[h] = sp * L->ssm_a[h];
+  for(int u = 0; u < ((nt + 7) / 8) * NV; ++u){
+    const int t0 = (u / NV) * 8, h = u % NV;
+    const float* bw = L->beta_w + (size_t)h * D;
+    const float* aw = L->alpha_w + (size_t)h * D;
+    for(int t = t0; t < nt && t < t0 + 8; ++t){
+      float ab = 0.f, aa = 0.f;
+      gate_dots(bw, aw, PFV(v, t, B_XN), D, &ab, &aa);
+      PFV(v, t, B_GB)[h] = sigm(ab);
+      const float a = aa + L->dt_b[h];
+      const float sp = (a > 20.0f) ? a : log1pf(expf(fminf(a, 20.0f)));
+      PFV(v, t, B_GG)[h] = sp * L->ssm_a[h];
+    }
   }
   /* the causal conv in blocks of 64 channels, tokens inside: each token's 64 channels are one contiguous run (one
      channel at a time over the tokens read a column at the projection's row stride: 1.8x slower on an RK3588) */
@@ -1706,10 +1755,9 @@ static void pf_gdn_all(Model* m, Layer* L, int nt, const PfView* v){
   for(int t = 0; t < nt; ++t){
     const float *zv = PFV(v, t, B_ZV), *on = PFV(v, t, B_OUTN);
     float* mm = PFV(v, t, B_M);
-    for(int e = 0; e < NV * HK; ++e){
-      int src = e;
-      if(rep > 1){ const int hd = e % HK, grp = e / HK; src = hd + HK * (grp / rep + NK * (grp % rep)); }
-      mm[e] = silu(zv[src]) * on[src];
+    for(int g = 0; g < NV; ++g){
+      const int src = HK * (g / rep + NK * (g % rep));
+      for(int j = 0; j < HK; ++j) mm[g * HK + j] = silu(zv[src + j]) * on[src + j];
     }
     fold1(m, mm, m->sV, PFV(v, t, B_XP), NV * HK);
   }
@@ -2060,20 +2108,24 @@ static void pf_embed_all(Model* m, const int* toks, int nt){
     }
   }
 }
-static void pf_rmsfold_all(Model* m, const float* w, int add, int nt){
+/* One token owns its own scratch row. Keep the scalar reduction order of rmsfold. */
+static inline void pf_norm_row(const Model* m, const float* w, int add, float* h, const float* y, float* xn, float* xp){
   const int D = m->D;
+  double acc = 0.0;
+  for(int e = 0; e < D; ++e){
+    const float xf = add ? h[e] + y[e] : h[e];
+    h[e] = xf;
+    acc += (double)xf * (double)xf;
+  }
+  const float sc = 1.0f / sqrtf((float)(acc / D) + 1e-6f);
+  for(int e = 0; e < D; ++e) xn[e] = (h[e] * sc) * w[e];
+  fold1(m, xn, m->sD, xp, D);
+}
+static void pf_rmsfold_all(Model* m, const float* w, int add, int nt){
   #pragma omp for schedule(static)
   for(int t = 0; t < nt; ++t){
     float *h = PFB(t, B_H), *y = PFB(t, B_Y), *xn = PFB(t, B_XN);
-    double acc = 0.0;
-    for(int e = 0; e < D; ++e){
-      const float xf = add ? h[e] + y[e] : h[e];
-      h[e] = xf;
-      acc += (double)xf * (double)xf;
-    }
-    const float sc = 1.0f / sqrtf((float)(acc / D) + 1e-6f);
-    for(int e = 0; e < D; ++e) xn[e] = (h[e] * sc) * w[e];
-    fold1(m, xn, m->sD, PFB(t, B_XP), D);
+    pf_norm_row(m, w, add, h, y, xn, PFB(t, B_XP));
   }
 }
 static void pf_ffn_b_all(Model* m, int nt){
@@ -2364,6 +2416,8 @@ KC_API int kc_gemv(Model* m, const Mat* A, const float* x, float* y){
 /* Optional NPU GEMM (kindi/kcpu_npu.c npu_gemm, set by the loader): 0 when it handled the matrix */
 typedef int (*kc_npu_fn)(int id, const float* X, int M, float* Y, int ldY);
 static kc_npu_fn kc_npu_gemm;
+/* Verification must use the decode arithmetic even after an NPU prefill. */
+static int pf_verify;
 KC_API void kc_set_npu(void* fn){ kc_npu_gemm = (kc_npu_fn)fn; }
 /* Optional NPU attention for prompt chunks (kcpu_npu.c npu_attn): 0 when it filled ATT */
 typedef int (*kc_npu_attn_fn)(int layer, int nlayers, const uint16_t* Kc, const uint16_t* Vc, int NKV, int HD, int NH,
@@ -2376,7 +2430,7 @@ KC_API void kc_set_npu_attn(void* fn){ kc_npu_attn = (kc_npu_attn_fn)fn; }
 static int8_t* kc_gq; static size_t kc_gq_n;
 KC_API int kc_gemm(Model* m, const Mat* A, const float* X, int M, float* Y){
   if(!m || !A || !X || !Y || M <= 0) return -1;
-  if(A->npu && kc_npu_gemm && !kc_npu_gemm(A->npu - 1, X, M, Y, A->R)) return 0;
+  if(!pf_verify && A->npu && kc_npu_gemm && !kc_npu_gemm(A->npu - 1, X, M, Y, A->R)) return 0;
   const int C = A->C, G = C / 128;
   const size_t need = (size_t)M * C + (size_t)M * G * 8 + 64;
   if(kc_gq_n < need){ free(kc_gq); kc_gq = (int8_t*)malloc(need); kc_gq_n = need; if(!kc_gq) return -2; }
@@ -2558,19 +2612,14 @@ KC_API int kc_prefill(Model* m, const int* toks, int M, int pos0, int head){
   for(int il = 0; il < m->NL; ++il){
     Layer* L = m->L + il;
     /* input norm per token -> XN, XP (folded); H updated with the previous block's output */
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp single
-      { m->h = H + (size_t)t * D; m->y = Y + (size_t)t * D; }
-      rmsfold(m, L->attn_norm, il > 0);
-      #pragma omp for schedule(static) nowait
-      for(int e = 0; e < D; ++e) XN[(size_t)t * D + e] = m->xn[e];
-      #pragma omp for schedule(static)
-      for(int e = 0; e < D; ++e) XP[(size_t)t * D + e] = m->xp[e];
+      const size_t off = (size_t)t * D;
+      pf_norm_row(m, L->attn_norm, il > 0, H + off, Y + off, XN + off, XP + off);
     }
     TS(2);
     /* GDN layers with every matrix on the NPU: two half-chunks overlapped (opt-in KINDI_PF_PIPE=1, see above) */
-    if(!L->is_attn && pf_pipe_on && kc_npu_gemm && M >= 64 && L->qkv.npu && L->gate.npu && L->ssm_out.npu && L->ffg.npu &&
+    if(!pf_verify && !L->is_attn && pf_pipe_on && kc_npu_gemm && M >= 64 && L->qkv.npu && L->gate.npu && L->ssm_out.npu && L->ffg.npu &&
        L->ffu.npu && L->ffd.npu){
       const int r = pf_gdn_layer_pipe(m, L, M, H, Y, XN, XP, A1, A2);
       if(r){ m->h = h0; m->y = y0; return r; }
@@ -2585,26 +2634,23 @@ KC_API int kc_prefill(Model* m, const int* toks, int M, int pos0, int head){
     if(rc){ m->h = h0; m->y = y0; return -4; }
     /* attention on the NPU: q/k norms, rotary and the K/V cache per token, then QK^T, softmax and PV for the whole
        chunk (QR in F2, the weighted values in XP), then the output gate and the fold per token */
-    if(L->is_attn && kc_npu_attn && NFF >= AH){
+    if(!pf_verify && L->is_attn && kc_npu_attn && NFF >= AH){
       float *QR = F2, *ATT = XP;
-      #pragma omp parallel
+      #pragma omp parallel for schedule(static)
       for(int t = 0; t < M; ++t){
-        #pragma omp single
-        { pf_rows(m->qn, A1 + (size_t)t * L->q.R, L->q.R); pf_rows(m->kr, A2 + (size_t)t * L->k.R, L->k.R); pf_rows(m->vv, A3 + (size_t)t * L->v.R, L->v.R); }
-        attn_pre(m, L, pos0 + t);
-        #pragma omp for schedule(static)
-        for(int e = 0; e < AH; ++e) QR[(size_t)t * AH + e] = m->qr[e];
+        for(int r = 0; r < m->NH + m->NHKV; ++r)
+          attn_pre_head(m, L, pos0 + t, r, A1 + (size_t)t * L->q.R, A2 + (size_t)t * L->k.R,
+                        A3 + (size_t)t * L->v.R, QR + (size_t)t * AH, NULL);
       }
       if(!kc_npu_attn(il, m->NL, L->Kc, L->Vc, m->NHKV, m->HD, m->NH, m->ctx, QR, M, pos0, ATT)){
         const int HD = m->HD;
-        #pragma omp parallel
+        #pragma omp parallel for schedule(static)
         for(int t = 0; t < M; ++t){
-          #pragma omp for schedule(static)
-          for(int e = 0; e < AH; ++e)
-            m->att[e] = ATT[(size_t)t * AH + e] * sigm(A1[(size_t)t * L->q.R + (size_t)(e / HD) * 2 * HD + HD + e % HD]);
-          fold(m, m->att, m->sA, m->xp, AH);
-          #pragma omp for schedule(static)
-          for(int e = 0; e < AH; ++e) XQ[(size_t)t * XW + e] = m->xp[e];
+          float* att = ATT + (size_t)t * AH;
+          const float* q = A1 + (size_t)t * L->q.R;
+          for(int h = 0; h < m->NH; ++h)
+            for(int j = 0; j < HD; ++j) att[h * HD + j] *= sigm(q[(2 * h + 1) * HD + j]);
+          fold1(m, att, m->sA, XQ + (size_t)t * XW, AH);
         }
         goto mixer_done;
       }
@@ -2646,36 +2692,29 @@ KC_API int kc_prefill(Model* m, const int* toks, int M, int pos0, int head){
       if(pf_mm(m, O, XQ, M, Y)){ m->h = h0; m->y = y0; return -4; }
     }
     /* FFN: norm per token, gate and up batched, SiLU product and fold per token, down batched */
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp single
-      { m->h = H + (size_t)t * D; m->y = Y + (size_t)t * D; }
-      rmsfold(m, L->post_norm, 1);
-      #pragma omp for schedule(static)
-      for(int e = 0; e < D; ++e) XP[(size_t)t * D + e] = m->xp[e];
+      const size_t off = (size_t)t * D;
+      pf_norm_row(m, L->post_norm, 1, H + off, Y + off, XN + off, XP + off);
     }
     TS(2);
     if(pf_mm(m, &L->ffg, XP, M, XQ) || pf_mm(m, &L->ffu, XP, M, F2)){ m->h = h0; m->y = y0; return -4; }
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp for schedule(static)
-      for(int eb = 0; eb < (NFF + 255) / 256; ++eb)
-        silu_mul(m->m, XQ + (size_t)t * NFF, F2 + (size_t)t * NFF, eb * 256, eb * 256 + 256 < NFF ? eb * 256 + 256 : NFF);
-      fold(m, m->m, m->sF, m->xp, NFF);
-      #pragma omp for schedule(static)
-      for(int e = 0; e < NFF; ++e) XP[(size_t)t * NFF + e] = m->xp[e];
+      const size_t off = (size_t)t * NFF;
+      float* gate = XQ + off;
+      silu_mul(gate, gate, F2 + off, 0, NFF);
+      fold1(m, gate, m->sF, XP + off, NFF);
     }
     TS(5);
     if(pf_mm(m, &L->ffd, XP, M, Y)){ m->h = h0; m->y = y0; return -4; }
   }
   if(pf_all){                    /* every token's logits (the token gate): out_norm per token, the head batched */
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp single
-      { m->h = H + (size_t)t * D; m->y = Y + (size_t)t * D; }
-      rmsfold(m, m->out_norm, 1);
-      #pragma omp for schedule(static)
-      for(int e = 0; e < D; ++e){ XP[(size_t)t * D + e] = m->xp[e]; Y[(size_t)t * D + e] = 0.0f; }   /* h has y now */
+      const size_t off = (size_t)t * D;
+      pf_norm_row(m, m->out_norm, 1, H + off, Y + off, XN + off, XP + off);
+      memset(Y + off, 0, (size_t)D * sizeof(float));  /* h has y now */
     }
     if(pf_mm(m, &m->head, XP, M, pf_all)){ m->h = h0; m->y = y0; return -4; }
   }
@@ -2704,6 +2743,16 @@ KC_API int kc_prefill_all(Model* m, const int* toks, int M, int pos0, float* log
   pf_all = NULL;
   return r;
 }
+/* The batched head already produced every row. Skip the extra final GEMV. */
+KC_API int kc_verify(Model* m, const int* toks, int M, int pos0, float* logits){
+  pf_verify = 1;
+  pf_all = logits;
+  const int r = kc_prefill(m, toks, M, pos0, 0);
+  pf_all = NULL;
+  pf_verify = 0;
+  return r;
+}
+
 #endif
 
 KC_API int kc_head(Model* m){

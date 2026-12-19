@@ -9,7 +9,10 @@ current stream, on PyTorch tensors (zero-copy views through DLPack)."""
 import numpy as np
 import torch
 
-Q8_0, Q4_K, Q6_K = 8, 12, 14
+Q8_0, Q4_K, Q5_K, Q6_K = 8, 12, 13, 14
+# Q5_K matrices of the layers have no fp32-input kernel here: the decoder takes them through the int8-input products
+# (dense_tc.mv_q, nbq_mv_q5k) and the prompt through the int8 tensor-core GEMM (nbq_mm_q5k)
+INT8_ONLY = {Q5_K: (176, 256)}
 BLOCK_BYTES = {Q8_0: 34, Q4_K: 144, Q6_K: 210}
 BLOCK_VALUES = {Q8_0: 32, Q4_K: 256, Q6_K: 256}
 
@@ -468,9 +471,9 @@ class QMatrix(object):
     """a matrix (rows x cols) in the file's blocks on the card"""
 
     def __init__(self, raw, ty, rows, cols):
-        if ty not in BLOCK_BYTES:
+        if ty not in BLOCK_BYTES and ty not in INT8_ONLY:
             raise ValueError("no card kernel for tensor type %d" % ty)
-        if cols % BLOCK_VALUES[ty]:
+        if cols % (BLOCK_VALUES[ty] if ty in BLOCK_VALUES else INT8_ONLY[ty][1]):
             raise ValueError("columns %d are not a multiple of the block size" % cols)
         self.raw, self.ty, self.rows, self.cols = raw.contiguous(), ty, rows, cols
         self._raw_cu = _cu(self.raw)

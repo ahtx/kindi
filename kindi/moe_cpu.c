@@ -34,6 +34,9 @@
 #include <x86intrin.h>                   /* __rdtsc (GCC before 8: not through immintrin.h) */
 #include "avx2_compat.h"                /* AVX2, FMA and F16C built from AVX on CPUs that lack them */
 #include "avx2_compat.h"                /* AVX2, FMA and F16C built from AVX on CPUs that lack them */
+#ifdef KX_NEED_FAST_FMA
+int kx_fast_fma = 0;                     /* KINDI_CPUX_FASTFMA=1 (fast mode): a multiply and an add instead of the emulated fused one */
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -333,7 +336,7 @@ static __thread int tl_pfrows;
 #define W_LOAD(i)  const __m256i w##i = decode32(G->r[r0 + i] + o + G->co[r0 + i], tbl, m4); \
                    const __m256i a##i = _mm256_abs_epi8(w##i);                                   \
                    const float s##i = e8m0_half[G->r[r0 + i][o + G->so[r0 + i]]]
-#define W_DOT(i, x, dx, acc) acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(                       \
+#define W_DOT(i, x, dx, acc) acc = kx_fma_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(                       \
                    _mm256_maddubs_epi16(a##i, _mm256_sign_epi8(x, w##i)), ones)), _mm256_set1_ps(s##i * dx), acc)
 
 static inline void rows4_tok1(const grp* G, int r0, int nb, const int8_t* xq, const float* xd, float res[4]) {
@@ -418,7 +421,7 @@ static inline void lane12(const int8_t* q, int nb, int32_t* out) {
         _mm_prefetch(q_ + (G)->bs - 1, _MM_HINT_T0); } } while (0)
 #define U_LOAD(i)  const __m256i w##i = decode32(G->r[r0 + i] + o + G->co[r0 + i], tbl, m4);                          \
                    const float s##i = e8m0_half[G->r[r0 + i][o + G->so[r0 + i]]]
-#define U_DOT(i, x, c, dx, acc) acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_madd_epi16(            \
+#define U_DOT(i, x, c, dx, acc) acc = kx_fma_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_madd_epi16(            \
                    _mm256_maddubs_epi16(w##i, x), ones), c)), _mm256_set1_ps(s##i * dx), acc)
 static inline void rows4_tok1u(const grp* G, int r0, int nb, const int8_t* xq, const float* xd, const int32_t* xl,
                                float res[4]) {
@@ -521,7 +524,7 @@ static inline void fast_rows8(const grp* G, int nb, const int8_t* const xq[4], c
                               _mm256_madd_epi16(_mm256_maddubs_epi16(w[6], x), ones),                               \
                               _mm256_madd_epi16(_mm256_maddubs_epi16(w[7], x), ones));                              \
             v = _mm256_sub_epi32(v, _mm256_set1_epi32(xs[t][b]));                                                  \
-            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v), _mm256_mul_ps(s8, _mm256_set1_ps(xd[t][b])), acc); }
+            acc = kx_fma_ps(_mm256_cvtepi32_ps(v), _mm256_mul_ps(s8, _mm256_set1_ps(xd[t][b])), acc); }
         FT(0, acc0) FT(1, acc1) FT(2, acc2) FT(3, acc3)
 #undef FT
     }
@@ -819,7 +822,13 @@ static void run_job(int t) {
                         const int q = J.tpair[tk * J.nsel + s];
                         const float w = J.weight_in_h ? 1.f : J.pw[q];
                         const float* pv = PART(q, g);
-                        for (int i = 0; i < DN_ROWS; i++) { float v = w * pv[i]; acc[i] = acc[i] + v; }
+                        for (int i = 0; i < DN_ROWS; i++) {
+#ifdef KX_FUSE_OUT              /* the -march=native build (moe_cpu.py: no -ffp-contract=off) fuses this multiply-add: keep its bits */
+                            acc[i] = fmaf(w, pv[i], acc[i]);
+#else
+                            float v = w * pv[i]; acc[i] = acc[i] + v;
+#endif
+                        }
                     }
                     memcpy(J.out + (size_t)tk * K + g * DN_ROWS, acc, sizeof(acc));
                 }

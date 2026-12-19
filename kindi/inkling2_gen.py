@@ -30,6 +30,11 @@ TURN_ENDS = ("<|content_model_end_sampling|>", "<|endoftext|>", "<|message_user|
              "<|message_tool|>")
 
 
+# suffix drafting: the time of a check of n tokens in one-token steps (UD-Q4_K_M, RTX 3090 at 310 W, 2026-12-12,
+# tools/suffix_bench.py --costs)
+INKLING_SUFFIX_COST = {1: 1.0, 2: 1.27, 3: 1.47, 4: 1.64, 5: 2.13, 6: 2.35, 7: 2.56, 8: 2.76}
+
+
 def model_sampling(kv):
     """the sampling values that the GGUF recommends (general.sampling.*: Thinking Machines Lab's model card values
     are temperature 1.0, top-p 1.0, top-k off, min-p 0)"""
@@ -208,6 +213,9 @@ class InklingBackend(object):
     name = "Inkling"
     repeat_logits = False
     repeat_prompt = None
+    suffix = False
+    suffix_sampled = False
+    head_sampled = False
 
     def __init__(self, man, cfg, log=print, engine=None):
         from .inkling2_tokenizer import Inkling2Tokenizer
@@ -215,7 +223,11 @@ class InklingBackend(object):
         self.path = man["model_path"]
         if engine is None:                 # (engine: another engine with this interface, e.g. kindi/arc/inkserve.py)
             from .inkling2 import Engine
-            engine = Engine(self.path, ctx=int(cfg["ctx"]), log=log)
+            # the context plan leaves room for the draft head only when the server will attach one (1.2: a 19 GB
+            # card got 512 tokens of context with a fixed 1 GB drafter reserve)
+            spec_on = os.environ.get("KINDI_INKLING_SPEC", "1") != "0"
+            engine = Engine(self.path, ctx=int(cfg["ctx"]), log=log,
+                            drafter=((self._draft_paths(man) or None) if spec_on else None))
         self.eng = engine
         self.tok = Inkling2Tokenizer(self.eng.gguf.kv)
         self.tok.tokens = self.tok.vocab
@@ -244,14 +256,36 @@ class InklingBackend(object):
         # KINDI_INKLING_SPEC=0 turns it off; KINDI_INKLING_SPEC_K is the number of drafted tokens per pass.
         self.spec, self.spec_k = False, int(os.environ.get("KINDI_INKLING_SPEC_K", "3") or 3)
         draft = self._draft_path(man)
-        if draft and os.environ.get("KINDI_INKLING_SPEC", "1") != "0":
+        planned = getattr(self.eng, "plan_drafter", None)
+        if isinstance(planned, str) and planned != "auto":
+            draft = planned                    # (the head the context plan chose)
+        if draft and os.environ.get("KINDI_INKLING_SPEC", "1") != "0" and not getattr(self.eng, "head_dropped", False):
             try:
                 self.eng.attach_dspark_gpu(draft)
                 self.spec = True
+                # sampled requests with the head (1.2, speculative sampling; KINDI_INKLING_SPEC_SAMPLED=1, opt-in)
+                self.head_sampled = (os.environ.get("KINDI_INKLING_SPEC_SAMPLED", "0") == "1"
+                                     and hasattr(self.eng, "ds_sample_tokens"))
                 # (DFlash 2 drafts a block of 8, but verifying 8 tokens costs ~2.8 steps on a 3090: k=3 was fastest,
                 # 12-01 session 8, so both drafters keep the default)
             except Exception as e:  # noqa: BLE001 - drafting is optional; plain decoding goes on
                 self.log("Inkling: no speculative decoding (%s)" % e)
+        # suffix drafting (1.2 N4; kindi.suffix_draft; off by default for Inkling, KINDI_SUFFIX_DRAFT=1 turns it on: run 19,
+        # 3090, edits 1.03-1.19x, under the 1.2x bar, and write -0.5 to -0.8% with the back-off):
+        # greedy replies copy runs of tokens from the prompt and the reply and check them in one batch; with the draft
+        # head, a pass takes the copied run for a match of 12 tokens or more (KINDI_SUFFIX_HEAD_MIN). Needs the
+        # whole-GPU mode (the batched check). RTX 3090, UD-Q4_K_M, 512 greedy tokens, same tokens as plain:
+        # edits 1.10x / 1.25x without the head, 1.31x / 1.55x with it (adaptive head); chat 0.98-1.00x.
+        self.suffix = (os.environ.get("KINDI_SUFFIX_DRAFT", "0") == "1" and getattr(self.eng, "mode", "") in ("gpu_full", "gpu_full_multi")
+                       and getattr(self.eng, "gpu_ctx", None) is not None and hasattr(self.eng, "suffix_tokens"))
+        # sampled requests (temperature > 0 or a repeat penalty) draft copied runs too, checked by speculative
+        # sampling: the same distribution as sampling one token at a time (tests/test_suffix_sampled.py, chi-square).
+        # RTX 3090, 512 tokens, top-p 0.95: edits 1.07x / 1.11x at temperature 0.7, 1.05x / 1.27x at 1.0; chat
+        # 0.99-1.00x. KINDI_SUFFIX_SAMPLED=0 turns it off.
+        self.suffix_sampled = (self.suffix and os.environ.get("KINDI_SUFFIX_SAMPLED", "1") != "0"
+                               and hasattr(self.eng, "sample_tokens"))
+        if self.suffix:
+            self.log("Inkling: suffix drafting on (greedy%s requests)" % (" and sampled" if self.suffix_sampled else ""))
         repeat_available = getattr(self.eng, "repeat_checkpoint_available", None)
         repeat_mode = os.environ.get("KINDI_INKLING_REPEAT_LOGITS", "auto")
         repeat_selected = repeat_mode == "1" or (repeat_mode == "auto" and not self.spec)
@@ -285,19 +319,24 @@ class InklingBackend(object):
         return text
 
     def _draft_path(self, man):
+        c = self._draft_paths(man)
+        return c[0] if c else None
+
+    def _draft_paths(self, man):
+        """the draft heads the server may use, best first: KINDI_INKLING_DRAFT (or the manifest's) alone; else a
+        DFlash 2 folder (config.json + model.safetensors) next to the model, then a DSpark GGUF. The context plan
+        takes the first that keeps 16K tokens of context (Engine._plan_chunk)."""
         p = os.environ.get("KINDI_INKLING_DRAFT") or man.get("draft_path")
         if p:
-            return p if os.path.exists(p) else None
+            return [p] if os.path.exists(p) else []
         d = os.path.dirname(os.path.abspath(self.path))
-        # a DFlash 2 folder (config.json + model.safetensors) next to the model wins over a DSpark GGUF
-        for sub in ("dflash2", "Inkling-2-Mini-DFlash2"):
-            if os.path.isfile(os.path.join(d, sub, "model.safetensors")):
-                return os.path.join(d, sub)
+        out = [os.path.join(d, sub) for sub in ("dflash2", "Inkling-2-Mini-DFlash2")
+               if os.path.isfile(os.path.join(d, sub, "model.safetensors"))][:1]
         try:
             hits = sorted(f for f in os.listdir(d) if f.startswith("dspark-") and f.endswith(".gguf"))
         except OSError:
-            return None
-        return os.path.join(d, hits[0]) if hits else None
+            hits = []
+        return out + [os.path.join(d, h) for h in hits[:1]]
 
     def _read(self, ids, want_logits, spec=False):
         """bring the engine to the end of ids, reusing what it holds; returns (greedy next token, logits of the last
@@ -366,7 +405,10 @@ class InklingBackend(object):
         # the state before the last token is the one kept (engine.snapshot): a later prompt that continues ids[:-1],
         # including the same prompt again, goes back there and reads only its new tokens (at least the last one)
         self.snap_state, self.snap = eng.snapshot(), list(ids[:-1])
-        if spec:
+        if spec and want_logits:                           # sampled with the head (1.2): the row, taps on
+            row = eng.ds_prefill_logits(last)
+            greedy = int(np.argmax(row))
+        elif spec:
             row, greedy = None, eng.ds_prefill([last])     # one token, as step() reads it
         elif want_logits:
             row = eng.forward_logits([last])[-1]
@@ -442,10 +484,9 @@ class InklingBackend(object):
         return self.eng.step(token), None
 
     @staticmethod
-    def _pick(greedy, row, temperature, top_p, top_k, rng, min_p, penalty):
-        if row is None:
-            return greedy
-        from .sampling import Sampler, penalize
+    def _dist(row, temperature, top_p, top_k, min_p, penalty):
+        """the sampler's distribution for one logits row: (token ids, probabilities); one token at temperature 0"""
+        from .sampling import distribution, penalize
         w = 30.0 * max(temperature, 0.1)
         cand = np.flatnonzero(row >= row.max() - w).astype(np.int64)
         sc = row[cand].astype(np.float64)
@@ -455,8 +496,17 @@ class InklingBackend(object):
         if penalty is not None:
             sc = penalize(cand, sc, penalty[0], penalty[1])
         if temperature <= 0:
-            return int(cand[int(np.argmax(sc))])
-        return Sampler._pick(cand, sc, temperature, top_p, top_k, rng, min_p)
+            return cand[int(np.argmax(sc))][None], np.ones(1)
+        return distribution(cand, sc, temperature, top_p, top_k, min_p)
+
+    @staticmethod
+    def _pick(greedy, row, temperature, top_p, top_k, rng, min_p, penalty):
+        if row is None:
+            return greedy
+        idx, p = InklingBackend._dist(row, temperature, top_p, top_k, min_p, penalty)
+        if temperature <= 0:
+            return int(idx[0])
+        return int(rng.choice(idx, p=p))
 
     def selfcheck(self):
         """before the first request: a greedy reply read twice from the start gives the same tokens, and going back
@@ -542,10 +592,41 @@ class InklingBackend(object):
             # live read progress for /health: tokens of the prompt computed so far (reused ones not counted)
             self._busy = K.busy
             use_spec = self.spec and not want_logits
-            greedy, row, reuse = self._read(ids, want_logits, spec=use_spec)
-            if use_spec:
+            head_samp = self.spec and want_logits and self.head_sampled
+            greedy, row, reuse = self._read(ids, want_logits, spec=use_spec or head_samp)
+            sfx = None
+            if self.suffix and (not want_logits or self.suffix_sampled):
+                from .suffix_draft import SuffixIndex
+                sfx = SuffixIndex(ids, cost=INKLING_SUFFIX_COST)
+            if head_samp:
+                # sampled replies with the draft head (1.2): its drafts and copied runs checked by speculative
+                # sampling (Engine.ds_sample_tokens), the same distribution as sampling one token at a time
+                def dist(r, outs):
+                    hist = ids + outs
+                    pen = (rp, set(hist[-rlast:] if rlast > 0 else hist)) if rp > 1.0 else None
+                    return self._dist(r, temperature, top_p, top_k, min_p, pen)
+                pen0 = (rp, set(ids[-rlast:] if rlast > 0 else ids)) if rp > 1.0 else None
+                first = self._pick(greedy, row, temperature, top_p, top_k, rng, min_p, pen0)
                 fed, spec_st = [], {}
-                spec_it = self.eng.ds_tokens(greedy, max_new, k=self.spec_k, stats=spec_st, fed=fed)
+                spec_it = self.eng.ds_sample_tokens(first, max_new, dist, rng, k=self.spec_k, stats=spec_st, fed=fed,
+                                                    suffix=sfx)
+            elif want_logits and sfx is not None:
+                # sampled replies (1.2): copied runs checked by speculative sampling, the same distribution as
+                # sampling one token at a time (kindi.sampling.spec_accept); at most 3 drafts a pass
+                def dist(r, outs):
+                    hist = ids + outs
+                    pen = (rp, set(hist[-rlast:] if rlast > 0 else hist)) if rp > 1.0 else None
+                    return self._dist(r, temperature, top_p, top_k, min_p, pen)
+                pen0 = (rp, set(ids[-rlast:] if rlast > 0 else ids)) if rp > 1.0 else None
+                first = self._pick(greedy, row, temperature, top_p, top_k, rng, min_p, pen0)
+                fed, spec_st = [], {}
+                spec_it = self.eng.sample_tokens(first, max_new, sfx, dist, rng, stats=spec_st, fed=fed)
+            elif use_spec:
+                fed, spec_st = [], {}
+                spec_it = self.eng.ds_tokens(greedy, max_new, k=self.spec_k, stats=spec_st, fed=fed, suffix=sfx)
+            elif sfx is not None:
+                fed, spec_st = [], {}
+                spec_it = self.eng.suffix_tokens(greedy, max_new, sfx, stats=spec_st, fed=fed)
             K.busy.update(read=len(ids) - reuse, cached=reuse, phase="generating")
             prompt_done = time.time()
             for n in range(max_new):
@@ -627,6 +708,10 @@ class InklingBackend(object):
         if spec_st.get("passes"):
             self.log(self.name + ": drafted %d, accepted %d in %d passes" % (
                 spec_st["drafted"], spec_st["accepted"], spec_st["passes"]))
+            if spec_st.get("sfx_passes") or "plain" in spec_st:
+                self.log(self.name + ": suffix drafts %d, accepted %d in %d passes (%d plain steps)" % (
+                    spec_st.get("sfx_drafted", spec_st["drafted"]), spec_st.get("sfx_accepted", spec_st["accepted"]),
+                    spec_st.get("sfx_passes", spec_st["passes"]), spec_st.get("plain", 0)))
         yield "done", {"content": "".join(got["text"]).strip(), "tool_calls": calls,
                        "reasoning": "".join(got["reasoning"]).strip() or None, "finish": finish, "logprobs": None,
                        "usage": {"prompt_tokens": len(ids), "completion_tokens": len(generated),
@@ -638,7 +723,12 @@ class InklingBackend(object):
 
     # ---- /health
     def drafting(self):
-        """the official draft head on the GPU (greedy requests), or off"""
+        """the official draft head on the GPU and/or suffix drafts (greedy requests), or off"""
         if not self.spec:
+            if self.suffix:
+                return {"enabled": True, "method": "suffix", "greedy_only": True}
             return {"enabled": False, "method": None}
-        return {"enabled": True, "method": "dspark-gpu", "k": self.spec_k, "greedy_only": True}
+        out = {"enabled": True, "method": "dspark-gpu", "k": self.spec_k, "greedy_only": True}
+        if self.suffix:
+            out["suffix"] = True
+        return out

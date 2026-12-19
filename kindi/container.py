@@ -287,9 +287,16 @@ def new_path_refusal():
     if cu.cuInit(0) != 0:
         return None
     v = ctypes.c_int()
-    if cu.cuDriverGetVersion(ctypes.byref(v)) == 0 and v.value < 12000:
-        return ("the NVIDIA driver supports CUDA %d.%d; the qwen engines in this image need a driver for CUDA 12 "
-                "(525 or newer)" % (v.value // 1000, v.value % 1000 // 10))
+    # the venv's CUDA (KINDI_NEW_CUDA, set by the image): 12.4 needs a driver for CUDA 12; the 11.8 variant runs on any
+    # driver for CUDA 11 (the 470 branch reports 11.4) through CUDA's minor-version compatibility
+    major = int((os.environ.get("KINDI_NEW_CUDA") or "12.4").split(".")[0] or 12)
+    if cu.cuDriverGetVersion(ctypes.byref(v)) == 0 and v.value < major * 1000:
+        if major >= 12:
+            return ("the NVIDIA driver supports CUDA %d.%d; the qwen and dense engines in this image need a driver for "
+                    "CUDA 12 (525 or newer), or the image variant for the 470 driver (tag ...-cuda118)"
+                    % (v.value // 1000, v.value % 1000 // 10))
+        return ("the NVIDIA driver supports CUDA %d.%d; the qwen and dense engines in this image need a driver for "
+                "CUDA %d" % (v.value // 1000, v.value % 1000 // 10, major))
     n = ctypes.c_int()
     cu.cuDeviceGetCount(ctypes.byref(n))
     for i in range(n.value):
@@ -304,8 +311,9 @@ def new_path_refusal():
             return ("card %d (%s) is sm_%d; the qwen engines need Maxwell (sm_50) or newer"
                     % (i, name.value.decode(errors="replace"), sm))
         if sm >= 100:
-            return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA 12.4) has no kernels for it: use "
-                    "tools/install_flashnext.sh on the host" % (i, name.value.decode(errors="replace"), sm))
+            return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA %s) has no kernels for it: use "
+                    "tools/install_flashnext.sh on the host" % (i, name.value.decode(errors="replace"), sm,
+                                                              os.environ.get("KINDI_NEW_CUDA") or "12.4"))
     return None
 
 

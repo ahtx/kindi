@@ -3,8 +3,8 @@
 # driver. CUDA 10.2 is the last toolkit with Kepler sm_30 support, and CuPy 9.6 the last CuPy built for it; the host
 # needs the NVIDIA driver (470 for Kepler) and the NVIDIA Container Toolkit. See docs/DOCKER.md.
 #
-#   docker build -t kindi:1.1.6 -f docker/Dockerfile --build-arg KINDI_VERSION=1.1.6 --build-arg KINDI_REVISION=$(git rev-parse HEAD) .
-#   docker run -d --name kindi --gpus all -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi:1.1.6
+#   docker build -t kindi:1.2.0 -f docker/Dockerfile --build-arg KINDI_VERSION=1.2.0 --build-arg KINDI_REVISION=$(git rev-parse HEAD) .
+#   docker run -d --name kindi --gpus all -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi:1.2.0
 #
 # The base image is pinned by digest, and the CUDA installer by sha256, so a rebuild gives the same toolchain.
 FROM ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98
@@ -42,7 +42,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc python3-dev
 # with PyTorch 2.6.0 for CUDA 12.4 (its pip nvidia packages bring NVRTC 12.4 and its builtins), as
 # tools/install_flashnext.sh does on a host. kindi.container starts this Python for a qwen model on a Pascal or newer
 # card with a driver for CUDA 12 (525 or newer), and Python 3.6 for everything else.
-# CuPy is in this venv because the dense engines (kindi_dense, kindi_kq) use it.
+# TORCH_CUDA / CUPY_PKG / NEW_CUDA: cu124 (the default image, drivers 525 and newer) or, for the image variant for the
+# 470 driver (Pascal and Maxwell cards on CUDA 11.4 drivers): TORCH_CUDA=cu118 CUPY_PKG=cupy-cuda11x==13.6.0 NEW_CUDA=11.8
+# (CUDA 11.8 runs on any 11.x driver through minor-version compatibility; CuPy compiles cubins for the card, so no PTX
+# newer than the driver is loaded). CuPy is in this venv because the dense engines (kindi_dense, kindi_kq) use it.
+ARG TORCH_CUDA=cu124
+ARG CUPY_PKG=cupy-cuda12x==13.6.0
+ARG NEW_CUDA=12.4
 ARG UV_VERSION=0.8.22
 ARG UV_SHA256=741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf
 ARG PY_NEW=3.11.13
@@ -53,9 +59,9 @@ RUN wget -q --tries=5 --timeout=30 -O /tmp/uv.tar.gz \
     && export UV_PYTHON_INSTALL_DIR=/opt/kindi-python UV_NO_CACHE=1 UV_HTTP_TIMEOUT=300 UV_CONCURRENT_DOWNLOADS=4 \
     && /tmp/uv python install ${PY_NEW} \
     && /tmp/uv venv --python ${PY_NEW} /opt/kindi-cu12 \
-    && for i in 1 2 3; do /tmp/uv pip install --python /opt/kindi-cu12/bin/python "torch==2.6.0" --index-url https://download.pytorch.org/whl/cu124 \
+    && for i in 1 2 3; do /tmp/uv pip install --python /opt/kindi-cu12/bin/python "torch==2.6.0" --index-url https://download.pytorch.org/whl/${TORCH_CUDA} \
          && break; [ "$i" = 3 ] && exit 1; echo "torch download failed (try $i of 3), retrying in 20 s"; sleep 20; done \
-    && /tmp/uv pip install --python /opt/kindi-cu12/bin/python "numpy<3" "Jinja2>=3.1" "fastapi>=0.100" "uvicorn>=0.23" "fastrlock>=0.8.3" "cupy-cuda12x==13.6.0" \
+    && /tmp/uv pip install --python /opt/kindi-cu12/bin/python "numpy<3" "Jinja2>=3.1" "fastapi>=0.100" "uvicorn>=0.23" "fastrlock>=0.8.3" "${CUPY_PKG}" \
     && /opt/kindi-cu12/bin/python -c "import torch, numpy, fastapi, uvicorn, jinja2, cupy; print('torch', torch.__version__, torch.version.cuda, 'cupy', cupy.__version__)" \
     && rm -rf /tmp/uv /tmp/uv.tar.gz /tmp/uv-x86_64-unknown-linux-gnu /root/.cache
 
@@ -66,7 +72,7 @@ RUN groupadd -g 1000 kindi && useradd -u 1000 -g 1000 -m -d /home/kindi -s /usr/
 COPY kindi /opt/kindi/kindi
 WORKDIR /opt/kindi
 # /data holds the models (models/), the packs (packs/ or pack/) and the cache (state/); see docs/DOCKER.md
-ENV KINDI_PACK=/data/pack KINDI_STATE_DIR=/data/state KINDI_HOST=0.0.0.0 HOME=/home/kindi
+ENV KINDI_PACK=/data/pack KINDI_STATE_DIR=/data/state KINDI_HOST=0.0.0.0 HOME=/home/kindi KINDI_NEW_CUDA=${NEW_CUDA}
 VOLUME ["/data"]
 EXPOSE 8093
 USER 1000:1000

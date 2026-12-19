@@ -6,7 +6,11 @@ language modelling.
 import os
 import subprocess
 
-VERSION = "1.1.6"
+VERSION = "1.2.0"
+
+if os.name == "nt":       # the CUDA 12 wheels' DLL folders and Kindi's downloaded cuBLAS, before CuPy loads them
+    from .cudainc import win_dll_dirs as _win_dll_dirs
+    _win_dll_dirs()
 
 
 def _commit():

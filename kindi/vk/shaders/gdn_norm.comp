@@ -1,0 +1,30 @@
+/* gdn_norm.comp - the gated norm of the Gated DeltaNet output for a chunk of n = prm[3] tokens (work-group: V head
+   hv, token t; as the end of gdn.comp): o * rsqrt(mean(o^2) + eps) * nw * silu(z). OR: gdn_scan.comp's raw output
+   [t][NV][DV]; P: projection rows of ws values (z at zoff). Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define DV 128
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer OR_ { float OR[]; };
+layout(std430, binding = 1) readonly buffer PB { float P[]; };
+layout(std430, binding = 2) readonly buffer NB { float nw[]; };
+layout(std430, binding = 3) buffer OB { float O[]; };
+layout(std430, binding = 4) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform Q { int NV; int zoff; int ws; float eps; } p;
+shared float red[128];
+
+void main() {
+    const int hv = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), j = int(gl_LocalInvocationID.x);
+    if (t >= prm[3]) return;
+    const int oo = (t * p.NV + hv) * DV + j;
+    const float ov = OR[oo];
+    red[j] = ov * ov;
+    barrier();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (j < st) red[j] += red[j + st];
+        barrier();
+    }
+    O[oo] = ov * inversesqrt(red[0] / float(DV) + p.eps) * nw[j] * silu(P[t * p.ws + p.zoff + hv * DV + j]);
+}

@@ -1,0 +1,89 @@
+/* attn_pf.comp - gated attention of a chunk of prompt tokens: work-group (token t < n = prm[3] at position prm[0] + t,
+   KV head g) over its REP = NH / NKV Q heads. Per chunk of CH cached positions (<= the token's position) the scores,
+   their max m and sum l, and the unnormalized output are those of attn_split.comp; the chunks are merged as they come
+   (the running max, with the earlier sums rescaled), then o / l times sigmoid(gate) -> O [t][NH * HD], as
+   attn_merge.comp. Q: projection rows of ws values (per head [q (HD) | gate (HD)]); Qr: rotated q rows [t][NH][HD].
+   The caches are fp16 packed in words, [ctx][NKV][HD]. Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+#define HD 256
+#define CH 128
+#define MAXQ 8
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QR { float Qr[]; };
+layout(std430, binding = 1) readonly buffer KC { uint Kc[]; };
+layout(std430, binding = 2) readonly buffer VC { uint Vc[]; };
+layout(std430, binding = 3) readonly buffer PRM { int prm[]; };
+layout(std430, binding = 4) readonly buffer QB { float Q[]; };
+layout(std430, binding = 5) buffer OB { float O[]; };
+layout(push_constant) uniform P { int NH; int NKV; float scale; int ws; } p;
+shared float qs[MAXQ][HD];
+shared float sc[MAXQ][CH];
+shared float mx[MAXQ], sm[MAXQ];
+
+void main() {
+    const int t = int(gl_WorkGroupID.x), g = int(gl_WorkGroupID.y), i = int(gl_LocalInvocationID.x);
+    if (t >= prm[3]) return;
+    const int pos = prm[0] + t;
+    const int REP = p.NH / p.NKV, NQ = REP;
+    for (int e = i; e < NQ * HD; e += 256) qs[e / HD][e % HD] = Qr[(t * p.NH + g * REP + e / HD) * HD + e % HD] * p.scale;
+    float M[MAXQ], L[MAXQ], o[MAXQ];
+    for (int q = 0; q < MAXQ; q++) { M[q] = NEG; L[q] = 0.0; o[q] = 0.0; }
+    barrier();
+    for (int p0 = 0; p0 <= pos; p0 += CH) {
+        {
+            const int pl = i & (CH - 1), qh = i >> 7, pp = p0 + pl;
+            const int q0 = qh * ((NQ + 1) / 2), q1 = min(NQ, q0 + (NQ + 1) / 2);
+            float acc[MAXQ / 2];
+            for (int q = 0; q < MAXQ / 2; q++) acc[q] = 0.0;
+            if (pp <= pos) {
+                const int kb = ((pp * p.NKV + g) * HD) / 2;
+                for (int d2 = 0; d2 < HD / 2; d2++) {
+                    const vec2 k = unpackHalf2x16(Kc[kb + d2]);
+                    for (int q = 0; q < MAXQ / 2; q++)
+                        if (q0 + q < q1) acc[q] += k.x * qs[q0 + q][2 * d2] + k.y * qs[q0 + q][2 * d2 + 1];
+                }
+            }
+            for (int q = 0; q < MAXQ / 2; q++)
+                if (q0 + q < q1) sc[q0 + q][pl] = pp <= pos ? acc[q] : NEG;
+        }
+        barrier();
+        if (i < NQ) {
+            float m = NEG;
+            for (int k = 0; k < CH; k++) m = max(m, sc[i][k]);
+            float s = 0.0;
+            for (int k = 0; k < CH; k++) {
+                const float e = exp(sc[i][k] - m);
+                sc[i][k] = e;
+                s += e;
+            }
+            mx[i] = m;
+            sm[i] = s;
+        }
+        barrier();
+        const int pend = min(CH, pos - p0 + 1);
+        float oc[MAXQ];
+        for (int q = 0; q < MAXQ; q++) oc[q] = 0.0;
+        for (int pl = 0; pl < pend; pl++) {
+            const uint w = Vc[(((p0 + pl) * p.NKV + g) * HD + i) / 2];
+            const float v = unpackHalf2x16(w)[i & 1];
+            for (int q = 0; q < MAXQ; q++)
+                if (q < NQ) oc[q] += sc[q][pl] * v;
+        }
+        for (int q = 0; q < MAXQ; q++) {
+            if (q >= NQ) break;
+            const float mn = max(M[q], mx[q]), fo = exp(M[q] - mn), fc = exp(mx[q] - mn);
+            L[q] = L[q] * fo + sm[q] * fc;
+            o[q] = o[q] * fo + oc[q] * fc;
+            M[q] = mn;
+        }
+        barrier();
+    }
+    for (int q = 0; q < MAXQ; q++) {
+        if (q >= NQ) break;
+        const int h = g * REP + q;
+        O[(t * p.NH + h) * HD + i] = o[q] / L[q] * ksig(Q[t * p.ws + h * 2 * HD + HD + i]);
+    }
+}

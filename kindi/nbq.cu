@@ -746,3 +746,9 @@ extern "C" __global__ void nbq_argmax_final(const float* pv, const int* pi, int 
     out[0] = idx;
     if (pos) pos[0] += 1;
 }
+
+/* y[t][r] += b[r] for r < n: the Q/K/V biases of qwen2 on the rows of a prompt or check pass (grid (n / 256, rows)) */
+extern "C" __global__ void nbq_bias_rows(float* y, int ld, const float* b, int n) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < n) y[(size_t)blockIdx.y * ld + r] += b[r];
+}

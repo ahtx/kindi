@@ -1,0 +1,26 @@
+/* conv_b.comp - the Gated DeltaNet causal conv of a chunk of n = prm[3] tokens (conv.comp, token after token, in one
+   lane per channel): out[t][c] = silu(w . [the 3 inputs before t, P[t][c]]); cs [3][C], the kept window, ends with the
+   chunk's last three inputs. P: projection rows of ws values. Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md. */
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer PB { float P[]; };
+layout(std430, binding = 1) buffer CS { float cs[]; };
+layout(std430, binding = 2) readonly buffer CW { float cw[]; };
+layout(std430, binding = 3) buffer OB { float o[]; };
+layout(std430, binding = 4) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform Q { int C; int ws; } p;
+void main() {
+    const int c = int(gl_GlobalInvocationID.x), C = p.C, n = prm[3];
+    if (c >= C) return;
+    float a = cs[c], b = cs[C + c], d = cs[2 * C + c];
+    const float w0 = cw[4 * c], w1 = cw[4 * c + 1], w2 = cw[4 * c + 2], w3 = cw[4 * c + 3];
+    for (int t = 0; t < n; t++) {
+        const float x = P[t * p.ws + c];
+        o[t * C + c] = silu(w0 * a + w1 * b + w2 * d + w3 * x);
+        a = b; b = d; d = x;
+    }
+    cs[c] = a; cs[C + c] = b; cs[2 * C + c] = d;
+}

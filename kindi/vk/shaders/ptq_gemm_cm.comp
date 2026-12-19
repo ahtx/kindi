@@ -1,0 +1,120 @@
+/* ptq_gemm_cm.comp - ptq_gemm.comp on cooperative matrices (VK_KHR_cooperative_matrix, int8 x int8 -> int32, 16 x 16
+   x 16, subgroup scope): the same products, the same bits. Copyright (c) 2026 Amir Husain.
+   SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
+
+   Original Kindi code, written from the Vulkan / GLSL specifications (VK_KHR_cooperative_matrix, GL_KHR_cooperative_matrix)
+   and Kindi's ptq_gemm.comp. Work-group: 64 weight rows x 128 token rows, 256 lanes in NSG subgroups; subgroup s owns
+   the 16 x 16 result tiles of token columns 16 (TPS s) .. 16 (TPS s + TPS) - 1 (TPS = 8 / NSG) for all 4 row tiles.
+   Per 128-value block: the rows' blocks are decoded to trit bytes (0, 1, 2) in shared memory, the tokens' int8
+   activations copied there, and 8 k-steps of matrix products give each tile's exact integer sums sum(t x); a tile goes
+   through shared memory (its element layout in the lanes is opaque) and each lane adds d * xs * (sum - sum(x)) for its
+   elements to fp32 registers, block after block in order, as ptq_gemm.comp does. n = prm[3]. */
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WB { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(std430, binding = 2) readonly buffer XS { float xs[]; };
+layout(std430, binding = 3) readonly buffer XM { int xm[]; };
+layout(std430, binding = 4) buffer YB { float y[]; };
+layout(std430, binding = 5) readonly buffer PRM { int prm[]; };
+layout(push_constant) uniform P { int R; int K; int ystride; int acc; int yoff; } p;
+
+layout(constant_id = 0) const int NSG = 4;      /* subgroups in the work-group (256 / subgroup size) */
+layout(constant_id = 1) const int TT = 128;     /* token rows per work-group: 16 NSG or more, a multiple of it */
+layout(constant_id = 2) const int RW = 36;      /* words per row in shared memory (32 + padding) */
+const int RT = 64;
+const int TPS = TT / 16 / NSG, MT = 4 * TPS, EPL = NSG;   /* token tiles and tiles a subgroup; elements a lane per tile */
+
+shared uint raw[RT * 7];
+shared uint wt[RT * RW];        /* row-major A: row r, k byte at word r RW + k / 4 */
+shared uint xt[TT * RW];        /* column-major B: token t's 128 bytes at word t RW */
+shared int scr[NSG * 256];
+shared float dsh[RT], ssh[TT];
+shared int msh[TT];
+
+uint trit(uint b, uint n) {
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    return (((b * pw) & 255u) * 3u) >> 8;
+}
+uint digits4(uint v, uint n) {
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    const uint e = (((v & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    const uint o = ((((v >> 8) & 0x00FF00FFu) * pw) & 0x00FF00FFu) * 3u;
+    return ((e >> 8) & 0x00030003u) | (((o >> 8) & 0x00030003u) << 8);
+}
+uint tword(uint o, uint wd) {
+    if (wd < 20u) return digits4(raw[o + (wd & 3u)], wd >> 2);
+    if (wd < 30u) return digits4(raw[o + 4u + ((wd - 20u) & 1u)], (wd - 20u) >> 1);
+    const uint q6 = raw[o + 6u], h0 = q6 & 255u, h1 = (q6 >> 8) & 255u, n0 = wd == 30u ? 0u : 2u;
+    return trit(h0, n0) | (trit(h1, n0) << 8) | (trit(h0, n0 + 1u) << 16) | (trit(h1, n0 + 1u) << 24);
+}
+
+void main() {
+    const int n = prm[3];
+    const int r0 = int(gl_WorkGroupID.x) * RT, t0 = int(gl_WorkGroupID.y) * TT;
+    if (t0 >= n) return;
+    const uint lid = gl_LocalInvocationID.x, sg = gl_SubgroupID, sl = gl_SubgroupInvocationID;
+    const int nb = p.K / 128, kw = p.K / 4, ks = p.K / 256;
+    float a[MT][EPL];
+    [[unroll]] for (int m = 0; m < MT; m++) [[unroll]] for (int e = 0; e < EPL; e++) a[m][e] = 0.0;
+    for (int b = 0; b < nb; b++) {
+        for (int e = int(lid); e < RT * 7; e += 256) {
+            const int r = min(r0 + e / 7, p.R - 1);
+            raw[e] = w[(r * nb + b) * 7 + e % 7];
+        }
+        for (int e = int(lid); e < 32 * TT; e += 256) {
+            const int t = e >> 5, wd = e & 31;
+            xt[t * RW + wd] = xq[(t0 + t) * kw + b * 32 + wd];
+        }
+        if (lid < uint(TT)) {
+            ssh[lid] = xs[(t0 + int(lid)) * ks + (b >> 1)];
+            msh[lid] = xm[(t0 + int(lid)) * nb + b];
+        }
+        barrier();
+        for (int e = int(lid); e < 32 * RT; e += 256) {
+            const int r = e >> 5, wd = e & 31;
+            wt[r * RW + wd] = tword(uint(r * 7), uint(wd));
+        }
+        if (lid < uint(RT)) dsh[lid] = unpackHalf2x16(raw[lid * 7u + 6u]).y;
+        barrier();
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[MT];
+        [[unroll]] for (int m = 0; m < MT; m++) c[m] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        [[unroll]] for (int kk = 0; kk < 8; kk++) {        /* 16 k values = 4 words a step */
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[4];
+            [[unroll]] for (int rt = 0; rt < 4; rt++)
+                coopMatLoad(A[rt], wt, uint(rt * 16 * RW + kk * 4), uint(RW), gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (int tp = 0; tp < TPS; tp++) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+                coopMatLoad(B, xt, uint((int(sg) * TPS + tp) * 16 * RW + kk * 4), uint(RW), gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (int rt = 0; rt < 4; rt++) c[tp * 4 + rt] = coopMatMulAdd(A[rt], B, c[tp * 4 + rt]);
+            }
+        }
+        [[unroll]] for (int m = 0; m < MT; m++) {
+            const int tp = m >> 2, rt = m & 3, tb = (int(sg) * TPS + tp) * 16;
+            coopMatStore(c[m], scr, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (int e = 0; e < EPL; e++) {
+                const int el = int(sl) + e * (256 / EPL), r = rt * 16 + (el >> 4), t = tb + (el & 15);
+                a[m][e] += dsh[r] * ssh[t] * float(scr[sg * 256u + uint(el)] - msh[t]);
+            }
+            subgroupBarrier();
+        }
+        barrier();
+    }
+    [[unroll]] for (int m = 0; m < MT; m++) {
+        const int tp = m >> 2, rt = m & 3, tb = (int(sg) * TPS + tp) * 16;
+        [[unroll]] for (int e = 0; e < EPL; e++) {
+            const int el = int(sl) + e * (256 / EPL), r = r0 + rt * 16 + (el >> 4), t = t0 + tb + (el & 15);
+            if (r < p.R && t < n) {
+                const int o = p.yoff + t * p.ystride + r;
+                y[o] = p.acc != 0 ? y[o] + a[m][e] : a[m][e];
+            }
+        }
+    }
+}

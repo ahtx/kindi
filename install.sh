@@ -22,7 +22,7 @@
 {
 set -euo pipefail
 
-KINDI_VERSION="1.1.6"
+KINDI_VERSION="1.2.0"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -81,6 +81,22 @@ DSPSHA=(c2aa9e3ff22766ea7df0fa5b5f5f7d2035ae722671c6b7eb58b65578705e6815 bbedc3f
         ac90f1df842ea66b23e4224f3e86624add547526f689ffe9e9c6b7a5937116b1)
 DSPSIZE=4051845726                                   # the three files
 dspine_ready() { [ "${NO_DSPINE:-0}" = 0 ] && [ -f "$DIR/dspine/model.safetensors.sha256-ok" ] && [ -f "$DIR/dspine/config.json" ]; }
+# The DSpark draft head of Inkling-2-Mini (Thinking Machines' MTP head in Q8_0, unsloth's GGUF at the model's pinned
+# revision; the file Kindi's drafting was gated with). Saved beside the model, where the Inkling server finds it; NVIDIA
+# cards only. --no-dspark leaves it out (Inkling then drafts from the suffix index alone).
+DSKF="dspark-Inkling-2-Mini-Q8_0.gguf"
+DSK_URL="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0_Old.gguf"
+DSKSHA="2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"; DSKSIZE=402278560
+dspark_ready() { [ -f "$DIR/models/$DSKF" ] && [ -f "$DIR/models/$DSKF.sha256-ok" ]; }
+# The DFlash 2 block drafter of Inkling-2-Mini (inco.ai, Apache-2.0: https://huggingface.co/incoai/Inkling-2-Mini-DFlash2),
+# pinned to a commit, sha256 and size; fetched for NVIDIA cards of 24 GB or more (--dflash: smaller cards too; --no-dflash:
+# never). Saved in models/dflash2, where
+# the Inkling server finds it; the context plan uses it when it keeps 16K tokens of context, else DSpark.
+DF2_URL="https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+DF2F=(config.json model.safetensors)
+DF2SHA=(d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa 217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee)
+DF2SIZE=(1311 989975616)
+dflash_ready() { [ -f "$DIR/models/dflash2/model.safetensors.sha256-ok" ] && [ -f "$DIR/models/dflash2/config.json.sha256-ok" ]; }
 
 DIR="${KINDI_HOME:-$HOME/.kindi}"
 PORT=8093
@@ -119,6 +135,10 @@ Options:
   --dry-run        print every step and command, change nothing
   --runtime R      container runtime: docker, podman or auto (default: docker; podman when there is no Docker)
   --no-dspine      the 27B on tensor-core cards drafts with the 2B, not Tencent's DSpine (4 GB, Apache-2.0)
+  --no-dspark      Inkling-2-Mini drafts without its DSpark head (384 MiB; NVIDIA cards)
+  --dflash         Inkling-2-Mini: fetch inco.ai's DFlash 2 block drafter (990 MB, Apache-2.0) on NVIDIA cards under
+                   24 GB too (on 24 GB and larger cards it is fetched by default)
+  --no-dflash      Inkling-2-Mini drafts without DFlash 2 (with DSpark)
   --no-mtp         Flash-Next: leave out the MTP head (the drafter; fetched from Qwen's release and converted here)
   --yes, -y        answer yes to every question (for scripts); takes the recommended setup
   --auto           choose the recommended setup and continue without questions (kernel changes are only
@@ -163,6 +183,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --no-dspine) NO_DSPINE=1 ;;
+    --no-dspark) NO_DSPARK=1 ;;
+    --dflash) WANT_DFLASH=1 ;;
+    --no-dflash) WANT_DFLASH=0; NO_DFLASH=1 ;;
     --no-pair) KINDI_NO_PAIR=1 ;;
     --runtime) shift; RUNTIME="${1:-}" ;;
     --no-mtp) NO_MTP=1 ;;
@@ -1259,6 +1282,14 @@ profile_of() {
     if [ "$PROFILE" = tc ]; then ENV+=(-e KINDI_BLOCKING_SYNC=1); else ENV+=(-e KINDI_BLOCKING_SYNC=0); fi
   fi
   [ "$M" = nemotron ] && C=${CTX/auto/24576}
+  # Inkling on an NVIDIA card: the DSpark draft head beside the model (greedy requests draft with it; the server
+  # turns it off by itself when it does not fit or does not pay)
+  [ "$M" = inkling ] && [ "$B" != rocm ] && [ "$B" != cpu ] && [ "${NO_DSPARK:-0}" = 0 ] && NEED_DSPARK=1
+  # DFlash 2 (1.2): the default head on a card of 24 GB or more (on 12-13 3090 runs it beat DSpark on edits and chat
+  # at 0-32K depth, and never fell under plain decoding); --dflash fetches it for smaller cards too, --no-dflash not
+  big=0; for gm in "${GMEM[@]}"; do [ "${gm:-0}" -ge 23000 ] 2>/dev/null && big=1; done
+  [ "${WANT_DFLASH:-auto}" = auto ] && WANT_DFLASH=$big
+  [ "$M" = inkling ] && [ "$B" != rocm ] && [ "$B" != cpu ] && [ "${WANT_DFLASH:-0}" = 1 ] && NEED_DFLASH=1
   # Lightning: 32K by default (more context takes card memory from the experts on 6 to 8 GB cards); the host
   # experts are pinned host memory, so the container needs room for them
   if [ "$M" = lightning ]; then C=${CTX/auto/32768}; [ -z "$MEM" ] || [ "${MEM%g}" -lt 14 ] && MEM=14g; fi
@@ -1468,6 +1499,55 @@ if [ "${NEED_MTP:-0}" = 1 ] && ! mtp_ready; then
   fi
 fi
 mtp_ready && ok "MTP is on: KINDI_SPEC=auto with ${MTPF} (sha256 ${MTPSHA:0:16}...; docs/MTP.md)"
+
+# the DSpark head of Inkling-2-Mini (sha256 pinned above); without it Inkling drafts from the suffix index alone
+if [ "${NEED_DSPARK:-0}" = 1 ] && ! dspark_ready; then
+  info "DSpark draft head of Inkling-2-Mini: $(human "$DSKSIZE"); --no-dspark leaves it out"
+  f="$DIR/models/$DSKF"
+  if [ -f "$f" ] && [ "$(stat -L -c %s "$f")" = "$DSKSIZE" ] && [ "$DRY" = 0 ] \
+     && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$DSKSHA" ]; then
+    touch "$f.sha256-ok"
+  elif run curl -fL --retry 5 --retry-delay 5 -C - -sS -o "$f.part" "$DSK_URL"; then
+    if [ "$DRY" = 0 ]; then
+      got=$(sha256sum "$f.part" | cut -d' ' -f1)
+      if [ "$got" = "$DSKSHA" ]; then mv "$f.part" "$f"; touch "$f.sha256-ok"
+      else rm -f "$f.part"; info "DSpark head: sha256 ${got} is not the expected ${DSKSHA} (deleted); Inkling drafts without it"; fi
+    fi
+  else
+    info "DSpark head: the download failed; Inkling drafts without it (run the installer again to retry)"
+  fi
+fi
+dspark_ready && ok "DSpark is on: Inkling-2-Mini drafts with its head (sha256 ${DSKSHA:0:16}...)"
+# --no-dspark after an earlier install: the server finds any dspark-*.gguf beside the model, so set the head aside
+if [ "${NO_DSPARK:-0}" = 1 ] && [ -f "$DIR/models/$DSKF" ] && [ "$DRY" = 0 ]; then
+  mkdir -p "$DIR/models/unused" && mv "$DIR/models/$DSKF" "$DIR/models/$DSKF.sha256-ok" "$DIR/models/unused/" 2>/dev/null
+  info "DSpark head moved to $DIR/models/unused (--no-dspark)"
+fi
+
+# --no-dflash after an earlier install: the server uses models/dflash2 when it is there, so set it aside
+if [ "${NO_DFLASH:-0}" = 1 ] && [ -d "$DIR/models/dflash2" ] && [ "$M" = inkling ]; then
+  [ "$DRY" = 1 ] || { mkdir -p "$DIR/models/unused" && rm -rf "$DIR/models/unused/dflash2" && mv "$DIR/models/dflash2" "$DIR/models/unused/"; }
+  info "DFlash 2 moved to $DIR/models/unused (--no-dflash)"
+fi
+# the DFlash 2 drafter of Inkling-2-Mini (sha256 pinned above); without it Inkling drafts with DSpark
+if [ "${NEED_DFLASH:-0}" = 1 ] && ! dflash_ready; then
+  info "DFlash 2 drafter of Inkling-2-Mini (inco.ai, Apache-2.0): $(human "${DF2SIZE[1]}")"
+  [ "$DRY" = 1 ] || mkdir -p "$DIR/models/dflash2"
+  for j in 0 1; do
+    f="$DIR/models/dflash2/${DF2F[$j]}"
+    [ -f "$f.sha256-ok" ] && continue
+    if run curl -fL --retry 5 --retry-delay 5 -C - -sS -o "$f.part" "$DF2_URL/${DF2F[$j]}"; then
+      if [ "$DRY" = 0 ]; then
+        got=$(sha256sum "$f.part" | cut -d' ' -f1); sz=$(stat -c %s "$f.part")
+        if [ "$got" = "${DF2SHA[$j]}" ] && [ "$sz" = "${DF2SIZE[$j]}" ]; then mv "$f.part" "$f"; touch "$f.sha256-ok"
+        else rm -f "$f.part"; info "DFlash 2 ${DF2F[$j]}: sha256 ${got} / ${sz} bytes is not the expected file (deleted)"; fi
+      fi
+    else
+      info "DFlash 2 ${DF2F[$j]}: the download failed (run the installer again to retry)"
+    fi
+  done
+fi
+dflash_ready && ok "DFlash 2 is in place: Inkling-2-Mini drafts with it when the context allows (sha256 ${DF2SHA[1]:0:16}...)"
 
 # the DSpine drafter for the 27B on tensor-core cards (sha256 pinned above); without it the 27B drafts with the 2B
 if [ "${NEED_DSPINE:-0}" = 1 ] && ! dspine_ready; then

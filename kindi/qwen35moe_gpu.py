@@ -95,6 +95,10 @@ def in_file_mtp(path, kv):
 
 
 class Model(G.Model):
+    # the plan's count of the prompt attention's fp32 copies of fp16 K/V (qwen4exp _context_bytes): left out here
+    # until an A3B long-context gate measures the change (the A3B plan stays as in 1.1)
+    KV16_PROMPT_COPY = False
+
     def __init__(self, path, devices=(0,), **kw):
         from kindi.qwen35moe_ref import shards
         g0 = GGUF(shards(path)[0])

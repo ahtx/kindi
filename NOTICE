@@ -61,7 +61,12 @@ Inkling 2 Mini (model weights, GGUF)                 Apache License 2.0 (thinkin
   https://huggingface.co/unsloth/Inkling-2-Mini-GGUF
   Thinking Machines Lab's Model Acceptable Use Policy applies to users of the model:
   https://thinkingmachines.ai/model-acceptable-use-policy/
-  Kindi reads the weights as they are.
+  Kindi reads the weights as they are. install.sh also downloads the DSpark draft head of the model
+  (dspark-Inkling-2-Mini-Q8_0.gguf, from the same unsloth repository) on NVIDIA cards.
+
+Inkling-2-Mini-DFlash2 (draft model weights)          Apache License 2.0
+  inco.ai. https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
+  install.sh downloads it on NVIDIA cards of 24 GB or more (or with --dflash). Kindi reads the weights as they are.
 
 Qwen3.6-35B-A3B (model weights, GGUF, MTP head)      Apache License 2.0
   Qwen team (Alibaba Cloud). GGUF conversion (Q4_K_M) by ggml-org.
@@ -91,6 +96,18 @@ MiniCPM5-2B (model weights, GGUF)                    Apache License 2.0
 
 LFM3-1.7B (model weights, GGUF)                      LFM Open License v1.0
   Liquid AI. https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF
+  Kindi reads the weights as they are.
+
+Dense models (model weights, GGUF), as the user downloads them; each under its own license:
+  Qwen3 8B and Qwen2.5 7B (Qwen team, Alibaba Cloud; Apache License 2.0), Mistral 7B v0.3 (Mistral AI; Apache
+  License 2.0), Gemma 2 and Gemma 3 (Google; Gemma Terms of Use), Phi-3 mini (Microsoft; MIT License), Llama 3.1 and
+  Llama 3.2 (Meta; Llama Community License). GGUF conversions by bartowski (https://huggingface.co/bartowski) and
+  ggml-org (https://huggingface.co/ggml-org); Qwen3 8B GGUF by the Qwen team (https://huggingface.co/Qwen/Qwen3-8B-GGUF).
+  Kindi reads the weights as they are.
+
+DeepSeek-R1-Distill-Qwen-14B (model weights, GGUF)   MIT License; built from Qwen2.5-14B (Apache License 2.0)
+  DeepSeek. https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B
+  GGUF conversion by bartowski (https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF).
   Kindi reads the weights as they are.
 
 OpenCode LoRA adapter (GGUF)

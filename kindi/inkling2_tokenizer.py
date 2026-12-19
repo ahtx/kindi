@@ -8,6 +8,7 @@ dependency) and byte-level BPE using GGUF merges.
 import re
 import unicodedata
 
+from . import fasttok as _fasttok
 from .tokenizer import _B2U, bpe, gpt2_bytes
 
 # Unicode White_Space (\s in llama.cpp / Rust regex)
@@ -178,6 +179,11 @@ class Inkling2Tokenizer(object):
         self.cache = {}
 
     def encode(self, text, special=True):
+        nat = _fasttok.native_for(self, "inkling2", len(text)) if type(text) is str else None
+        if nat is not None:
+            r = nat.encode(text, bool(special), int(self.bos) if self.add_bos and self.bos is not None else -1)
+            if r is not None:
+                return r
         out = [self.bos] if (self.add_bos and self.bos is not None) else []
         parts = self.split_re.split(text) if (special and self.split_re is not None) else [text]
         for k, part in enumerate(parts):

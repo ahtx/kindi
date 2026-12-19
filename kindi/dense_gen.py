@@ -12,7 +12,10 @@ from .lightning_gen import LightningBackend
 
 CHUNK = 512
 TC_N = 512                  # tokens of a prompt chunk on the tensor cores
-TC_MIN = 128                # shorter tails (and prompts) take the fp16 route                                                # prompt tokens per pass
+TC_T = 8                    # tokens of the smallest prompt graph (int8 tensor cores, sm_80+): a rest of 2-16 tokens
+TC_MIN = 128                # shorter tails (and prompts) take the small chunks below
+TC_S = 128                  # tokens of a small prompt chunk on the tensor cores (the rest of a prompt after the 512-token chunks)
+TAIL_STEPS = int(os.environ.get("KINDI_DENSE_TAIL_STEPS", "3"))     # at most this many last tokens go as one-token decode steps
 
 
 def _check_pass():
@@ -28,7 +31,8 @@ class DenseEngine(object):
         dev = os.environ.get("KINDI_DENSE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
         self.m = DenseRef(path, device=dev, quant=quant)
         self.log = log
-        self.ctx = int(ctx)
+        from .dense_cli import train_ctx
+        self.ctx = train_ctx(ctx, self.m.ctx_train, log)
         self.cp = None
         self.pos = 0
         self.st = self.m.new_state(self.ctx)
@@ -45,6 +49,16 @@ class DenseEngine(object):
         self.spec_on = False                      # per request: greedy decoding without logits or penalties
         self.spec_stats = [0, 0]
         self._dpos = 0                            # the draft's K/V rows 0 .. _dpos - 1 match _hist
+        # sliding-window layers keep a ring of K/V rows (DenseRef.kv_rows): it holds the rows of positions [_ra, _rb) of the
+        # sequence in _hist; a pass at p needs [max(0, p - window + 1), p) of them. A rewind further back than the ring
+        # reaches restores a checkpoint (the window's rows copied to the host at a snapshot and at the end of a prompt)
+        # and reads on from it, or reads the sequence again from 0.
+        self._ring = [l for l in range(self.m.L) if (self.m.kv_rows(l, self.ctx) or self.ctx) < self.ctx]
+        self._rrows = self.m.kv_rows(self._ring[0], self.ctx) if self._ring else 0
+        self._ra = self._rb = 0
+        self._ckpt = {}                           # tag -> (position c, tokens [0, c), host rows of [c - window + 1, c))
+        self._replaying = False
+        self.ring_stats = [0, 0]                  # checkpoint restores, reads from 0
         log("dense engine: %s, %d layers on %s (%s)" % (self.m.arch, self.m.L, dev, str(self.m.wdt).replace("torch.", "")))
 
     @property
@@ -54,15 +68,21 @@ class DenseEngine(object):
     def reset(self):
         self._plan = []
         self._dpos = 0
+        self._ra = self._rb = 0
+        for c, toks, host in self._ckpt.values():   # (a new sequence: the old checkpoints go; a host buffer is kept for reuse)
+            if host is not None:
+                self._spare = host
+        self._ckpt.clear()
         self.st["pos"] = 0                        # (the K/V rows stay: the decoder's graph holds their addresses)
         self.pos = 0
 
     def _tc_decoder(self):
-        """the 512-token prompt graph on int8 tensor cores, when every projection of the model is a Q4_K / Q6_K matrix"""
+        """the 512-token prompt graph on int8 tensor cores, when every projection of the model is a Q4_K / Q5_K / Q6_K matrix"""
         if self.tcd is None:
             self.tcd = False
             from . import dense_tc
-            if self.m.dev.type == "cuda" and dense_tc.enabled() and not self.m.gemma and self.m.w.has("blk.0.ffn_gate.weight"):
+            if self.m.dev.type == "cuda" and dense_tc.enabled() and (self.m.w.has("blk.0.ffn_gate.weight") or
+                                                                         self.m.arch == "phi3"):
                 from .dense_dec import Decoder
                 try:
                     d = Decoder(self.m, self.st, n=TC_N, tc=True, head=False)
@@ -73,35 +93,180 @@ class DenseEngine(object):
                     self.log("dense: the int8 prompt path is off (%s)" % str(e)[:80])
         return self.tcd or None
 
+    # ------------------------------------------------------------------ the K/V ring of the sliding-window layers
+    def _ring_ok(self, p):
+        return p <= self._rb and self._ra <= max(0, p - self.m.window + 1)
+
+    def _wrote(self, p, e):
+        """the ring rows of positions [p, e) were written (from a state that held what they needed)"""
+        if self._ring and e > p:
+            self._ra, self._rb = max(self._ra, e - self._rrows), e
+
+    def _ring_prepare(self, p, e):
+        """before the passes that write positions [p, e): make the ring hold the rows they need (restore a checkpoint and
+        read on, or read again from 0), and copy a checkpoint still in the ring to the host when these writes reach it"""
+        if not self._ring:
+            return
+        if not self._replaying and not self._ring_ok(p):
+            best = None
+            for tag, (c, toks, host) in self._ckpt.items():
+                if c <= p and (best is None or c > best[1]) and self._hist[:c] == toks:
+                    best = (tag, c)
+            self._replaying = True
+            try:
+                if best is not None:
+                    self._ckpt_load(best[0])
+                    self.ring_stats[0] += 1
+                    c = best[1]
+                else:
+                    self._ra = self._rb = 0
+                    self.ring_stats[1] += 1
+                    c = 0
+                if p > c:
+                    self.prefill_body(self._hist[c:p], c)
+            finally:
+                self._replaying = False
+        # a checkpoint whose rows are still only in the ring: writes up to c + reach leave them alone; writes further on
+        # copy them to the host first; writes before c of other tokens end it (writes of the same tokens keep it)
+        reach = self._rrows - self.m.window
+        for tag, (c, toks, host) in list(self._ckpt.items()):
+            if host is not None:
+                continue
+            if p < c:
+                q = min(e, c)
+                if self._hist[p:q] != toks[p:q]:
+                    del self._ckpt[tag]
+                    continue
+            if e > c + reach:
+                self._ckpt_copy(tag)
+
+    def _ckpt_save(self, tag):
+        """a checkpoint at the current position: its window's rows stay in the ring until a write would reach them
+        (_ring_prepare copies them to the host then: most replies end before that)"""
+        if not self._ring:
+            return
+        c = self.pos
+        old = self._ckpt.pop(tag, None)
+        if self._ring_ok(c):
+            self._ckpt[tag] = (c, list(self._hist[:c]), None)
+            if old is not None and old[2] is not None:
+                self._spare = old[2]
+
+    def _ckpt_copy(self, tag):
+        c, toks, _ = self._ckpt[tag]
+        W, nkv, hd = self.m.window, self.m.nkv, self.m.hd
+        idx = torch.arange(max(0, c - W + 1), c, device=self.m.dev) % self._rrows
+        n = int(idx.numel())
+        host = getattr(self, "_spare", None)
+        self._spare = None
+        if host is None:
+            host = torch.empty((len(self._ring), 2, nkv * (W - 1) * hd), dtype=torch.float16,
+                               pin_memory=self.m.dev.type == "cuda")
+        for i, l in enumerate(self._ring):
+            for j, kv in enumerate(("k", "v")):
+                host[i, j, :nkv * n * hd].copy_(self.st[kv][l][:, idx].reshape(-1), non_blocking=True)
+        if self.m.dev.type == "cuda":
+            torch.cuda.current_stream().synchronize()
+        self._ckpt[tag] = (c, toks, host)
+
+    def _ckpt_load(self, tag):
+        c, _, host = self._ckpt[tag]
+        W, nkv, hd = self.m.window, self.m.nkv, self.m.hd
+        lo = max(0, c - W + 1)
+        if host is not None:                    # (a checkpoint not copied still has its rows in the ring)
+            idx = torch.arange(lo, c, device=self.m.dev) % self._rrows
+            n = int(idx.numel())
+            for i, l in enumerate(self._ring):
+                for j, kv in enumerate(("k", "v")):
+                    self.st[kv][l][:, idx] = host[i, j, :nkv * n * hd].view(nkv, n, hd).to(self.m.dev, non_blocking=True)
+        self._ra, self._rb = lo, c
+        self.pos = self.st["pos"] = c
+
     def prefill_body(self, ids, start):
         """read ids without computing the head"""
         ids = list(ids)
         self._hist[start:start + len(ids)] = ids
+        if ids:
+            self._ring_prepare(start, start + len(ids))
         self._dpos = min(self._dpos, start)
         i = 0
+        cap = self.st["cap"]
         d = self._tc_decoder() if len(ids) >= TC_MIN else None
-        while d is not None and len(ids) - i >= TC_MIN and start + i + TC_N <= self.st["cap"]:
+        while d is not None and len(ids) - i >= TC_MIN and start + i + TC_N <= cap:
             chunk = ids[i:i + TC_N]
             d.run(chunk + [0] * (TC_N - len(chunk)), start + i)
             i += len(chunk)
+        if self.graph and self.m.dev.type == "cuda":
+            # the short rest on the card's graphs: chunks of TC_S tokens on the int8 tensor cores, the last few tokens
+            # (and files without int8 kernels) as one-token decode steps
+            dt = self._tc_tiny() if 1 < len(ids) - i <= 2 * TC_T else None
+            while dt is not None and i < len(ids) and start + i + TC_T <= cap:      # (one pass costs about one decode step)
+                chunk = ids[i:i + TC_T]
+                dt.run(chunk + [0] * (TC_T - len(chunk)), start + i)
+                i += len(chunk)
+            ds = self._tc_small() if len(ids) - i > TAIL_STEPS else None
+            while ds is not None and len(ids) - i > TAIL_STEPS and start + i + TC_S <= cap:
+                chunk = ids[i:i + TC_S]
+                ds.run(chunk + [0] * (TC_S - len(chunk)), start + i)
+                i += len(chunk)
+            if i < len(ids) and len(ids) - i <= max(TAIL_STEPS, 16):
+                dec = self.decoder()
+                for j in range(i, len(ids)):
+                    dec.run([ids[j]], start + j)
+                i = len(ids)
         for j in range(i, len(ids), CHUNK):
             self.st["pos"] = start + j
             self.m.logits(ids[j:j + CHUNK], self.st, head=False)
         self.pos = start + len(ids)
         self.st["pos"] = self.pos
+        self._wrote(start, self.pos)
 
     def prefill(self, ids, start):
         ids = list(ids)
         if start == 0:
             self.reset()
+        self._hist[start:start + len(ids)] = ids
+        self._ring_prepare(start, start + len(ids))
         if len(ids) > 1:
             self.prefill_body(ids[:-1], start)
         self._hist[start + len(ids) - 1] = ids[-1]
         self._plan = []
+        if self.graph and self.m.dev.type == "cuda":           # the last token: a decode step of the graph decoder
+            dec = self.decoder()
+            self.last = dec.run([ids[-1]], start + len(ids) - 1)[0]
+            self.z = dec.logits
+            self.pos = start + len(ids)
+            self.st["pos"] = self.pos
+            self._wrote(start + len(ids) - 1, self.pos)
+            self._ckpt_save("end")
+            return self.last
+        self.st["pos"] = start + len(ids) - 1
         self.z = self.m.logits(ids[-1:], self.st)
         self.pos = start + len(ids)
+        self.st["pos"] = self.pos
+        self._wrote(start + len(ids) - 1, self.pos)
+        self._ckpt_save("end")
         self.last = int(self.z.argmax())
         return self.last
+
+    def _tc_small(self):
+        """the TC_S-token prompt graph (the rest of a prompt), when the 512-token one exists"""
+        if getattr(self, "tcs", None) is None:
+            self.tcs = False
+            if self._tc_decoder() is not None:
+                from .dense_dec import Decoder
+                self.tcs = Decoder(self.m, self.st, n=TC_S, tc=True, head=False)
+        return self.tcs or None
+
+    def _tc_tiny(self):
+        """the TC_T-token prompt graph (a short rest of a prompt), when the 512-token one exists and the card runs the n <= 8
+        int8 products (KINDI_DENSE_TINY=0: off)"""
+        if getattr(self, "tct", None) is None:
+            self.tct = False
+            if os.environ.get("KINDI_DENSE_TINY", "1") != "0" and self._tc_decoder() is not None and _check_pass():
+                from .dense_dec import Decoder
+                self.tct = Decoder(self.m, self.st, n=TC_T, tc=True, head=False)
+        return self.tct or None
 
     def decoder(self):
         """the one-token graph decoder of this engine"""
@@ -163,6 +328,7 @@ class DenseEngine(object):
         self._plan = []
         self._dpos = min(self._dpos, self.pos)
         self._hist[self.pos] = int(tok)
+        self._ring_prepare(self.pos, self.pos + 1)
         if self.graph:
             if self.dec is None:
                 from .dense_dec import Decoder
@@ -177,11 +343,34 @@ class DenseEngine(object):
             self.last = int(self.z.argmax())
         self.pos += 1
         self.st["pos"] = self.pos
+        self._wrote(self.pos - 1, self.pos)
         return self.last
+
+    def step_begin(self, tok):
+        """step() without waiting for the card's token: returns a function that waits and returns it (the caller handles
+        the text of tok meanwhile), or None where step() must be used (speculative decoding, no graph decoder)"""
+        if (self.spec and self.spec_on) or not self.graph or os.environ.get("KINDI_DENSE_ASYNC", "1") == "0":
+            return None
+        self._plan = []
+        self._dpos = min(self._dpos, self.pos)
+        self._hist[self.pos] = int(tok)
+        self._ring_prepare(self.pos, self.pos + 1)
+        dec = self.decoder()
+        wait = dec.run_async([int(tok)], self.pos)
+        self.z = dec.logits
+        self.pos += 1
+        self.st["pos"] = self.pos
+        self._wrote(self.pos - 1, self.pos)
+
+        def done():
+            self.last = wait()[0]
+            return self.last
+        return done
 
     def snapshot(self, edited=False):
         self._plan = []
-        self._snap = self.pos                     # (the K/V rows are indexed by position: a rewind keeps them)
+        self._snap = self.pos                     # (the K/V rows are indexed by position: a rewind keeps them;
+        self._ckpt_save("edit" if edited else "snap")       # a ring's window is copied to the host)
 
     def restore(self, edited=False):
         self._plan = []

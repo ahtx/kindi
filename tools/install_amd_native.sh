@@ -5,13 +5,15 @@
 #
 #   bash tools/install_amd_native.sh --model a3b|ornith|qwen38-27b|inkling [--dir DIR] [--port N] [--ctx N] [--gpu K]
 #                                    [--service] [--name kindi-amd-NAME] [--skip-download] [--skip-verify]
-#                                    [--dry-run] [--yes] [--force]
+#                                    [--dry-run] [--yes] [--force] [--no-uv-install]
 #
 # What it does:
 #   1. checks the host: Linux x86-64, an AMD GPU of a supported family with /dev/kfd and a render node this user can
 #      open (the render and video groups), the card memory for the model (VRAM, or GTT on the Radeon 780M), host RAM;
 #   2. a Python 3.12 environment in DIR/venv made with uv: numpy, FastAPI, uvicorn, Jinja2, and PyTorch 2.9.1 for
-#      ROCm 6.4 from PyTorch's ROCm index only (with PyPI as an extra index, uv picks the CUDA build);
+#      ROCm 6.4 from PyTorch's ROCm index only (with PyPI as an extra index, uv picks the CUDA build). Without uv,
+#      it says so and installs uv into ~/.local/bin with Astral's standalone installer, a pinned version whose
+#      installer sha256 is checked (tools/uv_ensure.sh); --no-uv-install stops instead and prints the command;
 #   3. downloads the GGUF (resume, sha256 against the value in this script);
 #   4. kindi convert (the pack manifest; the weights stay in the GGUF), then the gate: kindi verify on the GPU;
 #   5. the server: with --service, a systemd user unit kindi-amd-MODEL.service (kindi serve on 127.0.0.1:--port);
@@ -19,7 +21,7 @@
 # The server listens on 127.0.0.1 only. --dry-run prints the plan and changes nothing.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-MODEL_KEY="" DIR="" PORT="" CTX="" GPUK=0 NAME="" SERVICE=0 DOWNLOAD=1 VERIFY=1 DRY=0 YES=0 FORCE=0
+MODEL_KEY="" DIR="" PORT="" CTX="" GPUK=0 NAME="" SERVICE=0 DOWNLOAD=1 VERIFY=1 DRY=0 YES=0 FORCE=0 UV_INSTALL=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --model) MODEL_KEY=$2; shift 2;;
@@ -34,6 +36,7 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1; shift;;
         --yes|-y) YES=1; shift;;
         --force) FORCE=1; shift;;
+        --no-uv-install) UV_INSTALL=0; shift;;
         -h|--help) sed -n "2,/^set -euo/p" "$0" | sed "$ d"; exit 0;;
         *) echo "unknown option: $1" >&2; exit 2;;
     esac
@@ -98,20 +101,20 @@ for dev in /dev/kfd "/dev/dri/$RENDER"; do
 done
 RAM_MB=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
 [ "$RAM_MB" -ge $((SIZE / 1048576 + 4096)) ] || say "warning: ${RAM_MB} MiB of RAM available; the model file is read once ($((SIZE / 1000000000)) GB) and about 4 GB more is recommended"
-command -v uv >/dev/null || { [ $DRY = 1 ] && say "[dry-run] uv is missing (https://docs.astral.sh/uv: curl -LsSf https://astral.sh/uv/install.sh | sh)"; } \
-    || die "uv is missing: install it (curl -LsSf https://astral.sh/uv/install.sh | sh), then run this again"
 command -v curl >/dev/null || [ $DRY = 1 ] || die "curl is missing"
 mkdir -p "$DIR/model" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
 [ $DOWNLOAD = 0 ] || [ -f "$GGUF.sha256-ok" ] || [ "${FREE_GB:-0}" -ge $((SIZE / 1000000000 + 8)) ] \
     || die "need about $((SIZE / 1000000000 + 8)) GB free in ${DIR} (the model and PyTorch), have ${FREE_GB:-?} GB"
 
-# ---- 2. the Python environment (uv; PyTorch from its ROCm index only)
+# ---- 2. the Python environment (uv, installed into ~/.local/bin when missing; PyTorch from its ROCm index only)
 VENV=$DIR/venv; PY=$VENV/bin/python
 if [ ! -x "$PY" ] || [ $FORCE = 1 ]; then
-    run uv venv -p 3.12 "$VENV"
-    run uv pip install --python "$PY" numpy fastapi uvicorn jinja2
-    run uv pip install --python "$PY" torch==2.9.1 --index-url https://download.pytorch.org/whl/rocm6.4
+    . "$HERE/tools/uv_ensure.sh"
+    ensure_uv "$SVC_NAME" "$DRY" "$UV_INSTALL" || die "no uv: the Python environment needs it"
+    run "$UV" venv -p 3.12 "$VENV"
+    run "$UV" pip install --python "$PY" numpy fastapi uvicorn jinja2
+    run "$UV" pip install --python "$PY" torch==2.9.1 --index-url https://download.pytorch.org/whl/rocm6.4
 fi
 
 # ---- 3. the model, with its sha256

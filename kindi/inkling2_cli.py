@@ -53,3 +53,67 @@ def convert(g, gguf_path, out_dir, version, pack_format, sha256, log=print):
     log("recognized %s (Inkling 2, %d tensors): Kindi Inkling engine; the weights stay in the GGUF file"
         % (man["model"], len(g.tensors)))
     return man
+
+
+INKLING_TIE = 0.35          # the Arc gate's near-tie limit (kindi/arc/arcverify.py TIE)
+
+
+def verify(cfg, man, log=print):
+    """`kindi verify` for an Inkling 2 Mini pack on CUDA (1.2; before, the pack fell through to the ternary path and
+    stopped on index.json): the llama.cpp rows shipped with Kindi (reference-inkling2-mini.json, made from the
+    UD-Q4_K_M GGUF), teacher-forced through the engine twice, the prompt read in chunks and then every row as a
+    decode step, with the Arc gate's near-tie rule (a miss where llama.cpp's or Kindi's top-2 gap is within 0.35)"""
+    import time
+    from .packcheck import check, PackError
+    ref = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference-inkling2-mini.json")))
+    if ref["model"] not in man.get("source_file", ""):
+        log("no llama.cpp reference for %s in this version of Kindi (the shipped rows are for %s.gguf)"
+            % (man.get("source_file"), ref["model"]))
+        return 2
+    try:
+        n = check(cfg["pack"], "full", man)
+        log("pack files: %s" % ("%d checked (size and sha256)" % n if n else "no record"))
+    except PackError as e:
+        log("FAIL: %s" % e)
+        return 1
+    cases = ref["cases"]
+    need = max(len(c["ids"]) + len(c["expected"]) for c in cases)
+    t0 = time.time()
+    eng = Engine(man["model_path"], ctx=max(2048, -(-need // 256) * 256), log=log)
+    ok = all([_ink_gate(eng, cases, True, log), _ink_gate(eng, cases, False, log)])
+    log("%s: inkling-2-mini against llama.cpp (%.0f s)" % ("PASS" if ok else "FAIL", time.time() - t0))
+    return 0 if ok else 1
+
+
+def _ink_gate(eng, cases, prompt_path, log):
+    """one teacher-forced pass over the cases: prompt_path, the prompt read as a prompt (prefill), else every prompt
+    row as a decode step; then each expected token as a decode step. Returns True when every miss is a near-tie"""
+    agree = total = ties = 0
+    misses = []
+    for c in cases:
+        ids, exp, gaps, alt = c["ids"], c["expected"], c.get("gap") or [], c.get("alt") or []
+        eng.reset()
+        if prompt_path:
+            top, kg = eng.prefill(list(ids), pos=0, return_gap=True)
+        else:
+            for t in ids:
+                top, kg = eng.step(int(t), return_gap=True)
+        for i, e in enumerate(exp):
+            total += 1
+            if top == e:
+                agree += 1
+            else:
+                rg = gaps[i] if i < len(gaps) else None
+                nt = (rg is not None and abs(rg) <= INKLING_TIE) or abs(kg) <= INKLING_TIE
+                ties += nt
+                misses.append({"case": c["name"], "pos": i, "ref": e, "kindi": top, "ref_gap": rg,
+                               "kindi_gap": round(kg, 4), "near_tie": bool(nt), "alt": alt[i] if i < len(alt) else None})
+            if i + 1 < len(exp):
+                top, kg = eng.step(int(e), return_gap=True)
+    ok = agree + ties == total
+    log("gate (%s): %s, %d / %d agree, %d near-tie misses, %d hard misses" % (
+        "prompt read" if prompt_path else "decode steps", "PASS" if ok else "FAIL", agree, total, ties,
+        total - agree - ties))
+    for x in misses:
+        log("  miss %s" % x)
+    return ok

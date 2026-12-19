@@ -103,32 +103,46 @@ def default_urls(cfg_host="127.0.0.1", cfg_port=8093):
     return out
 
 
-def probe(url, key_env=KEY_ENV, timeout=5.0):
+def probe(url, key_env=KEY_ENV, timeout=5.0, model=None):
     """the Server at URL: its model id and context from /health and /v1/models, and whether it needs a key"""
     url = base_url(url)
-    hs, health = _get(url + "/health", timeout=timeout)
-    ms, models = _get(url + "/v1/models", timeout=timeout)       # without a key first: does the server need one?
+    from concurrent.futures import ThreadPoolExecutor
+    # Both calls are public. Only retry the model list with credentials after a challenge.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        check = pool.submit(_get, url + "/health", timeout=timeout)
+        ms, models = _get(url + "/v1/models", timeout=timeout)
+        needs_key = ms in (401, 403)
+        if needs_key and os.environ.get(key_env):
+            ms, models = _get(url + "/v1/models", key=os.environ[key_env], timeout=timeout)
+        hs, health = check.result()
     if hs == 0 and ms == 0:
         raise ConnectError("no server answers at %s" % url)
-    needs_key = ms in (401, 403)
-    if needs_key and os.environ.get(key_env):                     # with the key, the server lists its models
-        ms, models = _get(url + "/v1/models", key=os.environ[key_env], timeout=timeout)
-    ids, ctx = [], None
+    ids, contexts = [], {}
     if ms == 200 and isinstance(models, dict):
         for m in models.get("data") or []:
             if isinstance(m, dict) and m.get("id"):
                 ids.append(str(m["id"]))
-                if ctx is None:
-                    ctx = m.get("context_length") or m.get("max_model_len") or (m.get("meta") or {}).get("n_ctx")
+                meta = m.get("meta")
+                contexts[ids[-1]] = (m.get("context_length") or m.get("max_model_len") or
+                                     (meta.get("n_ctx") if isinstance(meta, dict) else None))
     h = health if isinstance(health, dict) else {}
     if not ids and h.get("model"):
         ids = [str(h["model"])]
-    if h.get("ctx"):
+    selected = model or (ids[0] if ids else None)
+    ctx = contexts.get(selected)
+    if h.get("ctx") and (not ctx or h.get("model") == selected or (not h.get("model") and len(ids) == 1)):
         ctx = h["ctx"]
+    if not ctx and model and model not in contexts and ids:
+        ctx = contexts.get(ids[0])  # explicit alias on a server without /health
     if not ids or not ctx:
         raise ConnectError("%s answers, but not as a Kindi server (no model or context in /health and /v1/models)"
                            % url)
-    return Server(url, ids[0], int(ctx), needs_key=needs_key, models=ids, version=h.get("kindi"))
+    try:
+        if int(ctx) < 1:
+            raise ValueError
+    except (ValueError, TypeError, OverflowError):
+        raise ConnectError("invalid context size for %s at %s" % (selected, url))
+    return Server(url, selected, int(ctx), needs_key=needs_key, models=ids, version=h.get("kindi"))
 
 
 def output_limit(ctx, wanted=None):
@@ -1177,7 +1191,7 @@ def main(argv=None, cfg=None):
         server, errs = None, []
         for u in urls:
             try:
-                server = probe(u, a.key_env)
+                server = probe(u, a.key_env, model=a.model)
                 break
             except ConnectError as e:
                 errs.append(str(e))

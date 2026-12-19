@@ -1,6 +1,7 @@
 # Vulkan engine (experimental)
 
-The Vulkan engine runs Ternary-Bonsai 2 (2B and 4B, PTQ1_0 files). It needs a card with a Vulkan 1.1 driver:
+The Vulkan engine runs Ternary-Bonsai 2 (2B, 4B and 9B, PTQ1_0 files). `install.sh` installs the 2B and 4B; the 9B
+runs with the manual steps below. It needs a card with a Vulkan 1.1 driver:
 AMD (Mesa RADV), NVIDIA (the proprietary driver) or Intel (Mesa ANV). It reads the GGUF in place. Kindi ships
 the compute shaders as SPIR-V in `kindi/vk/shaders/`, so you do not need a compiler.
 
@@ -45,7 +46,20 @@ other engines.
 
 `--plain` uses the shader without the integer dot product, for devices that lack it.
 
-## Results (Bonsai 2 2B, greedy, 4,096-token context)
+## Results in 1.2 (Radeon 780M, Mesa RADV)
+
+The same GGUF files for both engines; llama.cpp's Vulkan backend with flash attention on. Tokens per second.
+
+| Model | Reference tokens | Kindi read 512 / 4,096 | llama.cpp read 512 / 4,096 | Kindi write after 512 / 4,096 | llama.cpp write after 512 / 4,096 |
+|---|---|---|---|---|---|
+| Ternary Bonsai 2 2B | 192 of 192 | 1,581 / 1,389 | 908 / 881 | 128.4 / 87.5 | 85.7 / 70.9 |
+| Ternary Bonsai 2 4B | 190 of 192 (two near-ties) | 644 / 566 | 334 / 332 | 52.5 / 40.9 | 34.1 / 31.4 |
+| Ternary Bonsai 2 9B | 165 of 165 | 355 / 332 | 190 / 186 | 32.8 / 29.8 | 24.3 / 23.0 |
+
+Intel HD Graphics 630 (Mesa ANV): Bonsai 2 2B matches 192 of 192 reference tokens. On a GTX 1080 the 2B reads a
+512-token prompt at 802 tokens/s, and on an RTX 3080 at 2,698 tokens/s.
+
+## Results in 1.1 (Bonsai 2 2B, greedy, 4,096-token context)
 
 | Card | Driver | Reference tokens | Reads (tokens/s) | Writes (tokens/s) |
 |---|---|---|---|---|

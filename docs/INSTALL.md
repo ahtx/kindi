@@ -29,14 +29,14 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "b9772e549e6b61b7f5574f00225d12e57b356ad0d3ed0b3274449742164017a0  install.sh" | sha256sum -c -
+echo "d8e679b8a55db8efc5b3fcbf53f6255908d719e9ff7c702bb64d6dd98bafa3e6  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 1.1.6) | `b9772e549e6b61b7f5574f00225d12e57b356ad0d3ed0b3274449742164017a0` |
+| `install.sh` (Kindi 1.2.0) | `d8e679b8a55db8efc5b3fcbf53f6255908d719e9ff7c702bb64d6dd98bafa3e6` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
 and in the source archive of the release.
@@ -48,7 +48,7 @@ and in the source archive of the release.
 | 1. Check the machine | Linux x86-64, RAM, free disk, each NVIDIA GPU with its compute capability, and each AMD RDNA2, RDNA3 or RDNA 3.5 GPU. No GPU: the CPU engine. | no |
 | 2. Docker and GPU access | Finds Docker, and the NVIDIA Container Toolkit or the AMD devices `/dev/kfd` and `/dev/dri`. If something is missing, it asks before it installs it (apt). Without the toolkit, it gives the container the NVIDIA devices and the driver libraries directly. | only to install |
 | 3. Select the setup | Shows each setup for this computer, the recommended one first, and asks which one (below). | no |
-| 4. Build the image | Builds `kindi:1.1.6` (CUDA 10.2), `kindi-rocm:1.1.6` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.1.6` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
+| 4. Build the image | Builds `kindi:1.2.0` (CUDA 10.2), `kindi-rocm:1.2.0` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.2.0` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
 | 5. Download the models | Downloads each GGUF from Hugging Face. The sha256 must match the value in the script (table below). | no |
 | 6. Convert and verify | `kindi convert`, then `kindi verify` one time for each model on each kind of card. | no |
 | 7. Start the servers | One Docker container for each server, with `--restart unless-stopped`, on `127.0.0.1`. It waits until each `/health` answers. | no |
@@ -194,6 +194,9 @@ The script pins these files. It does not use a file with a different sha256.
 | `--port P` | The port of the first server on 127.0.0.1 (default 8093). Later servers take the next free ports. |
 | `--lan` | Also serve your local network, so that other computers can use Kindi. Off by default. The installer makes an API key, keeps it in `~/.kindi/api-key` (only you can read it), and every client must send it as `Authorization: Bearer <key>`. A later `--lan` run keeps the same key. Run the installer again without `--lan` to go back to this computer only. |
 | `--api-key K` | The API key that clients must send. With `--lan`, `--api-key none` turns the key off (not recommended). Without `--lan`, it sets a key for local clients. |
+| `--no-dspark` | Inkling 2 Mini on NVIDIA cards: does not download the DSpark draft head (384 MiB). Without it, Inkling drafts from the suffix index alone. |
+| `--dflash` | Inkling 2 Mini: also downloads inco.ai's DFlash 2 draft model (990 MB, Apache-2.0) on NVIDIA cards under 24 GB. On cards with 24 GB or more it is downloaded by default. |
+| `--no-dflash` | Inkling 2 Mini: never downloads DFlash 2, and sets aside an earlier download. Kindi then drafts with DSpark. |
 
 ### Use Kindi from other computers (`--lan`)
 
@@ -268,8 +271,13 @@ request.
 
    ```powershell
    py -3.11 -m venv $HOME\kindi-venv
-   $HOME\kindi-venv\Scripts\python.exe -m pip install "numpy<2" cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 fastapi uvicorn
+   $HOME\kindi-venv\Scripts\python.exe -m pip install "numpy<2" cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 fastapi uvicorn jinja2
    ```
+
+   For Nemotron E4B add `nvidia-cublas-cu12` (the engine's prompt products use cuBLAS). Kindi puts the CUDA wheels'
+   DLL folders on the DLL search path itself. The Windows package does not include cuBLAS (771 MB): `kindi use
+   nemotron-e4b` downloads it once (553 MB, sha256 checked) into `~\.kindi\runtime`. Without internet, copy the
+   wheel named in the message and run `kindi runtime cublas --from FILE`.
 
 2. CuPy compiles Kindi's kernels with NVRTC. Point `CUDA_PATH` at the NVRTC package, or the first run stops with
    "CuPy failed to load nvrtc64_120_0.dll", and put its `bin` folder first on `PATH`, or NVRTC cannot load

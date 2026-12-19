@@ -1572,3 +1572,29 @@ extern "C" __global__ void k_g4_softmax_mask_h(const float* S,__half* P,int L,in
     float inv=1.0f/sh[0];
     for(int j=threadIdx.x;j<L;j+=blockDim.x){int kp=k0+j;bool ok=kp<=qp&&(window<=0||kp>qp-window);prow[j]=__float2half(ok?expf(row[j]-mx)*inv:0.0f);}
 }
+
+// C[M,N] = A[M,K] B[N,K]^T (tb=1) or A[M,K] B[K,N] (tb=0), float32, row-major. Kindi's GEMM for the computers without
+// cuBLAS (the Windows package before 1.1.2: "DLL load failed while importing cublas"): 64x64 tiles, 4x4 per thread.
+extern "C" __global__ void k_g4_sgemm(const float* __restrict__ A,const float* __restrict__ B,float* __restrict__ C,
+                                      int M,int N,int K,int tb) {
+    __shared__ float As[16][65]; __shared__ float Bs[16][65];
+    int tx=threadIdx.x&15, ty=threadIdx.x>>4;
+    int m0=blockIdx.y*64, n0=blockIdx.x*64;
+    float acc[4][4];
+    for(int i=0;i<4;i++)for(int j=0;j<4;j++)acc[i][j]=0.0f;
+    for(int k0=0;k0<K;k0+=16){
+        for(int i=threadIdx.x;i<1024;i+=256){int r=i>>4,c=i&15,m=m0+r,k=k0+c;As[c][r]=(m<M&&k<K)?A[(size_t)m*K+k]:0.0f;}
+        if(tb){for(int i=threadIdx.x;i<1024;i+=256){int r=i>>4,c=i&15,n=n0+r,k=k0+c;Bs[c][r]=(n<N&&k<K)?B[(size_t)n*K+k]:0.0f;}}
+        else  {for(int i=threadIdx.x;i<1024;i+=256){int c=i>>6,r=i&63,n=n0+r,k=k0+c;Bs[c][r]=(n<N&&k<K)?B[(size_t)k*N+n]:0.0f;}}
+        __syncthreads();
+        #pragma unroll
+        for(int kk=0;kk<16;kk++){
+            float a[4],b[4];
+            for(int i=0;i<4;i++){a[i]=As[kk][ty*4+i];b[i]=Bs[kk][tx*4+i];}
+            for(int i=0;i<4;i++)for(int j=0;j<4;j++)acc[i][j]+=a[i]*b[j];
+        }
+        __syncthreads();
+    }
+    for(int i=0;i<4;i++){int m=m0+ty*4+i;if(m>=M)continue;
+        for(int j=0;j<4;j++){int n=n0+tx*4+j;if(n<N)C[(size_t)m*N+n]=acc[i][j];}}
+}

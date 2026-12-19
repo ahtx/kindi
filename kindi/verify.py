@@ -117,8 +117,10 @@ def near_tie(ref_gap, kindi_gap, limit, inclusive=False, witness=None, kindi_tok
 
 
 def witness_rows(reference_path):
-    """{(prompt, pos): entry} of the exact fp32 reference's margins stored beside a gate reference
-    (REFERENCE.fp32-witness.json, e.g. kindi/reference-ornith-1.5-35b-a3b.fp32-witness.json); {} when there is none"""
+    """{(row, pos): entry} of the exact fp32 reference's margins stored beside a gate reference
+    (REFERENCE.fp32-witness.json, e.g. kindi/reference-ornith-1.5-35b-a3b.fp32-witness.json); {} when there is none.
+    An entry's "prompt" is the row's index in the reference file (0-based), not its text: the gates look positions
+    up as (row index, generated position)"""
     import json
     base = reference_path[:-len(".jsonl")] if reference_path.endswith(".jsonl") else os.path.splitext(reference_path)[0]
     p = base + ".fp32-witness.json"
@@ -182,6 +184,9 @@ def run(cfg, log=print):
     if man.get("backend") == "kindi_lightning":
         from .lightning_cli import verify
         return verify(cfg, man, log=log)
+    if man.get("backend") == "kindi_inkling2":       # Inkling 2 Mini on CUDA (1.2; before: index.json not found)
+        from .inkling2_cli import verify
+        return verify(cfg, man, log=log)
     rp, why = find_reference(pack)
     if rp is None:
         log(why)
@@ -200,7 +205,8 @@ def run(cfg, log=print):
                                                                           "kindi convert --force adds it)"))
     cl = os.path.join(pack, "head_clusters.npz")
     need = max(len(r["ids"]) + len(r["expected"]) for r in ref["prompts"])   # the long-prompt row (1.0) needs > 1024
-    eng = make_engine(pack, ctx=max(1024, -(-need // 256) * 256), clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log)
+    eng = make_engine(pack, ctx=max(1024, -(-need // 256) * 256), clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log,
+                      tandem=cfg.get("tandem", "off"), cpu_layers=cfg.get("tandem_cpu_layers"), gpu=cfg.get("tandem_gpu"))
     ok_all, tok, dt, ties = True, 0, 0.0, 0
     for i, r in enumerate(ref["prompts"]):
         sync = (lambda: cp.cuda.Device().synchronize()) if cp is not None and hasattr(eng, "k") else (lambda: None)

@@ -11,6 +11,7 @@ import mmap
 import os
 import struct
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -22,6 +23,18 @@ PTQ1_0, F32, BF16 = 143, 0, 30
 PB = 28
 CH = 128
 HD, DK, DV = 256, 128, 128
+TB = int(os.environ.get("KINDI_VK_TB", "256"))    # prompt tokens per batched submission (0: token by token)
+GEMM_TILE = os.environ.get("KINDI_VK_GEMM_TILE")      # ptq_gemm tile: weight rows x tokens per work-group (default per device)
+
+
+def gemm_tile(dev):
+    """64 x 128; on Intel the fp32 form (ptq_gemm_flt) with 64 x 64: the integer form's 64 x 128 tile compiles to SIMD8
+    with 32 accumulators a lane (0.7 s a product on an HD 630, past the driver's preemption timeout)"""
+    if GEMM_TILE:
+        return tuple(int(x) for x in GEMM_TILE.split(","))
+    return (64, 64) if dev.props.vendorID == 0x8086 else (64, 128)
+ATTN_TILED = os.environ.get("KINDI_VK_ATTN_TILED", "1") != "0"
+GDN_SCAN = os.environ.get("KINDI_VK_GDN_SCAN", "1") != "0"
 NCH = 1                  # token steps in one chained submission (chaining 8..64 gave no speed-up on NVIDIA or AMD in tests)
 
 
@@ -80,6 +93,13 @@ class Model(object):
         ne, ty, _ = self.t["token_embd.weight"]
         assert ty == PTQ1_0, ty
         self.V = ne[1]
+        # On large vocabularies a single workgroup serializes hundreds of reads
+        # per lane. Keep the small-vocabulary path and unmeasured devices intact.
+        self.split_pick = dev.props.vendorID == vkc.NVIDIA and self.V >= 65536
+        if self.split_pick:
+            self.p["argmax_partial"] = dev.pipeline(os.path.join(SH, "argmax_partial.spv"), 2, 4)
+            self.p["argmax_final"] = dev.pipeline(os.path.join(SH, "argmax_final.spv"), 3, 4)
+            self.pick_pairs = vkc.Buf(dev, 128 * 8)
         self.out = self.mat(["output.weight"] if "output.weight" in self.t else ["token_embd.weight"])
         self.embw = self.out.w if "output.weight" not in self.t else self.mat(["token_embd.weight"]).w
         self.out_norm = self.f32("output_norm.weight")
@@ -102,14 +122,40 @@ class Model(object):
     def _pipes(self):
         d = self.dev
         self.dotv = d.dot
+        # The register form of hq and the one-dispatch decode DeltaNet (10 alternating runs each, 2B write): GTX 1080
+        # 1.5 % slower than the 1.1 shaders, RTX 3080 6 % faster. NVIDIA cards before Turing (no mesh shaders) keep the
+        # 1.1 shaders; the prompt path is the same everywhere
+        old_nv = d.props.vendorID == 0x10DE and not d.exts & {"VK_NV_mesh_shader", "VK_EXT_mesh_shader"}
+        self.hq2 = d.shuffle and os.environ.get("KINDI_VK_HQ2", "0" if old_nv else "1") != "0"   # register form (same bits)
+        self.gdn1 = GDN_SCAN and os.environ.get("KINDI_VK_GDN1", "0" if old_nv else "1") != "0"
+        self.pf_rows = 32 if d.shared_bytes >= 56 << 10 else 16      # attn_pf2 query rows (its shared memory)
         mk = lambda name, nbuf, push, spec=(): d.pipeline(os.path.join(SH, name + ".spv"), nbuf, push, spec)  # noqa: E731
+        self.tile = gemm_tile(d)
         self.p = {
             "embed": mk("embed", 3, 4), "had": mk("had", 3, 8), "rms": mk("rms", 3, 8), "quant": mk("quant", 4, 0),
-            "mmf32": mk("mmf32", 3, 8), "swiglu": mk("swiglu", 2, 4), "vperm": mk("vperm", 2, 12),
-            "conv": mk("conv", 4, 4), "gdn": mk("gdn", 7, 24), "attn_prep": mk("attn_prep", 8, 24),
-            "attn_split": mk("attn_split", 5, 12), "attn_merge": mk("attn_merge", 4, 4), "argmax": mk("argmax", 3, 4), "adv": mk("adv", 3, 0), "hq": mk("hq", 5, 4),
+            "mmf32": mk("mmf32", 3, 12), "swiglu": mk("swiglu", 2, 4), "vperm": mk("vperm", 2, 12),
+            "conv": mk("conv", 4, 4),
+            "gdn": mk("gdn1" if d.clustered else "gdn1_ns", 9, 20) if self.gdn1 else mk("gdn", 7, 28), "attn_prep": mk("attn_prep", 8, 28),
+            "attn_split": mk("attn_split", 5, 12), "attn_merge": mk("attn_merge", 4, 4), "argmax": mk("argmax", 3, 4),
+            "adv": mk("adv", 3, 0), "hq": mk("hq", 5, 4),
             "gemv": mk("ptq_gemv_dot" if self.dotv else "ptq_gemv", 5, 24, (1,)),
         }
+        # batched prompts: token rows, n = prm[3] (the _b shaders are the decode shaders built with -DBATCH)
+        self.p.update({
+            "embed_b": mk("embed_b", 4, 4), "had_b": mk("had_b", 4, 8), "rms_b": mk("rms_b", 4, 8),
+            "hq_b": mk("hq_b", 6, 4), "mmf32_b": mk("mmf32_b", 4, 12), "swiglu_b": mk("swiglu_b", 3, 4),
+            "vperm_b": mk("vperm_b", 3, 12), "conv_b": mk("conv_b", 5, 8), "gdn_b": mk("gdn_b", 8, 28),
+            "attn_prep_b": mk("attn_prep_b", 8, 28), "attn_pf": mk("attn_pf", 6, 16),
+            "attn_pf2": mk("attn_pf2", 6, 16, (self.pf_rows,)),
+            "gdn_qk": mk("gdn_qk", 7, 20), "gdn_scan": mk("gdn_scan" if d.clustered else "gdn_scan_ns", 6, 8),
+            "gdn_norm": mk("gdn_norm", 5, 16),
+            "gemm": mk("ptq_gemm_dot" if self.dotv else "ptq_gemm_flt" if d.props.vendorID == 0x8086 else "ptq_gemm", 6, 20,
+                       self.tile),
+        })
+        if self.hq2:        # hq2 fused with the step that makes its rows: 0 none, 1 rms norm, 2 swiglu, 3 vperm
+            for mode in range(4):
+                self.p["hq%d" % mode] = mk("hq2", 8, 16, (mode,))
+                self.p["hq%d_b" % mode] = mk("hq2_b", 8, 16, (mode,))
         for k, v in self.p.items():
             v.name = k
 
@@ -205,14 +251,30 @@ class Model(object):
         gr.dispatch(self.p["gemv"], [m.w, self.xq, self.xs, self.xm, y], struct.pack("6i", m.rows, m.K, 1, m.rows, acc, yoff),
                     ((m.rows + 3) // 4,))
 
-    def _acts(self, gr, x, n):
-        """the rows x [n] rotated, quantized: xq / xs / xm"""
-        gr.dispatch(self.p["hq"], [x, self.signs[n], self.xq, self.xs, self.xm], struct.pack("i", self.HB), (n // self.HB,))
+    def _q(self, gr, x, n, mode=0, aux=None, batch=False):
+        """rows of n values rotated and quantized into xq / xs / xm (one row, or the chunk's rows with batch), made from x
+        by mode: 0 x is the row, 1 the rms norm of x with the weight aux (the normed row also goes to xf), 2 swiglu of
+        the [gate | up] rows x, 3 the DeltaNet output x in the order ssm_out expects. One dispatch with hq2."""
+        b = self.bb if batch else self
+        P, T, sfx = self.p, (TB if batch else 1), ("_b" if batch else "")
+        if self.hq2:
+            gr.dispatch(P["hq%d%s" % (mode, sfx)], [x, self.signs[n], b.xq, b.xs, b.xm, self.prm, x if aux is None else aux,
+                                                    b.xf], struct.pack("ifii", self.HB, self.eps, self.NV, self.NK),
+                        (n // self.HB, T))
+            return
+        pr = [self.prm] if batch else []
+        if mode == 1:
+            gr.dispatch(P["rms" + sfx], [x, aux, b.xf] + pr, struct.pack("if", n, self.eps), (1, T))
+        elif mode == 2:
+            gr.dispatch(P["swiglu" + sfx], [x, b.xf] + pr, struct.pack("i", n), ((n + 255) // 256, T))
+        elif mode == 3:
+            gr.dispatch(P["vperm" + sfx], [x, b.xf] + pr, struct.pack("3i", self.NV, self.NK, DV), ((n + 255) // 256, T))
+        if mode:
+            x = b.xf
+        gr.dispatch(P["hq" + sfx], [x, self.signs[n], b.xq, b.xs, b.xm] + pr, struct.pack("i", self.HB), (n // self.HB, T))
 
     def _norm_in(self, gr, w):
-        H = self.H
-        gr.dispatch(self.p["rms"], [self.h, w, self.xf], struct.pack("if", H, self.eps), (1,))
-        self._acts(gr, self.xf, H)
+        self._q(gr, self.h, self.H, 1, w)
 
     def record(self, logits, gr=None):
         """the dispatches of one token step (into gr, or a new graph that is ended and returned)"""
@@ -231,43 +293,136 @@ class Model(object):
                 koff = self.NH * 2 * HD
                 voff = koff + self.NKV * HD
                 gr.dispatch(P["attn_prep"], [self.proj, Lr["qn"], Lr["kn"], self.rope, self.prm, self.qr, self.Kc[ai], self.Vc[ai]],
-                            struct.pack("5if", koff, voff, self.NH, self.NKV, self.RD, self.eps),
+                            struct.pack("5ifi", koff, voff, self.NH, self.NKV, self.RD, self.eps, ws),
                             (self.NH + 2 * self.NKV,))
                 gr.dispatch(P["attn_split"], [self.qr, self.Kc[ai], self.Vc[ai], self.prm, self.part],
                             struct.pack("2if", self.NH, self.NKV, 1.0 / np.sqrt(HD)), (self.maxch, self.NKV))
                 gr.dispatch(P["attn_merge"], [self.part, self.proj, self.prm, self.o], struct.pack("i", self.NH), (self.NH,))
-                no = self.NH * HD
-                x = self.o
+                no, x, mode = self.NH * HD, self.o, 0
                 ai += 1
             else:
                 C, NVDV, NV = self.C, self.NV * DV, self.NV
-                gr.dispatch(P["mmf32"], [Lr["ab"], self.xf, self.proj], struct.pack("2i", H, ws - 2 * NV), (2 * NV,))
+                if not self.gdn1:
+                    gr.dispatch(P["mmf32"], [Lr["ab"], self.xf, self.proj], struct.pack("3i", H, ws - 2 * NV, ws), (2 * NV,))
                 self._gemv(gr, Lr["in"], self.proj, 0)
                 gr.dispatch(P["conv"], [self.proj, self.cs[gi], Lr["cw"], self.conv], struct.pack("i", C), ((C + 255) // 256,))
-                gr.dispatch(P["gdn"], [self.conv, self.proj, self.S[gi], Lr["ssm_a"], Lr["dtb"], Lr["nw"], self.o],
-                            struct.pack("5if", self.NK, NV, C, C + NVDV, C + NVDV + NV, self.eps), (NV,))
-                no = NVDV
-                x = self.o
-                if NV > self.NK:
-                    gr.dispatch(P["vperm"], [self.o, self.xf], struct.pack("3i", NV, self.NK, DV), ((NVDV + 255) // 256,))
-                    x = self.xf
+                if self.gdn1:       # gdn1 does the beta / alpha products (mmf32) itself
+                    gr.dispatch(P["gdn"], [self.conv, self.proj, self.S[gi], Lr["ssm_a"], Lr["dtb"], Lr["nw"], self.o,
+                                           Lr["ab"], self.xf], struct.pack("4if", self.NK, NV, C, H, self.eps), (NV,))
+                else:
+                    gr.dispatch(P["gdn"], [self.conv, self.proj, self.S[gi], Lr["ssm_a"], Lr["dtb"], Lr["nw"], self.o],
+                                struct.pack("5ifi", self.NK, NV, C, C + NVDV, C + NVDV + NV, self.eps, ws), (NV,))
+                no, x, mode = NVDV, self.o, 3 if NV > self.NK else 0
                 gi += 1
-            self._acts(gr, x, no)
+            self._q(gr, x, no, mode)
             self._gemv(gr, Lr["o"], self.h, 0, acc=1)
             # FFN
             self._norm_in(gr, Lr["ffn_norm"])
             self._gemv(gr, Lr["gu"], self.gu, 0)
-            gr.dispatch(P["swiglu"], [self.gu, self.xf], struct.pack("i", self.F), ((self.F + 255) // 256,))
-            self._acts(gr, self.xf, self.F)
+            self._q(gr, self.gu, self.F, 2)
             self._gemv(gr, Lr["down"], self.h, 0, acc=1)
         self._norm_in(gr, self.out_norm)
         self._gemv(gr, self.out, self.logits, 0)
-        gr.dispatch(P["argmax"], [self.logits, self.ids, self.prm], struct.pack("i", self.V), (1,))
+        if self.split_pick:
+            gr.dispatch(P["argmax_partial"], [self.logits, self.pick_pairs], struct.pack("i", self.V), (128,))
+            gr.dispatch(P["argmax_final"], [self.pick_pairs, self.ids, self.prm], struct.pack("i", 128), (1,))
+        else:
+            gr.dispatch(P["argmax"], [self.logits, self.ids, self.prm], struct.pack("i", self.V), (1,))
         if logits:
             gr.copy(self.logits, self.lgh, 4 * self.V)
         if own:
             gr.end()
         return gr
+
+    # ---------------------------------------------------------------- batched prompts
+    def _bbuffers(self):
+        """the buffers of a batched prompt chunk (TB token rows of every activation), made on first use"""
+        if getattr(self, "bb", None) is None:
+            d, H, T = self.dev, self.H, TB
+            f = lambda n: vkc.Buf(d, 4 * n)                 # noqa: E731
+            wide = max(self.F, 2 * H, self.NV * DV, self.NH * HD)
+            ws = max(Lr["ws"] for Lr in self.layers)
+            self.bb = SimpleNamespace(
+                h=f(T * H), xf=f(T * wide), xq=vkc.Buf(d, T * wide), xs=f(T * wide // 256), xm=f(T * wide // 128),
+                proj=f(T * ws), gu=f(T * 2 * self.F), conv=f(T * self.C), o=f(T * max(self.NV * DV, self.NH * HD)),
+                qr=f(T * self.NH * HD), tok=vkc.Buf(d, 4 * T, host=True),
+                qk=f(T * self.NK * 2 * DK), bg=f(T * self.NV * 2), oraw=f(T * self.NV * DV))
+        return self.bb
+
+    def _gemm(self, gr, m, y, ystride, acc=0, yoff=0):
+        b = self.bb
+        gr.dispatch(self.p["gemm"], [m.w, b.xq, b.xs, b.xm, y, self.prm], struct.pack("5i", m.rows, m.K, ystride, acc, yoff),
+                    ((m.rows + self.tile[0] - 1) // self.tile[0], (TB + self.tile[1] - 1) // self.tile[1]))
+
+    def _norm_in_b(self, gr, w):
+        self._q(gr, self.bb.h, self.H, 1, w, batch=True)
+
+    def record_batch(self):
+        """the dispatches of one prompt chunk of n = prm[3] <= TB tokens at positions prm[0] .. (token ids in bb.tok):
+        matrix-matrix products over the chunk, the Gated DeltaNet and the conv token after token inside one dispatch
+        per layer, the attention of every token over the cache; no logits (the last prompt token runs as a step)"""
+        d, H, P, T = self.dev, self.H, self.p, TB
+        b = self._bbuffers()
+        gr = vkc.Graph(d)
+        gr.dispatch(P["embed_b"], [self.embw, self.prm, b.xf, b.tok], struct.pack("i", H), (1, T))
+        gr.dispatch(P["had_b"], [b.xf, b.h, self.signs[H], self.prm], struct.pack("2i", self.HB, 1), (H // self.HB, T))
+        gi = ai = 0
+        for Lr in self.layers:
+            self._norm_in_b(gr, Lr["attn_norm"])
+            ws = Lr["ws"]
+            if Lr["attn"]:
+                self._gemm(gr, Lr["in"], b.proj, ws)
+                koff = self.NH * 2 * HD
+                voff = koff + self.NKV * HD
+                gr.dispatch(P["attn_prep_b"], [b.proj, Lr["qn"], Lr["kn"], self.rope, self.prm, b.qr, self.Kc[ai], self.Vc[ai]],
+                            struct.pack("5ifi", koff, voff, self.NH, self.NKV, self.RD, self.eps, ws),
+                            (self.NH + 2 * self.NKV, T))
+                if ATTN_TILED:  # a tile of tokens per work-group, the cache read once per tile
+                    tq = self.pf_rows // (self.NH // self.NKV)
+                    gr.dispatch(P["attn_pf2"], [b.qr, self.Kc[ai], self.Vc[ai], self.prm, b.proj, b.o],
+                                struct.pack("2ifi", self.NH, self.NKV, 1.0 / np.sqrt(HD), ws), ((T + tq - 1) // tq, self.NKV))
+                else:
+                    gr.dispatch(P["attn_pf"], [b.qr, self.Kc[ai], self.Vc[ai], self.prm, b.proj, b.o],
+                                struct.pack("2ifi", self.NH, self.NKV, 1.0 / np.sqrt(HD), ws), (T, self.NKV))
+                no, x, mode = self.NH * HD, b.o, 0
+                ai += 1
+            else:
+                C, NVDV, NV = self.C, self.NV * DV, self.NV
+                gr.dispatch(P["mmf32_b"], [Lr["ab"], b.xf, b.proj, self.prm], struct.pack("3i", H, ws - 2 * NV, ws), (2 * NV, T))
+                self._gemm(gr, Lr["in"], b.proj, ws)
+                gr.dispatch(P["conv_b"], [b.proj, self.cs[gi], Lr["cw"], b.conv, self.prm], struct.pack("2i", C, ws),
+                            ((C + 255) // 256,))
+                if GDN_SCAN:     # column-parallel state steps between a parallel prologue and the gated norm
+                    gr.dispatch(P["gdn_qk"], [b.conv, b.proj, Lr["ssm_a"], Lr["dtb"], b.qk, b.bg, self.prm],
+                                struct.pack("5i", self.NK, NV, C + NVDV, C + NVDV + NV, ws), (self.NK, T))
+                    gr.dispatch(P["gdn_scan"], [b.conv, b.qk, b.bg, self.S[gi], b.oraw, self.prm],
+                                struct.pack("2i", self.NK, NV), (DV // 16, NV))
+                    gr.dispatch(P["gdn_norm"], [b.oraw, b.proj, Lr["nw"], b.o, self.prm],
+                                struct.pack("3if", NV, C, ws, self.eps), (NV, T))
+                else:            # one work-group per head, token after token (the decode kernel's loop)
+                    gr.dispatch(P["gdn_b"], [b.conv, b.proj, self.S[gi], Lr["ssm_a"], Lr["dtb"], Lr["nw"], b.o, self.prm],
+                                struct.pack("5ifi", self.NK, NV, C, C + NVDV, C + NVDV + NV, self.eps, ws), (NV,))
+                no, x, mode = NVDV, b.o, 3 if NV > self.NK else 0
+                gi += 1
+            self._q(gr, x, no, mode, batch=True)
+            self._gemm(gr, Lr["o"], b.h, H, acc=1)
+            self._norm_in_b(gr, Lr["ffn_norm"])
+            self._gemm(gr, Lr["gu"], b.gu, 2 * self.F)
+            self._q(gr, b.gu, self.F, 2, batch=True)
+            self._gemm(gr, Lr["down"], b.h, H, acc=1)
+        gr.end()
+        return gr
+
+    def _run_batch(self, ids):
+        """the prompt tokens ids (at most TB) from position self.pos, as one batched submission"""
+        gr = self.graphs.get("batch")
+        if gr is None:
+            gr = self.graphs["batch"] = self.record_batch()
+        n = len(ids)
+        self.bb.tok.map()[0:4 * n] = struct.pack("%di" % n, *[int(t) for t in ids])
+        self.prm.map()[0:20] = struct.pack("5i", self.pos, 0, self.pos, n, 0)
+        gr.run()
+        self.pos += n
 
     # ---------------------------------------------------------------- calls
     def _prm(self, pos, tok, count=1):
@@ -279,9 +434,11 @@ class Model(object):
         gr = self.graphs.get(("chain", n))
         if gr is None:
             gr = vkc.Graph(self.dev)
-            for _ in range(n):
+            for step in range(n):
                 self.record(False, gr)
-                gr.dispatch(self.p["adv"], [self.prm, self.chunk, self.ids], b"", (1,))
+                # The next submission overwrites the entire parameter block.
+                if step + 1 < n:
+                    gr.dispatch(self.p["adv"], [self.prm, self.chunk, self.ids], b"", (1,))
             gr.end()
             self.graphs[("chain", n)] = gr
         return gr
@@ -331,6 +488,12 @@ class Model(object):
     def prefill(self, ids, logits_last=False):
         """the prompt; returns the argmax ids (and the logits) of the last token"""
         if len(ids) > 1:
-            self.forward(ids[:-1])
+            if self.pos + len(ids) > self.ctx:
+                raise ValueError("context full")
+            if TB > 1:
+                for i in range(0, len(ids) - 1, TB):
+                    self._run_batch(ids[i:min(i + TB, len(ids) - 1)])
+            else:
+                self.forward(ids[:-1])
         out = self.forward(ids[-1:], logits=logits_last)
         return out

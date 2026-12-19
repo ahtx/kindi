@@ -7,11 +7,25 @@ from collections import Counter
 
 TYPES = {0, 1, 8, 12, 13, 14, 30}               # F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16
 ARCHS = ("llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3")
-BPE_PRE = ("llama-bpe", "qwen2")
+BPE_PRE = ("llama-bpe", "qwen2", "deepseek-r1-qwen")     # deepseek-r1-qwen: R1-Distill-Qwen (Qwen2.5's split pattern)
 
 
 TURN_ENDS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<|eom_id|>", "</s>", "<end_of_turn>", "<|end|>")
 TURN_STARTS = ("<|im_start|>", "<|start_header_id|>", "<start_of_turn>", "<|assistant|>", "[INST]")
+
+
+def train_ctx(ctx, ctx_train, log=print):
+    """the context a request may use: ctx, capped at the model's training context (as llama.cpp caps a slot) unless
+    KINDI_ALLOW_OVER_TRAIN_CTX=1; a cap is logged"""
+    ctx = int(ctx)
+    if ctx_train and ctx > ctx_train:
+        if os.environ.get("KINDI_ALLOW_OVER_TRAIN_CTX") == "1":
+            log("dense: context %d is past the model's training context %d (KINDI_ALLOW_OVER_TRAIN_CTX=1: kept)" % (ctx, ctx_train))
+        else:
+            log("dense: context %d capped at the model's training context %d (KINDI_ALLOW_OVER_TRAIN_CTX=1 keeps %d)"
+                % (ctx, ctx_train, ctx))
+            return int(ctx_train)
+    return ctx
 
 
 def is_dense(g):

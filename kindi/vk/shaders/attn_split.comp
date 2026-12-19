@@ -1,6 +1,7 @@
 /* attn_split.comp - split attention of one token: work-group (chunk c of CH positions, KV head g); its REP = NH / NKV
    Q heads. Writes per (c, head): m (max score), l (sum of exp), o [HD] (unnormalized) to Part [c][NH][HD + 2].
-   Positions > pos are masked; chunks past pos exit. scale = 1 / sqrt(HD). The caches are fp16 packed in words.
+   Positions > pos are masked; chunks past pos exit. The keys come through shared memory 64 at a time (whole-row
+   reads), the scores of a head reduce over 32 lanes, and the values are read four keys at a time. scale = 1 / sqrt(HD). The caches are fp16 packed in words.
    Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. */
 #version 450
 #extension GL_GOOGLE_include_directive : enable
@@ -8,6 +9,8 @@
 #define HD 256
 #define CH 128
 #define MAXQ 8
+#define KW4 33          /* 4-word groups per cached key row in shared memory (32 + 1) */
+#define QW4 65          /* 4-float groups per query row (64 + 1) */
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer QR { float Qr[]; };
 layout(std430, binding = 1) readonly buffer KC { uint Kc[]; };
@@ -15,8 +18,10 @@ layout(std430, binding = 2) readonly buffer VC { uint Vc[]; };
 layout(std430, binding = 3) readonly buffer PRM { int prm[]; };
 layout(std430, binding = 4) buffer PT { float Part[]; };
 layout(push_constant) uniform P { int NH; int NKV; float scale; } p;
-shared float qs[MAXQ][HD];
-shared float sc[MAXQ][CH];
+shared vec4 qs[MAXQ * QW4];
+shared uvec4 ks[64 * KW4];
+shared vec4 sc[MAXQ * (CH / 4)];
+shared float red[256];
 shared float mx[MAXQ], sm[MAXQ];
 
 void main() {
@@ -24,46 +29,94 @@ void main() {
     const int pos = prm[0], p0 = c * CH;
     if (p0 > pos) return;
     const int REP = p.NH / p.NKV, NQ = REP;
-    for (int e = i; e < NQ * HD; e += 256) qs[e / HD][e % HD] = Qr[(g * REP + e / HD) * HD + e % HD] * p.scale;
-    barrier();
-    {
-        const int pl = i & (CH - 1), qh = i >> 7, pp = p0 + pl;
-        const int q0 = qh * ((NQ + 1) / 2), q1 = min(NQ, q0 + (NQ + 1) / 2);
-        float acc[MAXQ / 2];
-        for (int q = 0; q < MAXQ / 2; q++) acc[q] = 0.0;
-        if (pp <= pos) {
-            const int kb = ((pp * p.NKV + g) * HD) / 2;
-            for (int d2 = 0; d2 < HD / 2; d2++) {
-                const vec2 k = unpackHalf2x16(Kc[kb + d2]);
-                for (int q = 0; q < MAXQ / 2; q++)
-                    if (q0 + q < q1) acc[q] += k.x * qs[q0 + q][2 * d2] + k.y * qs[q0 + q][2 * d2 + 1];
+    for (int e = i; e < NQ * HD / 4; e += 256) {
+        const int q = e / (HD / 4), cc = e % (HD / 4), qo = (g * REP + q) * HD + 4 * cc;
+        qs[q * QW4 + cc] = vec4(Qr[qo], Qr[qo + 1], Qr[qo + 2], Qr[qo + 3]) * p.scale;
+    }
+    /* scores, 64 keys at a time: lane (key i & 63, head group i >> 6 of the NQ heads) */
+    const int hg = (NQ + 3) / 4;
+    for (int ps = 0; ps < CH / 64; ps++) {
+        const int kp0 = p0 + 64 * ps;
+        if (kp0 > pos) {        /* the rest of the chunk is past pos */
+            for (int e = i; e < NQ * 64; e += 256) {
+                const int kc = 64 * ps + (e & 63);
+                sc[(e >> 6) * (CH / 4) + (kc >> 2)][kc & 3] = NEG;
             }
+            break;
         }
-        for (int q = 0; q < MAXQ / 2; q++)
-            if (q0 + q < q1) sc[q0 + q][pl] = pp <= pos ? acc[q] : NEG;
+        barrier();
+        for (int e = i; e < 64 * 32; e += 256) {
+            const int k = e >> 5, cc = e & 31, pp = min(kp0 + k, pos), b = ((pp * p.NKV + g) * HD) / 2 + 4 * cc;
+            ks[k * KW4 + cc] = uvec4(Kc[b], Kc[b + 1], Kc[b + 2], Kc[b + 3]);
+        }
+        barrier();
+        const int k = i & 63, q0 = (i >> 6) * hg, pp = kp0 + k;
+        for (int q = q0; q < min(NQ, q0 + hg); q++) {
+            float acc = 0.0;
+            for (int cc = 0; cc < HD / 8; cc++) {
+                const vec4 a0 = qs[q * QW4 + 2 * cc], a1 = qs[q * QW4 + 2 * cc + 1];
+                const uvec4 kw = ks[k * KW4 + cc];
+                vec2 kk = unpackHalf2x16(kw.x);
+                acc += kk.x * a0.x + kk.y * a0.y;
+                kk = unpackHalf2x16(kw.y);
+                acc += kk.x * a0.z + kk.y * a0.w;
+                kk = unpackHalf2x16(kw.z);
+                acc += kk.x * a1.x + kk.y * a1.y;
+                kk = unpackHalf2x16(kw.w);
+                acc += kk.x * a1.z + kk.y * a1.w;
+            }
+            const int kc = 64 * ps + k;
+            sc[q * (CH / 4) + (kc >> 2)][kc & 3] = pp <= pos ? acc : NEG;
+        }
     }
     barrier();
-    if (i < NQ) {
+    /* softmax of each head's chunk: 32 lanes a head */
+    {
+        const int q = i >> 5, l = i & 31;
         float m = NEG;
-        for (int k = 0; k < CH; k++) m = max(m, sc[i][k]);
-        float s = 0.0;
-        for (int k = 0; k < CH; k++) {
-            const float e = exp(sc[i][k] - m);
-            sc[i][k] = e;
-            s += e;
+        if (q < NQ) for (int k = l; k < CH; k += 32) m = max(m, sc[q * (CH / 4) + (k >> 2)][k & 3]);
+        red[i] = m;
+        barrier();
+        for (int st = 16; st > 0; st >>= 1) {
+            if (l < st) red[i] = max(red[i], red[i + st]);
+            barrier();
         }
-        mx[i] = m;
-        sm[i] = s;
+        m = red[i & ~31];
+        float s = 0.0;
+        if (q < NQ)
+            for (int k = l; k < CH; k += 32) {
+                const float e = exp(sc[q * (CH / 4) + (k >> 2)][k & 3] - m);
+                sc[q * (CH / 4) + (k >> 2)][k & 3] = e;
+                s += e;
+            }
+        barrier();
+        red[i] = s;
+        barrier();
+        for (int st = 16; st > 0; st >>= 1) {
+            if (l < st) red[i] += red[i + st];
+            barrier();
+        }
+        if (l == 0 && q < NQ) { mx[q] = m; sm[q] = red[i]; }
     }
     barrier();
     const int pend = min(CH, pos - p0 + 1);
     float o[MAXQ];
     for (int q = 0; q < MAXQ; q++) o[q] = 0.0;
-    for (int pl = 0; pl < pend; pl++) {
-        const uint w = Vc[(((p0 + pl) * p.NKV + g) * HD + i) / 2];
-        const float v = unpackHalf2x16(w)[i & 1];
+    const int vb = (g * HD + i) / 2, vst = p.NKV * HD / 2;      /* word of dim i in a cached row; words a position */
+    for (int k4 = 0; k4 < (pend + 3) / 4; k4++) {     /* positions past pos have zero weight (their rows exist up to ctx) */
+        const int pb = p0 + 4 * k4;
+        const float v0 = unpackHalf2x16(Vc[(pb) * vst + vb])[i & 1];
+        const float v1 = unpackHalf2x16(Vc[min(pb + 1, pos) * vst + vb])[i & 1];
+        const float v2 = unpackHalf2x16(Vc[min(pb + 2, pos) * vst + vb])[i & 1];
+        const float v3 = unpackHalf2x16(Vc[min(pb + 3, pos) * vst + vb])[i & 1];
         for (int q = 0; q < MAXQ; q++)
-            if (q < NQ) o[q] += sc[q][pl] * v;
+            if (q < NQ) {
+                const vec4 w4 = sc[q * (CH / 4) + k4];
+                o[q] += w4.x * v0;
+                o[q] += w4.y * v1;
+                o[q] += w4.z * v2;
+                o[q] += w4.w * v3;
+            }
     }
     for (int q = 0; q < MAXQ; q++) {
         if (q >= NQ) break;

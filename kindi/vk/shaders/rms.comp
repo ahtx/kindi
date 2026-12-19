@@ -6,12 +6,18 @@ layout(std430, binding = 0) readonly buffer HB_ { float h[]; };
 layout(std430, binding = 1) readonly buffer WB { float w[]; };
 layout(std430, binding = 2) buffer XB { float x[]; };
 layout(push_constant) uniform P { int H; float eps; } p;
+#ifdef BATCH
+layout(std430, binding = 3) readonly buffer PRM { int prm[]; };
+#endif
 shared float red[256];
 
 void main() {
-    const int i = int(gl_LocalInvocationID.x);
+    const int i = int(gl_LocalInvocationID.x), o = int(gl_WorkGroupID.y) * p.H;   /* row y (batched prompts; 0 in decode) */
+#ifdef BATCH
+    if (int(gl_WorkGroupID.y) >= prm[3]) return;
+#endif
     float ss = 0.0;
-    for (int e = i; e < p.H; e += 256) ss += h[e] * h[e];
+    for (int e = i; e < p.H; e += 256) ss += h[o + e] * h[o + e];
     red[i] = ss;
     barrier();
     for (int s = 128; s > 0; s >>= 1) {
@@ -19,5 +25,5 @@ void main() {
         barrier();
     }
     const float sc = inversesqrt(red[0] / float(p.H) + p.eps);
-    for (int e = i; e < p.H; e += 256) x[e] = h[e] * sc * w[e];
+    for (int e = i; e < p.H; e += 256) x[o + e] = h[o + e] * sc * w[e];
 }
