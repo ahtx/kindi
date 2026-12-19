@@ -1,13 +1,16 @@
-<p align="center"><img src="assets/kindi-banner.svg?v=1.1.5" alt="Kindi 1.1.5: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini." width="100%"></p>
+<p align="center"><img src="assets/kindi-banner.svg?v=1.1.6" alt="Kindi 1.1.6: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini." width="100%"></p>
 
-# Kindi 1.1.5
+# Kindi 1.1.6
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Commercial licenses available](https://img.shields.io/badge/commercial%20licenses-available-green.svg)](COMMERCIAL-LICENSE.md)
-[![Release v1.1.5](https://img.shields.io/badge/release-v1.1.5-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.1.5)
+[![Release v1.1.6](https://img.shields.io/badge/release-v1.1.6-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.1.6)
 
 Kindi 1.1 includes updated prompt processing and reuse on Arc, CUDA and dual Quadro K6000 systems.
 See the [1.1 measurements](docs/SPEED-1.1.md) for model files, request sizes and which settings each test used.
+Kindi 1.1.6: on the CPU alone with the MTP head, Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B end a reply
+that reaches the context limit normally. DeepSeek V4.1 Flash writes about 5% faster on short replies. See the
+[changelog](CHANGELOG.md).
 
 Kindi is a custom inference engine for language models on low-cost GPUs. It runs Prism ML's ternary
 Bonsai models (2B, 4B, 9B and 27B), Ternary Bonsai 2.5 27B, AH-Nanbeige4.3-33B,
@@ -195,7 +198,7 @@ its own installer ([docs/DEEPSEEK.md](docs/DEEPSEEK.md)).
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/CARDS.md](docs/CARDS.md): the measurements and the settings
 - [WHY.md](WHY.md): the one-page summary
-- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.1.5/How-To-Get-Work-Done-with-Kindi-1.1.5.pdf)
+- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.1.6/How-To-Get-Work-Done-with-Kindi-1.1.6.pdf)
 - Project page: [amirhusain.com/kindi](https://amirhusain.com/kindi/)
 
 By [Amir Husain](https://www.amirhusain.com).
@@ -287,22 +290,22 @@ exactly that.
 
 ```sh
 git clone https://github.com/ahtx/kindi.git && cd kindi
-docker build -t kindi:1.1.5 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
+docker build -t kindi:1.1.6 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
 ```
 
-For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.1.5`, about 6 GB to download). For
-RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.1.5`, about 9 GB to download). See
+For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.1.6`, about 6 GB to download). For
+RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.1.6`, about 9 GB to download). See
 [docs/AMD.md](docs/AMD.md).
 
-You can also use the release archive. Download `kindi-1.1.5.tar.gz` from the
-[v1.1.5 release](https://github.com/ahtx/kindi/releases/tag/v1.1.5), then run
-`tar xzf kindi-1.1.5.tar.gz && cd kindi-1.1.5` and build the image with the same `docker build` command.
+You can also use the release archive. Download `kindi-1.1.6.tar.gz` from the
+[v1.1.6 release](https://github.com/ahtx/kindi/releases/tag/v1.1.6), then run
+`tar xzf kindi-1.1.6.tar.gz && cd kindi-1.1.6` and build the image with the same `docker build` command.
 
 Check that Docker sees the GPU (create `~/.kindi` first, so it belongs to you and not to root):
 
 ```sh
 mkdir -p ~/.kindi
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.5 info
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.6 info
 ```
 
 More in [docs/DOCKER.md](docs/DOCKER.md).
@@ -333,7 +336,7 @@ Convert it once into Kindi's weight pack (about a minute; exact - the same weigh
 
 ```sh
 # Docker
-docker run --rm -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.5 convert /data/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+docker run --rm -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.6 convert /data/Ternary-Bonsai-2-2B-PTQ1_0.gguf
 # native
 python3 -m kindi convert ~/.kindi/Ternary-Bonsai-2-2B-PTQ1_0.gguf          # writes ~/.kindi/pack
 ```
@@ -341,7 +344,7 @@ python3 -m kindi convert ~/.kindi/Ternary-Bonsai-2-2B-PTQ1_0.gguf          # wri
 Check the engine against llama.cpp's reference output:
 
 ```sh
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.5 verify
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.6 verify
 ```
 
 ```
@@ -360,14 +363,14 @@ measures the generation speed (see [Performance](#performance)).
 Optional - build the cluster file for the fast output head (about 2 minutes):
 
 ```sh
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.5 fast-head
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.1.6 fast-head
 ```
 
 ## Run the server
 
 ```sh
 docker run -d --name kindi --restart unless-stopped --gpus all -u $(id -u):$(id -g) \
-    -p 127.0.0.1:8093:8093 -v ~/.kindi:/data kindi:1.1.5
+    -p 127.0.0.1:8093:8093 -v ~/.kindi:/data kindi:1.1.6
 # native:  python3 -m kindi serve
 ```
 

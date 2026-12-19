@@ -257,14 +257,14 @@ variables, and are therefore not listed twice here.
 | `KINDI_DSPINE_K` | `str(_dsp.BLOCK - 1)` | `kindi/spec.py:1394` |
 | `KINDI_DSPINE_MB` | `1400` | `kindi/dspine.py:52` |
 | `KINDI_DSPINE_NARROW` | (unset) | `kindi/dspine.py:161` |
-| `KINDI_DSV_ATT_SKIPSC` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2103` |
+| `KINDI_DSV_ATT_SKIPSC` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2104` |
 | `KINDI_DSV_ATT_TC` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1263` |
 | `KINDI_DSV_ATT_TILE` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1817` |
 | `KINDI_DSV_BRANCH` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2046` |
 | `KINDI_DSV_CKV4` | `0` | `kindi/dsv41.py:756` (+1 more) |
 | `KINDI_DSV_CPUS0` | (unset) | `kindi/dsv41.py:441` |
 | `KINDI_DSV_CPUS1` | (unset) | `kindi/dsv41.py:442` |
-| `KINDI_DSV_EARLY` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2242` |
+| `KINDI_DSV_EARLY` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2243` |
 | `KINDI_DSV_ENCODING` | (unset) | `kindi/dsv41_server.py:195` |
 | `KINDI_DSV_ENG_PF` | (unset) | `kindi/dsv41_cpu.c:1715` |
 | `KINDI_DSV_EXPERTS` | `mmap` | `kindi/dsv41.py:150` (+3 more) |
@@ -278,8 +278,8 @@ variables, and are therefore not listed twice here.
 | `KINDI_DSV_GPU2_LIBS` | (unset) | `kindi/dsv41.py:176` (+3 more) |
 | `KINDI_DSV_GPU2_MAX_MB` | (unset) | `kindi/dsv41_gpu2.cu:250` |
 | `KINDI_DSV_GPU_LIB` | (unset) | `kindi/dsv41.py:173` (+2 more) |
-| `KINDI_DSV_GRAPH` | (unset) | `kindi/dsv41_gpu_fwd.cuh:3005` |
-| `KINDI_DSV_GROUP_EXPERT_GPU_SUM` | (unset) | `kindi/dsv41_gpu_fwd.cuh:3174` |
+| `KINDI_DSV_GRAPH` | (unset) | `kindi/dsv41_gpu_fwd.cuh:3006` |
+| `KINDI_DSV_GROUP_EXPERT_GPU_SUM` | (unset) | `kindi/dsv41_gpu_fwd.cuh:3175` |
 | `KINDI_DSV_HCMIX2` | (unset) | `kindi/dsv41_gpu_fwd.cuh:290` |
 | `KINDI_DSV_KEEP_HOST` | (unset) | `kindi/dsv41_cpu.c:1386` (+1 more) |
 | `KINDI_DSV_LM` | (unset) | `kindi/dsv41.py:542` (+2 more) |
@@ -288,7 +288,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_DSV_MX2` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1638` |
 | `KINDI_DSV_PARTS` | (unset) | `kindi/dsv41_cpu.c:1489` |
 | `KINDI_DSV_PLACE` | `same` | `kindi/dsv41.py:438` |
-| `KINDI_DSV_PPROF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2786` |
+| `KINDI_DSV_PPROF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2787` |
 | `KINDI_DSV_PREFILL_REUSE_UPLOADS` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1934` (+1 more) |
 | `KINDI_DSV_PROF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1912` |
 | `KINDI_DSV_Q8MMA2` | (unset) | `kindi/dsv41_gpu.cu:827` |
@@ -304,7 +304,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_DSV_SNAP_DIR` | `/dev/shm/kindi-dsv41` | `kindi/dsv41.py:625` |
 | `KINDI_DSV_TAIL` | `1` | `kindi/dsv41.py:691` |
 | `KINDI_DSV_TOPP_PARTIAL` | `1` | `kindi/dsv41.py:325` |
-| `KINDI_DSV_TPROF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2999` (+1 more) |
+| `KINDI_DSV_TPROF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:3000` (+1 more) |
 | `KINDI_DSV_WIDE_MIN` | (unset) | `kindi/dsv41_gpu.cu:840` |
 | `KINDI_DSV_WSMEM` | (unset) | `kindi/dsv41_gpu.cu:838` |
 | `KINDI_DS_LOG` | (unset) | `kindi/dsv41.py:1387` (+1 more) |
@@ -829,14 +829,14 @@ variables, and are therefore not listed twice here.
 | `KINDI_SPEC_SAMPLE` | `1` | `kindi/spec.py:1398` |
 | `KINDI_SPEC_WINDOW` | `8192` | `kindi/spec.py:1908` |
 | `KINDI_SPLIT` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1920` |
-| `KINDI_SPLIT_CARD` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2559` |
+| `KINDI_SPLIT_CARD` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2560` |
 | `KINDI_SPLIT_COPIERS` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1932` |
-| `KINDI_SPLIT_COPY_CPU` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2363` |
+| `KINDI_SPLIT_COPY_CPU` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2364` |
 | `KINDI_SPLIT_D2H_EARLY` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1926` |
 | `KINDI_SPLIT_GROUPS` | `128` | `kindi/engine.py:181` |
-| `KINDI_SPLIT_LOG` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2749` |
-| `KINDI_SPLIT_PF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2474` |
-| `KINDI_SPLIT_PF_N` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2476` |
+| `KINDI_SPLIT_LOG` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2750` |
+| `KINDI_SPLIT_PF` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2475` |
+| `KINDI_SPLIT_PF_N` | (unset) | `kindi/dsv41_gpu_fwd.cuh:2477` |
 | `KINDI_SPLIT_PMAX` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1257` |
 | `KINDI_SPLIT_STREAM` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1922` (+1 more) |
 | `KINDI_STALL_LOG_S` | `30` | `kindi/cache.py:187` |

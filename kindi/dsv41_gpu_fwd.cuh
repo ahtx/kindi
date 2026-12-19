@@ -2075,7 +2075,8 @@ static void hc_in_d(const float* fn, const float* scale, const float* base, cons
     const int br = branch_on();
     if (br) br_fork(0);
     ON_SIDE(br, (k_rinv<<<dim3(T, RPARTS), 512, 0, st>>>(G.h, HC * D, (double*)G.rinv)));
-    if (hcmix2_on()) k_hcmix2<<<T, 128, 0, st>>>(fn, G.h, T, G.part);
+    /* Decode and short verification windows need the parallelism of one block per mix row. */
+    if (T > HOTT && hcmix2_on()) k_hcmix2<<<T, 128, 0, st>>>(fn, G.h, T, G.part);
     else k_hcmix<<<dim3(T, MIX), 128, 0, st>>>(fn, G.h, T, G.part);
     if (br) br_join(0);
     if (br && comb_ev >= 0) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.6 (2026-12-19)
+
+- Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B on the CPU alone, with the MTP head: a reply that
+  reaches the context limit now ends normally, with the finish reason "length". In 1.1.5 such a request could end with an
+  engine error.
+- DeepSeek V4.1 Flash writes about 5% faster on short replies.
+
 ## 1.1.5 (2026-12-18)
 
 - Qwen4-35B-A3B: when the context does not fit in the card's memory, the server now starts with the largest context

@@ -556,8 +556,11 @@ class Model(object):
             while len(out) < n:
                 if cancel is not None and cancel():
                     return
-                drafts = [self.mtp(Hrows, Hids, q0)]
-                for j in range(1, k):
+                # the verify window [t] + drafts takes positions P..P+kk: at most ctx - 1 - P drafts fit, none at the
+                # last position (a window of t alone, greedy or sampled; the caller's n ends the reply there: "length")
+                room = min(k, self.ctx - 1 - P)
+                drafts = [self.mtp(Hrows, Hids, q0)] if room >= 1 else []
+                for j in range(1, room):
                     if pmin > 0:
                         d, p = self.mtp(None, [drafts[-1]], P + j - 1, prob=True)
                         if p < pmin:
