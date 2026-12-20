@@ -72,6 +72,12 @@ static __device__ __forceinline__ float4 __ldcv(const float4* p) {      /* fine-
     const volatile float* q = (const volatile float*)p;                  /* not cached, read fresh */
     return make_float4(q[0], q[1], q[2], q[3]);
 }
+/* CUDA's __ldcg (cache global, not L1) on a float: hipRTC declares it only for __half and __half2. The callers read the
+   other blocks' partial sums after __threadfence(), so the load must see the device's writes: a relaxed agent-scope
+   atomic load (not cached in the CU's L1). */
+static __device__ __forceinline__ float __ldcg(const float* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
 #endif
 
 /* cards before sm_61 (Maxwell sm_50/52, Pascal sm_60, Kepler sm_35/37) have no dp4a instruction: the same sum as
@@ -3158,6 +3164,15 @@ extern "C" __global__ void k_xq16(const float* X, int cols, short* Xq, float* Xs
     Xq[b * 32 + lane] = (short)(m > 0.f ? __float2int_rn(x / s) : 0);
     if (lane == 0) Xs[b] = s;
 }
+#if QX_HIP
+/* AMD: the same integer sum as the PTX below (sign-extended weight bytes times the int16 input halves; exact) */
+static __device__ __forceinline__ int dv8i_dot4(uint32_t w, uint32_t a01, uint32_t a23, int acc) {
+    acc += (int)(signed char)(w & 0xFFu) * (int)(short)(a01 & 0xFFFFu);
+    acc += (int)(signed char)((w >> 8) & 0xFFu) * (int)(short)(a01 >> 16);
+    acc += (int)(signed char)((w >> 16) & 0xFFu) * (int)(short)(a23 & 0xFFFFu);
+    return acc + (int)(signed char)(w >> 24) * (int)(short)(a23 >> 16);
+}
+#else
 static __device__ __forceinline__ int dv8i_dot4(uint32_t w, uint32_t a01, uint32_t a23, int acc) {
     uint32_t w01, w23;
     asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(w01) : "r"(w));      /* bytes 0, 1 sign-extended to 16 bits */
@@ -3170,6 +3185,7 @@ static __device__ __forceinline__ int dv8i_dot4(uint32_t w, uint32_t a01, uint32
         "mad.wide.s16 %0, p0, q0, %0;\n\tmad.wide.s16 %0, p1, q1, %0;\n\t}" : "+r"(acc) : "r"(w23), "r"(a23));
     return acc;
 }
+#endif
 struct Dv8iX { uint4 q[4]; float s; };
 static __device__ __forceinline__ void dv8i_ldx(const short* Xq, const float* Xs, int u, Dv8iX& x) {
     const uint4* p = (const uint4*)(Xq + 32 * (size_t)u);

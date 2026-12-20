@@ -8,6 +8,9 @@
 #define LT float
 #endif
 #define LMAXT 8
+#if defined(__HIPCC_RTC__) || defined(__HIP__)
+#define __shfl_xor_sync(m, v, o) __shfl_xor((v), (o))   /* AMD (hipRTC): wave32, a warp of 32 lanes as on NVIDIA */
+#endif
 
 struct LoraCall {
   const LT* a[4];

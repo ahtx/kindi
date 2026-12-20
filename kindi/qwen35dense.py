@@ -197,7 +197,7 @@ def _classes():
 
         new_state = staticmethod(R.Model.new_state)
 
-        def logits(self, ids, last_n=None, state=None, tap=None, draft_prefill_retry=False):
+        def logits(self, ids, last_n=None, state=None, tap=None, draft_prefill_retry=False, **kw):
             """a prompt longer than one chunk, read through a state: layer by layer (every chunk through layer l,
             then layer l + 1) when the card has room to keep the layer's matrices dequantized for all its chunks
             (KINDI_QD_LAYER_MAJOR, auto; 0 off). Each chunk's arithmetic is the chunked path's (the same values,
@@ -216,7 +216,10 @@ def _classes():
                 out = self._logits_layer_major(list(ids), last_n, state, pc)
                 if out is not None:
                     return out
-            return super().logits(ids, last_n=last_n, state=state, tap=tap, draft_prefill_retry=draft_prefill_retry)
+            # kw: the base class's keyword-only arguments (1.2: its chunked read calls self.logits(..., _emit_head=),
+            # the MTP prompt read passes _draft_prefix)
+            return super().logits(ids, last_n=last_n, state=state, tap=tap, draft_prefill_retry=draft_prefill_retry,
+                                  **kw)
 
         def _dq_sizes(self, l):
             """[(bytes, name)] of layer l's matrices dequantized for the prompt GEMMs, largest first (gate / up are
@@ -309,7 +312,7 @@ def _classes():
             return self.mv(p + "ffn_down.weight",
                            F.silu(self.mv(p + "ffn_gate.weight", x)) * self.mv(p + "ffn_up.weight", x))
 
-        def ext_off(self, keep_windows=None):
+        def ext_off(self, keep_windows=None, n=0):     # n: the base class's signature (1.2: logits passes it)
             dec = getattr(self, "_dec", None)
             if dec is not None and keep_windows is False:
                 pass
@@ -336,7 +339,8 @@ def _classes():
         def __init__(self, gm, lmax):
             self.g, self.lmax, self.st, self.T, self.ctx = gm, lmax, None, 0, []
 
-        def load(self, st):
+        def load(self, st, prefix_key=None):
+            """prefix_key (the base class's KV reuse): not reused here; returns False as the base does then"""
             T = st["pos"]
             if T + 1 > self.lmax:
                 raise ValueError("the decode caches hold %d positions (KINDI_QXG_LMAX)" % self.lmax)
@@ -351,6 +355,7 @@ def _classes():
                 return v
             self.st = cp(st)
             self.T, self.ctx = T, list(st["ids"] or [])
+            return False
 
         def step(self, tok):
             if self.T + 1 > self.lmax:

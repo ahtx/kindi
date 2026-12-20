@@ -123,6 +123,7 @@ typedef unsigned long long uint64_t;
 #if IK_HIP
 #define __shfl_xor_sync(m, v, o) __shfl_xor((v), (o))
 #define __shfl_sync(m, v, l) __shfl((v), (l))
+#define __ballot_sync(m, p) ((unsigned int)__ballot(p))    /* wave32: the warp's lanes in the low 32 bits */
 #define __ldg(p) (*(p))
 #endif
 #ifndef NULL
@@ -1912,7 +1913,7 @@ __device__ __forceinline__ void q5k_row_dot_n_warp(
    256-value block (n = L >> 3): the low nibbles are 4 values of sub-block 2n, the high ones 4 of sub-block 2n + 1, the
    fifth bits from qh bytes 4(L&7) .. +3 (bits 2n and 2n + 1). Per sub-block: d * sc * sum(q * x8) - dmin * m * sum(x8),
    times the activation step. All of an expert's tokens (up to 8 per pass) share the weight loads. */
-#if __CUDA_ARCH__ >= 610
+#if IK_ARCH >= 610
 __device__ __forceinline__ void q5k_sub_scale(const uint8_t* sc, int j, int* s_out, int* m_out) {
     if (j < 4) { *s_out = sc[j] & 63; *m_out = sc[j + 4] & 63; }
     else { *s_out = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); *m_out = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }

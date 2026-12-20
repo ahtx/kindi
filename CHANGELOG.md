@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1 (2026-12-20)
+
+- Fixed: AMD (HIP) kernels failed to compile in 1.2.0. On Radeon cards, `kindi verify` stopped and the installer
+  started no server for the models on the HIP engines. Kindi 1.2.1 installs Qwen3.8-27B on a Radeon 780M and passes
+  `kindi verify`.
+- Fixed: in 1.2.0, Qwen3.8-27B stopped with an error on prompts longer than 256 tokens, on every card, and
+  `kindi verify` did not pass for it.
+- Fixed: the Inkling 2 Mini kernels compile for AMD cards again. They did not compile for AMD since 1.1.0.
+
 ## 1.2.0 (2026-12-19)
 
 Each comparison with llama.cpp uses the same card, model file and context for both engines. One request runs at a

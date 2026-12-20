@@ -45,6 +45,9 @@ KERNELS = ("k_quant", "k_quant256", "k_gate_up", "k_down", "k_combine", "k_dense
 # qx_aux.cu: kernels in a module of their own, loaded on first use (NVIDIA). k_rms_gT16 in qx_gpu.cu, never launched,
 # made one-token decode about 3% slower on a 3090 (betel12's bisect, 12-14); qx_gpu.cu keeps its decode build
 KERNELS_AUX = ("k_rms_gT16", "k_xf_f32", "k_xf_f32b", "k_xf_f32c")
+# KERNELS that qx_gpu.cu does not build for AMD (HIP): NVIDIA only (cp.async staging), never chosen on HIP. _ctx skips
+# them on HIP only; tools/hip_compile_check.py checks that the HIP code object has every other name in KERNELS.
+HIP_ABSENT = ("k_xf_q4k_n16s2", "k_xf_q4k_n16s_hi", "k_xf_q4k_n32s", "k_xf_q4k_n32s_hi")
 
 
 def _nvrtc_paths():
@@ -194,6 +197,19 @@ def wmma(dev):
 _WMMA = {}
 
 
+def hiprtc_opts(opts):
+    """NVRTC options as hipRTC takes them (the _HipDriver shim; tools/hip_compile_check.py uses the same list)"""
+    out = []
+    for o in opts:
+        if o == b"-default-device":                       # NVRTC only
+            continue
+        if o.startswith(b"--std="):
+            o = b"-std=" + o[len(b"--std="):]
+        out.append(o)
+    # no contraction into FMAs: the expert rows keep qx_cpu.c's bits (on NVIDIA: the explicit __f*_rn)
+    return out + [b"-ffp-contract=off"]
+
+
 def _gfx(dev):
     """the card's gfx target (gfx1030): the hipRTC architecture"""
     import torch
@@ -303,15 +319,7 @@ class _HipDriver(object):
         return self.rtc.hiprtcCreateProgram(*a)
 
     def nvrtcCompileProgram(self, prog, n, opts):
-        out = []
-        for o in opts[:n]:
-            if o == b"-default-device":                       # NVRTC only
-                continue
-            if o.startswith(b"--std="):
-                o = b"-std=" + o[len(b"--std="):]
-            out.append(o)
-        # no contraction into FMAs: the expert rows keep qx_cpu.c's bits (on NVIDIA: the explicit __f*_rn)
-        out += [b"-ffp-contract=off"]
+        out = hiprtc_opts(opts[:n])
         return self.rtc.hiprtcCompileProgram(prog, len(out), (ctypes.c_char_p * len(out))(*out))
 
     def nvrtcGetProgramLogSize(self, prog, pn):
@@ -544,6 +552,8 @@ class Kernels(object):
                         raise
             fns = {}
             for k in KERNELS:
+                if k in HIP_ABSENT and is_hip():
+                    continue
                 f = ctypes.c_void_p()
                 self._chk(cu.cuModuleGetFunction(ctypes.byref(f), mod, k.encode()), "cuModuleGetFunction " + k)
                 fns[k] = f
@@ -585,6 +595,8 @@ class Kernels(object):
         fns = self._ctx(dev)
         if name not in fns and name in KERNELS_AUX:
             self._aux(dev, fns)
+        if name not in fns and name in HIP_ABSENT:
+            raise RuntimeError("qx_gpu: %s is NVIDIA only (not built for AMD)" % name)
         # each argument in its own 8-byte slot of one buffer (the values as the ctypes types would make them: the
         # integers wrap to their width, a float rounds to single); the driver reads each slot at its own size
         n = len(args)

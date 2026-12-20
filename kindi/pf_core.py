@@ -43,6 +43,14 @@ class FaArgs(ctypes.Structure):
                 ("gate", ctypes.c_void_p), ("gst", ctypes.c_longlong)]
 
 
+def hip_opts(gfx):
+    """pf_core.cu's hipRTC options for the card gfx (tools/hip_compile_check.py uses the same list)"""
+    opts = [("--gpu-architecture=" + gfx).encode(), b"--std=c++14"]
+    opts += [("-DFA_BK_%d=%d" % (d, bk)).encode() for d, bk in sorted(HIP_BK.items())]
+    # KINDI_QXG_CFLAGS (development): extra -D options, as in qx_gpu
+    return opts + [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split() if o.startswith("-D")]
+
+
 class PF(object):
     def __init__(self):
         self.qx = Kernels()                       # its NVRTC discovery and error check
@@ -67,10 +75,7 @@ class PF(object):
             raise RuntimeError("nvrtcCreateProgram failed")
         if is_hip():
             from kindi.qx_gpu import _gfx
-            opts = [("--gpu-architecture=" + _gfx(dev)).encode(), b"--std=c++14"]
-            opts += [("-DFA_BK_%d=%d" % (d, bk)).encode() for d, bk in sorted(HIP_BK.items())]
-            # KINDI_QXG_CFLAGS (development): extra -D options, as in qx_gpu
-            opts += [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split() if o.startswith("-D")]
+            opts = hip_opts(_gfx(dev))
         else:
             opts = [("--gpu-architecture=sm_%d%d" % (major, minor)).encode(), b"-default-device", b"--std=c++14"]
         r = N.nvrtcCompileProgram(prog, len(opts), (ctypes.c_char_p * len(opts))(*opts))
