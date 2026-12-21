@@ -10,7 +10,7 @@ import uuid
 
 import numpy as np
 
-from . import COMMIT, __version__, apierr, chat, gputel, identity
+from . import COMMIT, __version__, apierr, chat, gputel, identity, otel
 from .api import responses as responses_api
 from . import cachestats
 from .cache import Cancelled, Runner
@@ -1097,6 +1097,41 @@ def create_app(cfg, log=print):
                                                                         thread_name_prefix="kindi-slot")
     model_id = cfg["model_name"]
     app = FastAPI(title="Kindi", version=__version__)
+    tel = otel.Telemetry()
+
+    def _otel_chat(req, cid, started, first, info, ended):
+        try:
+            u = info.get("usage") or {}
+            d = u.get("prompt_tokens_details") or {}
+            finish = info.get("finish")
+            tel.record_completion(
+                model_id=model_id,
+                request_model=req.get("model") or model_id,
+                response_id=cid,
+                started_at=started,
+                ended_at=ended,
+                ttft_s=(first - started) if first is not None else None,
+                input_tokens=int(u.get("prompt_tokens") or 0),
+                output_tokens=int(u.get("completion_tokens") or 0),
+                cached_tokens=int(d.get("cached_tokens") or 0),
+                finish_reasons=[finish] if finish else [],
+            )
+        except Exception:  # noqa: BLE001 - telemetry only
+            pass
+
+    def _otel_failed(req, cid, started, ended, exc):
+        try:
+            tel.record_failure(
+                model_id=model_id,
+                request_model=req.get("model") or model_id,
+                response_id=cid,
+                started_at=started,
+                ended_at=ended,
+                error_type=type(exc).__name__,
+            )
+        except Exception:  # noqa: BLE001 - telemetry only
+            pass
+
     from .admission import Admission
     adm = []                     # the middleware instance, for /health (Starlette builds it at the first request)
 
@@ -1266,6 +1301,9 @@ def create_app(cfg, log=print):
 
     @app.post("/v1/chat/completions")
     async def completions(request: Request):
+        started_at = request.scope.get("kindi.otel.started_at")
+        if started_at is None:
+            started_at = time.time()
         if not _auth(request):
             return _err(401, "invalid API key", "authentication_error")
         try:
@@ -1339,10 +1377,15 @@ def create_app(cfg, log=print):
                     yield chunk({"role": "assistant", "content": ""})
                     held, in_call = "", False
                     streamed = set()                  # ids of tool calls already sent as deltas (B6)
+                    first_at = None
+                    info = None
+                    err = None
                     try:
                         # a backend that can (Inkling) streams each tool call as OpenAI deltas while it is written
                         sreq = dict(req, _stream_tool_deltas=True) if req.get("tools") else req
                         for kind, val in run_generate(V, sreq, cancel, prio):
+                            if first_at is None and kind in ("text", "reasoning", "tool_call"):
+                                first_at = time.time()
                             if kind == "tool_call":
                                 if held and not in_call and not streamed:
                                     yield chunk({"content": held})    # text held back before the first call
@@ -1382,12 +1425,19 @@ def create_app(cfg, log=print):
                                 inc = (req.get("stream_options") or {}).get("include_usage")
                                 yield chunk({}, info["finish"], info["usage"] if inc else None)
                     except OverflowError as e:
+                        err = e
                         yield "data: " + json.dumps(apierr.overflow(e)) + "\n\n"
                     except ValueError as e:
+                        err = e
                         yield "data: " + json.dumps(apierr.body(e)) + "\n\n"
                     except Exception as e:
+                        err = e
                         yield "data: " + json.dumps(apierr.body("kindi: %s" % e, "server_error")) + "\n\n"
                         _after_engine_error(V, e)
+                    if info is not None:
+                        _otel_chat(req, cid, started_at, first_at, info, time.time())
+                    elif err is not None and not isinstance(err, (OverflowError, ValueError)):
+                        _otel_failed(req, cid, started_at, time.time(), err)
                     yield "data: [DONE]\n\n"
                     if not cancel.is_set():
                         V.after_turn(locked=True)     # the client has its answer; the next request waits for this     # the client has its answer; the next request waits for this
@@ -1425,13 +1475,23 @@ def create_app(cfg, log=print):
 
         def run():
             V = K.acquire(req)
+            first_at = None
             try:
                 with V.lock:
                     mine["started"] = True
                     info = None
-                    for kind, val in run_generate(V, req, cancel, prio):
-                        if kind == "done":
-                            info = val
+                    try:
+                        for kind, val in run_generate(V, req, cancel, prio):
+                            if first_at is None and kind in ("text", "reasoning", "tool_call"):
+                                first_at = time.time()
+                            if kind == "done":
+                                info = val
+                    except Exception as e:  # noqa: BLE001 - re-raised for the client; error span is telemetry only
+                        if not isinstance(e, (OverflowError, ValueError)):
+                            _otel_failed(req, cid, started_at, time.time(), e)
+                        raise
+                    if info is not None:
+                        _otel_chat(req, cid, started_at, first_at, info, time.time())
                     if V is not K and info is not None and not cancel.is_set():
                         V.after_turn(locked=True)     # (a slot saves its turn before another request takes it)
                     return info
@@ -1515,7 +1575,7 @@ def create_app(cfg, log=print):
         key = cfg["api_key"]
         return not key or request.headers.get("x-api-key", "") == key or _auth(request)
 
-    async def _a_chat(request, chat):
+    async def _a_chat(request, chat, started_at=None):
         """run a chat request through completions() as if it came over HTTP; the outer request's disconnect
         reaches it, so a client that goes away stops the engine as on the chat endpoint"""
         raw = json.dumps(chat).encode()
@@ -1531,7 +1591,10 @@ def create_app(cfg, log=print):
                 sent[0] = True
                 return {"type": "http.request", "body": raw, "more_body": False}
             return await request.receive()
-        return await completions(_Request(dict(request.scope, headers=hs, path="/v1/chat/completions"), receive))
+        scope = dict(request.scope, headers=hs, path="/v1/chat/completions")
+        if started_at is not None:
+            scope["kindi.otel.started_at"] = started_at
+        return await completions(_Request(scope, receive))
 
     async def _a_body(request):
         if not _a_auth(request):
@@ -1558,6 +1621,7 @@ def create_app(cfg, log=print):
 
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request):
+        started_at = time.time()
         body, bad = await _a_body(request)
         if bad is not None:
             return bad
@@ -1565,7 +1629,7 @@ def create_app(cfg, log=print):
             chat = A.to_chat(body)
         except A.BadRequest as e:
             return _a_err(400, str(e))
-        r = await _a_chat(request, chat)
+        r = await _a_chat(request, chat, started_at=started_at)
         if not isinstance(r, StreamingResponse):
             st, b = A.from_openai_error(r.status_code, json.loads(r.body))
             return JSONResponse(b, status_code=st)
@@ -1608,6 +1672,7 @@ def create_app(cfg, log=print):
     # the slots, the queue, priorities, the prompt cache and tool calls; kindi/api/responses.py maps the chunks back.
     @app.post("/v1/responses")
     async def responses(request: Request):
+        started_at = time.time()
         if not _auth(request):
             return _err(401, "invalid API key", "authentication_error")
         try:
@@ -1619,7 +1684,8 @@ def create_app(cfg, log=print):
         except ValueError as e:
             return _err(400, str(e))
         want_stream = bool(chat_req.pop("stream", False))
-        r = await _a_chat(request, dict(chat_req, stream=True, stream_options={"include_usage": True}))
+        r = await _a_chat(request, dict(chat_req, stream=True, stream_options={"include_usage": True}),
+                          started_at=started_at)
         if not isinstance(r, StreamingResponse):
             return r                                 # the chat endpoint's own error body (too long, busy, ...)
         tr = responses_api.Stream(body.get("model") or model_id, chat_req)

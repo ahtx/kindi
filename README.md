@@ -515,7 +515,9 @@ Global options: `--config FILE`, `--pack DIR`, `--state-dir DIR`, `--ctx N`.
 Defaults, then a config file (`--config`, `$KINDI_CONFIG`, `./kindi.conf` or `~/.kindi/kindi.conf`), then
 environment variables `KINDI_<KEY>`, then command-line flags. Copy [kindi.conf.example](kindi.conf.example) and edit
 it. The file [docs/CONFIGURATION.md](docs/CONFIGURATION.md) describes the keys: paths, server address, API key, context length,
-head mode, cache sizes and generation defaults.
+head mode, cache sizes and generation defaults. The server can also export OpenTelemetry telemetry - one
+span per completed chat request and cumulative `gen_ai.client.*` metrics - when an OTLP endpoint is configured; see
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Performance
 

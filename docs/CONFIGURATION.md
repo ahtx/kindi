@@ -177,3 +177,20 @@ These variables have no config key. Use them to test or to compare.
 | `KINDI_HOST_RAM_CHECK` | `1` | before the weights of a card load, the plan engine stops when the free host RAM is too small. `0` = no check |
 | `KINDI_NB_VOLTA` | `hmma` on sm_70, `dp4a` on sm_61/62 | AH-Nanbeige4.3-33B on Volta: `hmma` = the prompt products and the prompt attention on the fp16 tensor cores (mma m8n8k4), `dp4a` = the prompt products on dp4a tiles, `0` = the prompt in passes of 8 tokens (before 0.7.0). `hmma` and `dp4a` give the same products, bit for bit, as the int8 tensor cores of sm_80 and later. On Pascal (sm_61/62) `dp4a` is the default (prompt read about 4.8x the 8-token passes on a GTX 1080); `0` turns it off. On sm_75 the variable turns a mode on (not tested there) |
 | `KINDI_BLOCKING_SYNC` | `1` before the 580 driver, `0` on 580+ | the host thread sleeps while it waits for the card, and does not use a CPU core. `0` = it waits in a loop (the driver default). On the NVIDIA 580 driver and later the sleeping thread wakes late (5 to 15% of the write speed), so it is off there unless set; the boot log says which |
+
+## OpenTelemetry telemetry
+
+Telemetry is opt-in and off unless an OTLP endpoint is set. When it is on, the server exports one span per completed
+chat request (metadata only: no prompt or response content) and cumulative `gen_ai.client.*` histograms
+(`gen_ai.client.token.usage`, `gen_ai.client.operation.duration`, `gen_ai.client.operation.time_to_first_chunk`). The
+exporter is built into `kindi/otel.py` and uses only the Python standard library (no new dependencies); all network
+I/O happens on a background thread with short timeouts, so export failures never reach request handling. The standard
+OpenTelemetry environment variables select it:
+
+| variable | default | |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | (empty) | base OTLP URL; spans go to `<base>/v1/traces` and metrics to `<base>/v1/metrics` |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | (empty) | explicit traces URL (overrides the base) |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | (empty) | explicit metrics URL (overrides the base) |
+| `OTEL_SERVICE_NAME` | `kindi` | the resource `service.name` |
+| `OTEL_RESOURCE_ATTRIBUTES` | (empty) | comma-separated `key=value` resource attributes |

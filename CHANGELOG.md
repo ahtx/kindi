@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **OpenTelemetry telemetry (opt-in, off by default).** When an OTLP endpoint is configured with the standard `OTEL_*`
+  environment variables, the server exports one span per completed chat request (metadata only - no prompt or response
+  content) and cumulative `gen_ai.client.*` histograms (`gen_ai.client.token.usage`,
+  `gen_ai.client.operation.duration`, `gen_ai.client.operation.time_to_first_chunk`). The exporter is built in, uses
+  only the Python standard library (no new dependencies), and export failures never reach request handling.
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
+
 ## 1.2.1 (2026-12-20)
 
 - Fixed: AMD (HIP) kernels failed to compile in 1.2.0. On Radeon cards, `kindi verify` stopped and the installer
