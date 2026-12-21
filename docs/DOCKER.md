@@ -97,6 +97,11 @@ docker exec kindi python3 -m kindi head fast          # switch the output head
 The option `-p 127.0.0.1:8093:8093` keeps the server on this machine. To serve the network, see
 [Serve your local network](#serve-your-local-network).
 
+OpenTelemetry telemetry is opt-in: pass the standard `OTEL_*` environment variables with `-e` to enable it, for
+example `-e OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`. The server then exports one span per completed
+chat request and cumulative `gen_ai.client.*` metrics; no prompt or response content is ever exported. See
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
 To run one server on each card, start one container for each card, with its own name, port, card and cache folder:
 
 ```sh
