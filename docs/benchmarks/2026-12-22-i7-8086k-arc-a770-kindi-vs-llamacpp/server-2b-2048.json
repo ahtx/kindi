@@ -1,0 +1,94 @@
+{
+  "summary": {
+    "model": "bonsai2-2b",
+    "target_prompt_tokens": 2048,
+    "prompt_tokens": 2048,
+    "max_tokens": 32,
+    "runs_requested": 3,
+    "completion_tokens": [
+      32,
+      32,
+      32
+    ],
+    "cold_ttft_s": 11.68,
+    "warm_ttft_s": [
+      0.18,
+      0.13
+    ],
+    "median_warm_ttft_s": 0.155,
+    "decode_tok_s_values": [
+      145.79,
+      143.74,
+      144.44
+    ],
+    "median_decode_tok_s": 144.44,
+    "content_sha256": [
+      "6ec2e0518ebb3ec79e026d91c18e5b5a9103a3e0970df4cd9bed096ea638eae6"
+    ]
+  },
+  "runs": [
+    {
+      "run": 0,
+      "status": 200,
+      "wall_s": 11.917,
+      "usage": {
+        "prompt_tokens": 2048,
+        "completion_tokens": 32,
+        "total_tokens": 2080,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timing": {
+        "prompt_s": 11.68,
+        "prompt_new_tokens": 2048,
+        "gen_s": 0.22,
+        "gen_tok_s": 145.79
+      },
+      "content": "The text you provided is a repetitive, self-referential loop that describes a machine reading tokens and measuring time, but it never actually completes a specific task or",
+      "content_sha256": "6ec2e0518ebb3ec79e026d91c18e5b5a9103a3e0970df4cd9bed096ea638eae6"
+    },
+    {
+      "run": 1,
+      "status": 200,
+      "wall_s": 0.45,
+      "usage": {
+        "prompt_tokens": 2048,
+        "completion_tokens": 32,
+        "total_tokens": 2080,
+        "prompt_tokens_details": {
+          "cached_tokens": 2041
+        }
+      },
+      "timing": {
+        "prompt_s": 0.18,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.22,
+        "gen_tok_s": 143.74
+      },
+      "content": "The text you provided is a repetitive, self-referential loop that describes a machine reading tokens and measuring time, but it never actually completes a specific task or",
+      "content_sha256": "6ec2e0518ebb3ec79e026d91c18e5b5a9103a3e0970df4cd9bed096ea638eae6"
+    },
+    {
+      "run": 2,
+      "status": 200,
+      "wall_s": 0.357,
+      "usage": {
+        "prompt_tokens": 2048,
+        "completion_tokens": 32,
+        "total_tokens": 2080,
+        "prompt_tokens_details": {
+          "cached_tokens": 2041
+        }
+      },
+      "timing": {
+        "prompt_s": 0.13,
+        "prompt_new_tokens": 7,
+        "gen_s": 0.22,
+        "gen_tok_s": 144.44
+      },
+      "content": "The text you provided is a repetitive, self-referential loop that describes a machine reading tokens and measuring time, but it never actually completes a specific task or",
+      "content_sha256": "6ec2e0518ebb3ec79e026d91c18e5b5a9103a3e0970df4cd9bed096ea638eae6"
+    }
+  ]
+}

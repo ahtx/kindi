@@ -197,6 +197,10 @@ class Kindi(object):
         if not os.path.exists(os.path.join(pack, "kindi_pack.json")):
             raise SystemExit("kindi: no model pack at %s - run: kindi convert <model.gguf>" % pack)
         man = json.load(open(os.path.join(pack, "kindi_pack.json")))
+        if man.get("backend") == "kindi_arc_a770":
+            # The A770 OpenCL engine needs no CUDA; a CuPy install on a host without a working CUDA driver
+            # must not be treated as an active CUDA card by /health, telemetry or the OOM path.
+            self.cp = None
         self.pack_id = (man.get("source_sha256") or "pack")[:12]
         self.native = man.get("backend") == "kindi_gemma4"
         self.busy = {"active": False, "phase": "", "prompt_tokens": 0, "cached": 0, "read": 0, "generated": 0,

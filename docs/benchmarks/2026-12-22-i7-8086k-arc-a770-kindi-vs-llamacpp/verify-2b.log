@@ -1,0 +1,11 @@
+<home>\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+[kindi 07:02:02] pack files: 9 checked (size and sha256)
+[kindi 07:02:03] kindi-arc ready: Intel(R) Arc(TM) A770 Graphics, ctx 3072, f16 K/V, device attention, full logits for sampling
+[kindi 07:02:03] prompt 1 'The sky is blue because'                                    PASS  40/40 tokens match  (0.3s)
+[kindi 07:02:04] prompt 2 'The capital of France is'                                   PASS  40/40 tokens match  (0.3s)
+[kindi 07:02:04] prompt 3 'Water boils at a lower temperature on mountains because'    PASS  40/40 tokens match  (0.3s)
+[kindi 07:02:04] prompt 4 'def add_two_numbers('                                       PASS  40/40 tokens match  (0.3s)
+[kindi 07:02:22] prompt 5 '<source 3000 tokens>'                                       PASS  32/32 tokens match  (17.3s)
+[kindi 07:02:22] ALL PASS: token-exact with llama.cpp - 174.1 tokens/s over the run
+[kindi 07:02:22] verify result kept in <home>/.kindi/verified.json (by sha256)

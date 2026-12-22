@@ -39,6 +39,7 @@ in host memory), 27B 7.6 GB on one card or 3.8 GB on each of two, AH-Nanbeige4.3
 | Ampere | 8.0, 8.6 | RTX 3080 (10 GB), RTX 3060 (12 GB), RTX 3090 (24 GB), CMP 170HX (40 GB) | AH-Nanbeige4.3-33B on one CMP 170HX or two RTX 3080; 27B and Lightning 30B on 10 GB | the tensor-core path and speculative decoding start here |
 | Ada, Blackwell | 8.9, 12.0 | RTX 40 and 50 series; RTX 4060 Ti (16 GB, modified card, user report) | supported, `kindi verify` passes | speeds from one user report |
 | AMD RDNA 3, 3.5 | gfx1103, gfx1152, gfx1151 | Radeon 780M, 840M, 8060S (graphics in the processor, host memory) | 27B on all three | the `kindi-rocm` images ([AMD.md](AMD.md)) |
+| Intel Arc A770 16 GB (Alchemist) | OpenCL 3.0 | Arc A770 16 GB | Bonsai 2 2B | the `kindi arc` OpenCL path ([ARC-A770.md](ARC-A770.md)) |
 | CPU | x86-64 with AVX2 | | 9B | the CPU engine (`KINDI_DEVICE=cpu`) |
 
 ## The 0.9 models by card family
