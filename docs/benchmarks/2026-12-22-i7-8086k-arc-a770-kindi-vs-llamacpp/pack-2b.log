@@ -1,0 +1,13 @@
+kindi arc pack: converting Ternary-Bonsai-2-2B-PTQ1_0.gguf for the Intel Arc A770 OpenCL engine ...
+family: Ternary Bonsai (Prism ML, PTQ1_0) (closest: bonsai-2b)
+  40 / 320 tensors
+  80 / 320 tensors
+  120 / 320 tensors
+  160 / 320 tensors
+  200 / 320 tensors
+  240 / 320 tensors
+  280 / 320 tensors
+  320 / 320 tensors
+hashing the source file ...
+pack written to <pack> (506 MB) in 22s
+pack <pack>: Ternary-Bonsai-2-2B on the Intel Arc A770 engine (OpenCL, Alchemist); kindi verify --pack <pack>; kindi serve --pack <pack>

@@ -1,0 +1,94 @@
+{
+  "summary": {
+    "model": "bonsai25-27b",
+    "target_prompt_tokens": 2048,
+    "prompt_tokens": 2048,
+    "max_tokens": 32,
+    "runs_requested": 3,
+    "completion_tokens": [
+      32,
+      32,
+      32
+    ],
+    "cold_ttft_s": 72.1,
+    "warm_ttft_s": [
+      1.04,
+      0.76
+    ],
+    "median_warm_ttft_s": 0.9,
+    "decode_tok_s_values": [
+      28.07,
+      27.98,
+      28.04
+    ],
+    "median_decode_tok_s": 28.04,
+    "content_sha256": [
+      "89537ceb3e8fd6c214163bbb36228fc4e9983ba4557f921b28e81db10bd6ab47"
+    ]
+  },
+  "runs": [
+    {
+      "run": 0,
+      "status": 200,
+      "wall_s": 73.265,
+      "usage": {
+        "prompt_tokens": 2048,
+        "completion_tokens": 32,
+        "total_tokens": 2080,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timing": {
+        "prompt_s": 72.1,
+        "prompt_new_tokens": 2048,
+        "gen_s": 1.14,
+        "gen_tok_s": 28.07
+      },
+      "content": "It looks like the text you provided is a repetitive loop of the same paragraph.\n\nIf you are looking for a summary or clarification of the concept described, here",
+      "content_sha256": "89537ceb3e8fd6c214163bbb36228fc4e9983ba4557f921b28e81db10bd6ab47"
+    },
+    {
+      "run": 1,
+      "status": 200,
+      "wall_s": 2.375,
+      "usage": {
+        "prompt_tokens": 2048,
+        "completion_tokens": 32,
+        "total_tokens": 2080,
+        "prompt_tokens_details": {
+          "cached_tokens": 2041
+        }
+      },
+      "timing": {
+        "prompt_s": 1.04,
+        "prompt_new_tokens": 7,
+        "gen_s": 1.14,
+        "gen_tok_s": 27.98
+      },
+      "content": "It looks like the text you provided is a repetitive loop of the same paragraph.\n\nIf you are looking for a summary or clarification of the concept described, here",
+      "content_sha256": "89537ceb3e8fd6c214163bbb36228fc4e9983ba4557f921b28e81db10bd6ab47"
+    },
+    {
+      "run": 2,
+      "status": 200,
+      "wall_s": 1.923,
+      "usage": {
+        "prompt_tokens": 2048,
+        "completion_tokens": 32,
+        "total_tokens": 2080,
+        "prompt_tokens_details": {
+          "cached_tokens": 2041
+        }
+      },
+      "timing": {
+        "prompt_s": 0.76,
+        "prompt_new_tokens": 7,
+        "gen_s": 1.14,
+        "gen_tok_s": 28.04
+      },
+      "content": "It looks like the text you provided is a repetitive loop of the same paragraph.\n\nIf you are looking for a summary or clarification of the concept described, here",
+      "content_sha256": "89537ceb3e8fd6c214163bbb36228fc4e9983ba4557f921b28e81db10bd6ab47"
+    }
+  ]
+}

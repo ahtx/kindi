@@ -283,17 +283,18 @@ def amd_cards(root="/sys/class/kfd/kfd/topology/nodes"):
     return out
 
 
-# Intel discrete GPUs by PCI device id. The Arc engine (kindi/arc) needs Xe2 (Battlemage): its kernels use the
-# 2-D block reads and DPAS of that generation. Tested: 0xe223 (Arc Pro B70, BMG-G31, 32 GB).
+# Intel discrete GPUs by PCI device id. The Arc engine (kindi/arc) runs on Xe2 (Battlemage) with its 2-D block
+# reads and DPAS kernels, and on the Arc A770 (Alchemist) through the Bonsai 2B OpenCL path (kindi/arc/a770).
+# Tested: 0xe223 (Arc Pro B70, BMG-G31, 32 GB), 0x56a0 (Arc A770, ACM-G10, 16 GB, Bonsai 2 2B and 2.5 27B).
 INTEL_NAMES = {0xe20b: ("Intel Arc B580", 12288), 0xe20c: ("Intel Arc B570", 10240),
                0xe211: ("Intel Arc Pro B60", 24576), 0xe212: ("Intel Arc Pro B50", 16384),
-               0xe223: ("Intel Arc Pro B70", 32768)}
-INTEL_TESTED = {0xe223}
+               0xe223: ("Intel Arc Pro B70", 32768), 0x56a0: ("Intel Arc A770", 16384)}
+INTEL_TESTED = {0xe223, 0x56a0}
 
 
 def intel_cards(root="/sys/class/drm"):
-    """the Intel GPUs with a render node (xe or i915 driver): Battlemage (device ids 0xe2xx) runs the Arc engine,
-    Alchemist (0x56xx) and integrated graphics do not"""
+    """the Intel GPUs with a render node: Battlemage (0xe2xx) runs the Arc engine; the Arc A770 (0x56a0)
+    runs the Bonsai 2B OpenCL path; other Alchemist cards and integrated graphics do not"""
     out = []
     for d in sorted(glob.glob(os.path.join(root, "renderD*"))):
         dv = os.path.join(d, "device")
@@ -308,8 +309,10 @@ def intel_cards(root="/sys/class/drm"):
         if 0xe200 <= did <= 0xe2ff:
             ok, why = True, "Xe2 (Battlemage), Arc engine (preview: kindi arc)" + (
                 "" if did in INTEL_TESTED else "; untested device id")
+        elif did == 0x56a0:
+            ok, why = True, "Arc A770 (Alchemist), Bonsai 2 2B and 2.5 27B OpenCL path (kindi arc pack)"
         elif 0x5690 <= did <= 0x56ff:
-            ok, why = False, "Arc A-series (Alchemist): the Arc engine needs Xe2 (Battlemage) 2-D block reads"
+            ok, why = False, "Arc A-series (Alchemist): only the Arc A770 (0x56a0) has the OpenCL path"
         else:
             ok, why = False, "integrated or unknown Intel GPU"
         out.append({"index": len(out), "vendor": "intel", "name": name or "Intel GPU 0x%04x" % did,

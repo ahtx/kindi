@@ -169,6 +169,59 @@ def _set_host(dst, h):
         np.copyto(dst, h)
 
 
+def _state_restored(eng, n=None):
+    """Tell an engine that its host state arrays were just replaced from a checkpoint, opening or turn.
+
+    The Intel Arc A770 engine keeps its recurrent M/conv state and (with device attention) its K/V
+    on the card under the default modes, so copying the host arrays is not enough: its
+    ``state_restored`` hook uploads them before the next token.  ``n`` is the restored prefix length;
+    other engines have no such hook and are unchanged.  See ``kindi/arc/a770/engine.py``.
+    """
+    hook = getattr(eng, "state_restored", None)
+    if hook is not None:
+        hook(n) if n is not None else hook()
+
+
+def _restore_begin(eng):
+    """Tell an engine that its host arrays are about to be replaced, so it can capture device state."""
+    hook = getattr(eng, "begin_restore", None)
+    if hook is not None:
+        hook()
+
+
+def _restore_failed(eng):
+    """A restore copy was interrupted; the engine can refuse decode until it is reset."""
+    hook = getattr(eng, "restore_failed", None)
+    if hook is not None:
+        hook()
+
+
+def _restore_state(eng, Ms, Cs, kv=None, n=None, notify=True):
+    """Replace host recurrent state and an optional K/V prefix as one engine restore.
+
+    Every restore path (openings, turns, parked state and saved sessions) goes through here, so an
+    engine whose state lives on the card sees begin_restore before the host arrays change and one
+    state_restored(n) after, uploading only rows [0:n).  Other engines have no such hooks.
+    """
+    _restore_begin(eng)
+    try:
+        for a, h in zip(eng.M, Ms):
+            _set_host(a, h)
+        for a, h in zip(eng.conv, Cs):
+            _set_host(a, h)
+        if kv is not None:
+            nk = len(eng.Kc)
+            for i in range(nk):
+                _to_dev(eng.Kc[i], n, kv[i])
+            for i in range(len(eng.Vc)):
+                _to_dev(eng.Vc[i], n, kv[nk + i])
+    except BaseException:
+        _restore_failed(eng)
+        raise
+    if notify:
+        _state_restored(eng, n)
+
+
 def _free_device_pool():
     try:
         import cupy
@@ -356,15 +409,11 @@ class Openings(object):
         d = os.path.join(self.root, key)
         z = np.load(os.path.join(d, "state.npz"))
         p = self.entries[key]["p"]
+        nk = len(eng.Kc)
         Ms = [z["M%d" % i] for i in range(len(eng.M))]
         Cs = [z["C%d" % i] for i in range(len(eng.conv))]
-        for a, h in zip(eng.M, Ms):
-            _set_host(a, h)
-        for a, h in zip(eng.conv, Cs):
-            _set_host(a, h)
-        for i in range(len(eng.Kc)):
-            eng.Kc[i][:p] = z["K%d" % i]
-            eng.Vc[i][:p] = z["V%d" % i]
+        kv = [z["K%d" % i] for i in range(nk)] + [z["V%d" % i] for i in range(nk)]
+        _restore_state(eng, Ms, Cs, kv, p)
         if hasattr(eng, "kv_changed"):
             eng.kv_changed()
         self.entries[key]["used"] = time.time()
@@ -537,14 +586,13 @@ class Turns(object):
         z = np.load(os.path.join(d, "state.npz"))
         Ms = [z["M%d" % i] for i in range(len(eng.M))]
         Cs = [z["C%d" % i] for i in range(len(eng.conv))]
-        for name, dst in (("K", eng.Kc), ("V", eng.Vc)):
-            for i in range(len(dst)):
+        nk = len(eng.Kc)
+        kv = []
+        for name, n in (("K", nk), ("V", len(eng.Vc))):
+            for i in range(n):
                 rows = [b["%s%d" % (name, i)] for b in parts] + ([tail["%s%d" % (name, i)]] if tail is not None else [])
-                _to_dev(dst[i], p, np.concatenate(rows) if len(rows) > 1 else rows[0])
-        for a, h in zip(eng.M, Ms):
-            _set_host(a, h)
-        for a, h in zip(eng.conv, Cs):
-            _set_host(a, h)
+                kv.append(np.concatenate(rows) if len(rows) > 1 else rows[0])
+        _restore_state(eng, Ms, Cs, kv, p)
         self.log("loaded a saved turn of %d tokens (%.1fs)" % (p, time.time() - t0))
         return p, Ms, Cs
 
@@ -955,16 +1003,13 @@ class Runner(object):
     def _drop_parked(self):
         self.parked.pop(self._victim())
 
-    def _restore(self, st):
+    def _restore(self, st, notify=True, n=None):
         if self.slot is not None and self.slot.restore(st):
             return
-        self._set_state(*st)
+        self._set_state(*st, notify=notify, n=n)
 
-    def _set_state(self, Ms, Cs):
-        for a, h in zip(self.eng.M, Ms):
-            _set_host(a, h)
-        for a, h in zip(self.eng.conv, Cs):
-            _set_host(a, h)
+    def _set_state(self, Ms, Cs, notify=True, n=None):
+        _restore_state(self.eng, Ms, Cs, n=n, notify=notify)
 
     def _park(self):
         n = len(self.tokens)
@@ -1006,10 +1051,15 @@ class Runner(object):
         share = (pos < len(self.parked[i]["tokens"]) and os.environ.get("KINDI_PARK_BRANCH", _PARK_DEFAULT) == "1"
                  and os.environ.get("KINDI_PARK_SHARE", "1") == "1")
         P = self.parked[i] if share else self.parked.pop(i)
-        self._restore(P["end"] if pos == len(P["tokens"]) else P["ckpt"][pos])
-        for l in range(len(self.eng.Kc)):
-            _to_dev(self.eng.Kc[l], pos, P["K"][l])
-            _to_dev(self.eng.Vc[l], pos, P["V"][l])
+        try:
+            self._restore(P["end"] if pos == len(P["tokens"]) else P["ckpt"][pos], notify=False, n=pos)
+            for l in range(len(self.eng.Kc)):
+                _to_dev(self.eng.Kc[l], pos, P["K"][l])
+                _to_dev(self.eng.Vc[l], pos, P["V"][l])
+        except BaseException:
+            _restore_failed(self.eng)
+            raise
+        _state_restored(self.eng, pos)
         self.tokens = P["tokens"][:pos]
         self.ckpt = {p: v for p, v in P["ckpt"].items() if p <= pos}
 
@@ -1079,7 +1129,7 @@ class Runner(object):
             c = [p for p in self.ckpt if p <= min(L, len(T) - 1)]
             if c:
                 start = max(c)
-                self._restore(self.ckpt[start])
+                self._restore(self.ckpt[start], n=start)
                 del self.tokens[start:]
                 if (start >= self.prefix_min and L < nS and L <= opening_end + 16
                         and not self.openings.has(self.tokens[:start])):
@@ -1141,7 +1191,7 @@ class Runner(object):
             if pos == len(T) - 1:
                 nxt = self.eng.step(T[pos], pos)
                 end = pos + 1
-            elif batch is not None:
+            elif batch is not None and getattr(self.eng, "batch_max", 16) > 1:
                 # prompt tokens in batches (the engine shares work between them), never across a checkpoint
                 end = pos + 1
                 while end < len(T) - 1 and not ck(end) and end - pos < getattr(self.eng, "batch_max", 16):

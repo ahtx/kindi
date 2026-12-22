@@ -232,6 +232,9 @@ class ArcBackend(LightningBackend):
 
 def pack(argv):
     """kindi arc pack MODEL.gguf [DIR]: the manifest of a pack that runs the GGUF in place on the Arc engine"""
+    from .a770 import build as a770_build
+    if a770_build.requested():
+        return a770_build.pack(argv)
     from ..gguf import GGUF
     if not argv or argv[0].startswith("-"):
         print("usage: kindi arc pack MODEL.gguf [PACK_DIR]  (default PACK_DIR: MODEL.gguf.arc)")

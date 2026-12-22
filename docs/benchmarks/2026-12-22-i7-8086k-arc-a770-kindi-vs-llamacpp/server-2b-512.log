@@ -1,0 +1,22 @@
+<home>\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+[kindi 06:28:50] kindi-arc ready: Intel(R) Arc(TM) A770 Graphics, ctx 4096, f16 K/V, device attention, full logits for sampling
+[kindi 06:28:50] prompt cache: a checkpoint every 256 tokens (19 MB each), 3 parked conversations, budget 6524 MB
+[kindi 06:28:50] engine fingerprint 3f59cc6480e4: {"engine": "kindi.arc.a770.engine.ArcEngine", "cards": 1, "weights": "2-bit", "kv": "f16", "chunk": 0, "chunk_q8": false, "chunk_tc": false, "chunk_att": "flash", "chunk_tile": "", "batch": "4", "tc": "0", "tc_tmax": "", "fd": "0", "d1": "0", "fd_ch": "512", "kexpf": "1", "att_tc": "0", "tc_turing": "0", "spec": "0", "head": "exact"}
+[kindi 06:28:50] saved openings: 0 in <state>\openings\36061ad406df-e3f59cc6480e4
+[kindi 06:28:50] saved turns: 0 in <state>\turns\36061ad406df-e3f59cc6480e4 (keep 4, 4096 MB of disk)
+[kindi 06:28:50] serving on http://127.0.0.1:8123/v1 (model bonsai2-2b)
+[kindi 06:28:50] pack <pack>, selected by KINDI_PACK in the environment
+[kindi 06:28:54] request: 512 prompt tokens (max 32 new)
+[kindi 06:28:54] cache: 512 prompt tokens, 0 shared with the last request, resumed at 0
+[kindi 06:28:57] prompt: 0 reused, 512 read in 2.9s
+[kindi 06:28:57] done: 32 tokens in 0.2s (length)
+[kindi 06:28:57] request: 512 prompt tokens (max 32 new)
+[kindi 06:28:57] cache: 512 prompt tokens, 512 shared with the last request, resumed at 505
+[kindi 06:28:57] saved the turn: 505 tokens, 0 new K/V blocks (0.0s)
+[kindi 06:28:57] prompt: 505 reused, 7 read in 0.1s
+[kindi 06:28:57] done: 32 tokens in 0.2s (length)
+[kindi 06:28:57] request: 512 prompt tokens (max 32 new)
+[kindi 06:28:57] cache: 512 prompt tokens, 512 shared with the last request, resumed at 505
+[kindi 06:28:57] prompt: 505 reused, 7 read in 0.1s
+[kindi 06:28:58] done: 32 tokens in 0.2s (length)

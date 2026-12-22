@@ -102,6 +102,7 @@ DIR="${KINDI_HOME:-$HOME/.kindi}"
 PORT=8093
 NAME=kindi
 MODEL=auto
+ARC_A770=0
 CTX=auto
 GPU=auto
 SOURCE=""
@@ -150,9 +151,10 @@ Options:
                    model for the card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
-  --gpu G          N (one NVIDIA card), N,M (two cards), amd or amdN (an AMD card), arc (an Intel Arc B-series card:
-                   --model a3b, ornith, inkling or qwen38-27b, a native install), vulkan (experimental: any
-                   Vulkan 1.1 card, --model 2b or 4b, a native install), all, or cpu (default: choose)
+  --gpu G          N (one NVIDIA card), N,M (two cards), amd or amdN (an AMD card), arc (an Intel Arc card: the
+                   Battlemage models a3b, ornith, inkling, qwen38-27b and qwen4, or --model 2b or bonsai25-27b on the Arc A770,
+                   a native install), vulkan (experimental: any Vulkan 1.1 card, --model 2b or 4b, a native
+                   install), all, or cpu (default: choose)
   --no-pair        with --gpu auto or all, do not offer one model split over two matching cards (two Quadro
                    M4000s or K1200s); each card gets its own server (same as KINDI_NO_PAIR=1)
   --port P         server port on 127.0.0.1 (default ${PORT})
@@ -635,7 +637,8 @@ src_dir() {
 
 # Intel GPUs (xe / i915 render nodes; the same rules as kindi/cards.py intel_cards). An Arc B-series card (Xe2,
 # Battlemage) runs the Arc engine natively (tools/install_arc.sh: --gpu arc, or this card when no NVIDIA or AMD card
-# runs Kindi); Alchemist and integrated graphics are reported and not used.
+# runs Kindi). The Arc A770 (Alchemist) uses the same installer for the Bonsai 2B and 2.5 27B OpenCL paths; other Alchemist
+# cards and integrated graphics are reported and not used.
 
 for d in /sys/class/drm/renderD*; do
   [ "$(cat "$d/device/vendor" 2>/dev/null)" = 0x8086 ] || continue
@@ -643,7 +646,9 @@ for d in /sys/class/drm/renderD*; do
   case "$did" in
     0xe2??) info "Intel GPU $(basename "$d") (${did}, Xe2 Battlemage): the Arc engine runs on it (--gpu arc)$([ "$did" = 0xe223 ] || echo "; this device id is not yet tested")"
             ARC_DID=${ARC_DID:-$did} ;;
-    0x56??) info "Intel GPU $(basename "$d") (${did}, Arc A-series): not supported (the Arc engine needs Xe2 Battlemage)" ;;
+    0x56a0) info "Intel GPU $(basename "$d") (${did}, Arc A770): the Bonsai 2B / 2.5 27B OpenCL paths run on it (--gpu arc --model 2b or bonsai25-27b)"
+            if [ -z "${ARC_DID:-}" ] || [ "$ARC_A770" = 1 ]; then ARC_DID=$did; ARC_A770=1; fi ;;
+    0x56??) info "Intel GPU $(basename "$d") (${did}, Arc A-series): not supported (only the A770 has the OpenCL path)" ;;
     *) info "Intel GPU $(basename "$d") (${did}): integrated graphics, not used by Kindi" ;;
   esac
 done
@@ -651,12 +656,18 @@ if [ "$GPU" = auto ] && [ -n "${ARC_DID:-}" ] && [ "$NG" = 0 ] && [ "$NA" = 0 ];
   GPU=arc; info "no NVIDIA or AMD card runs Kindi here: the Intel Arc card is used (--gpu cpu for the CPU engine)"
 fi
 if [ "$GPU" = arc ]; then   # the Arc engine runs natively (no container): tools/install_arc.sh does the rest
-  [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || die "--gpu arc: no Intel Arc B-series card (device id 0xe2xx) here"
-  if [ "$MODEL" = auto ]; then   # the largest model that the card holds (A3B needs about 23 GB, the others about 20 GB)
-    case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; *) MODEL=qwen38-27b ;; esac
+  [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || die "--gpu arc: no Intel Arc B-series (0xe2xx) or Arc A770 (0x56a0) card here"
+  if [ "$ARC_A770" = 1 ]; then
+    [ "$MODEL" = auto ] && MODEL=2b
+    case "$MODEL" in 2b|bonsai25-27b) ;;
+      *) die "--gpu arc on the Arc A770 runs --model 2b or bonsai25-27b (not ${MODEL})" ;; esac
+  else
+    if [ "$MODEL" = auto ]; then   # the largest model that the card holds (A3B needs about 23 GB, the others about 20 GB)
+      case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; *) MODEL=qwen38-27b ;; esac
+    fi
+    case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4) ;;
+      *) die "--gpu arc on Battlemage runs --model a3b, ornith, inkling, qwen38-27b or qwen4 (not ${MODEL})" ;; esac
   fi
-  case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4) ;;
-    *) die "--gpu arc runs --model a3b, ornith, inkling, qwen38-27b or qwen4 (not ${MODEL})" ;; esac
   step "Kindi on the Intel Arc card (native install)" "tools/install_arc.sh: the Intel compute runtime, a Python environment, the model, the gate and a systemd user service."
   src_dir
   [ -f "$SRC/tools/install_arc.sh" ] || die "the Kindi source in ${SRC} has no tools/install_arc.sh (Kindi 1.0 or later is needed for --gpu arc)"

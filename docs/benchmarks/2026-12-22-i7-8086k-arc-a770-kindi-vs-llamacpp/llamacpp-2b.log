@@ -1,0 +1,68 @@
+PrismML-Eng/llama.cpp Vulkan (llama-bench), A770 Vulkan0, build: 38ae4abd3 (12387)
+
+=== 2B tg32 5 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |            tg32 |        115.23 ± 1.36 |
+
+build: 38ae4abd3 (12387)
+
+=== 2B pp512+tg32 3 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |           pp512 |       1399.25 ± 6.98 |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |            tg32 |         79.15 ± 9.00 |
+
+build: 38ae4abd3 (12387)
+
+=== 2B pp2048+tg32 2 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |          pp2048 |       1350.21 ± 3.72 |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |            tg32 |        79.78 ± 15.79 |
+
+build: 38ae4abd3 (12387)
+
+=== 2B pp512 only 3 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |           pp512 |       1401.45 ± 5.43 |
+
+build: 38ae4abd3 (12387)
+
+=== 2B pp2048 only 3 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 2B PTQ1_0 - 1.75 bpw ternary (group 128) | 398.81 MiB |     1.88 B | Vulkan     |  99 |      12 | Vulkan0      |          pp2048 |       1346.70 ± 0.97 |
+
+build: 38ae4abd3 (12387)
