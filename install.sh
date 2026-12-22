@@ -152,7 +152,7 @@ Options:
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
   --gpu G          N (one NVIDIA card), N,M (two cards), amd or amdN (an AMD card), arc (an Intel Arc card: the
-                   Battlemage models a3b, ornith, inkling, qwen38-27b and qwen4, or --model 2b on the Arc A770,
+                   Battlemage models a3b, ornith, inkling, qwen38-27b and qwen4, or --model 2b or bonsai25-27b on the Arc A770,
                    a native install), vulkan (experimental: any Vulkan 1.1 card, --model 2b or 4b, a native
                    install), all, or cpu (default: choose)
   --no-pair        with --gpu auto or all, do not offer one model split over two matching cards (two Quadro
@@ -637,7 +637,7 @@ src_dir() {
 
 # Intel GPUs (xe / i915 render nodes; the same rules as kindi/cards.py intel_cards). An Arc B-series card (Xe2,
 # Battlemage) runs the Arc engine natively (tools/install_arc.sh: --gpu arc, or this card when no NVIDIA or AMD card
-# runs Kindi). The Arc A770 (Alchemist) uses the same installer for the Bonsai 2B OpenCL path; other Alchemist
+# runs Kindi). The Arc A770 (Alchemist) uses the same installer for the Bonsai 2B and 2.5 27B OpenCL paths; other Alchemist
 # cards and integrated graphics are reported and not used.
 
 for d in /sys/class/drm/renderD*; do
@@ -646,7 +646,7 @@ for d in /sys/class/drm/renderD*; do
   case "$did" in
     0xe2??) info "Intel GPU $(basename "$d") (${did}, Xe2 Battlemage): the Arc engine runs on it (--gpu arc)$([ "$did" = 0xe223 ] || echo "; this device id is not yet tested")"
             ARC_DID=${ARC_DID:-$did} ;;
-    0x56a0) info "Intel GPU $(basename "$d") (${did}, Arc A770): the Bonsai 2B OpenCL path runs on it (--gpu arc --model 2b)"
+    0x56a0) info "Intel GPU $(basename "$d") (${did}, Arc A770): the Bonsai 2B / 2.5 27B OpenCL paths run on it (--gpu arc --model 2b or bonsai25-27b)"
             if [ -z "${ARC_DID:-}" ] || [ "$ARC_A770" = 1 ]; then ARC_DID=$did; ARC_A770=1; fi ;;
     0x56??) info "Intel GPU $(basename "$d") (${did}, Arc A-series): not supported (only the A770 has the OpenCL path)" ;;
     *) info "Intel GPU $(basename "$d") (${did}): integrated graphics, not used by Kindi" ;;
@@ -659,8 +659,8 @@ if [ "$GPU" = arc ]; then   # the Arc engine runs natively (no container): tools
   [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || die "--gpu arc: no Intel Arc B-series (0xe2xx) or Arc A770 (0x56a0) card here"
   if [ "$ARC_A770" = 1 ]; then
     [ "$MODEL" = auto ] && MODEL=2b
-    case "$MODEL" in 2b) ;;
-      *) die "--gpu arc on the Arc A770 runs --model 2b (not ${MODEL})" ;; esac
+    case "$MODEL" in 2b|bonsai25-27b) ;;
+      *) die "--gpu arc on the Arc A770 runs --model 2b or bonsai25-27b (not ${MODEL})" ;; esac
   else
     if [ "$MODEL" = auto ]; then   # the largest model that the card holds (A3B needs about 23 GB, the others about 20 GB)
       case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; *) MODEL=qwen38-27b ;; esac

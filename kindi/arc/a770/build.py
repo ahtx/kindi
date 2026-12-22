@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Convert a supported Bonsai GGUF into a pack for the Arc A770 OpenCL engine.
+"""Convert a supported Bonsai GGUF (2 2B or 2.5 27B) into a pack for the Arc A770 OpenCL engine.
 
 `kindi arc pack MODEL.gguf [DIR]` uses this path when KINDI_ARC_A770 is set or
 an Intel Arc A770 is visible through OpenCL.  The pack layout is the same

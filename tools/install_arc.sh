@@ -2,7 +2,7 @@
 # Kindi on an Intel Arc card: native install (no container). install.sh calls this for --gpu arc, and for an Arc card
 # when no NVIDIA or AMD card runs Kindi; it also runs on its own.
 #
-#   bash tools/install_arc.sh [--model a3b|ornith|inkling|qwen38-27b|qwen4|2b] [--dir DIR] [--port N] [--card renderD128]
+#   bash tools/install_arc.sh [--model a3b|ornith|inkling|qwen38-27b|qwen4|2b|bonsai25-27b] [--dir DIR] [--port N] [--card renderD128]
 #                             [--name kindi-arc-NAME] [--ctx N]
 #                             [--no-mtp] [--no-service] [--skip-download] [--skip-verify] [--dry-run] [--yes] [--force]
 #
@@ -75,6 +75,12 @@ case "$MODEL_KEY" in
         SHA=36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa; SIZE=429183456
         MTP=0
         ;;
+    bonsai25-27b)
+        TITLE="Ternary-Bonsai-2.5 27B"; MODEL_NAME=bonsai2.5-27b; PORT_DEFAULT=8119; NEED_MIB=10000; CTX_UNDER32=8192; CTX_32=8192
+        URL=$HF/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf
+        SHA=929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe; SIZE=5993834848
+        MTP=0
+        ;;
     qwen4)
         # Qwen4-35B-A3B (Qwen, Apache-2.0; ggml-org's Q4_K_M in 3 files, kindi/arc/qwen4.py): about 21.8 GB on the card
         # (the 11.5 GB n-gram table and the token rows stay in the file, read per call); no MTP head in this release.
@@ -95,7 +101,7 @@ case "$MODEL_KEY" in
             exit 2
         fi
         ;;
-    *) echo "unknown model: $MODEL_KEY (a3b, ornith, inkling, qwen38-27b, qwen4 or 2b)" >&2; exit 2;;
+    *) echo "unknown model: $MODEL_KEY (a3b, ornith, inkling, qwen38-27b, qwen4, 2b or bonsai25-27b)" >&2; exit 2;;
 esac
 EXTRA_URLS=("${EXTRA_URLS[@]+"${EXTRA_URLS[@]}"}"); EXTRA_SHAS=("${EXTRA_SHAS[@]+"${EXTRA_SHAS[@]}"}")
 EXTRA_SIZES=("${EXTRA_SIZES[@]+"${EXTRA_SIZES[@]}"}")
@@ -139,9 +145,9 @@ case "$DID" in
 esac
 if [ "$A770" = 1 ]; then
     export KINDI_ARC_A770=1
-    case "$MODEL_KEY" in 2b) ;; *) die "the Arc A770 path is measured for --model 2b (not $MODEL_KEY)" ;; esac
+    case "$MODEL_KEY" in 2b|bonsai25-27b) ;; *) die "the Arc A770 path is measured for --model 2b or bonsai25-27b (not $MODEL_KEY)" ;; esac
 else
-    [ "$MODEL_KEY" != 2b ] || die "--model 2b is for the Arc A770 (Alchemist); Battlemage runs a3b, ornith, inkling, qwen38-27b or qwen4"
+    [ "$MODEL_KEY" != 2b ] && [ "$MODEL_KEY" != bonsai25-27b ] || die "--model $MODEL_KEY is for the Arc A770 (Alchemist); Battlemage runs a3b, ornith, inkling, qwen38-27b or qwen4"
 fi
 say "card: $CARDNAME ($DID, /dev/dri/$RENDER): $([ "$DID" = 0xe223 ] || [ "$DID" = 0x56a0 ] && echo tested || echo "kernel builds provided, untested")"
 if [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -lt "$NEED_MIB" ]; then
@@ -222,6 +228,8 @@ mkdir -p "$DIR/model" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
 TOTAL=$SIZE; for z in "${EXTRA_SIZES[@]+"${EXTRA_SIZES[@]}"}"; do TOTAL=$((TOTAL + z)); done
 NEED_GB=$((TOTAL / 1000000000 + 3))
+# the A770 keeps the GGUF and writes a separate 4-trit pack about the same size
+[ "$A770" != 1 ] || NEED_GB=$((TOTAL / 1000000000 * 2 + 3))
 [ "$MODEL_KEY" != a3b ] || [ $MTP = 0 ] || NEED_GB=$((NEED_GB + 3))   # the MTP head: 1.7 GB fetched, 0.9 GB kept
 AVAIL_GB=$(awk '/MemAvailable/ {printf "%d", $2 / 1048576}' /proc/meminfo)
 say "RAM ${RAM_GB} GB (${AVAIL_GB} GB available); ${DIR}: ${FREE_GB:-?} GB free"

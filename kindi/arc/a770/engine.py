@@ -80,7 +80,7 @@ class ArcEngine(object):
         if step is None:
             _server_modes()
             # The server/cache path is wired and measured for the 2.5 27B and
-            # Bonsai 2 2B; other packs stay refused until a server run exists.
+            # Bonsai 2 2B and Bonsai 2.5 27B; other packs stay refused until a server run exists.
             # A same-shaped Bonsai 2 27B, or a 2B pack from a different source
             # quantization, is refused too: geometry alone is not the artifact
             # that was run (kindi.arc.a770.gate owns this decision).

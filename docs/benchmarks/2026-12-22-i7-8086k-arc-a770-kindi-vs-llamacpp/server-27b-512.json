@@ -1,0 +1,94 @@
+{
+  "summary": {
+    "model": "bonsai25-27b",
+    "target_prompt_tokens": 512,
+    "prompt_tokens": 512,
+    "max_tokens": 32,
+    "runs_requested": 3,
+    "completion_tokens": [
+      32,
+      32,
+      32
+    ],
+    "cold_ttft_s": 18.16,
+    "warm_ttft_s": [
+      0.6,
+      0.64
+    ],
+    "median_warm_ttft_s": 0.62,
+    "decode_tok_s_values": [
+      28.77,
+      28.75,
+      28.74
+    ],
+    "median_decode_tok_s": 28.75,
+    "content_sha256": [
+      "19238869cf34afd5328ccc1219baeabe48d4ae3e3870c7c0c2c7b04c9f277a40"
+    ]
+  },
+  "runs": [
+    {
+      "run": 0,
+      "status": 200,
+      "wall_s": 19.299,
+      "usage": {
+        "prompt_tokens": 512,
+        "completion_tokens": 32,
+        "total_tokens": 544,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timing": {
+        "prompt_s": 18.16,
+        "prompt_new_tokens": 512,
+        "gen_s": 1.11,
+        "gen_tok_s": 28.77
+      },
+      "content": "The machine reads one token at a time. It keeps the state of every layer in memory. A steady stream of small steps moves the answer forward. We measure",
+      "content_sha256": "19238869cf34afd5328ccc1219baeabe48d4ae3e3870c7c0c2c7b04c9f277a40"
+    },
+    {
+      "run": 1,
+      "status": 200,
+      "wall_s": 1.791,
+      "usage": {
+        "prompt_tokens": 512,
+        "completion_tokens": 32,
+        "total_tokens": 544,
+        "prompt_tokens_details": {
+          "cached_tokens": 505
+        }
+      },
+      "timing": {
+        "prompt_s": 0.6,
+        "prompt_new_tokens": 7,
+        "gen_s": 1.11,
+        "gen_tok_s": 28.75
+      },
+      "content": "The machine reads one token at a time. It keeps the state of every layer in memory. A steady stream of small steps moves the answer forward. We measure",
+      "content_sha256": "19238869cf34afd5328ccc1219baeabe48d4ae3e3870c7c0c2c7b04c9f277a40"
+    },
+    {
+      "run": 2,
+      "status": 200,
+      "wall_s": 1.757,
+      "usage": {
+        "prompt_tokens": 512,
+        "completion_tokens": 32,
+        "total_tokens": 544,
+        "prompt_tokens_details": {
+          "cached_tokens": 505
+        }
+      },
+      "timing": {
+        "prompt_s": 0.64,
+        "prompt_new_tokens": 7,
+        "gen_s": 1.11,
+        "gen_tok_s": 28.74
+      },
+      "content": "The machine reads one token at a time. It keeps the state of every layer in memory. A steady stream of small steps moves the answer forward. We measure",
+      "content_sha256": "19238869cf34afd5328ccc1219baeabe48d4ae3e3870c7c0c2c7b04c9f277a40"
+    }
+  ]
+}

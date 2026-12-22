@@ -285,7 +285,7 @@ def amd_cards(root="/sys/class/kfd/kfd/topology/nodes"):
 
 # Intel discrete GPUs by PCI device id. The Arc engine (kindi/arc) runs on Xe2 (Battlemage) with its 2-D block
 # reads and DPAS kernels, and on the Arc A770 (Alchemist) through the Bonsai 2B OpenCL path (kindi/arc/a770).
-# Tested: 0xe223 (Arc Pro B70, BMG-G31, 32 GB), 0x56a0 (Arc A770, ACM-G10, 16 GB, Bonsai 2 2B).
+# Tested: 0xe223 (Arc Pro B70, BMG-G31, 32 GB), 0x56a0 (Arc A770, ACM-G10, 16 GB, Bonsai 2 2B and 2.5 27B).
 INTEL_NAMES = {0xe20b: ("Intel Arc B580", 12288), 0xe20c: ("Intel Arc B570", 10240),
                0xe211: ("Intel Arc Pro B60", 24576), 0xe212: ("Intel Arc Pro B50", 16384),
                0xe223: ("Intel Arc Pro B70", 32768), 0x56a0: ("Intel Arc A770", 16384)}
@@ -310,7 +310,7 @@ def intel_cards(root="/sys/class/drm"):
             ok, why = True, "Xe2 (Battlemage), Arc engine (preview: kindi arc)" + (
                 "" if did in INTEL_TESTED else "; untested device id")
         elif did == 0x56a0:
-            ok, why = True, "Arc A770 (Alchemist), Bonsai 2 2B OpenCL path (kindi arc pack)"
+            ok, why = True, "Arc A770 (Alchemist), Bonsai 2 2B and 2.5 27B OpenCL path (kindi arc pack)"
         elif 0x5690 <= did <= 0x56ff:
             ok, why = False, "Arc A-series (Alchemist): only the Arc A770 (0x56a0) has the OpenCL path"
         else:

@@ -129,7 +129,7 @@ With two or more servers, the installer also starts the front door, `kindi route
 | AMD Radeon 780M (gfx1103) | 27B | Nemotron, 2B, 2B on the CPU |
 | AMD RDNA 3.5: Radeon 840M (gfx1152), Radeon 8060S (gfx1151) | 27B (12 GB of graphics memory or more) | 9B, 4B, 2B, 2B on the CPU |
 | AMD RDNA2: Radeon PRO W6800 (gfx1030); other gfx1030-gfx1036 cards not yet measured | 27B (12 GB of graphics memory or more) | 9B, 4B, 2B, 2B on the CPU |
-| Intel Arc A770 16 GB (Alchemist) | Bonsai 2 2B (`install.sh --gpu arc --model 2b`) | see [ARC-A770.md](ARC-A770.md) |
+| Intel Arc A770 16 GB (Alchemist) | Bonsai 2 2B (`install.sh --gpu arc --model 2b`) | Bonsai 2.5 27B (`--model bonsai25-27b`); see [ARC-A770.md](ARC-A770.md) |
 | Two or more GPUs that do not split one model | the best model on every GPU, one server each | each setup of each card |
 
 | Profile | Cards | Context asked |
@@ -191,7 +191,7 @@ The script pins these files. It does not use a file with a different sha256.
 | `--route-port P` | The port of the front door when there are two or more servers (default 8090; `0` = none). |
 | `--model M` | Lists only the setups with this model: `2b`, `4b`, `9b`, `27b` or `nemotron`. |
 | `--ctx N` | The context length in tokens. |
-| `--gpu G` | `N` (one NVIDIA card), `N,M` (two cards), `amd` or `amdN`, `arc` (Intel Arc; on the A770 with `--model 2b`), `all`, or `cpu`. |
+| `--gpu G` | `N` (one NVIDIA card), `N,M` (two cards), `amd` or `amdN`, `arc` (Intel Arc; on the A770 with `--model 2b` or `bonsai25-27b`), `all`, or `cpu`. |
 | `--port P` | The port of the first server on 127.0.0.1 (default 8093). Later servers take the next free ports. |
 | `--lan` | Also serve your local network, so that other computers can use Kindi. Off by default. The installer makes an API key, keeps it in `~/.kindi/api-key` (only you can read it), and every client must send it as `Authorization: Bearer <key>`. A later `--lan` run keeps the same key. Run the installer again without `--lan` to go back to this computer only. |
 | `--api-key K` | The API key that clients must send. With `--lan`, `--api-key none` turns the key off (not recommended). Without `--lan`, it sets a key for local clients. |

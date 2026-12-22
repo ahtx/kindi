@@ -1,0 +1,23 @@
+<home>\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+[kindi 06:37:55] kindi-arc ready: Intel(R) Arc(TM) A770 Graphics, ctx 8192, f16 K/V, device attention, full logits for sampling
+[kindi 06:37:55] prompt cache: a checkpoint every 1024 tokens (150 MB each), 3 parked conversations, budget 6524 MB
+[kindi 06:37:55] engine fingerprint 3f59cc6480e4: {"engine": "kindi.arc.a770.engine.ArcEngine", "cards": 1, "weights": "2-bit", "kv": "f16", "chunk": 0, "chunk_q8": false, "chunk_tc": false, "chunk_att": "flash", "chunk_tile": "", "batch": "4", "tc": "0", "tc_tmax": "", "fd": "0", "d1": "0", "fd_ch": "512", "kexpf": "1", "att_tc": "0", "tc_turing": "0", "spec": "0", "head": "exact"}
+[kindi 06:37:55] saved openings: 0 in <state>\openings\929560ec9d37-e3f59cc6480e4
+[kindi 06:37:55] saved turns: 0 in <state>\turns\929560ec9d37-e3f59cc6480e4 (keep 4, 4096 MB of disk)
+[kindi 06:37:55] serving on http://127.0.0.1:8125/v1 (model bonsai25-27b)
+[kindi 06:37:55] pack <pack>, selected by KINDI_PACK in the environment
+[kindi 06:37:56] request: 2048 prompt tokens (max 32 new)
+[kindi 06:37:56] cache: 2048 prompt tokens, 0 shared with the last request, resumed at 0
+[kindi 06:39:09] prompt: 0 reused, 2048 read in 72.1s
+[kindi 06:39:10] done: 32 tokens in 1.1s (length)
+[kindi 06:39:10] request: 2048 prompt tokens (max 32 new)
+[kindi 06:39:10] saved the turn: 2041 tokens, 1 new K/V blocks (0.4s)
+[kindi 06:39:10] saved an opening of 2041 tokens (0.4s)
+[kindi 06:39:10] cache: 2048 prompt tokens, 2048 shared with the last request, resumed at 2041
+[kindi 06:39:11] prompt: 2041 reused, 7 read in 1.0s
+[kindi 06:39:12] done: 32 tokens in 1.1s (length)
+[kindi 06:39:12] request: 2048 prompt tokens (max 32 new)
+[kindi 06:39:12] cache: 2048 prompt tokens, 2048 shared with the last request, resumed at 2041
+[kindi 06:39:13] prompt: 2041 reused, 7 read in 0.8s
+[kindi 06:39:14] done: 32 tokens in 1.1s (length)

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The A770 OpenCL server gate.
 
-The server path is measured on the Bonsai 2 2B PTQ1_0 4-trit pack.  A pack
-with another source file, quantization or trit layout can have the same shape
-and fail differently on the card, so the engine accepts only the artifact that
-was run.  Keep the model tag, dimensions, source format, layout and source
-SHA-256 here so the engine and `kindi arc pack` agree on what is supported.
+The server path is measured on the Bonsai 2 2B and Bonsai 2.5 27B PTQ1_0
+4-trit packs.  A pack with another source file, quantization or trit layout
+can have the same shape and fail differently on the card, so the engine
+accepts only the artifacts that were run.  Keep the model tag, dimensions,
+source format, layout and source SHA-256 here so the engine and `kindi arc
+pack` agree on what is supported.
 """
 
 SERVER_2B_MODEL = "Bonsai 2 2B"
@@ -13,7 +14,12 @@ SERVER_2B_WIDTH = 2048
 SERVER_2B_LAYERS = 24
 # Ternary-Bonsai-2-2B-PTQ1_0.gguf
 SERVER_2B_SOURCE_SHA256 = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
-SERVER_PACK_IDS = frozenset(("bonsai-2b",))
+SERVER_27B_MODEL = "Bonsai 2.5 27B"
+SERVER_27B_WIDTH = 5120
+SERVER_27B_LAYERS = 64
+# Ternary-Bonsai-2.5-27B-PTQ1_0.gguf
+SERVER_27B_SOURCE_SHA256 = "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe"
+SERVER_PACK_IDS = frozenset(("bonsai-2b", "bonsai-2.5-27b", "bonsai25-27b"))
 
 # ``require``/``forbid`` match the normalized model tag, ``source_format`` is
 # the source quantization the measured artifact was converted from (None means
@@ -24,6 +30,10 @@ _ARTIFACTS = (
     {"name": SERVER_2B_MODEL, "width": SERVER_2B_WIDTH, "layers": SERVER_2B_LAYERS,
      "require": ("2b",), "forbid": ("2.5", "27b"), "source_format": "ptq1_0",
      "model": "ternary-bonsai-2-2b", "source_sha256": SERVER_2B_SOURCE_SHA256,
+     "layouts": _LAYOUTS_4TRIT},
+    {"name": SERVER_27B_MODEL, "width": SERVER_27B_WIDTH, "layers": SERVER_27B_LAYERS,
+     "require": ("2.5", "27b"), "forbid": (), "source_format": "ptq1_0",
+     "model": "ternary-bonsai-2.5-27b", "source_sha256": SERVER_27B_SOURCE_SHA256,
      "layouts": _LAYOUTS_4TRIT},
 )
 

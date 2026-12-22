@@ -1,0 +1,40 @@
+PrismML-Eng/llama.cpp Vulkan (llama-bench), A770 Vulkan0, build: 38ae4abd3 (12387)
+
+=== 27B tg32 3 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | Vulkan     |  99 |      12 | Vulkan0      |            tg32 |         21.71 ± 0.79 |
+
+build: 38ae4abd3 (12387)
+
+=== 27B pp512 only 2 reps ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | Vulkan     |  99 |      12 | Vulkan0      |           pp512 |         84.65 ± 0.02 |
+
+build: 38ae4abd3 (12387)
+
+=== 27B pp2048 only 1 rep ===
+load_backend: loaded RPC backend from <prism>\vulkan\ggml-rpc.dll
+ggml_vulkan: Found 2 Vulkan devices:
+ggml_vulkan: 0 = Intel(R) Arc(TM) A770 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: none
+ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 0 | matrix cores: none
+load_backend: loaded Vulkan backend from <prism>\vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from <prism>\vulkan\ggml-cpu-haswell.dll
+| model                          |       size |     params | backend    | ngl | threads | dev          |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------------ | --------------: | -------------------: |
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | Vulkan     |  99 |      12 | Vulkan0      |          pp2048 |         83.76 ± 0.00 |
+
+build: 38ae4abd3 (12387)
