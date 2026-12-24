@@ -382,6 +382,7 @@ class NativeTok(object):
         t_needs = [x + s for x in ck[1::3].tolist()]
         t_counts = [c + cnt for c in ck[2::3].tolist()]
         base = needs[idx]
+        # Python 3.6 has no accumulate(initial=): prepend base and drop it again.
         new_needs = needs[:idx + 1] + list(itertools.accumulate(itertools.chain((base,), t_needs), max))[1:]
         with self._hlock:
             self._hist = [e for e in self._hist if e[0] != key or not data.startswith(e[1])][:HISTORY - 1]
