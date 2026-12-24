@@ -99,6 +99,15 @@ class FasttokReuseTest(unittest.TestCase):
         self.assertEqual(tok.encode_bytes(short), list(bytearray(short)))
         self.assertEqual(tok._hist, [])
 
+    def test_reuse_disabled(self):
+        tok = _FakeNativeTok(checkpoint=1000)
+        tok.reuse = False
+        base = _bytes(5000)
+        self.assertEqual(tok.encode_bytes(base), list(bytearray(base)))
+        self.assertEqual(tok.encode_bytes(base), list(bytearray(base)))
+        self.assertEqual(tok.stats["reused_bytes"], 0)
+        self.assertEqual(tok._hist, [])
+
 
 if __name__ == "__main__":
     unittest.main()
