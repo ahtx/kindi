@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""kindi launch AGENT: start a coding agent connected to a running Kindi server for this session only.
+
+  kindi launch claude                       start Claude Code against the Kindi server
+  kindi launch claude --model bonsai2-27b   the model id for the session
+  kindi launch claude --lean                smaller prompt: no MCP servers (their tool definitions are not sent)
+  kindi launch claude --dry-run             show the server, the limits and the command; start nothing
+  kindi launch claude -- --resume           everything after -- goes to the agent itself
+
+The base URL, model id, context and output limit come from the server, as with `kindi connect`, but they are given to
+this one process only: in its environment and in a temporary Claude Code settings file passed with --settings.
+The agent's own settings file (~/.claude/settings.json) is not changed, so the next `claude` without `kindi launch`
+uses your normal configuration again.
+
+Kindi's prompt cache reuses the tokens an earlier request ends with, so a Claude Code prompt is read again from the
+point where it changed. The launch therefore passes --exclude-dynamic-system-prompt-sections (the per-machine
+sections - cwd, env info, git status - move into the first user message, the system prompt stays the same) and
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 (no telemetry, error reports or update requests; Kindi serves one request
+at a time).
+
+Supported agents: claude (Claude Code). It reads the base URL, token and model from the environment. The other agents
+of `kindi connect` (opencode, codex, pi, hermes, openclaw) take their settings from files only: use
+`kindi connect AGENT` for those.
+
+Runs on the computer where the agent runs (standard library only, Python 3.6 or later).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from . import connect as K
+
+LAUNCH_AGENTS = ("claude",)
+# Runtime settings for Claude Code with Kindi, given to this session only:
+#  --exclude-dynamic-system-prompt-sections: moves the per-machine sections (cwd, env info, git status) from the
+#    system prompt into the first user message, so the system prompt stays the same between requests and sessions
+#    and Kindi's prompt cache reuses it (a cold read of a Claude Code prompt costs tens of seconds).
+#  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: no telemetry, error reports or update requests; Kindi serves one
+#    request at a time.
+#  LEAN_ARGS (opt-in, --lean): no MCP servers in the prompt: their tool definitions are not sent with every request.
+#    (Measured: 14,471 prompt tokens instead of 15,206 with the MCP servers configured on the test machine. Do not add
+#    --disable-slash-commands: it made the prompt larger, 17,441 tokens.)
+CLAUDE_ARGS = ("--exclude-dynamic-system-prompt-sections",)
+LEAN_ARGS = ("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
+SESSION_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
+
+def claude_settings_env(server, out_limit):
+    """the env block for Claude Code: the keys `kindi connect claude` writes to ~/.claude/settings.json, plus the
+    session settings for Kindi"""
+    env = {"ANTHROPIC_BASE_URL": server.url}
+    if not server.needs_key:
+        env["ANTHROPIC_AUTH_TOKEN"] = "kindi"   # placeholder: Claude Code sends no account credentials to Kindi
+    for k in K.ClaudeCode.MODEL_VARS:
+        env[k] = server.model
+    env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(server.ctx)
+    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(out_limit)
+    env.update(SESSION_ENV)
+    return env
+
+
+def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
+    """the environment of the Claude Code child process: the session settings, the server's key when it has one, and
+    no Anthropic API key (it must not go to Kindi)"""
+    env = dict(os.environ if base_env is None else base_env)
+    env.update(claude_settings_env(server, out_limit))
+    if server.needs_key:
+        token = env.get("ANTHROPIC_AUTH_TOKEN") or env.get(key_env)
+        if not token:
+            raise K.ConnectError("the server needs an API key: set %s (or ANTHROPIC_AUTH_TOKEN) to the server's "
+                                 "api_key before running kindi launch" % key_env)
+        env["ANTHROPIC_AUTH_TOKEN"] = token
+    env.pop("ANTHROPIC_API_KEY", None)
+    return env
+
+
+def supports_flag(exe, flag):
+    """True when this Claude Code accepts the option `flag`: an older Claude Code has no
+    --exclude-dynamic-system-prompt-sections and stops on an unknown option. Reads `claude --help`; when the help
+    cannot be read, the option is left out."""
+    try:
+        r = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=30)
+    except Exception:
+        return False
+    return flag in (r.stdout or "")
+
+
+def user_settings_notes(agent, env):
+    """notes when the agent's own settings file sets keys of this session too, or sends a key to Kindi"""
+    path = agent.paths()[0]
+    try:
+        cfg, _ = K.load_json(K.read_text(path)[0], path)
+    except Exception:
+        return []
+    notes = []
+    ue = cfg.get("env") if isinstance(cfg, dict) else None
+    if isinstance(ue, dict):
+        for k in sorted(set(ue) & set(env)):
+            if str(ue[k]) != str(env[k]):
+                notes.append("%s also sets env.%s (Claude Code applies the --settings file of this session over it)"
+                             % (path, k))
+    if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
+        notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
+    return notes
+
+
+def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
+           base_env=None, lean=False, has_flag=None):
+    """start the agent connected to server for this session only; returns its exit code"""
+    if agent_id not in LAUNCH_AGENTS:
+        raise K.ConnectError(supported_message())
+    agent = K.find_agent(agent_id)
+    exe = exe or shutil.which("claude")
+    if not exe:
+        raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+    env = claude_env(server, out_limit, base_env, key_env)
+    settings = {"env": claude_settings_env(server, out_limit)}
+    if has_flag is None:
+        has_flag = lambda flag: supports_flag(exe, flag)   # noqa: E731
+    extra = [f for f in CLAUDE_ARGS if has_flag(f)]
+    dropped = [f for f in CLAUDE_ARGS if f not in extra]
+    if lean:
+        extra += list(LEAN_ARGS)
+    K.say("%s -> %s (model %s, context %d, output %d)" % (agent.title, agent.endpoint(server), server.model,
+                                                         server.ctx, out_limit))
+    for f in dropped:
+        K.say("note: this Claude Code does not accept %s (an older version): the system prompt is sent as it is; "
+              "update Claude Code so that Kindi's prompt cache can reuse it" % f)
+    for n in user_settings_notes(agent, settings["env"]):
+        K.say("note: " + n)
+    if dry_run:
+        for k in sorted(settings["env"]):
+            K.say("  %s=%s" % (k, settings["env"][k]))
+        if server.needs_key:
+            K.say("  ANTHROPIC_AUTH_TOKEN=(from the environment)")
+        K.say("  command: %s --settings <temporary settings file>%s%s"
+              % (exe, "".join(" " + a for a in extra), "".join(" " + a for a in agent_args)))
+        K.say("dry run: nothing started, no file changed")
+        return 0
+    d = tempfile.mkdtemp(prefix="kindi-launch-")
+    try:
+        sp = os.path.join(d, "settings.json")
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+        cmd = [exe, "--settings", sp] + extra + list(agent_args or ())
+        try:
+            r = (runner or subprocess.run)(cmd, env=env)
+        except KeyboardInterrupt:
+            return 130
+        return r.returncode if r is not None else 0
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def supported_message():
+    return ("kindi launch supports %s (Claude Code); the other agents keep their settings in files: use "
+            "'kindi connect AGENT' for them" % " and ".join(LAUNCH_AGENTS))
+
+
+def resolve_server(a, cfg, probe=None):
+    """the Kindi server for the options a: --url, or the configured host and port, then the installer's servers"""
+    cfg = cfg or {}
+    urls = [K.base_url(a.url)] if a.url else K.default_urls(cfg.get("host", "127.0.0.1"), cfg.get("port", 8093))
+    probe = probe or K.probe
+    server, errs = None, []
+    for u in urls:
+        try:
+            server = probe(u, a.key_env, model=a.model)
+            break
+        except K.ConnectError as e:
+            errs.append(str(e))
+    if server is None:
+        raise K.ConnectError("%s. Start the server (kindi serve), or give its address with --url" % "; ".join(errs))
+    if a.model:
+        server.model = a.model
+    elif len(server.models) > 1:
+        K.say("note: the server lists %s; using %s (choose another with --model)" % (", ".join(server.models),
+                                                                                   server.model))
+    if a.ctx:
+        server.ctx = a.ctx
+    return server
+
+
+def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None):
+    p = argparse.ArgumentParser(prog="kindi launch", description="start a coding agent connected to the running Kindi "
+                                "server for this session only: %s" % ", ".join(LAUNCH_AGENTS))
+    p.add_argument("agent", help="the agent to start (%s); arguments after -- go to the agent" % ", ".join(LAUNCH_AGENTS))
+    p.add_argument("--url", help="the Kindi server (default: the configured host and port, then the installer's "
+                                 "servers)")
+    p.add_argument("--model", help="the model id for the session (default: the first one the server lists)")
+    p.add_argument("--ctx", type=int, help="the context for the session (default: the server's own)")
+    p.add_argument("--output", type=int, help="the output limit for the session (default: a third of the context, at "
+                   "most %d)" % K.OUTPUT_MAX)
+    p.add_argument("--key-env", default=K.KEY_ENV, help="the environment variable that holds the server's key "
+                   "(default %s; Claude Code reads ANTHROPIC_AUTH_TOKEN)" % K.KEY_ENV)
+    p.add_argument("--lean", action="store_true", help="smaller prompt: no MCP servers (--strict-mcp-config "
+                   "--mcp-config {})")
+    p.add_argument("--dry-run", action="store_true", help="show the server, the limits and the command; start nothing")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    agent_args = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, agent_args = argv[:i], argv[i + 1:]
+    a = p.parse_args(argv)
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", a.key_env):
+        p.error("--key-env must be an environment variable name")
+    try:
+        agent_id = a.agent.lower()
+        if agent_id not in LAUNCH_AGENTS:
+            raise K.ConnectError(supported_message())
+        server = resolve_server(a, cfg, probe)
+        exe = (which or shutil.which)("claude")
+        if not exe:
+            raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+        return launch(agent_id, server, K.output_limit(server.ctx, a.output), a.key_env, agent_args, exe=exe,
+                      dry_run=a.dry_run, runner=runner, lean=a.lean, has_flag=has_flag)
+    except K.ConnectError as e:
+        sys.stderr.write("kindi launch: %s\n" % e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

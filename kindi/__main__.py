@@ -12,6 +12,8 @@
   kindi head exact|fast         choose the output head of a running server (next request, no restart)
   kindi connect [AGENT]         point a coding agent (opencode, claude, codex, pi, hermes, openclaw) at the server;
                                 --dry-run shows the change, --undo AGENT puts the old settings back
+  kindi launch claude [-- ARGS] start Claude Code connected to the server for this session only (no config file
+                                is changed); --model, --ctx, --output, --url, --dry-run
   kindi info                    show the configuration, the pack and the GPU
   kindi intel-info              read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO
 Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N.
@@ -522,6 +524,13 @@ def main(argv=None):
         except (SystemExit, Exception):  # noqa: BLE001 - connect also works without a usable config
             cfg = {}
         return connect.main(args[1:], cfg)
+    if args and args[0] == "launch":                # start a coding agent for this session only (kindi/launch.py)
+        from . import launch
+        try:
+            cfg = C.load()                           # the configured host and port, when there is a kindi.conf
+        except (SystemExit, Exception):  # noqa: BLE001 - launch also works without a usable config
+            cfg = {}
+        return launch.main(args[1:], cfg)
     if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
         if args[0] == "plan":
             if len(args) > 1 and args[1] == "--tiers":           # kindi plan --tiers FILE: the expert tiers (4A)
@@ -625,6 +634,8 @@ def main(argv=None):
     s.add_argument("rest", nargs=argparse.REMAINDER)
     sub.add_parser("kv", help="save and restore a running server's sessions (kindi kv --help)", add_help=False)
     sub.add_parser("connect", help="point a coding agent at the running server (kindi connect --help)", add_help=False)
+    sub.add_parser("launch", help="start a coding agent connected to the running server for this session only "
+                   "(kindi launch --help)", add_help=False)
     s = sub.add_parser("arc", help="Intel Arc engine (preview): kindi arc MODEL.gguf --gate / --bench (kindi arc --help)",
                        add_help=False)
     s.add_argument("rest", nargs=argparse.REMAINDER)

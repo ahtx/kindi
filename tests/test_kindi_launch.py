@@ -1,0 +1,225 @@
+"""Tests for `kindi launch claude` (kindi/launch.py): start Claude Code connected to a running Kindi server for one
+session only, without changing the agent's settings file.
+
+No server, Claude Code or network is needed: the tests fake the server probe, the `claude` path and the process
+runner, and point CLAUDE_CONFIG_DIR at a temporary folder.
+
+Run with `python tests/test_kindi_launch.py` (standard library only), or with pytest.
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from kindi import connect as K  # noqa: E402
+from kindi import launch  # noqa: E402
+
+MODEL_VARS = ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+              "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
+
+
+class FakeRunner(object):
+    """stands in for subprocess.run: records the command, the environment and the settings file at call time"""
+
+    def __init__(self, code=0):
+        self.code = code
+        self.calls = []
+
+    def __call__(self, cmd, env=None):
+        settings = None
+        if "--settings" in cmd:
+            with open(cmd[cmd.index("--settings") + 1], encoding="utf-8") as f:
+                settings = json.load(f)
+        self.calls.append({"cmd": list(cmd), "env": dict(env or {}), "settings": settings})
+        return types.SimpleNamespace(returncode=self.code)
+
+
+class LaunchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kindi-launch-test-")
+        self._old_cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+        os.environ["CLAUDE_CONFIG_DIR"] = self.tmp
+        self.server = K.Server("http://127.0.0.1:8093", "bonsai2-27b", 96000, models=["bonsai2-27b"])
+
+    def tearDown(self):
+        if self._old_cfg is None:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            os.environ["CLAUDE_CONFIG_DIR"] = self._old_cfg
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def probe(self, url, key_env=K.KEY_ENV, model=None):
+        s = K.Server(url, self.server.model, self.server.ctx, needs_key=self.server.needs_key,
+                     models=list(self.server.models))
+        if model:
+            s.model = model
+        return s
+
+    # ------------------------------------------------------------------ the environment for Claude Code
+
+    def test_settings_env_matches_kindi_connect(self):
+        env = launch.claude_settings_env(self.server, 8192)
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8093")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "kindi")      # placeholder, no account credentials
+        for k in MODEL_VARS:
+            self.assertEqual(env[k], "bonsai2-27b")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "96000")
+        self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")   # no background requests
+
+    def test_settings_env_with_server_key_has_no_placeholder_token(self):
+        self.server.needs_key = True
+        env = launch.claude_settings_env(self.server, 8192)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)               # Claude Code takes it from the environment
+
+    def test_child_env_sets_the_session_and_drops_the_anthropic_key(self):
+        base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x"}
+        env = launch.claude_env(self.server, 8192, base_env=base)
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8093")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "bonsai2-27b")
+        self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)                  # must not go to Kindi
+        self.assertEqual(base["ANTHROPIC_API_KEY"], "sk-ant-x")     # the parent environment is not changed
+        self.assertEqual(base, {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x"})
+
+    def test_child_env_with_server_key(self):
+        self.server.needs_key = True
+        env = launch.claude_env(self.server, 8192, base_env={"ANTHROPIC_AUTH_TOKEN": "secret"})
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "secret")
+        env = launch.claude_env(self.server, 8192, base_env={"KINDI_API_KEY": "from-key-env"})
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "from-key-env")
+        with self.assertRaises(K.ConnectError):
+            launch.claude_env(self.server, 8192, base_env={})
+
+    # ------------------------------------------------------------------ launch
+
+    def test_launch_spawns_claude_with_a_temporary_settings_file(self):
+        r = FakeRunner(code=7)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = launch.launch("claude", self.server, 8192, agent_args=["--resume", "abc"], exe=r"C:\fake\claude.exe",
+                               runner=r, has_flag=lambda f: True)
+        self.assertEqual(rc, 7)                                     # the agent's exit code
+        self.assertEqual(len(r.calls), 1)
+        c = r.calls[0]
+        self.assertEqual(c["cmd"][0], r"C:\fake\claude.exe")
+        self.assertEqual(c["cmd"][1], "--settings")
+        self.assertEqual(c["cmd"][3], "--exclude-dynamic-system-prompt-sections")   # stable prompt for the cache
+        self.assertEqual(c["cmd"][4:], ["--resume", "abc"])
+        self.assertEqual(c["settings"]["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8093")
+        self.assertEqual(c["settings"]["env"]["ANTHROPIC_MODEL"], "bonsai2-27b")
+        self.assertEqual(c["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8093")
+        self.assertEqual(c["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "96000")
+        self.assertEqual(c["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertFalse(os.path.exists(os.path.dirname(c["cmd"][2])))   # the temporary file is removed
+
+    def test_lean_removes_mcp_servers(self):
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            launch.launch("claude", self.server, 8192, agent_args=["--resume"], exe="claude", runner=r, lean=True,
+                          has_flag=lambda f: True)
+        cmd = r.calls[0]["cmd"]
+        self.assertEqual(cmd[3:8], ["--exclude-dynamic-system-prompt-sections", "--strict-mcp-config", "--mcp-config",
+                                    '{"mcpServers":{}}', "--resume"])
+        self.assertNotIn("--disable-slash-commands", cmd)
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            launch.launch("claude", self.server, 8192, agent_args=["--resume"], exe="claude", runner=r,
+                          has_flag=lambda f: True)
+        self.assertNotIn("--strict-mcp-config", r.calls[0]["cmd"])
+
+    def test_old_claude_code_without_the_flag_starts_without_it(self):
+        r = FakeRunner()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: False)
+        self.assertNotIn("--exclude-dynamic-system-prompt-sections", r.calls[0]["cmd"])
+        self.assertIn("does not accept --exclude-dynamic-system-prompt-sections", out.getvalue())
+
+    def test_launch_does_not_touch_the_agents_settings_file(self):
+        path = os.path.join(self.tmp, "settings.json")
+        original = json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://elsewhere:1"}, "apiKeyHelper": "echo k"})
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(original)
+        r = FakeRunner()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), original)                    # unchanged
+        self.assertIn("also sets env.ANTHROPIC_BASE_URL", out.getvalue())
+        self.assertIn("apiKeyHelper", out.getvalue())
+
+    def test_launch_dry_run_starts_nothing(self):
+        def boom(cmd, env=None):
+            raise AssertionError("dry run must not start %s" % cmd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("claude", self.server, 8192, exe="claude", dry_run=True, runner=boom,
+                               has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("http://127.0.0.1:8093/v1/messages", text)
+        self.assertIn("model bonsai2-27b, context 96000, output 8192", text)
+        self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1:8093", text)
+        self.assertIn("claude --settings <temporary settings file> --exclude-dynamic-system-prompt-sections", text)
+        self.assertIn("dry run", text)
+
+    def test_launch_rejects_agents_without_environment_settings(self):
+        with self.assertRaises(K.ConnectError):
+            launch.launch("codex", self.server, 8192, exe="claude", runner=FakeRunner())
+
+    # ------------------------------------------------------------------ the command line
+
+    def cli(self, argv, runner=None, which=lambda name: r"C:\fake\claude.exe"):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = launch.main(argv, {}, runner=runner or FakeRunner(), probe=self.probe, which=which,
+                             has_flag=lambda f: True)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_passes_options_to_claude_for_kindi(self):
+        r = FakeRunner()
+        rc, out, err = self.cli(["claude", "--model", "bonsai2-27b", "--ctx", "4096", "--output", "1024",
+                                 "--", "--resume", "abc"], r)
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls[0]["cmd"][4:], ["--resume", "abc"])
+        self.assertEqual(r.calls[0]["env"]["ANTHROPIC_MODEL"], "bonsai2-27b")
+        self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "4096")
+        self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1024")
+
+    def test_cli_output_limit_defaults_to_a_third_of_the_context_at_most_8192(self):
+        r = FakeRunner()
+        self.cli(["claude", "--ctx", "4096"], r)
+        self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1280")
+        r = FakeRunner()
+        self.cli(["claude"], r)
+        self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
+
+    def test_cli_unknown_agent(self):
+        rc, out, err = self.cli(["codex"])
+        self.assertEqual(rc, 2)
+        self.assertIn("kindi launch supports claude", err)
+
+    def test_cli_server_not_answering(self):
+        def down(url, key_env=K.KEY_ENV, model=None):
+            raise K.ConnectError("no server answers at %s" % url)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = launch.main(["claude"], {}, runner=FakeRunner(), probe=down, which=lambda name: "claude")
+        self.assertEqual(rc, 2)
+        self.assertIn("no server answers", err.getvalue())
+        self.assertIn("Start the server", err.getvalue())
+
+    def test_cli_claude_not_installed(self):
+        rc, out, err = self.cli(["claude"], which=lambda name: None)
+        self.assertEqual(rc, 2)
+        self.assertIn("not on PATH", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
