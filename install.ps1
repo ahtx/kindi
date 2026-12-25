@@ -186,7 +186,9 @@ function Stop-Guard([string]$d, [string[]]$OldDistro = @(), [string]$User = '') 
   # matching its own command.
   $cands = @(@($d) + @($OldDistro) | Where-Object { $_ } | Select-Object -Unique)
   foreach ($one in $cands) {
-    if (@(Get-GuardProcs $one).Count -eq 0) { continue }
+    # always pkill in the current distribution (an orphaned Linux guard has no Windows process to find); an old
+    # distribution is only touched when a guard process for it exists, so a stopped distro is never booted
+    if ($one -ne $d -and @(Get-GuardProcs $one).Count -eq 0) { continue }
     $lp = ''
     try { $lp = Invoke-Wsl @('-d', $one, '-u', 'root', '--exec', 'wslpath', '-a', (Join-Path $KHome 'kindi-guard.py')) -Capture } catch { }
     $lp = @("$lp" -split "`n" | Where-Object { $_.StartsWith('/') })[0]
@@ -1037,11 +1039,8 @@ def check(now, last_repair, repairs=None):
                         repairs.pop(name, None)     # same start still running: the loop is over
                         last_repair.pop(name, None)
                 elif st is None:
-                    entry["down"] = entry.get("down", 0) + 1
-                    if entry["down"] < 2:
-                        continue                    # one unavailable poll is not a confirmed Docker Desktop outage
-                    # Docker Desktop was unavailable for two polls in a row: a new missing-mount loop after
-                    # the restart must be repaired again
+                    # Docker Desktop is unavailable (inspect and docker version both fail): a new missing-mount
+                    # loop after the restart must be repaired again
                     repairs.pop(name, None)
                     last_repair.pop(name, None)
                 else:
@@ -1232,21 +1231,19 @@ function Add-WindowsItems($st) {
         # a guard from an earlier install (or one started by the Startup item after a reboot) keeps its old script
         # in memory or is not in state.json: stop it, wait for the lock to be released, then start the new guard
         Stop-Guard $Distro $oldGuardDistros "$($st.user)"
-        if (-not (Wait-GuardGone $Distro $oldGuardDistros)) {
-          Note "the Docker Desktop guard did not stop in time; keeping the running guard."
-          $live = @(Get-GuardProcs $Distro $oldGuardDistros) | Select-Object -First 1
-          if ($live) { Set-Prop $st 'guardPid' $live.ProcessId; $script:GuardInstalled = $true }
+        $gone = Wait-GuardGone $Distro $oldGuardDistros
+        if (-not $gone) { Note "the Docker Desktop guard did not stop in time; starting the new guard anyway." }
+        $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
+        if (-not $p.WaitForExit(1000)) {
+          Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro
+          if ($gone) { Set-Prop $st 'prevDistro' '' }
+          $script:GuardInstalled = $true
         } else {
-          $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
-          if (-not $p.WaitForExit(1000)) {
-            Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
+          $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
+          if ($live) {
+            Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro
+            if ($gone) { Set-Prop $st 'prevDistro' '' }
             $script:GuardInstalled = $true
-          } else {
-            $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
-            if ($live) {
-              Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
-              $script:GuardInstalled = $true
-            }
           }
         }
       } | Out-Null
@@ -1258,10 +1255,11 @@ function Add-WindowsItems($st) {
     # an earlier install used Docker Desktop and this one does not: remove its guard
     Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
       Stop-Guard $Distro $oldGuardDistros "$($st.user)"
-      if (-not (Wait-GuardGone $Distro $oldGuardDistros)) { Note "the Docker Desktop guard did not stop in time." }
-      Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
-      Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
-      Set-Prop $st 'guardPid' 0; Set-Prop $st 'guardDistro' ''; Set-Prop $st 'prevDistro' ''
+      if (Wait-GuardGone $Distro $oldGuardDistros) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
+        Set-Prop $st 'guardPid' 0; Set-Prop $st 'guardDistro' ''; Set-Prop $st 'prevDistro' ''
+      } else { Note "the Docker Desktop guard did not stop in time; its Startup item and state are kept." }
     } | Out-Null
   } elseif ($script:Mode -ne 'desktop') { Set-Prop $st 'prevDistro' '' }
 }
@@ -1274,7 +1272,7 @@ function Show-Done($st) {
   $sv = @(); if (-not ($DryRun -or $Check)) { $sv = @(Get-Servers $st) }
   foreach ($s in $sv) { Say "$($s.container)  http://localhost:$($s.port)/v1  $($s.model), $($s.ctx) tokens" }
   Say "Start menu > $AppName > $AppName Console: status, chat, logs and the API settings."
-  if ($script:Mode -eq 'desktop' -and $script:GuardInstalled) { Say "Docker Desktop guard: a hidden helper in '$Distro' runs from sign-in and re-mounts the data folder after a Docker Desktop restart (~/.kindi/kindi-guard.log holds its repairs)." }
+  if ($script:Mode -eq 'desktop' -and $script:GuardInstalled) { Say "Docker Desktop guard: a hidden helper in '$Distro' runs from sign-in and re-mounts the data folder after a Docker Desktop restart (~/.kindi/kindi-guard.log, or kindi-guard-<uid>.log in its temp folder, holds its repairs)." }
   if ($script:Bridge) { Say "Start menu > $AppName > Kindi Bridge: the agent workspace (or 'wsl -d $Distro -- bash -lc kindi-bridge')." }
   Say "OpenAI clients on Windows: OPENAI_BASE_URL=http://localhost:$(if ($sv.Count) { $sv[0].port } else { 8093 })/v1  OPENAI_API_KEY=none"
   Say "Linux shell: wsl -d $Distro      Run this installer again to upgrade or repair; Settings > Apps > $AppName to remove it."
@@ -1287,6 +1285,13 @@ function Remove-Kindi {
   Write-Host "$AppName for Windows: uninstall" -ForegroundColor White
   $names = @(Get-Distros)
   $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
+  if ($Purge) {
+    Act 'stop the Docker Desktop guard before purging ~/.kindi' {
+      # -Purge deletes ~/.kindi, including the guard's lock file: stop the guard before the lock is unlinked
+      Stop-Guard $d $oldGuardDistros "$($st.user)"
+      if (-not (Wait-GuardGone $d $oldGuardDistros)) { Note "the Docker Desktop guard did not stop in time." }
+    } | Out-Null
+  }
   if ($names -contains $d -and $st.user) {
     $ua = @('--uninstall'); if ($Purge) { $ua += '--purge' }; if ($Yes) { $ua += '--yes' }
     Act "install.sh $($ua -join ' ') in '$d' (removes the Kindi containers and image)" {

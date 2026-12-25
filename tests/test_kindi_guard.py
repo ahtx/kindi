@@ -154,13 +154,15 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertIn("function Stop-Guard", text)
         self.assertIn("'^python3[[:space:]]+' + [regex]::Escape($lp) + '$'", text)
-        self.assertIn("if (@(Get-GuardProcs $one).Count -eq 0) { continue }", text)   # no boot of a guardless distro
+        self.assertIn("if ($one -ne $d -and @(Get-GuardProcs $one).Count -eq 0) { continue }", text)  # no boot of a guardless old distro
         self.assertIn("function Wait-GuardGone", text)
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
         self.assertIn('Stop-Guard $Distro $oldGuardDistros "$($st.user)"', text)   # upgrade and switch away
         self.assertIn('Stop-Guard $d $oldGuardDistros "$($st.user)"', text)        # uninstall
         self.assertIn("Stop-Process -Id $old -Force -ErrorAction SilentlyContinue", text)
-        # the guard is stopped and its shortcut removed after install.sh, as before (a failed uninstall keeps it)
+        # -Purge stops the guard before install.sh deletes the lock file; the shortcut is removed after install.sh
+        self.assertLess(text.index("Act 'stop the Docker Desktop guard before purging ~/.kindi'"),
+                        text.index('Act "install.sh $($ua -join'))
         self.assertGreater(text.index("Act 'stop and remove the Docker Desktop guard'"),
                            text.index('Act "install.sh $($ua -join'))
 
@@ -586,11 +588,10 @@ class GuardTest(unittest.TestCase):
         last, repairs, t = self._give_up(d)
         d.states.pop("kindi")                                       # Docker Desktop is stopped (inspect fails)
         d.available = False
-        self.assertEqual(self.g.check(t + 1.0, last, repairs), [])  # one unavailable poll is not enough
-        self.assertEqual(self.g.check(t + 2.0, last, repairs), [])  # two in a row: outage confirmed, reset
+        self.assertEqual(self.g.check(t + 1.0, last, repairs), [])  # unavailable confirmed: reset
         d.available = True
         d.states["kindi"] = self.restarting                         # same id, missing-mount loop again
-        self.assertEqual(self.g.check(t + 3.0, last, repairs), ["kindi"])   # no old cooldown wait
+        self.assertEqual(self.g.check(t + 2.0, last, repairs), ["kindi"])   # no old cooldown wait
 
     def test_a_single_failed_inspect_does_not_reset_give_up(self):
         # Docker is up (docker version answers) but one inspect fails: this is not a Docker Desktop outage
