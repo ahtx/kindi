@@ -793,24 +793,30 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
+FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "kindi-guard.log")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-PROBE_LABEL = "kindi.guard.probe=1"
+PROBE_LABEL_KEY = "kindi.guard.probe"
+PROBE_LABEL_VALUE = "1"
+PROBE_LABEL = PROBE_LABEL_KEY + "=" + PROBE_LABEL_VALUE
 POLL_SECONDS = 15
 RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
-MAX_REPAIRS = 3             # repairs on one container that do not end the loop: then it is not a missing mount
+MAX_REPAIRS = 3             # repair attempts on one container that do not end the loop: then it is not a missing mount
 RUNNING_SECONDS = 60        # the container must be seen running this long before the repair count is reset
 
 
 def log(msg):
-    try:
-        path = os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.log")
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
-    except Exception:
-        pass
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    for path in (os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.log"), FALLBACK_LOG):
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
+            return
+        except Exception:
+            pass
 
 
 def _docker(args, timeout=120):
@@ -823,6 +829,13 @@ def _docker(args, timeout=120):
         return 1, ""
 
 
+def normalize_name(name):
+    """A docker container name: docker accepts one leading '/' and strips it (it never strips two)."""
+    if isinstance(name, str) and name.startswith("/"):
+        return name[1:]
+    return name
+
+
 def servers(path=None):
     """The servers that install.sh recorded in install.json, with safe container names only: a leading '/' that
     docker accepts is removed before the name is checked, and a name that is not a docker container name (an
@@ -831,11 +844,8 @@ def servers(path=None):
     try:
         with open(path or INSTALL_JSON, encoding="utf-8") as f:
             for s in json.load(f).get("servers", []):
-                c = s.get("container") if isinstance(s, dict) else None
-                if not isinstance(c, str):
-                    continue
-                c = c.lstrip("/")
-                if NAME_RE.fullmatch(c):
+                c = normalize_name(s.get("container")) if isinstance(s, dict) else None
+                if isinstance(c, str) and NAME_RE.fullmatch(c):
                     s = dict(s)
                     s["container"] = c
                     out.append(s)
@@ -887,6 +897,18 @@ def container_id(container):
     return out if code == 0 and out else None
 
 
+def container_created(container):
+    """The container's creation time, used to tell whether it was re-created while its id was unreadable."""
+    code, out = _docker(["inspect", "--format", "{{.Created}}", container], timeout=30)
+    return out if code == 0 and out else None
+
+
+def docker_available():
+    """True when the Docker daemon answers (docker version): an inspect failure while it does is transient."""
+    code, out = _docker(["version", "--format", "{{.Server.Version}}"], timeout=15)
+    return code == 0 and bool(out)
+
+
 def probe_name(container):
     """The throwaway container for this server: its own name, so two servers cannot remove each other's probe."""
     return "kindi-mount-warmup-" + container
@@ -900,33 +922,37 @@ def valid_image(image):
 
 def remove_probe(probe):
     """Remove a leftover throwaway container from an interrupted repair, but only one this guard labelled: a user's
-    container that happens to have the same name is left alone."""
-    code, out = _docker(["inspect", "--format", '{{index .Config.Labels "kindi.guard.probe"}}', probe], timeout=30)
-    if code == 0 and out == "1":
-        _docker(["rm", "-f", probe], timeout=30)
+    container that happens to have the same name is left alone. The id comes from the same inspect, so rm -f
+    cannot hit a container created under that name after the check."""
+    code, out = _docker(["inspect", "--format",
+                         '{{.Id}} {{index .Config.Labels "' + PROBE_LABEL_KEY + '"}}', probe], timeout=30)
+    parts = out.split(" ", 1)
+    if code == 0 and len(parts) == 2 and parts[0] and parts[1].strip() == PROBE_LABEL_VALUE:
+        _docker(["rm", "-f", parts[0]], timeout=30)
 
 
 def warm_mount(source, image, container):
     """Create a throwaway container with source:/data from inside this distribution. Docker Desktop's WSL
     integration mounts the folder again for this create; the mount stays after the container is removed."""
-    if not valid_image(image):
+    if not valid_image(image) or not isinstance(container, str) or not NAME_RE.fullmatch(container):
         return False
-    probe = probe_name(container)
-    remove_probe(probe)
-    code, out = _docker(["create", "--name", probe, "--label", PROBE_LABEL, "--entrypoint", "/bin/true",
-                         "-v", source + ":/data", "--", image, "true"], timeout=60)
-    if code != 0:
-        return False
-    if out:
-        _docker(["rm", "-f", out], timeout=30)      # remove the container this create made, by its id
-    else:
+    for probe in (probe_name(container), probe_name(container) + "-%d" % os.getpid()):
         remove_probe(probe)
-    return True
+        code, out = _docker(["create", "--name", probe, "--label", PROBE_LABEL, "--entrypoint", "/bin/true",
+                             "-v", source + ":/data", "--", image, "true"], timeout=60)
+        if code != 0:
+            continue                                # the name is taken by something that is not our probe: try another
+        if out and len(out.split()) == 1:
+            _docker(["rm", "-f", out], timeout=30)  # remove the container this create made, by its id
+        else:
+            remove_probe(probe)
+        return True
+    return False
 
 
 def repair(server):
     """Mount the server's data folder again and restart its container. True when the container was restarted."""
-    name = server.get("container")
+    name = normalize_name(server.get("container"))
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         return False
     src = data_mount(name)
@@ -942,15 +968,23 @@ def repair(server):
         log("%s: could not create the throwaway container with %s:/data" % (name, src))
         return False
     code, _ = _docker(["restart", name], timeout=300)
-    log("%s: mounted %s again, restarted the container (docker exit code %s)" % (name, src, code))
-    return code == 0
+    if code != 0:
+        log("%s: mounted %s again, but restarting the container failed (docker exit code %s)" % (name, src, code))
+        return False
+    log("%s: mounted %s again, restarted the container" % (name, src))
+    return True
+
+
+def _new_entry(cid, created=None):
+    return {"id": cid, "created": created, "repairs": 0, "completed": 0, "gave_up": False,
+            "running_since": None, "started_at": None}
 
 
 def check(now, last_repair, repairs=None):
     """One pass over the Kindi servers: repair each container that is in a crash loop, at most once every
-    RETRY_SECONDS and at most MAX_REPAIRS attempts while it keeps restarting. The count resets when the container
-    has been seen running for RUNNING_SECONDS, when it is not restarting (stopped, re-created, or Docker Desktop
-    was restarted), or when its id changes. Returns the containers repaired in this pass."""
+    RETRY_SECONDS and at most MAX_REPAIRS attempts while it keeps restarting. The count resets when the same
+    container start has been seen running for RUNNING_SECONDS, when the container is stopped or re-created, or
+    after a Docker Desktop restart; a reset also clears the cooldown so the new loop is repaired at once."""
     if repairs is None:
         repairs = {}
     repaired = []
@@ -958,46 +992,61 @@ def check(now, last_repair, repairs=None):
         name = s["container"]
         st = state_of(name)
         if not crash_looping(st):
+            if st is None and docker_available():
+                continue                            # one inspect failed while Docker is up: keep the count
             entry = repairs.get(name)
             if entry is not None:
                 if isinstance(st, dict) and st.get("Status") == "running" and not st.get("Restarting"):
-                    if entry.get("running_since") is None:
+                    started = st.get("StartedAt")
+                    if entry.get("running_since") is None or entry.get("started_at") != started:
                         entry["running_since"] = now
+                        entry["started_at"] = started
                     elif now - entry["running_since"] >= RUNNING_SECONDS:
-                        repairs.pop(name, None)     # the server has run: a later crash loop is repaired again
+                        repairs.pop(name, None)     # same start still running: the loop is over
                         last_repair.pop(name, None)
                 else:
-                    # stopped, created, or Docker Desktop unavailable: this loop is over (a missing-mount loop
-                    # after a Docker Desktop restart must be repaired again)
+                    # stopped, created, or Docker Desktop itself is unavailable: this loop is over (a new
+                    # missing-mount loop after a Docker Desktop restart must be repaired again)
                     repairs.pop(name, None)
                     last_repair.pop(name, None)
             continue
-        cid = container_id(name)
         entry = repairs.get(name)
+        if entry is not None:
+            entry["running_since"] = None
+            entry["started_at"] = None
+        cid = container_id(name)
         if entry is None:
-            entry = {"id": cid, "repairs": 0, "gave_up": False, "running_since": None}
+            entry = _new_entry(cid, container_created(name) if cid is None else None)
             repairs[name] = entry
         elif cid is not None:
-            entry["running_since"] = None
             if entry.get("id") is None:
-                entry["id"] = cid                   # the id was not readable before: keep the count
+                now_created = container_created(name)
+                if entry.get("created") and now_created == entry["created"]:
+                    entry["id"] = cid               # same container; the id was just unreadable before
+                else:
+                    entry = _new_entry(cid)         # re-created while the id was unreadable
+                    repairs[name] = entry
+                    last_repair.pop(name, None)
             elif entry["id"] != cid:
-                entry = {"id": cid, "repairs": 0, "gave_up": False, "running_since": None}
-                repairs[name] = entry               # re-created: a new container starts with a fresh count
-                last_repair.pop(name, None)         # and does not wait for the old container's cooldown
-        else:
-            entry["running_since"] = None
+                entry = _new_entry(cid)             # re-created: a fresh count, no old cooldown wait
+                repairs[name] = entry
+                last_repair.pop(name, None)
         if now - last_repair.get(name, 0.0) < RETRY_SECONDS:
             continue
         if entry["repairs"] >= MAX_REPAIRS:
             if not entry["gave_up"]:
                 entry["gave_up"] = True
-                log("%s: still restarting after %d repairs: not a missing mount; see 'docker logs %s'"
-                    % (name, MAX_REPAIRS, name))
+                if entry["completed"] >= MAX_REPAIRS:
+                    log("%s: still restarting after %d repairs: not a missing mount; see 'docker logs %s'"
+                        % (name, MAX_REPAIRS, name))
+                else:
+                    log("%s: still restarting after %d repair attempts (%d completed): see 'docker logs %s'"
+                        % (name, MAX_REPAIRS, entry["completed"], name))
             continue
         last_repair[name] = now
         entry["repairs"] += 1                       # a repair that fails counts too: do not retry forever
         if repair(s):
+            entry["completed"] += 1
             repaired.append(name)
     return repaired
 
@@ -1005,7 +1054,8 @@ def check(now, last_repair, repairs=None):
 def acquire_lock(path=None):
     """Take an exclusive, non-blocking lock so only one guard runs (the Startup item and an installer run must not
     both guard). Returns the open lock file (kept open while the guard runs), or None when another guard holds it.
-    Raises OSError when the lock file cannot be opened or locked for a reason other than another guard."""
+    Raises OSError when the lock file cannot be opened or locked for a reason other than another guard, and
+    ImportError when this Python has no fcntl."""
     if path is None:
         path = os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.lock")
     import fcntl
@@ -1014,7 +1064,7 @@ def acquire_lock(path=None):
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
         f.close()
-        if isinstance(e, BlockingIOError) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
             return None
         raise
     return f
@@ -1026,10 +1076,11 @@ def main():
     while lock is None:
         try:
             lock = acquire_lock()
-            last_error = None
-        except Exception as e:
-            # the lock file cannot be used (for example ~/.kindi is not writable yet): log it and retry,
-            # instead of silently disabling the guard
+        except ImportError as e:
+            log("cannot take the guard lock: %s" % e)
+            return                  # this Python has no fcntl (the guard runs in Linux): fail fast
+        except OSError as e:
+            # the lock file cannot be used (for example ~/.kindi is not writable yet): log it and retry
             if str(e) != last_error:
                 log("cannot take the guard lock: %s" % e)
                 last_error = str(e)

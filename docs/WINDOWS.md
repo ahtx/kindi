@@ -82,7 +82,7 @@ stopped with `docker stop` is left alone. After a Docker Desktop restart, Docker
 before it has mounted the data folder of the `Kindi` distribution: `/data` is empty, the server cannot write its state
 and exits, and Docker restarts it in a loop. The guard creates a throwaway container with the same `/data` mount from
 inside the distribution (which makes Docker Desktop mount the folder again) and restarts the server. If a container is
-still restarting after 3 repair attempts, the guard stops trying (the log says it is not a missing-mount problem and
+still restarting after 3 repair attempts, the guard stops trying (the log says whether the repairs completed and
 points to `docker logs <container>`). It tries again after the container has been running for a minute, was stopped,
 re-created or restarted by Docker Desktop. Only one guard runs at a time; uninstalling or switching to Docker Engine
 stops it. Its repairs are in `~/.kindi/kindi-guard.log` in the `Kindi` distribution.
