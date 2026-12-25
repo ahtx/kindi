@@ -34,7 +34,7 @@ kernels not listed above) was written for this engine. AI assistance is disclose
 
 ## AI assistance
 
-Developed by dynovo.ai using Oh-My-Pi as the agent harness, with GLM-5.3, GLM-5.3-Flash, DeepSeek V4.1 and Claude Code (Anthropic Claude models); the AI tools wrote most of the code, tests and docs, directed and reviewed by the author.
+Contributed by Alex <alex@dynovo.ai>. AI tools wrote most of the code, tests and docs, directed by the contributor: Claude Code (Claude Sonnet, Opus and Fable models) and, through the Oh-My-Pi agent harness, GLM-5.3, GLM-5.3-Flash, GLM-5.4, GLM-4.7-Flash, GPT-6 Luna, DeepSeek V4.1 and other hosted models (session logs name `hy4-flash-free`, `hungerg-free` and a router alias, `agent-default`, whose model was not recorded).
 
 ## History of loader.py and ggml.py
 
