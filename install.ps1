@@ -902,7 +902,31 @@ def check(now, last_repair):
     return repaired
 
 
+def acquire_lock(path=None):
+    """Take an exclusive, non-blocking lock so only one guard runs (the Startup item and an installer run must not
+    both guard). Returns the open lock file (kept open while the guard runs), or None when another guard holds it."""
+    if path is None:
+        path = os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.lock")
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        f = open(path, "a+")
+    except Exception:
+        return None
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        f.close()
+        return None
+    return f
+
+
 def main():
+    lock = acquire_lock()
+    if lock is None:
+        return                  # another guard is already running
     last_repair = {}
     while True:
         try:
@@ -992,15 +1016,19 @@ function Add-WindowsItems($st) {
       Act "keep the servers working after a Docker Desktop restart: a hidden guard at sign-in ($startup), started now" {
         $sh = New-Object -ComObject WScript.Shell
         $l = $sh.CreateShortcut($startup); $l.TargetPath = $conhost; $l.Arguments = $ga; $l.WindowStyle = 7; $l.Description = "Re-mounts the $AppName data folder when Docker Desktop restarts"; $l.Save()
-        $old = [int]$st.guardPid
-        $alive = $false
-        if ($old -gt 0) { $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue; $alive = ($pr -and $pr.CommandLine -match [regex]::Escape('kindi-guard.py')) }
-        if (-not $alive) { $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru; Set-Prop $st 'guardPid' $p.Id }
+        # a guard started by the Startup item after a reboot is not in state.json: find it by its command line
+        $running = @(Get-GuardProcs $Distro)
+        if ($running.Count -eq 0) {
+          $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru; Set-Prop $st 'guardPid' $p.Id
+        } else {
+          $con = @($running | Where-Object { $_.Name -eq 'conhost.exe' }) | Select-Object -First 1
+          if ($con) { Set-Prop $st 'guardPid' $con.ProcessId }
+        }
       } | Out-Null
     }
   }
   $gstartup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
-  if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0))) {
+  if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0) -or (@(Get-GuardProcs $Distro).Count -gt 0))) {
     # an earlier install used Docker Desktop and this one does not: remove its guard
     Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
       Stop-Guard $Distro $st.user

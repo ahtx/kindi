@@ -126,6 +126,62 @@ class GuardTest(unittest.TestCase):
         self.assertIn("Stop-Guard $Distro $st.user", text)   # switch away from Docker Desktop
         self.assertIn("Stop-Guard $d $st.user", text)        # uninstall
 
+    def test_install_ps1_finds_a_running_guard_by_its_command_line(self):
+        # after a reboot the Startup item starts a guard whose PID is not guardPid in state.json: find it by its
+        # command line (kindi-guard.py with -d <distro>) so a re-run does not start a second guard and removal stops it
+        with open(INSTALL_PS1, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("function Get-GuardProcs", text)
+        self.assertGreaterEqual(text.count("Get-GuardProcs $Distro"), 2)
+        self.assertNotIn("[regex]::Escape('kindi-guard.py')", text)   # guardPid alone is stale after a reboot
+
+    # ------------------------------------------------------------------ one guard at a time
+
+    def test_only_one_guard_runs_at_a_time(self):
+        # the Startup item and an installer run must not both guard; an exclusive non-blocking flock decides
+        import sys
+        first = None
+        calls = []
+        fake = types.ModuleType("fcntl")
+        fake.LOCK_EX = 2
+        fake.LOCK_NB = 4
+        def flock(fd, op):
+            calls.append(op)
+            if len(calls) > 1:
+                raise OSError("another guard holds the lock")
+        fake.flock = flock
+        old = sys.modules.get("fcntl")
+        sys.modules["fcntl"] = fake
+        try:
+            first = self.g.acquire_lock()
+            self.assertIsNotNone(first)
+            self.assertIsNone(self.g.acquire_lock())
+        finally:
+            if old is None:
+                del sys.modules["fcntl"]
+            else:
+                sys.modules["fcntl"] = old
+            if first is not None:
+                first.close()
+        self.assertEqual(calls, [fake.LOCK_EX | fake.LOCK_NB] * 2)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "kindi-guard.lock")))
+
+    def test_main_exits_when_another_guard_holds_the_lock(self):
+        called = []
+        self.g.acquire_lock = lambda: None
+        self.g.check = lambda *a: called.append(a)
+        def stop(_):
+            raise KeyboardInterrupt()
+        old_sleep = self.g.time.sleep
+        self.g.time.sleep = stop
+        try:
+            self.g.main()
+        except KeyboardInterrupt:
+            pass    # before the fix main entered its loop instead of exiting
+        finally:
+            self.g.time.sleep = old_sleep
+        self.assertEqual(called, [])
+
     # ------------------------------------------------------------------ install.json
 
     def test_servers_read_install_json(self):
