@@ -14,7 +14,8 @@ What it does, in order (every step prints what it is about to do and why):
      distribution) and the NVIDIA container toolkit; checks that the GPU reaches WSL;
   5. runs the Linux installer (install.sh) inside it: models, checks, the server;
   6. checks that the server answers on this PC at http://localhost:8093, and adds the Start-menu items
-     (Kindi Console, Kindi Shell, Uninstall Kindi), a desktop shortcut and an entry in Settings > Apps.
+     (Kindi Console, Kindi Shell, Uninstall Kindi), a desktop shortcut, an entry in Settings > Apps and a helper
+     that keeps the servers running (the Docker Desktop guard, or the WSL keep-alive for Docker Engine).
 Run it again to upgrade or repair. It never asks for or stores a password or a key.
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only.
 #>
@@ -97,7 +98,7 @@ function Save-State($s) {
 }
 function Get-State {
   if (Test-Path $StateFile) { try { return (Get-Content $StateFile -Raw | ConvertFrom-Json) } catch { } }
-  return [pscustomobject]@{ distro = $Distro; createdDistro = $false; dockerMode = ''; user = ''; keepAlivePid = 0 }
+  return [pscustomobject]@{ distro = $Distro; createdDistro = $false; dockerMode = ''; user = ''; keepAlivePid = 0; guardPid = 0 }
 }
 function Set-Prop($o, [string]$n, $v) {
   if ($o.PSObject.Properties[$n]) { $o.$n = $v } else { $o | Add-Member -NotePropertyName $n -NotePropertyValue $v }
@@ -737,8 +738,168 @@ while ($true) {
 }
 '@
 
+# The Docker Desktop guard, run by python3 inside the Kindi distribution. Docker Desktop mounts a folder of the
+# distribution into its engine only on demand: when a docker command run inside the distribution creates a container
+# with that folder as a bind mount. After a Docker Desktop restart its engine starts the Kindi containers again
+# (--restart unless-stopped) without that mount, so /data is empty, the server cannot write its state and exits, and
+# Docker restarts it in a loop until someone runs a docker command inside the distribution. This guard does that:
+# when a server crash-loops, it creates a throwaway container with the same /data mount and restarts the server.
+$GuardScript = @'
+#!/usr/bin/env python3
+"""Kindi Docker Desktop guard, run inside the Kindi WSL distribution (install.ps1 starts it hidden at sign-in).
+
+Docker Desktop mounts a folder of this distribution into its engine on demand: when a docker command run inside the
+distribution creates a container with that folder as a bind mount. When Docker Desktop restarts, the engine starts
+the Kindi containers again (--restart unless-stopped) without that mount: /data is an empty folder, the server
+cannot write its state there and exits, and Docker restarts it in a loop (port 8093 does not answer).
+
+This guard checks the Kindi containers every POLL_SECONDS. When one is in that restart loop, it creates a throwaway
+container here with the same /data mount, which makes Docker Desktop mount the folder again, and restarts the server.
+"""
+import json
+import os
+import subprocess
+import time
+
+INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
+PROBE = "kindi-mount-warmup"
+POLL_SECONDS = 15
+RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
+
+
+def log(msg):
+    try:
+        path = os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _docker(args, timeout=120):
+    """Run the docker CLI of this distribution (Docker Desktop's WSL integration): (exit code, stdout)."""
+    try:
+        p = subprocess.run(["docker"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True, timeout=timeout)
+        return p.returncode, (p.stdout or "").strip()
+    except Exception:
+        return 1, ""
+
+
+def servers(path=None):
+    """The servers that install.sh recorded in install.json."""
+    out = []
+    try:
+        with open(path or INSTALL_JSON, encoding="utf-8") as f:
+            for s in json.load(f).get("servers", []):
+                if isinstance(s, dict) and s.get("container"):
+                    out.append(s)
+    except Exception:
+        pass
+    return out
+
+
+def state_of(container):
+    """The State of the container (docker inspect), or None when Docker does not answer (Docker Desktop stopped)."""
+    code, out = _docker(["inspect", "--format", "{{json .State}}", container], timeout=30)
+    if code != 0 or not out:
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def crash_looping(state):
+    """True when Docker restarts a container that ended with an error (a crash loop). False while the server starts
+    or loads the model, and after a stop (docker stop: exit code 0)."""
+    if not isinstance(state, dict):
+        return False
+    if state.get("Restarting"):
+        return True
+    try:
+        return state.get("Status") == "exited" and int(state.get("ExitCode") or 0) != 0
+    except Exception:
+        return False
+
+
+def data_mount(container):
+    """The folder of this distribution that the container mounts at /data."""
+    code, out = _docker(["inspect", "--format",
+                         '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}', container],
+                        timeout=30)
+    return out if code == 0 and out else None
+
+
+def container_image(container):
+    """The image id of the container, for the throwaway container when the image tag that install.json recorded
+    is gone."""
+    code, out = _docker(["inspect", "--format", "{{.Image}}", container], timeout=30)
+    return out if code == 0 and out else None
+
+
+def warm_mount(source, image):
+    """Create a throwaway container with source:/data from inside this distribution. Docker Desktop's WSL
+    integration mounts the folder again for this create; the mount stays after the container is removed."""
+    _docker(["rm", "-f", PROBE], timeout=30)
+    code, _ = _docker(["create", "--name", PROBE, "--entrypoint", "/bin/true", "-v", source + ":/data", image, "true"],
+                      timeout=60)
+    _docker(["rm", "-f", PROBE], timeout=30)
+    return code == 0
+
+
+def repair(server):
+    """Mount the server's data folder again and restart its container. True when the container was restarted."""
+    name = server["container"]
+    src = data_mount(name)
+    if not src:
+        return False
+    image = server.get("image")
+    warmed = bool(image) and warm_mount(src, image)
+    if not warmed:
+        other = container_image(name)
+        if other and other != image:
+            warmed = warm_mount(src, other)
+    if not warmed:
+        log("%s: could not create the throwaway container with %s:/data" % (name, src))
+        return False
+    code, _ = _docker(["restart", name], timeout=300)
+    log("%s: mounted %s again, restarted the container (docker exit code %s)" % (name, src, code))
+    return code == 0
+
+
+def check(now, last_repair):
+    """One pass over the Kindi servers: repair each container that is in a crash loop, at most once every
+    RETRY_SECONDS. Returns the containers repaired in this pass."""
+    repaired = []
+    for s in servers():
+        name = s["container"]
+        if not crash_looping(state_of(name)):
+            continue
+        if now - last_repair.get(name, 0.0) < RETRY_SECONDS:
+            continue
+        last_repair[name] = now
+        if repair(s):
+            repaired.append(name)
+    return repaired
+
+
+def main():
+    last_repair = {}
+    while True:
+        try:
+            check(time.time(), last_repair)
+        except Exception:
+            pass
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
+'@
+
 function Add-WindowsItems($st) {
-  Step 'Add Kindi to Windows' 'Start-menu items, a desktop shortcut, the Settings > Apps entry, and a task that keeps WSL2 running for the server.'
+  Step 'Add Kindi to Windows' 'Start-menu items, a desktop shortcut, the Settings > Apps entry, and a helper that keeps the servers running.'
   Act "save the installer and the console in $KHome" {
     Save-Self | Out-Null
     $c = $ConsoleScript.Replace('__DISTRO__', $Distro).Replace('__USER__', $st.user).Replace('__APP__', $AppName)
@@ -786,6 +947,53 @@ function Add-WindowsItems($st) {
       if ($old -gt 0) { $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue; $alive = ($pr -and $pr.CommandLine -match [regex]::Escape("-d $Distro --exec /bin/sleep infinity")) }
       if (-not $alive) { $p = Start-Process -FilePath $conhost -ArgumentList $ka -WindowStyle Hidden -PassThru; Set-Prop $st 'keepAlivePid' $p.Id }
     } | Out-Null
+  } elseif ($script:Mode -eq 'desktop') {
+    # Docker Desktop starts the Kindi containers again when it restarts, but it mounts the data folder of this WSL
+    # distribution only on demand: when a docker command run inside the distribution creates a container with that
+    # mount. Without the mount /data is empty, the server cannot write its state there and exits, and Docker restarts
+    # it in a loop. This guard runs inside the distribution from sign-in: when a server crash-loops it creates a
+    # throwaway container with the same /data mount here (Docker Desktop mounts the folder again), then restarts the
+    # server.
+    $guard = Join-Path $KHome 'kindi-guard.py'
+    $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
+    Act "save the Docker Desktop guard in $KHome" {
+      [IO.File]::WriteAllText($guard, ($GuardScript -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+    } | Out-Null
+    $lp = ''; $have = $true
+    if (-not ($DryRun -or $Check)) {
+      $lp = Invoke-Wsl @('-d', $Distro, '-u', 'root', '--exec', 'wslpath', '-a', $guard) -Capture
+      $lp = @($lp -split "`n" | Where-Object { $_.StartsWith('/') })[0]
+      Invoke-Wsl @('-d', $Distro, '-u', $st.user, '--exec', 'python3', '--version') -Capture | Out-Null
+      $have = ($lp -and $script:WslCode -eq 0)
+    }
+    if (-not $have) {
+      Note "the Docker Desktop guard needs python3 in '$Distro' and the Windows drive mounted there (automount in /etc/wsl.conf): not installed. If a server stops in a restart loop after a Docker Desktop restart, re-run this installer, or run 'wsl -d $Distro -- docker run --rm --entrypoint /bin/true -v ~/.kindi:/data <image> true' and then 'wsl -d $Distro -- docker restart <container>'."
+    } else {
+      $conhost = Join-Path $env:WINDIR 'System32\conhost.exe'
+      $ga = "--headless `"$WslExe`" -d `"$Distro`" -u `"$($st.user)`" --exec python3 `"$lp`""
+      Act "keep the servers working after a Docker Desktop restart: a hidden guard at sign-in ($startup), started now" {
+        $sh = New-Object -ComObject WScript.Shell
+        $l = $sh.CreateShortcut($startup); $l.TargetPath = $conhost; $l.Arguments = $ga; $l.WindowStyle = 7; $l.Description = "Re-mounts the $AppName data folder when Docker Desktop restarts"; $l.Save()
+        $old = [int]$st.guardPid
+        $alive = $false
+        if ($old -gt 0) { $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue; $alive = ($pr -and $pr.CommandLine -match [regex]::Escape('kindi-guard.py')) }
+        if (-not $alive) { $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru; Set-Prop $st 'guardPid' $p.Id }
+      } | Out-Null
+    }
+  }
+  $gstartup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
+  if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0))) {
+    # an earlier install used Docker Desktop and this one does not: remove its guard
+    Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
+      $old = [int]$st.guardPid
+      if ($old -gt 0) {
+        $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
+        if ($pr -and $pr.CommandLine -match [regex]::Escape('kindi-guard.py')) { Stop-Process -Id $old -Force }
+      }
+      Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
+      Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
+      Set-Prop $st 'guardPid' 0
+    } | Out-Null
   }
 }
 
@@ -797,6 +1005,7 @@ function Show-Done($st) {
   $sv = @(); if (-not ($DryRun -or $Check)) { $sv = @(Get-Servers $st) }
   foreach ($s in $sv) { Say "$($s.container)  http://localhost:$($s.port)/v1  $($s.model), $($s.ctx) tokens" }
   Say "Start menu > $AppName > $AppName Console: status, chat, logs and the API settings."
+  if ($script:Mode -eq 'desktop') { Say "Docker Desktop guard: a hidden helper in '$Distro' runs from sign-in and re-mounts the data folder after a Docker Desktop restart (~/.kindi/kindi-guard.log holds its repairs)." }
   if ($script:Bridge) { Say "Start menu > $AppName > Kindi Bridge: the agent workspace (or 'wsl -d $Distro -- bash -lc kindi-bridge')." }
   Say "OpenAI clients on Windows: OPENAI_BASE_URL=http://localhost:$(if ($sv.Count) { $sv[0].port } else { 8093 })/v1  OPENAI_API_KEY=none"
   Say "Linux shell: wsl -d $Distro      Run this installer again to upgrade or repair; Settings > Apps > $AppName to remove it."
@@ -820,6 +1029,15 @@ function Remove-Kindi {
     if ($old -gt 0) {
       $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
       if ($pr -and $pr.CommandLine -match [regex]::Escape("-d $d --exec /bin/sleep infinity")) { Stop-Process -Id $old -Force }
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $startup
+  } | Out-Null
+  $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
+  Act 'stop and remove the Docker Desktop guard' {
+    $old = [int]$st.guardPid
+    if ($old -gt 0) {
+      $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
+      if ($pr -and $pr.CommandLine -match [regex]::Escape('kindi-guard.py')) { Stop-Process -Id $old -Force }
     }
     Remove-Item -Force -ErrorAction SilentlyContinue $startup
   } | Out-Null

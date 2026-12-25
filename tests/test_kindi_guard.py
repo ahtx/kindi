@@ -1,0 +1,229 @@
+"""Unit tests for the Docker Desktop guard that install.ps1 installs on Windows.
+
+The guard is the Python script embedded in install.ps1 as $GuardScript. It runs inside the Kindi WSL distribution
+and repairs a Kindi container that is in a Docker restart loop after a Docker Desktop restart (the data folder is
+not mounted, /data is empty, the server exits). These tests read the script out of install.ps1 (so a change to the
+embedded script is tested too), run it in a module namespace and replace its docker runner (_docker) with a fake.
+
+Run with `python tests/test_kindi_guard.py` (standard library only), or with pytest.
+"""
+import json
+import os
+import re
+import shutil
+import tempfile
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+INSTALL_PS1 = os.path.join(os.path.dirname(HERE), "install.ps1")
+MOUNT_FMT = '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
+
+
+def guard_source():
+    with open(INSTALL_PS1, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r"\$GuardScript = @'\r?\n(.*?)\r?\n'@", text, re.S)
+    if not m:
+        raise AssertionError("install.ps1 has no $GuardScript here-string")
+    return m.group(1).replace("\r\n", "\n")
+
+
+def load_guard():
+    mod = types.ModuleType("kindi_guard")
+    mod.__dict__["__name__"] = "kindi_guard"     # do not run main() at import
+    exec(compile(guard_source(), "kindi-guard.py", "exec"), mod.__dict__)
+    return mod
+
+
+class FakeDocker(object):
+    """Stands in for the guard's _docker(): answers `docker inspect` from tables and records every call."""
+
+    def __init__(self, states=None, mounts=None, images=None, fail_create=None):
+        self.states = states or {}
+        self.mounts = mounts or {}
+        self.images = images or {}
+        self.fail_create = set(fail_create or ())
+        self.restart_code = 0
+        self.calls = []
+
+    def __call__(self, args, timeout=120):
+        args = list(args)
+        self.calls.append(args)
+        cmd = args[0]
+        if cmd == "inspect":
+            fmt, name = args[2], args[3]
+            if fmt == "{{json .State}}":
+                return (0, json.dumps(self.states[name])) if name in self.states else (1, "")
+            if fmt == MOUNT_FMT:
+                return (0, self.mounts[name]) if self.mounts.get(name) else (1, "")
+            if fmt == "{{.Image}}":
+                return (0, self.images[name]) if self.images.get(name) else (1, "")
+            raise AssertionError("unexpected docker inspect format: %s" % fmt)
+        if cmd == "create":
+            image = args[args.index("-v") + 2]
+            return (1 if image in self.fail_create else 0, "")
+        if cmd == "rm":
+            return (0, "")
+        if cmd == "restart":
+            return (self.restart_code, "")
+        raise AssertionError("unexpected docker command: %s" % cmd)
+
+    def names(self):
+        return [c[0] for c in self.calls]
+
+    def calls_of(self, cmd):
+        return [c for c in self.calls if c[0] == cmd]
+
+
+class GuardTest(unittest.TestCase):
+    def setUp(self):
+        self.g = load_guard()
+        self.tmp = tempfile.mkdtemp(prefix="kindi-guard-test-")
+        self.install_json = os.path.join(self.tmp, "install.json")
+        self.g.INSTALL_JSON = self.install_json
+        self.write_servers([{"container": "kindi", "image": "kindi:1.2.2", "port": 8093}])
+        self.running = {"Status": "running", "Running": True, "Restarting": False, "ExitCode": 0}
+        self.restarting = {"Status": "restarting", "Running": True, "Restarting": True, "ExitCode": 1}
+        self.exited = {"Status": "exited", "Running": False, "Restarting": False, "ExitCode": 1}
+        self.stopped = {"Status": "exited", "Running": False, "Restarting": False, "ExitCode": 0}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_servers(self, servers):
+        with open(self.install_json, "w", encoding="utf-8") as f:
+            json.dump({"version": "1.2.2", "servers": servers}, f)
+
+    def docker(self, states=None, mounts=None, images=None, fail_create=None):
+        d = FakeDocker(states, {"kindi": "/home/darel/.kindi"} if mounts is None else mounts, images, fail_create)
+        self.g._docker = d
+        return d
+
+    # ------------------------------------------------------------------ the script and its wiring
+
+    def test_guard_script_is_embedded_in_install_ps1(self):
+        src = guard_source()
+        for name in ("servers", "state_of", "crash_looping", "data_mount", "warm_mount", "repair", "check", "main"):
+            self.assertIn("def %s(" % name, src)
+
+    def test_install_ps1_wires_the_guard(self):
+        with open(INSTALL_PS1, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("kindi-guard.py", text)
+        self.assertIn("$AppName Docker Desktop guard.lnk", text)
+        self.assertIn("--exec python3", text)
+
+    # ------------------------------------------------------------------ install.json
+
+    def test_servers_read_install_json(self):
+        self.write_servers([{"container": "kindi", "image": "kindi:1.2.2", "port": 8093},
+                            {"container": "kindi-2", "image": "kindi:1.2.2", "port": 8094},
+                            {"image": "no container name"}])
+        self.assertEqual([s["container"] for s in self.g.servers()], ["kindi", "kindi-2"])
+
+    def test_servers_without_install_json_is_empty(self):
+        os.remove(self.install_json)
+        self.assertEqual(self.g.servers(), [])
+        with open(self.install_json, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertEqual(self.g.servers(), [])
+
+    # ------------------------------------------------------------------ crash-loop detection
+
+    def test_crash_looping(self):
+        self.assertTrue(self.g.crash_looping(self.restarting))
+        self.assertTrue(self.g.crash_looping(self.exited))
+        self.assertFalse(self.g.crash_looping(self.running))    # starting or loading the model
+        self.assertFalse(self.g.crash_looping(self.stopped))    # docker stop: not started again
+        self.assertFalse(self.g.crash_looping(None))            # Docker Desktop is not running
+        self.assertFalse(self.g.crash_looping({}))
+
+    # ------------------------------------------------------------------ repair
+
+    def test_repair_recreates_mount_and_restarts(self):
+        d = self.docker(states={"kindi": self.restarting})
+        self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
+        self.assertEqual(d.calls[0], ["inspect", "--format", MOUNT_FMT, "kindi"])
+        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup", "--entrypoint", "/bin/true",
+                                                  "-v", "/home/darel/.kindi:/data", "kindi:1.2.2", "true"]])
+        # the throwaway container is removed before the create and after it; the real container is restarted last
+        self.assertEqual([c[-1] for c in d.calls_of("rm")], ["kindi-mount-warmup", "kindi-mount-warmup"])
+        self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
+        self.assertEqual(d.names(), ["inspect", "rm", "create", "rm", "restart"])
+
+    def test_repair_falls_back_to_the_container_image(self):
+        # the image tag in install.json was removed, but the image the container runs still exists
+        d = self.docker(states={"kindi": self.exited}, images={"kindi": "sha256:abc123"}, fail_create={"kindi:1.2.2"})
+        self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
+        imgs = [c[c.index("-v") + 2] for c in d.calls_of("create")]
+        self.assertEqual(imgs, ["kindi:1.2.2", "sha256:abc123"])
+        self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
+
+    def test_repair_uses_the_container_image_when_install_json_has_none(self):
+        d = self.docker(states={"kindi": self.restarting}, images={"kindi": "sha256:abc123"})
+        self.assertTrue(self.g.repair({"container": "kindi"}))
+        creates = d.calls_of("create")
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][creates[0].index("-v") + 2], "sha256:abc123")
+
+    def test_repair_does_nothing_without_a_data_mount(self):
+        d = self.docker(states={"kindi": self.restarting}, mounts={})
+        self.assertFalse(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
+        self.assertEqual(d.names(), ["inspect"])
+
+    def test_repair_does_not_restart_when_the_mount_cannot_be_warmed(self):
+        d = self.docker(states={"kindi": self.restarting}, fail_create={"kindi:1.2.2"})
+        self.assertFalse(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
+        self.assertEqual(d.calls_of("restart"), [])
+
+    def test_repair_writes_the_guard_log(self):
+        self.docker(states={"kindi": self.restarting})
+        self.g.repair({"container": "kindi", "image": "kindi:1.2.2"})
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("kindi:", text)
+        self.assertIn("/home/darel/.kindi", text)
+
+    # ------------------------------------------------------------------ one pass (check)
+
+    def test_check_repairs_only_crash_looping_servers(self):
+        self.write_servers([{"container": "kindi", "image": "kindi:1.2.2"},
+                            {"container": "kindi-2", "image": "kindi:1.2.2"}])
+        d = self.docker(states={"kindi": self.restarting, "kindi-2": self.running},
+                        mounts={"kindi": "/home/darel/.kindi", "kindi-2": "/home/darel/.kindi"})
+        self.assertEqual(self.g.check(1000.0, {}), ["kindi"])
+        self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
+
+    def test_check_skips_a_server_that_loads_or_was_stopped(self):
+        d = self.docker(states={"kindi": self.running})
+        self.assertEqual(self.g.check(1000.0, {}), [])
+        d = self.docker(states={"kindi": self.stopped})
+        self.assertEqual(self.g.check(1000.0, {}), [])
+        self.assertEqual(d.names(), ["inspect"])    # no throwaway container and no restart
+
+    def test_check_does_nothing_when_docker_desktop_is_stopped(self):
+        d = self.docker(states={})                  # docker inspect fails
+        self.assertEqual(self.g.check(1000.0, {}), [])
+        self.assertEqual(d.names(), ["inspect"])
+
+    def test_check_respects_the_retry_cooldown(self):
+        d = self.docker(states={"kindi": self.restarting})
+        last = {}
+        self.assertEqual(self.g.check(1000.0, last), ["kindi"])
+        self.assertEqual(last, {"kindi": 1000.0})
+        d.calls[:] = []
+        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS - 1, last), [])
+        self.assertEqual(d.names(), ["inspect"])    # the state is checked, nothing is created or restarted
+        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS, last), ["kindi"])
+
+    def test_check_remembers_a_failed_repair(self):
+        d = self.docker(states={"kindi": self.restarting})
+        d.restart_code = 1
+        last = {}
+        self.assertEqual(self.g.check(1000.0, last), [])
+        self.assertEqual(last, {"kindi": 1000.0})
+
+
+if __name__ == "__main__":
+    unittest.main()
