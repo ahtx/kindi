@@ -73,7 +73,8 @@ class HostCap:
         budget = max(0, (self.cap_mb << 20) - ring_bytes)
         # hottest first: routing profile counts (the same profile that places the card tier)
         counts = np.zeros((ns, 128))
-        pf = os.environ.get("INK2_EXPERT_PROFILE", "")
+        from .moe import profile_path
+        pf = profile_path()
         if os.path.exists(pf):
             c = np.load(pf)["counts"]
             counts[:min(ns, c.shape[0]), :min(128, c.shape[1])] = c[:ns, :128]
@@ -276,6 +277,16 @@ class HostCap:
         except Exception:
             self.err = traceback.format_exc()
             traceback.print_exc()
+
+    def recover(self):
+        """forget the error and every expert whose read failed: the next pick reads it again"""
+        with self.lock:
+            self.err = None
+            for key, ent in list(self.key_ent.items()):
+                if any(f.done() and f.exception() is not None for f in self.ent_fut[ent] or ()):
+                    self.hg[key[0], key[1]] = self.hd[key[0], key[1]] = SENT
+                    del self.key_ent[key]
+                    self.ent_key[ent] = self.ent_fut[ent] = None
 
     def visit(self, ib, il, U, host):
         t_in = time.perf_counter()

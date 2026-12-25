@@ -41,6 +41,7 @@ Policy (deterministic; tiers never change what a restore returns, only how fast)
   * Sizes: resolve_limits(): explicit env/config win, else RAM = min(4 GiB, 25% of MemAvailable) (0 = off if <256
     MiB), disk = min(64 GiB, 50% of the volume's free space).
 """
+import atexit
 import collections
 import hashlib
 import json
@@ -111,6 +112,11 @@ def fingerprint(eng, model_path, B, extra=None):
         d["decode_splitkv"] = True
     if getattr(eng, "route_mode", "off") != "off":     # decode-only routing trim changes decode-written KV; absent when off
         d["route_mode"] = str(eng.route_mode)
+    # where prompt windows start and end changes what they write; absent at the defaults, so existing blocks stay valid
+    for name, default in (("INK2_PREFILL_ROWS", ""), ("INK2_STAGE_MIN", "48"), ("INK2_PREFILL_CHUNK", "1"),
+                          ("INK2_PREFILL_TILED", "1"), ("INK2_BLOCK_UNSPLIT", "1")):
+        if env(name, default) not in (default, ""):
+            d[name] = env(name)
     from . import exact as inkling2_exact
     if inkling2_exact.STATE["exact"]:                  # exact mode never shares blocks with another mode, whatever else is hashed; absent when off, so the default fingerprint is unchanged
         d["exact"] = True
@@ -356,6 +362,8 @@ class BlockStore(object):
                 log("conversation block cache: stale-dir scan failed (%s)" % e)
         self._writer = threading.Thread(target=self._write_loop, daemon=True, name="kindi-block-writer")
         self._writer.start()
+        if self.dir:
+            atexit.register(self.flush, 15)         # a restart keeps what the last turn stored
 
     # ---- stale fingerprint directories
     def _scan_stale(self):
@@ -745,6 +753,10 @@ class BlockStore(object):
                 self.disk_bytes += sz
         except Exception as e:  # noqa: BLE001 - the cache is an optimisation
             self.log("conversation block cache: write failed: %s" % e)
+            try:
+                os.unlink(os.path.join(self.dir, key + ".tmp"))
+            except OSError:
+                pass
 
     def _reject(self, key):
         """a block that cannot be stored: its conversation(s) end before it (later blocks would be unreachable)"""

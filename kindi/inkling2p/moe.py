@@ -17,7 +17,13 @@ import os
 
 from .. import moe
 
-DEFAULT_PROFILE = os.environ.get("INK2_EXPERT_PROFILE", "")     # a routing-count profile (.npz); empty: none
+
+def profile_path():
+    """The expert profile (routing counts, .npz): INK2_EXPERT_PROFILE ("" = none, no card experts), else
+    ~/.kindi/expert-profile.npz. The file need not exist: every expert then counts the same."""
+    p = os.environ.get("INK2_EXPERT_PROFILE")
+    return p if p is not None else os.path.expanduser("~/.kindi/expert-profile.npz")
+
 
 # exact packed sizes of the ggml types used by inkling expert stacks,
 # per total element count n (mirrors kindi.inkling2p.loader.Loader.raw's size map)
@@ -91,10 +97,7 @@ def usage_from_profile(npz_path, sp, meta=None):
         m = {"source": os.path.abspath(npz_path), "synthetic": False,
              "n_tokens": int(d["n_tokens"]) if "n_tokens" in d else None}
         m.update(meta or {})
-    u = moe.Usage(sp, counts=counts, meta=m)
-    u.save(os.path.join(os.path.dirname(os.path.abspath(npz_path)) if npz_path else ".",
-                        "inkling2p-experts.json"))
-    return u
+    return moe.Usage(sp, counts=counts, meta=m)
 
 
 def place(sp, usage, card_bytes):

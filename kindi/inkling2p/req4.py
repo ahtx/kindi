@@ -151,7 +151,8 @@ def build_or_load(L, blocks, xp, cache_dir, log=print):
     Returns {name: uint8 memmap}."""
     import os
     plan, total = req4_file_plan(L, blocks)
-    path = os.path.join(cache_dir, "req4-experts-v1-%s%s.bin" % ("gsq-" if L.src_ty else "", "_".join(map(str, blocks))))
+    from .convcache import _file_sig
+    path = os.path.join(cache_dir, "req4-experts-v1-%s%s-%s.bin" % ("gsq-" if L.src_ty else "", "_".join(map(str, blocks)), _file_sig(L.g.path)))
     if not os.path.exists(path):
         tmp = path + ".tmp%d" % os.getpid()
         mm = np.memmap(tmp, np.uint8, "w+", shape=(total,))

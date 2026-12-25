@@ -47,7 +47,7 @@ class UsageTests(unittest.TestCase):
         sp = inkling2_moe.spec(REAL_GGUF)
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            # point at a copy so the JSON lands in the temp dir
+            # point at a copy so nothing here depends on the repository
             import shutil
             p = os.path.join(d, "expert-profile.npz")
             shutil.copy(REAL_NPZ, p)
@@ -61,6 +61,7 @@ class UsageTests(unittest.TestCase):
                 self.assertGreater(sum(c), 0)
                 self.assertEqual(len(u.order(il)), 128)
             # counts JSON round-trips through Usage.load
+            u.save(os.path.join(d, "inkling2p-experts.json"))
             u2 = moe.Usage.load(sp, os.path.join(d, "inkling2p-experts.json"))
             self.assertTrue(u2.has_counts())
             self.assertEqual(u2.order(0), u.order(0))
@@ -76,7 +77,7 @@ class UsageTests(unittest.TestCase):
             for il in sp.layers:
                 self.assertEqual(u.counts[il], [1.0] * 128)
                 self.assertEqual(len(u.order(il)), 128)
-            self.assertTrue(os.path.exists(os.path.join(d, "inkling2p-experts.json")))
+            self.assertEqual(os.listdir(d), [], "reading a profile writes nothing")
 
 
 class PlaceTests(unittest.TestCase):

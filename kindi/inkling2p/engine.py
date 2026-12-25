@@ -3775,6 +3775,41 @@ def q8_repack_rows(raw, in_n):
 NAT_TY = 100        # HostExperts.ty of a block whose experts stay in the file's own ggml type (inkling2_nat)
 
 
+def arena_cache_path(cache_dir, budget_mb, flags, model_path):
+    from .convcache import _file_sig
+    return os.path.join(cache_dir, "arena-cache-%d%s-%s.npz" % (budget_mb, flags, _file_sig(model_path)))
+
+
+def _arena_offsets(off):
+    import json
+    return json.dumps(sorted([ib, e, sorted(v.items())] for (ib, e), v in off.items()))
+
+
+def arena_cache_load(path, off):
+    """[g40, d40, g8, d8] of a cache file built for exactly this offset map, or None"""
+    if not os.path.exists(path):
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if str(z["off"]) == _arena_offsets(off):
+                return [z[k] for k in ("g40", "d40", "g8", "d8")]
+        print("arenas: placement cache stale; rebuilding (%s)" % path)
+    except Exception as e:  # noqa: BLE001 - a broken cache file is rebuilt
+        print("arenas: cache not readable (%s); rebuilding (%s)" % (e, path))
+    return None
+
+
+def arena_cache_save(path, off, static):
+    tmp = "%s.tmp%d.npz" % (path, os.getpid())
+    try:
+        np.savez(tmp, off=np.array(_arena_offsets(off)), **dict(zip(("g40", "d40", "g8", "d8"), static)))
+        os.replace(tmp, path)
+    except OSError as e:
+        print("arenas: cache not saved: %s" % e)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 class HostExperts:
     """One stored block's expert stack in host memory.
 
@@ -3799,7 +3834,7 @@ class HostExperts:
             return
         _ov = getattr(loader, "override", None) or {}
         req4 = ("blk.%d.ffn_gate_up_exps.weight" % block) in _ov
-        if not req4 and self._cache_is_current():
+        if not req4 and self._cache_is_current(loader.g.path):
             self.cached = True
             self.c_gu = np.load("%s/blk%d.gu.npy" % (self.CACHE, block), mmap_mode="r")
             self.c_dn = np.load("%s/blk%d.dn.npy" % (self.CACHE, block), mmap_mode="r")
@@ -3824,8 +3859,13 @@ class HostExperts:
         self.rows_gu = gu[1][1]
 
     @classmethod
-    def _cache_is_current(cls):
-        """The cache directory is complete and was built by the decoder of this engine."""
+    def marker(cls, model_path):
+        from .convcache import _file_sig
+        return "%s; model %s" % (cls.DECODER, _file_sig(model_path))
+
+    @classmethod
+    def _cache_is_current(cls, model_path):
+        """The cache directory is complete and was built by the decoder of this engine from this model."""
         if not cls.CACHE:
             return False
         try:
@@ -3833,10 +3873,10 @@ class HostExperts:
                 built_by = f.read().strip()
         except OSError:
             built_by = None
-        if built_by == cls.DECODER:
+        if built_by == cls.marker(model_path):
             return True
         if glob.glob("%s/blk*.npy" % cls.CACHE):
-            print("expert cache %s is not from this decoder (%r); dequantizing on the fly. "
+            print("expert cache %s is not from this decoder and model (%r); dequantizing on the fly. "
                   "Rebuild: python3 build_expert_cache.py" % (cls.CACHE, built_by))
         return False
 
@@ -4694,11 +4734,14 @@ class Engine:
         self.score_decay = float(os.environ.get("INK2_SCORE_DECAY", "0.95"))
         # score-based eviction is opt-in: measured worse than LRU on this stream
         self.score_evict = int(os.environ.get("INK2_SCORE_EVICT", "0")) != 0
-        pf = os.environ.get("INK2_EXPERT_PROFILE", "")     # routing-count profile; none: no profile-ranked arenas
+        from .moe import profile_path
+        pf = profile_path()                # routing-count profile; "" = no card experts
+        if pf and not os.path.exists(pf):
+            print("no expert profile at %s: card experts are chosen as if all were used equally" % pf)
         self.pin_off = {}
         self.arena_gu = self.arena_dn = None
         self.arena_q8_gu = self.arena_q8_dn = None
-        if os.path.exists(str(pf)) and self.host_registered:
+        if pf and self.host_registered:
             try:
                 self._build_arenas(pf, self.static_mb << 20)
             except Exception as ex:
@@ -4710,7 +4753,7 @@ class Engine:
                 self.arena_q8_gu = self.arena_q8_dn = None
         else:
             print("no expert arenas: %s"
-                  % ("no profile at %s; experts stream from host memory" % pf
+                  % ("INK2_EXPERT_PROFILE is empty; experts stream from host memory"
                      if self.host_registered else "host memory is not registered"))
         self._repack_host()
         self._init_tables()
@@ -5097,6 +5140,7 @@ class Engine:
 
     prefill_attn = PREFILL_ATTN     # tests/benches may flip it per engine
     prefill_batch = PREFILL_BATCH   # tests/benches may flip it per engine
+    _capturing = False              # inside _capture()
     prefill_tiled = PREFILL_TILED   # likewise (INK2_PREFILL_TILED)
     prefill_gemm = PREFILL_GEMM     # tests/benches may flip it per engine
 
@@ -5374,8 +5418,6 @@ class Engine:
         if self.nat:
             return self._build_arenas_nat(pf, budget)
         xp = self.xp
-        d = np.load(pf)
-        counts = d["counts"]
         import os as _os
         kindi_plan = _os.environ.get("INK2_PLACEMENT", "kindi") == "kindi"
         if kindi_plan:
@@ -5388,6 +5430,9 @@ class Engine:
             tier = {t[:2]: t[2] for t in km.placement_tiers(pl)}  # {(ib,e): "card"|"host"}
             self.moe_placement = pl                # engine-visible for health/benches
             self.exec_tier = dict(tier)              # P4 invariant hook
+            counts = np.array([usage.counts[ib] for ib in mspec.layers])
+        else:
+            counts = np.load(pf)["counts"]
         all_pairs = ((int(counts[ib, e]), ib, e)
                      for ib in range(counts.shape[0]) for e in range(counts.shape[1]))
         pairs = sorted(all_pairs if not kindi_plan
@@ -5441,26 +5486,16 @@ class Engine:
         cache_dir = _os.environ.get("INK2_ARENA_CACHE_DIR", "")
         if not _os.path.isdir(cache_dir):
             cache_dir = _os.path.expanduser("~")
-        cache = _os.path.join(cache_dir, "arena-cache-%d%s%s%s.npz"
-                              % (budget >> 20, "-k" if kindi_plan else "", "-r4" if self.req4_blocks else "",
-                                 "-gsq" if self.L.src_ty else ""))
-        static = None
-        if _os.path.exists(cache):
-            z = np.load(cache, allow_pickle=True)
-            cached_off = z["off"].item()
-            # A placement cache is valid only for the exact card-tier offset map.
-            # Profiles/Usage may change while the byte budget stays constant.
-            if not kindi_plan or cached_off == off:
-                static = (z["g40"], z["d40"], z["g8"], z["d8"])
-                print("arenas: cache load (%s)" % cache)
-            else:
-                print("arenas: placement cache stale; rebuilding (%s)" % cache)
-        if static is None:
+        flags = "%s%s%s" % ("-k" if kindi_plan else "", "-r4" if self.req4_blocks else "", "-gsq" if self.L.src_ty else "")
+        cache = arena_cache_path(cache_dir, budget >> 20, flags, self.L.g.path)
+        static = arena_cache_load(cache, off)
+        if static is not None:
+            print("arenas: cache load (%s)" % cache)
+        else:
             walk(True)
             cat = lambda key: np.concatenate(bufs[key]) if bufs[key] else np.empty(0, np.uint8)  # noqa: E731
             static = (cat("g40"), cat("d40"), cat("g8"), cat("d8"))
-            np.savez(cache, g40=static[0], d40=static[1], g8=static[2], d8=static[3],
-                     off=np.array(off, dtype=object))
+            arena_cache_save(cache, off, static)
             n40 = sum(1 for v in off.values() if v["ty"] == 40)
             print("arenas: rebuilt %d nvfp4 + %d q8 experts, %d MiB"
                   % (n40, len(off) - n40, sum(a.nbytes for a in static) >> 20))
@@ -5532,7 +5567,7 @@ class Engine:
         tier = {t[:2]: t[2] for t in km.placement_tiers(pl)}
         self.moe_placement = pl
         self.exec_tier = dict(tier)
-        counts = np.load(pf)["counts"]
+        counts = np.array([usage.counts[ib] for ib in mspec.layers])
         pairs = sorted(((int(counts[ib, e]), ib, e) for ib in self.nat for e in range(counts.shape[1])
                         if tier.get((ib, e)) == "card"), reverse=True)
         off, run = {}, 0
@@ -7153,7 +7188,7 @@ class Engine:
         xp = self.xp
         X16 = xp.ascontiguousarray(X16, xp.float16)
         k, in_n = X16.shape
-        if (PREFILL_DENSE_GEMM and k >= PREFILL_DENSE_GEMM_MIN and xp is not np and not self._dpv
+        if (PREFILL_DENSE_GEMM and k >= PREFILL_DENSE_GEMM_MIN and xp is not np and not self._dpv and not self._capturing
                 and id(w) not in self._nd and id(w) not in self._w4d):
             return self._dense_gemm_f32(w, X16, out_n, in_n)
         y = xp.empty((k, out_n), xp.float32)
@@ -7193,14 +7228,18 @@ class Engine:
         xp = self.xp
         pool = xp.cuda.MemoryPool()
         stream = xp.cuda.Stream(non_blocking=True)
-        with xp.cuda.using_allocator(pool.malloc):
-            with stream:
-                body()                       # warm-up: compiles kernels, sizes allocations
-            stream.synchronize()
-            stream.begin_capture()
-            with stream:
-                body()
-            graph = stream.end_capture()
+        self._capturing = True               # no cuBLAS call can be captured: rows of a batch graph take the GEMV kernels
+        try:
+            with xp.cuda.using_allocator(pool.malloc):
+                with stream:
+                    body()                   # warm-up: compiles kernels, sizes allocations
+                stream.synchronize()
+                stream.begin_capture()
+                with stream:
+                    body()
+                graph = stream.end_capture()
+        finally:
+            self._capturing = False
         self._graph_pools.append(pool)
         return graph
 

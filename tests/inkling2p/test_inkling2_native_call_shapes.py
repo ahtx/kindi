@@ -61,8 +61,9 @@ class NativeCallShapes(unittest.TestCase):
             self.assertIn(want or "command", info["content"])
 
     def test_arguments_are_always_an_object(self):
-        _, _, _, info = call([TEXT, 41, INVOKE, 48, END])      # args is a list: not an object
-        self.assertEqual(self.one(info), ("Bash", {}))
+        _, _, _, info = call([TEXT, 41, INVOKE, 48, END])      # args is a list: text, not a call with its arguments dropped
+        self.assertEqual(info["tool_calls"], [])
+        self.assertIn('"args":[1]', info["content"])
         _, _, _, info = call([TEXT, 41, INVOKE, 49, END])      # name is a number
         self.assertEqual(self.one(info), ("Bash", {"x": 1}))
 

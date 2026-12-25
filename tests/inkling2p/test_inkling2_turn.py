@@ -268,7 +268,7 @@ class ThinkingSwitch(unittest.TestCase):
         ``enable_thinking``, at the given effort with ``reasoning_effort`` (which wins)."""
         seen = []
 
-        def record(messages, reasoning_effort=None, tools=None):
+        def record(messages, reasoning_effort=None, tools=None, **kw):
             seen.append(reasoning_effort)
             return "<|message_user|><|content_text|>hi<|end_message|><|message_model|>"
         import kindi.inkling2p.gen as G
