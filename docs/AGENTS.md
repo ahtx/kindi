@@ -107,14 +107,15 @@ for Kindi's prompt cache:
   in front of your prompt on a server that serves one request at a time
 - `--lean` (optional): `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` leaves the MCP servers and their tool
   definitions out of the prompt, which makes the prompt smaller (and the first read faster)
-- `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi. A server key
-  comes from `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
+- `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi (if
+  `~/.claude/settings.json` sets one in its `env` block, the command prints a note). A server key comes from
+  `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
   (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
-  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys or an `apiKeyHelper`, the command
-  prints a note; it never edits the file. Only `claude` is supported; the other agents take their settings from
-  files, so use `kindi connect` for them.
+  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys, an `env.ANTHROPIC_API_KEY` or an
+  `apiKeyHelper`, the command prints a note; it never edits the file. Only `claude` is supported; the other agents
+  take their settings from files, so use `kindi connect` for them.
 
 ## What to set in any client
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # kindi: run the Kindi command line from this source tree without installing it.
-# Put this folder (bin) on PATH, or symlink this file into ~/.local/bin.
+# Put this folder (bin) on PATH, or symlink this file into ~/.local/bin. Or copy this file next to your other
+# commands and set KINDI_SRC to the source folder.
 # Example: kindi launch claude --model bonsai2-27b
 self=$0
 while [ -L "$self" ]; do
@@ -10,7 +11,11 @@ while [ -L "$self" ]; do
     *) self=$(dirname -- "$self")/$link ;;
   esac
 done
-src=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd) || exit 1
+if [ -n "${KINDI_SRC:-}" ]; then
+  src=$KINDI_SRC
+else
+  src=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd) || exit 1
+fi
 PYTHONPATH="$src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
 exec "${KINDI_PYTHON:-python3}" -m kindi "$@"

@@ -107,6 +107,9 @@ def user_settings_notes(agent, env):
             if str(ue[k]) != str(env[k]):
                 notes.append("%s also sets env.%s (Claude Code applies the --settings file of this launch over it)"
                              % (path, k))
+        if ue.get("ANTHROPIC_API_KEY"):
+            notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
+                         "want that)" % path)
     if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
         notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
     return notes

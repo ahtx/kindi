@@ -144,7 +144,8 @@ class LaunchTest(unittest.TestCase):
 
     def test_launch_does_not_touch_the_agents_settings_file(self):
         path = os.path.join(self.tmp, "settings.json")
-        original = json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://elsewhere:1"}, "apiKeyHelper": "echo k"})
+        original = json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://elsewhere:1", "ANTHROPIC_API_KEY": "sk-ant-x"},
+                               "apiKeyHelper": "echo k"})
         with open(path, "w", encoding="utf-8") as f:
             f.write(original)
         r = FakeRunner()
@@ -154,6 +155,7 @@ class LaunchTest(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), original)                    # unchanged
         self.assertIn("also sets env.ANTHROPIC_BASE_URL", out.getvalue())
+        self.assertIn("sets env.ANTHROPIC_API_KEY", out.getvalue())
         self.assertIn("apiKeyHelper", out.getvalue())
 
     def test_launch_dry_run_starts_nothing(self):
