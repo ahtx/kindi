@@ -124,10 +124,22 @@ def pool(cpus=None):
     return _pool
 
 
+# expert formats the card engine runs (with qx_cpu.c beside it) and fncpu.c has no decoder for
+NO_KERNELS = {16: "IQ2_XXS", 17: "IQ2_XS", 29: "IQ1_M"}
+
+
+def refuse_types(types):
+    bad = sorted(set(types) & set(NO_KERNELS))
+    if bad:
+        raise ValueError("fncpu: no CPU-only kernels for %s: this file needs a card (KINDI_DEVICE=gpu)"
+                         % ", ".join(NO_KERNELS[t] for t in bad))
+
+
 class Tensor(object):
     """a repacked matrix (or the experts of a layer): ty, R rows, C columns, E experts, from the file's bytes"""
 
     def __init__(self, ty, raw, R, C, E=1):
+        refuse_types((ty,))
         L = lib()
         self.ty, self.R, self.C, self.E = ty, R, C, E
         if isinstance(raw, np.ndarray):
@@ -303,6 +315,7 @@ class Model(object):
         if int(kv0.get("qwen4exp.embedding_length", 0)) != WIDTH[want]:
             raise ValueError("fncpu: no CPU engine for this qwen4exp shape (width %s)"
                              % kv0.get("qwen4exp.embedding_length"))
+        refuse_types(ty for p in shards(path) for _, _, ty, _ in GGUF(p).tensors)   # before the long load
         pool(cpus)
         L = lib()
         _setup_model_api(L)

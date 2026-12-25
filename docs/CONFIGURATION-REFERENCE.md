@@ -355,9 +355,9 @@ variables, and are therefore not listed twice here.
 | `KINDI_FNCPU_BARPROF` | (unset) | `kindi/fnmodel.c:1724` |
 | `KINDI_FNCPU_BARRIER` | (unset) | `kindi/fnmodel.c:1728` |
 | `KINDI_FNCPU_BIND` | (unset) | `kindi/fncpu.c:278` |
-| `KINDI_FNCPU_CHUNK` | `1024` | `kindi/fn_cpu.py:209` |
+| `KINDI_FNCPU_CHUNK` | `1024` | `kindi/fn_cpu.py:221` |
 | `KINDI_FNCPU_DYN` | (unset) | `kindi/fnmodel.c:1722` |
-| `KINDI_FNCPU_EXACT_ROUTER` | `0` | `kindi/fn_cpu.py:208` |
+| `KINDI_FNCPU_EXACT_ROUTER` | `0` | `kindi/fn_cpu.py:220` |
 | `KINDI_FNCPU_GEMM` | (unset) | `kindi/fnmodel.c:1716` |
 | `KINDI_FNCPU_GEMM_2D` | (unset) | `kindi/fnmodel.c:1720` |
 | `KINDI_FNCPU_GEMM_EMIN` | (unset) | `kindi/fnmodel.c:1718` |
@@ -370,16 +370,16 @@ variables, and are therefore not listed twice here.
 | `KINDI_FNCPU_QUERY_PAIR` | (unset) | `kindi/fnmodel.c:1748` |
 | `KINDI_FNCPU_QUERY_PARALLEL` | (unset) | `kindi/fnmodel.c:1745` |
 | `KINDI_FNCPU_SHORT` | (unset) | `kindi/fnmodel.c:1732` |
-| `KINDI_FNCPU_WARM_PLE` | `bg` | `kindi/fn_cpu.py:378` |
+| `KINDI_FNCPU_WARM_PLE` | `bg` | `kindi/fn_cpu.py:391` |
 | `KINDI_FN_CARDS` | `0` | `kindi/qwen4exp_gen.py:149` |
 | `KINDI_FN_CPUS` | `os.environ.get("KINDI_MOE_CPUS0")` | `kindi/qwen4exp_gen.py:152` (+1 more) |
-| `KINDI_FN_CPU_PCACHE` | `1` | `kindi/fn_cpu.py:487` (+2 more) |
+| `KINDI_FN_CPU_PCACHE` | `1` | `kindi/fn_cpu.py:500` (+2 more) |
 | `KINDI_FN_CUT` | `auto` | `kindi/qwen4exp_gpu.py:4437` |
 | `KINDI_FN_DRAFT` | `auto` | `kindi/qwen4exp_gen.py:170` (+1 more) |
 | `KINDI_FN_DRAFT_CACHE` | `0` | `kindi/qwen4exp_gen.py:230` |
 | `KINDI_FN_DRAFT_EDIT_PREFIX` | `1` | `kindi/qwen4exp_mtp.py:229` |
 | `KINDI_FN_DRAFT_K` | `2` | `kindi/qwen4exp_gen.py:330` (+2 more) |
-| `KINDI_FN_DRAFT_PMIN` | (empty) | `kindi/fn_cpu.py:557` |
+| `KINDI_FN_DRAFT_PMIN` | (empty) | `kindi/fn_cpu.py:570` |
 | `KINDI_FN_DRAFT_REPEAT` | `1` | `kindi/qwen4exp_mtp.py:169` |
 | `KINDI_FN_DRAFT_REUSE_KV` | `0` | `kindi/qwen4exp_mtp.py:288` |
 | `KINDI_FN_DRAFT_SAMPLED` | `1` | `kindi/qwen4exp_gen.py:1010` |
