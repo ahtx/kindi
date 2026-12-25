@@ -1231,19 +1231,20 @@ function Add-WindowsItems($st) {
         # a guard from an earlier install (or one started by the Startup item after a reboot) keeps its old script
         # in memory or is not in state.json: stop it, wait for the lock to be released, then start the new guard
         Stop-Guard $Distro $oldGuardDistros "$($st.user)"
-        $gone = Wait-GuardGone $Distro $oldGuardDistros
-        if (-not $gone) { Note "the Docker Desktop guard did not stop in time; starting the new guard anyway." }
-        $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
-        if (-not $p.WaitForExit(1000)) {
-          Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro
-          if ($gone) { Set-Prop $st 'prevDistro' '' }
-          $script:GuardInstalled = $true
+        if (-not (Wait-GuardGone $Distro $oldGuardDistros)) {
+          # do not start a second guard while one is alive (it could be in another distro); keep its tracking
+          Note "the Docker Desktop guard did not stop in time; not starting a second guard. Re-run the installer or sign out."
         } else {
-          $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
-          if ($live) {
-            Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro
-            if ($gone) { Set-Prop $st 'prevDistro' '' }
+          $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
+          if (-not $p.WaitForExit(1000)) {
+            Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
             $script:GuardInstalled = $true
+          } else {
+            $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
+            if ($live) {
+              Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
+              $script:GuardInstalled = $true
+            }
           }
         }
       } | Out-Null
@@ -1255,11 +1256,12 @@ function Add-WindowsItems($st) {
     # an earlier install used Docker Desktop and this one does not: remove its guard
     Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
       Stop-Guard $Distro $oldGuardDistros "$($st.user)"
+      # remove the Startup item and script in every case, so a guard that did not stop cannot be restarted at login
+      Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
+      Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
       if (Wait-GuardGone $Distro $oldGuardDistros) {
-        Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
-        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
         Set-Prop $st 'guardPid' 0; Set-Prop $st 'guardDistro' ''; Set-Prop $st 'prevDistro' ''
-      } else { Note "the Docker Desktop guard did not stop in time; its Startup item and state are kept." }
+      } else { Note "the Docker Desktop guard did not stop in time; it may run until '$Distro' restarts." }
     } | Out-Null
   } elseif ($script:Mode -ne 'desktop') { Set-Prop $st 'prevDistro' '' }
 }
