@@ -146,19 +146,22 @@ class GuardTest(unittest.TestCase):
         self.assertIn("--exec python3", text)
 
     def test_install_ps1_stops_the_guard_processes(self):
-        # stopping conhost alone leaves wsl.exe and python3 running: stop the guard in the distribution and
-        # the Windows launcher (with its children) from the upgrade, switch and uninstall paths
+        # stopping conhost alone leaves wsl.exe and python3 running: stop the guard in the distribution (exact
+        # script path, as the recorded user) and the Windows launcher tree from the upgrade, switch and uninstall
         with open(INSTALL_PS1, encoding="utf-8") as f:
             text = f.read()
         self.assertIn("function Stop-Guard", text)
-        self.assertIn("'^python3[[:space:]].*kindi-guard[.]py$'", text)
-        self.assertIn("'-u', 'root'", text)
+        self.assertIn("'^python3[[:space:]]+' + [regex]::Escape($lp) + '$'", text)
+        self.assertIn("function Wait-GuardGone", text)
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
-        self.assertIn("Stop-Guard $Distro ([int]$st.guardPid)", text)   # upgrade and switch away
-        self.assertIn("Stop-Guard $d ([int]$st.guardPid)", text)        # uninstall
-        # uninstall stops the guard before install.sh --uninstall (which with -Purge deletes the lock file)
-        self.assertLess(text.index("Act 'stop and remove the Docker Desktop guard'"),
+        self.assertIn('Stop-Guard $Distro $oldGuardDistro "$($st.user)"', text)   # upgrade and switch away
+        self.assertIn('Stop-Guard $d $gd "$($st.user)"', text)                    # uninstall
+        # -Purge stops the guard before install.sh deletes ~/.kindi (and its lock file); the shortcut is removed
+        # only by the final guard act, after install.sh has run
+        self.assertLess(text.index("Act 'stop the Docker Desktop guard before purging ~/.kindi'"),
                         text.index('Act "install.sh $($ua -join'))
+        self.assertGreater(text.index("Act 'stop and remove the Docker Desktop guard'"),
+                           text.index('Act "install.sh $($ua -join'))
 
     def test_install_ps1_finds_a_running_guard_by_its_command_line(self):
         # after a reboot the Startup item starts a guard whose PID is not guardPid in state.json: find it by its
@@ -167,12 +170,16 @@ class GuardTest(unittest.TestCase):
         with open(INSTALL_PS1, encoding="utf-8") as f:
             text = f.read()
         self.assertIn("function Get-GuardProcs", text)
-        self.assertIn("if ($_.Name -ne 'conhost.exe') { return $false }", text)
+        self.assertIn("if ($_.Name -notin @('conhost.exe', 'wsl.exe')) { return $false }", text)
         self.assertIn("$cl -notmatch '--headless'", text)
         self.assertIn("(?:-d|--distribution)", text)
-        self.assertIn("Get-GuardProcs $d $OldPid", text)
-        self.assertIn("Get-GuardProcs $Distro ([int]$st.guardPid)", text)
+        self.assertIn("Get-GuardProcs $d $OldDistro", text)
+        self.assertIn("Get-GuardProcs $Distro $oldGuardDistro", text)
         self.assertNotIn("[regex]::Escape('kindi-guard.py')", text)   # guardPid alone is stale after a reboot
+        self.assertIn("function Wait-GuardGone", text)
+        self.assertIn("Get-GuardProcs $Distro $oldGuardDistro", text)
+        self.assertIn("Set-Prop $st 'guardDistro' $Distro", text)
+        self.assertIn("Set-Prop $st 'prevDistro' $st.distro", text)   # Select-Distro keeps the old distro
 
     def test_install_ps1_only_claims_the_guard_runs_when_it_was_installed(self):
         with open(INSTALL_PS1, encoding="utf-8") as f:
