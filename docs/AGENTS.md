@@ -26,7 +26,8 @@ kindi connect --undo opencode     # put the old file back
 The agents are `opencode`, `claude` (Claude Code), `codex` (Codex CLI), `pi`, `hermes` (Hermes Agent) and `openclaw`.
 Run the command on the computer where the agent runs. With Kindi in a container, run `python3 -m kindi connect AGENT`
 from the Kindi source folder on the host (the installer keeps it in `~/.kindi/src-VERSION`); the module needs only
-the Python standard library.
+the Python standard library. From a source checkout, the wrapper `bin/kindi` (`bin\kindi.cmd` on Windows) runs the
+command without `python3 -m` (see the next section).
 
 | Agent | File | What `kindi connect` sets |
 |---|---|---|
@@ -64,6 +65,50 @@ OpenCode, Codex CLI, pi, Hermes Agent and OpenClaw, and `ANTHROPIC_AUTH_TOKEN` f
 variable and says whether it is set. Set it to the server's `api_key` in the environment that starts the agent, for
 example `export KINDI_API_KEY=...`. OpenClaw stops at start when the variable is not set. Without a server key,
 Claude Code gets the placeholder token `kindi`, so it does not send your Anthropic credentials to the server.
+
+## Start Claude Code for one session only: kindi launch claude
+
+`kindi launch claude` starts Claude Code connected to the running Kindi server without changing any settings file.
+The server's model, context and output limit go into the environment of this one process and into a temporary Claude
+Code settings file (`--settings`, removed when Claude Code exits). `~/.claude/settings.json` stays as it is, so the
+next `claude` without `kindi launch` uses your normal configuration again.
+
+```sh
+kindi launch claude                       # Claude Code -> the running Kindi server
+kindi launch claude --model bonsai2-27b   # the model id for the session
+kindi launch claude --lean                # smaller prompt: no MCP servers
+kindi launch claude --dry-run             # show the server, the limits, the env and the command; start nothing
+kindi launch claude -- --resume           # everything after -- goes to Claude Code
+```
+
+Run it on the computer where Claude Code runs. With Kindi in a container, run `python3 -m kindi launch claude` from
+the Kindi source folder (`~/.kindi/src-VERSION`), or use the wrapper `bin/kindi` from a source checkout
+(`bin\kindi.cmd` on Windows, which uses `py -3` or `python`): put `bin/` on `PATH`, or copy the wrapper next to your
+other commands and set `KINDI_SRC` to the source folder. The wrappers and the module need only the Python standard
+library.
+
+What `kindi launch claude` sets for the session - the same keys `kindi connect claude` writes, plus settings for
+Kindi's prompt cache:
+
+- `ANTHROPIC_BASE_URL` (the server's root; Kindi serves the Anthropic Messages API at `/v1/messages`), the model in
+  `ANTHROPIC_MODEL`, the opus, sonnet and haiku aliases and the subagent model, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (a third of the context, at most 8,192)
+- `--exclude-dynamic-system-prompt-sections`: Claude Code moves the per-machine sections (cwd, env info, git status)
+  into the first user message, so the system prompt stays the same between requests and sessions and Kindi's prompt
+  cache reuses it. Without it a Claude Code prompt is read again from the start (tens of seconds); with it the next
+  request resumes from the saved turn (see [PROMPT-CACHE.md](PROMPT-CACHE.md))
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`: no telemetry, error reports or update requests, which would queue
+  in front of your prompt on a server that serves one request at a time
+- `--lean` (optional): `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` leaves the MCP servers and their tool
+  definitions out of the prompt, which makes the prompt smaller (and the first read faster)
+- `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi. A server key
+  comes from `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
+- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code;
+  `--dry-run` prints the settings and the command without starting Claude Code
+- an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
+  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys or an `apiKeyHelper`, the command
+  prints a note; it never edits the file. Only `claude` is supported; the other agents take their settings from
+  files, so use `kindi connect` for them.
 
 ## What to set in any client
 
