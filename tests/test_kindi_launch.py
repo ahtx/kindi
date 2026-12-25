@@ -766,6 +766,29 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertEqual(launch.copilot_cmd(cmd, args, which=lambda n: node), [node, loader] + args)
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("node"), "needs Windows and Node")
+    def test_launch_copilot_dry_run_npm_shim_shows_node_command(self):
+        cmd, loader = self.make_shim(os.path.join(self.tmp, "node_modules", ".bin"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("copilot", self.server, 8192, exe=cmd, dry_run=True, runner=FakeRunner(),
+                               base_env=self.base_env())
+        self.assertEqual(rc, 0)
+        self.assertIn("npm-loader.js", out.getvalue())
+        self.assertIn("command: ", out.getvalue())
+
+    @unittest.skipUnless(os.name == "nt", "Windows npm .cmd shim")
+    def test_launch_copilot_cmd_shim_without_node_prints_note(self):
+        cmd, loader = self.make_shim(os.path.join(self.tmp, "node_modules", ".bin"))
+        out = io.StringIO()
+        with mock.patch.object(launch.shutil, "which", return_value=None):
+            with contextlib.redirect_stdout(out):
+                rc = launch.launch("copilot", self.server, 8192, exe=cmd, dry_run=True, runner=FakeRunner(),
+                                   base_env=self.base_env())
+        self.assertEqual(rc, 0)
+        self.assertIn("cmd.exe may interpret", out.getvalue())
+        self.assertIn("command: %s" % cmd, out.getvalue())
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("node"), "needs Windows and Node")
     def test_launch_copilot_npm_shim_passes_arguments_literally(self):
         bindir = os.path.join(self.tmp, "node_modules", ".bin")
         cmd, loader = self.make_shim(bindir)

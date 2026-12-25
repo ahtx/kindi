@@ -145,8 +145,8 @@ Windows) or `python3 -m kindi launch copilot` from the Kindi source folder, as f
 Copilot CLI's stored sessions are kept in `$COPILOT_HOME` (default `~/.copilot`) and resume as usual:
 `-- --continue` continues the most recent conversation, `-- --resume` (or `-- --resume SESSION_ID`) picks a stored
 one. The settings belong to the launched process only; the stored sessions, settings and providers files are not
-changed. If `settings.json` sets `model`, or `providers.json` has providers or models, the command prints a note; it
-never edits the files.
+changed. If `settings.json` sets a different `model`, or `providers.json` has providers or models, the command
+prints a note; it never edits the files.
 
 What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's BYOK environment):
 
@@ -174,8 +174,9 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
   only, never written to a file and shown as `(from the environment)` on `--dry-run`; when the key is missing the
   command stops with a message naming the variable. `--key-env` must not name `GITHUB_TOKEN`, `GH_TOKEN` or
   `COPILOT_GITHUB_TOKEN` (those are removed from the child environment)
-- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Copilot CLI
-  (`-p ...`, `--continue`, `--resume ...`); `--dry-run` prints the settings and command without starting it.
+- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect` (`--ctx` must be at least 2 tokens and
+  `--output` at least 1); arguments after `--` go to Copilot CLI (`-p ...`, `--continue`, `--resume ...`);
+  `--dry-run` prints the settings and command without starting it.
 
 `--lean` is Claude Code only: GitHub Copilot CLI has no strict-MCP switch, and offline mode already leaves out the
 GitHub and built-in MCP servers. Verified on Windows with GitHub Copilot CLI 1.0.98 and 1.0.129. With 1.0.129, a
