@@ -4371,9 +4371,8 @@ class Engine:
             from . import req4 as _r4
             self.req4_blocks = [ib for ib in range(s.loop.n_stored)
                                 if self.L.where["blk.%d.ffn_gate_up_exps.weight" % ib][2] == 8]
-            _cd = os.environ.get("INK2_ARENA_CACHE_DIR", "")
-            self.L.install_override(_r4.build_or_load(
-                self.L, self.req4_blocks, xp, _cd if os.path.isdir(_cd) else os.path.expanduser("~")))
+            from .moe import arena_cache_dir
+            self.L.install_override(_r4.build_or_load(self.L, self.req4_blocks, xp, arena_cache_dir()))
         self.max_ctx = max_ctx
         on_gpu = xp is not np
 
@@ -5482,10 +5481,9 @@ class Engine:
 
         off = walk(False)
         # INK2_ARENA_CACHE_DIR: where the arena cache lives (every rebuild reads the model, so a
-        # fast volume helps); unset or missing: the home directory.
-        cache_dir = _os.environ.get("INK2_ARENA_CACHE_DIR", "")
-        if not _os.path.isdir(cache_dir):
-            cache_dir = _os.path.expanduser("~")
+        # fast volume helps); unset: ~/.kindi/arena-cache.
+        from .moe import arena_cache_dir
+        cache_dir = arena_cache_dir()
         flags = "%s%s%s" % ("-k" if kindi_plan else "", "-r4" if self.req4_blocks else "", "-gsq" if self.L.src_ty else "")
         cache = arena_cache_path(cache_dir, budget >> 20, flags, self.L.g.path)
         static = arena_cache_load(cache, off)

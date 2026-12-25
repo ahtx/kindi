@@ -65,7 +65,7 @@ start-up (they are not `KINDI_*` and are not in the generated reference); the on
 | `INK2_EXPERT_PROFILE` | routing-count `.npz` (layers x experts) ranking which experts stay on the card; unset: `~/.kindi/expert-profile.npz`; no such file: every expert counts the same; empty: no card experts |
 | `INK2_HOST_RAM_MB` | cap the pinned host expert tier (the rest is read from disk) |
 | `INK2_CONV_DIR`, `INK2_CONV_RAM_MB`, `INK2_CONV_DISK_MB` | block cache location and budgets |
-| `INK2_ARENA_CACHE_DIR` | where arena caches are kept (unset: the home directory) |
+| `INK2_ARENA_CACHE_DIR` | where arena caches are kept (unset: `~/.kindi/arena-cache`; up to a few GB) |
 | `INK2_SPEC=dspark`, `INK2_DSPARK` | DSpark drafter and its GGUF (default: `dspark-Inkling-2-Mini-Q8_0.gguf` beside the model); experimental, greedy only |
 
 ## Tests

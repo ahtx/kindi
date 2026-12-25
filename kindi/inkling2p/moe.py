@@ -25,6 +25,14 @@ def profile_path():
     return p if p is not None else os.path.expanduser("~/.kindi/expert-profile.npz")
 
 
+def arena_cache_dir():
+    """The folder of the arena and requantized-expert caches (made if missing): INK2_ARENA_CACHE_DIR, else
+    ~/.kindi/arena-cache."""
+    d = os.path.expanduser(os.environ.get("INK2_ARENA_CACHE_DIR") or "~/.kindi/arena-cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 # exact packed sizes of the ggml types used by inkling expert stacks,
 # per total element count n (mirrors kindi.inkling2p.loader.Loader.raw's size map)
 from .loader import Spec as _Spec
