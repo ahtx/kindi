@@ -172,7 +172,10 @@ def _drive_of(path):
 
 def disk_read(path, block, n, qd, direct=True, seed=0):
     """GB/s of n random block-sized reads of path (4K-aligned offsets) with qd reads in flight (threads), direct I/O
-    when the file system allows it; -> (GB/s, direct used)"""
+    when the file system allows it; -> (GB/s, direct used). Without os.preadv (native Windows) each thread reads
+    through its own buffered file handle (seek + readinto). Any failed read gives (0.0, False), never a rate (1.2.1:
+    on Windows the threads died on the missing os.preadv, uncaught, and the rate of reads that never ran was kept
+    in bandwidth.json)"""
     size = os.path.getsize(path)
     block = max(4096, block // 4096 * 4096)
     if size < 2 * block:
@@ -180,13 +183,14 @@ def disk_read(path, block, n, qd, direct=True, seed=0):
     flags = os.O_RDONLY
     used = False
     fd = -1
-    if direct and hasattr(os, "O_DIRECT"):
+    pread = hasattr(os, "preadv")                             # else buffered per-thread handles, no O_DIRECT
+    if pread and direct and hasattr(os, "O_DIRECT"):
         try:
             fd = os.open(path, flags | os.O_DIRECT)
             used = True
         except OSError:
             fd = -1
-    if fd < 0:
+    if pread and fd < 0:
         fd = os.open(path, flags)
     rng = np.random.default_rng(seed)
     offs = (rng.integers(0, (size - block) // 4096, n) * 4096).tolist()
@@ -197,17 +201,28 @@ def disk_read(path, block, n, qd, direct=True, seed=0):
 
     def work(i):
         buf = bufs[i]
-        while True:
-            with lk:
-                k = nxt[0]
-                nxt[0] += 1
-            if k >= n:
-                return
-            try:
-                os.preadv(fd, [buf], offs[k])
-            except OSError as e:          # noqa: PERF203
-                err.append(e)
-                return
+        fh = None
+        try:
+            if not pread:
+                fh = open(path, "rb")                         # this thread's own handle: seek + read stay paired
+            while True:
+                with lk:
+                    k = nxt[0]
+                    nxt[0] += 1
+                if k >= n:
+                    return
+                if pread:
+                    got = os.preadv(fd, [buf], offs[k])
+                else:
+                    fh.seek(offs[k])
+                    got = fh.readinto(buf)
+                if got != block:
+                    raise OSError("short read: %s of %d bytes at %d" % (got, block, offs[k]))
+        except Exception as e:  # noqa: BLE001 - any failure is a failed measurement, never a rate
+            err.append(e)
+        finally:
+            if fh is not None:
+                fh.close()
     t0 = time.perf_counter()
     ths = [threading.Thread(target=work, args=(i,)) for i in range(qd)]
     for t in ths:
@@ -215,7 +230,8 @@ def disk_read(path, block, n, qd, direct=True, seed=0):
     for t in ths:
         t.join()
     dt = time.perf_counter() - t0
-    os.close(fd)
+    if fd >= 0:
+        os.close(fd)
     for b in bufs:
         b.close()
     if err:

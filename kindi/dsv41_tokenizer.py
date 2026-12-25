@@ -80,9 +80,9 @@ def _m_cjk(s, i):
 def _m_main(s, i):
     n, c = len(s), s[i]
     # A
-    if c in _ASCII_PUNCT and i + 1 < n and s[i + 1].isascii() and s[i + 1].isalpha():
+    if c in _ASCII_PUNCT and i + 1 < n and s[i + 1] < "\x80" and s[i + 1].isalpha():
         j = i + 1
-        while j < n and s[j].isascii() and s[j].isalpha():
+        while j < n and s[j] < "\x80" and s[j].isalpha():
             j += 1
         return j
     # B

@@ -46,6 +46,12 @@ PGEMM = os.environ.get("KINDI_QXG_PGEMM") or ("fp16" if _qxg.is_hip() else "tf32
 # prompt chunks of at least this many tokens use dequantize + GEMM (KINDI_QXG_GEMM_T; 0 = never); matrices of up to
 # this many values (the output head is bigger and runs on the last row only)
 GEMM_MIN_T = int(os.environ.get("KINDI_QXG_GEMM_T", "32")) or 1 << 30
+
+
+def window_tokens(T, win_max):
+    """the rows of the multi-token window buffers made for a first window of T tokens: T or the most the decoder
+    will ask for (win_max: the drafter's k + 1, suffix drafting's 8), whichever is larger; at most 8 (window())"""
+    return min(8, max(int(T), int(win_max or 0)))
 # AMD: Q8_0 prompt matrices on the int8 WMMA GEMM (k_q8_wt) instead of a dequantized fp16 copy and a BLAS GEMM; a fast
 # item (another rounding of the prompt's products): on with the fast mode, KINDI_QXG_Q8W=0/1 decides alone
 # the formats the expert kernels decode (qx_gpu.cu codes4 / kq_codes4): Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S, IQ3_XXS,
@@ -6111,6 +6117,18 @@ class GraphDecoder(object):
                     tiles.append((dst_ptr + offset, src_ptr + offset, nbytes, min(4096, nbytes - offset) // 16))
         return torch.tensor(tiles, dtype=torch.int64, device=device) if tiles else None
 
+    def _window_rows(self, T):
+        """(new buffers needed, their rows TW) for a window of T tokens. TW is fixed when the buffers are made and
+        every later capture keeps it, also for boxT_max (the mailbox layout the host serves). 1.3: boxT_max was
+        max(T, win_max) of each capture, so a capture after the buffers were made for more tokens (a window of 3
+        after one of 5; win_max lowered by the drafter after suffix drafting) served the CPU's mailboxes at other
+        offsets than the card posted them ("window pass: layer 1 failed or timed out"), and a raised win_max could
+        skip the rebuild that a longer window needs"""
+        wb = getattr(self, "_wbuf", None)
+        if wb is not None and wb["TW"] >= T:
+            return False, wb["TW"]
+        return wb is not None, window_tokens(T, getattr(self, "win_max", 4))
+
     def _capture_window(self, T):
         """Capture a one-card window with either resident weights or the CPU mailbox."""
         from kindi import qx_cpu
@@ -6118,17 +6136,17 @@ class GraphDecoder(object):
         if not (self.passmode or self.resident_window):
             raise RuntimeError("the multi-token window needs one CUDA card with resident experts or the CPU mailbox")
         dv = g.devices[0]
-        if getattr(self, "_wbuf", None) is not None and self.boxT_max < T:   # a longer window: new buffers, new graphs
+        rebuild, TW = self._window_rows(T)
+        if rebuild:                                    # a longer window: new buffers, new graphs
             self._drop_window_refs()
             torch.cuda.empty_cache()
-        TW = max(T, getattr(self, "win_max", 4))       # the most tokens a window holds (drafts + 1; 5 at most)
         memlog = os.environ.get("KINDI_QXG_WIN_MEMLOG") == "1"      # (calibration of the plan's window reserve)
         if memlog:
             torch.cuda.synchronize(dv)
             a0 = torch.cuda.memory_allocated(dv)
         if getattr(self, "_wbuf", None) is None:       # the buffers, made once for TW tokens and shared by all sizes
             z = lambda *s, dt=torch.float32: torch.zeros(s, dtype=dt, device=dv)   # noqa: E731
-            wb = self._wbuf = {}
+            wb = self._wbuf = {"TW": TW}
             wb["idx"] = {l: z(TW, self.nsel, dt=torch.int32) for l in range(m.L)}
             wb["top"] = {l: z(TW, self.nsel) for l in range(m.L)}
             wb["hotp"] = {l: z(TW * self.nsel, H) for l in range(m.L)}
@@ -6164,7 +6182,7 @@ class GraphDecoder(object):
         self.posw = {dv: wb["pos"][:T]}
         self.hinT = wb["hin"][:T]
         self.pleT = wb["ple"][:T] if wb["ple"] is not None else None
-        self.boxT_max = TW
+        self.boxT_max = wb["TW"]
         if self.passmode:
             self.boxT_off, self.boxT_h, self.boxT_d = wb["boff"], wb["bh"], wb["bd"]
         for l in range(m.L):                          # the multi-matrix launches' descriptors, before the capture

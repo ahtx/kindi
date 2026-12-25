@@ -1047,6 +1047,14 @@ def run_generate(K, req, cancel, prio):
         SCHED.run_waiting(PRIO_CHAT)
 
 
+def _check_error(e):
+    """a prompt check (check_prompt: no GPU work) that raised something other than a bad request: the journal gets
+    the traceback"""
+    import traceback
+    print("[kindi] prompt check error: %s: %s" % (type(e).__name__, e), flush=True)
+    print("".join(traceback.format_exception(type(e), e, e.__traceback__)[-6:]), flush=True)
+
+
 def _after_engine_error(K, e):
     """An engine error other than a bad request. Drop the cache state (it may be half updated), and if the GPU
     context is broken (an illegal memory access is sticky in CUDA: every later call fails too), exit so that the
@@ -1243,6 +1251,9 @@ def create_app(cfg, log=print):
             return {"count": e.n, "max_model_len": ctx, "fits": False, "tokens": []}
         except ValueError as e:
             return _err(400, str(e))
+        except Exception as e:  # noqa: BLE001 - the same error body as the dry run's
+            _check_error(e)
+            return _err(500, "kindi: the prompt could not be counted: %s: %s" % (type(e).__name__, e), "server_error")
         out = {"count": len(ids), "max_model_len": ctx, "fits": len(ids) + 1 < ctx}
         if req.get("return_tokens", True) is not False:
             out["tokens"] = ids
@@ -1298,7 +1309,12 @@ def create_app(cfg, log=print):
             return _overflow(e)
         except ValueError as e:
             return _bad(e)
-        except Exception:  # noqa: BLE001 - anything else: the request itself reports it
+        except Exception as e:  # noqa: BLE001
+            # anything else: a dry run (and /v1/messages/count_tokens, which is one) reports it as an HTTP 500;
+            # before 1.2.2 it answered 200 with prompt_tokens 0. A real request goes on and reports it itself.
+            if dry:
+                _check_error(e)
+                return _err(500, "kindi: the prompt could not be counted: %s: %s" % (type(e).__name__, e), "server_error")
             ids = None
         if dry:
             n = len(ids or [])

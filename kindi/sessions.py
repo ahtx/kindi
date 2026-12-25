@@ -31,8 +31,10 @@ def _parse_when(value):
     """Parse the store's ISO timestamp; 3.6 has no datetime.fromisoformat."""
     text = str(value)
     try:
-        return datetime.datetime.fromisoformat(text)
+        return datetime.datetime.fromisoformat(text)  # py36: ok (AttributeError below)
     except AttributeError:
+        if len(text) > 6 and text[-3] == ":" and text[-6] in "+-":
+            text = text[:-3] + text[-2:]        # (3.6's %z takes +0000, not +00:00)
         return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z")
 
 
