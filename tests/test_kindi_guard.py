@@ -96,7 +96,7 @@ class GuardTest(unittest.TestCase):
             json.dump({"version": "1.2.2", "servers": servers}, f)
 
     def docker(self, states=None, mounts=None, images=None, fail_create=None):
-        d = FakeDocker(states, {"kindi": "/home/darel/.kindi"} if mounts is None else mounts, images, fail_create)
+        d = FakeDocker(states, {"kindi": "/home/user/.kindi"} if mounts is None else mounts, images, fail_create)
         self.g._docker = d
         return d
 
@@ -146,7 +146,7 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
         self.assertEqual(d.calls[0], ["inspect", "--format", MOUNT_FMT, "kindi"])
         self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup", "--entrypoint", "/bin/true",
-                                                  "-v", "/home/darel/.kindi:/data", "kindi:1.2.2", "true"]])
+                                                  "-v", "/home/user/.kindi:/data", "kindi:1.2.2", "true"]])
         # the throwaway container is removed before the create and after it; the real container is restarted last
         self.assertEqual([c[-1] for c in d.calls_of("rm")], ["kindi-mount-warmup", "kindi-mount-warmup"])
         self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
@@ -183,7 +183,7 @@ class GuardTest(unittest.TestCase):
         with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
             text = f.read()
         self.assertIn("kindi:", text)
-        self.assertIn("/home/darel/.kindi", text)
+        self.assertIn("/home/user/.kindi", text)
 
     # ------------------------------------------------------------------ one pass (check)
 
@@ -191,7 +191,7 @@ class GuardTest(unittest.TestCase):
         self.write_servers([{"container": "kindi", "image": "kindi:1.2.2"},
                             {"container": "kindi-2", "image": "kindi:1.2.2"}])
         d = self.docker(states={"kindi": self.restarting, "kindi-2": self.running},
-                        mounts={"kindi": "/home/darel/.kindi", "kindi-2": "/home/darel/.kindi"})
+                        mounts={"kindi": "/home/user/.kindi", "kindi-2": "/home/user/.kindi"})
         self.assertEqual(self.g.check(1000.0, {}), ["kindi"])
         self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
 
