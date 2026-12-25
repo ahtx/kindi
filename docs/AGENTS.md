@@ -86,7 +86,8 @@ Run it on the computer where Claude Code runs. With Kindi in a container, run `p
 the Kindi source folder (`~/.kindi/src-VERSION`), or use the wrapper `bin/kindi` from a source checkout
 (`bin\kindi.cmd` on Windows, which uses `py -3` or `python`): put `bin/` on `PATH`, or copy the wrapper next to your
 other commands and set `KINDI_SRC` to the source folder. The wrappers and the module need only the Python standard
-library.
+library. On WSL installs the source folder is inside the `Kindi` WSL distro, not on Windows: see
+[Running `kindi launch` beside a container or in WSL](#running-kindi-launch-beside-a-container-or-in-wsl) below.
 
 Claude Code's stored sessions are kept and resume as usual: `-- --continue` continues the most recent conversation in
 this directory, `-- --resume` (or `-- --resume SESSION_ID`) resumes a stored one, and `-- --resume --fork-session`
@@ -136,12 +137,15 @@ kindi launch copilot -- --resume           # pick a stored session (or: -- --res
 
 Run it on the computer where GitHub Copilot CLI runs (`copilot` must be on `PATH`). On Windows the WinGet install
 puts `copilot.exe` in `%LOCALAPPDATA%\Microsoft\WinGet\Links`; add that folder to `PATH` (or use the install script
-or `npm install -g @github/copilot`) if `kindi launch copilot` says it is not on `PATH`. On Windows, when `copilot`
-is the npm `.cmd` shim, the command starts it through Node with the npm loader instead of `cmd.exe`, so characters
-such as `&`, `%` or `>` in arguments after `--` reach Copilot CLI literally. If Node cannot be found, the command
-stops with an error asking for the WinGet `copilot.exe` or Node on `PATH`; it does not fall back to `cmd.exe`. With
-Kindi in a container, use the wrapper `bin/kindi` (`bin\kindi.cmd` on Windows) or
-`python3 -m kindi launch copilot` from the Kindi source folder, as for Claude Code.
+or `npm install -g @github/copilot`) if `kindi launch copilot` says it is not on `PATH`. On Linux and macOS install
+it with the install script (`curl -fsSL https://gh.io/copilot-install | bash`; `$HOME/.local/bin` for a non-root
+user), Homebrew (`brew install copilot-cli`) or npm, and put its folder on `PATH`. An npm install runs through Node
+on every OS, so `node` must be on `PATH`. On Windows, when `copilot` is the npm `.cmd` shim, the command starts it
+through Node with the npm loader instead of `cmd.exe`, so characters such as `&`, `%` or `>` in arguments after `--`
+reach Copilot CLI literally. If Node cannot be found, the command stops with an error asking for the WinGet
+`copilot.exe` or Node on `PATH`; it does not fall back to `cmd.exe`. With Kindi in a container, use the wrapper
+`bin/kindi` (`bin\kindi.cmd` on Windows) or `python3 -m kindi launch copilot` from the Kindi source folder, as for
+Claude Code; on WSL installs see the next section.
 
 Copilot CLI's stored sessions are kept in `$COPILOT_HOME` (default `~/.copilot`) and resume as usual:
 `-- --continue` continues the most recent conversation, `-- --resume` (or `-- --resume SESSION_ID`) picks a stored
@@ -180,11 +184,40 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
   `--dry-run` prints the settings and command without starting it.
 
 `--lean` is Claude Code only: GitHub Copilot CLI has no strict-MCP switch, and offline mode already leaves out the
-GitHub and built-in MCP servers. Verified on Windows with GitHub Copilot CLI 1.0.98 and 1.0.129. With 1.0.129, a
-`-p` request in an empty working directory sends about 15.5k prompt tokens of system prompt and 19 tool definitions
-(no MCP tools offline), so the server's context must be larger than that (24,576 tokens or more). A repeated
-request shared 14,954 of its 15,556 prompt tokens with the previous one and resumed from a Kindi checkpoint at
-2,048 tokens (see [PROMPT-CACHE.md](PROMPT-CACHE.md)). `kindi connect` does not cover GitHub Copilot CLI.
+GitHub and built-in MCP servers. Verified on Windows with GitHub Copilot CLI 1.0.98 and 1.0.129, and on Linux (WSL2
+Ubuntu 24.04, Copilot CLI 1.0.129: `-p`, repeat with cache reuse, `--continue`, `--version`, `--lean` and literal
+arguments). With 1.0.129, a `-p` request in an empty working directory sends about 15.5k prompt tokens of system
+prompt and 19 tool definitions on Windows (about 14k prompt tokens on Linux), no MCP tools offline, so the server's
+context must be larger than that (24,576 tokens or more). A repeated request shared 14,954 of its 15,556 prompt
+tokens with the previous one and resumed from a Kindi checkpoint at 2,048 tokens (see
+[PROMPT-CACHE.md](PROMPT-CACHE.md)). `kindi connect` does not cover GitHub Copilot CLI.
+
+## Running `kindi launch` beside a container or in WSL
+
+Run `kindi launch` on the computer (or WSL distro) where the agent runs: Claude Code and Copilot CLI keep their
+settings and stored sessions in that system's home folder (`~/.claude`, `~/.copilot`), and the launcher must start
+the agent there. With Kindi in a container or WSL, the launcher still only talks HTTP to the server (`--url` chooses
+a server elsewhere; the default is `127.0.0.1:8093`).
+
+- **Where the installer keeps the source.** `install.sh` (also used by `install.ps1` inside its `Kindi` WSL distro)
+  unpacks each release's source into `~/.kindi/src-<version>` in the Linux system where Kindi is installed. On a
+  Windows install that is the **`Kindi` WSL distro** (for example `/home/<user>/.kindi/src-1.2.2`), not `C:` and
+  not your default WSL distro; the container mounts that folder as `/data`. No new directory is created for
+  `launch`: a release that includes `kindi launch` puts `kindi/launch.py` and `bin/kindi` in that same source
+  folder.
+- **Getting the `kindi` command.** The installers do not yet put a `kindi` wrapper on `PATH` or copy the source to
+  the Windows side. From the source folder run `python3 -m kindi launch ...` (or set `PYTHONPATH` to the folder and
+  run it from elsewhere), or use its `bin/kindi` wrapper (`bin\kindi.cmd` on Windows) by putting `bin/` on `PATH`,
+  symlinking `bin/kindi` into `~/.local/bin/kindi`, or setting `KINDI_SRC` to the source folder. For a Windows-side
+  agent, copy or clone the source to Windows and run `bin\kindi.cmd` from there; for an agent in another WSL distro,
+  copy or extract the source into that distro (for example `/home/<user>/kindi-src`) and link `bin/kindi` into
+  `~/.local/bin` (make sure `~/.local/bin` comes before `/mnt/c/...` on `PATH`).
+- **WSL line endings and wrapper paths.** A Windows checkout opened through `/mnt/c` has CRLF line endings, so
+  `bin/kindi` cannot run from there; use a Linux checkout/clone (or `git archive`), or run `python3 -m kindi` from
+  `/mnt/c` (Python accepts CRLF). Do not run the Windows Git Bash wrapper (`~/.local/bin/kindi` calling `/c/...`) in
+  WSL: `/c` is a Git Bash path, not a WSL path.
+- **Node for npm Copilot installs.** On every OS the npm `copilot` entry is a Node script, so `node` must be on
+  `PATH`; the install-script and Homebrew builds are native binaries.
 
 ## What to set in any client
 
