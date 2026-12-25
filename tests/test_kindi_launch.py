@@ -1,5 +1,6 @@
-"""Tests for `kindi launch claude` (kindi/launch.py): start Claude Code connected to a running Kindi server for one
-session only, without changing the agent's settings file.
+"""Tests for `kindi launch claude` (kindi/launch.py): start Claude Code connected to a running Kindi server without
+changing the agent's settings file (the settings belong to that process only; stored Claude Code sessions can be
+resumed as usual).
 
 No server, Claude Code or network is needed: the tests fake the server probe, the `claude` path and the process
 runner, and point CLAUDE_CONFIG_DIR at a temporary folder.

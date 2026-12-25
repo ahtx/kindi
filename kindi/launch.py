@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""kindi launch AGENT: start a coding agent connected to a running Kindi server for this session only.
+"""kindi launch AGENT: start a coding agent connected to a running Kindi server without changing its settings file.
 
   kindi launch claude                       start Claude Code against the Kindi server
-  kindi launch claude --model bonsai2-27b   the model id for the session
+  kindi launch claude --model bonsai2-27b   the model id for this launch
   kindi launch claude --lean                smaller prompt: no MCP servers (their tool definitions are not sent)
   kindi launch claude --dry-run             show the server, the limits and the command; start nothing
-  kindi launch claude -- --resume           everything after -- goes to the agent itself
+  kindi launch claude -- --continue         everything after -- goes to Claude Code itself: --continue and
+                                            --resume resume a stored Claude Code conversation
 
 The base URL, model id, context and output limit come from the server, as with `kindi connect`, but they are given to
 this one process only: in its environment and in a temporary Claude Code settings file passed with --settings.
 The agent's own settings file (~/.claude/settings.json) is not changed, so the next `claude` without `kindi launch`
-uses your normal configuration again.
+uses your normal configuration again. Claude Code's stored sessions are not touched either: resume one with
+`kindi launch claude -- --continue` or `-- --resume`.
 
 Kindi's prompt cache reuses the tokens an earlier request ends with, so a Claude Code prompt is read again from the
 point where it changed. The launch therefore passes --exclude-dynamic-system-prompt-sections (the per-machine
@@ -36,7 +38,7 @@ import tempfile
 from . import connect as K
 
 LAUNCH_AGENTS = ("claude",)
-# Runtime settings for Claude Code with Kindi, given to this session only:
+# Runtime settings for Claude Code with Kindi, given to this process only:
 #  --exclude-dynamic-system-prompt-sections: moves the per-machine sections (cwd, env info, git status) from the
 #    system prompt into the first user message, so the system prompt stays the same between requests and sessions
 #    and Kindi's prompt cache reuses it (a cold read of a Claude Code prompt costs tens of seconds).
@@ -92,7 +94,7 @@ def supports_flag(exe, flag):
 
 
 def user_settings_notes(agent, env):
-    """notes when the agent's own settings file sets keys of this session too, or sends a key to Kindi"""
+    """notes when the agent's own settings file sets keys of this launch too, or sends a key to Kindi"""
     path = agent.paths()[0]
     try:
         cfg, _ = K.load_json(K.read_text(path)[0], path)
@@ -103,7 +105,7 @@ def user_settings_notes(agent, env):
     if isinstance(ue, dict):
         for k in sorted(set(ue) & set(env)):
             if str(ue[k]) != str(env[k]):
-                notes.append("%s also sets env.%s (Claude Code applies the --settings file of this session over it)"
+                notes.append("%s also sets env.%s (Claude Code applies the --settings file of this launch over it)"
                              % (path, k))
     if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
         notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
@@ -112,7 +114,7 @@ def user_settings_notes(agent, env):
 
 def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
            base_env=None, lean=False, has_flag=None):
-    """start the agent connected to server for this session only; returns its exit code"""
+    """start the agent connected to server without changing its settings file; returns its exit code"""
     if agent_id not in LAUNCH_AGENTS:
         raise K.ConnectError(supported_message())
     agent = K.find_agent(agent_id)
@@ -189,7 +191,7 @@ def resolve_server(a, cfg, probe=None):
 
 def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None):
     p = argparse.ArgumentParser(prog="kindi launch", description="start a coding agent connected to the running Kindi "
-                                "server for this session only: %s" % ", ".join(LAUNCH_AGENTS))
+                                "server without changing its settings file: %s" % ", ".join(LAUNCH_AGENTS))
     p.add_argument("agent", help="the agent to start (%s); arguments after -- go to the agent" % ", ".join(LAUNCH_AGENTS))
     p.add_argument("--url", help="the Kindi server (default: the configured host and port, then the installer's "
                                  "servers)")

@@ -66,7 +66,7 @@ variable and says whether it is set. Set it to the server's `api_key` in the env
 example `export KINDI_API_KEY=...`. OpenClaw stops at start when the variable is not set. Without a server key,
 Claude Code gets the placeholder token `kindi`, so it does not send your Anthropic credentials to the server.
 
-## Start Claude Code for one session only: kindi launch claude
+## Run Claude Code without changing its settings: kindi launch claude
 
 `kindi launch claude` starts Claude Code connected to the running Kindi server without changing any settings file.
 The server's model, context and output limit go into the environment of this one process and into a temporary Claude
@@ -75,10 +75,11 @@ next `claude` without `kindi launch` uses your normal configuration again.
 
 ```sh
 kindi launch claude                       # Claude Code -> the running Kindi server
-kindi launch claude --model bonsai2-27b   # the model id for the session
+kindi launch claude --model bonsai2-27b   # the model id for this launch
 kindi launch claude --lean                # smaller prompt: no MCP servers
 kindi launch claude --dry-run             # show the server, the limits, the env and the command; start nothing
-kindi launch claude -- --resume           # everything after -- goes to Claude Code
+kindi launch claude -- --continue         # resume the most recent conversation in this directory (-c)
+kindi launch claude -- --resume           # pick a stored session (or: -- --resume SESSION_ID)
 ```
 
 Run it on the computer where Claude Code runs. With Kindi in a container, run `python3 -m kindi launch claude` from
@@ -87,8 +88,13 @@ the Kindi source folder (`~/.kindi/src-VERSION`), or use the wrapper `bin/kindi`
 other commands and set `KINDI_SRC` to the source folder. The wrappers and the module need only the Python standard
 library.
 
-What `kindi launch claude` sets for the session - the same keys `kindi connect claude` writes, plus settings for
-Kindi's prompt cache:
+Claude Code's stored sessions are kept and resume as usual: `-- --continue` continues the most recent conversation in
+this directory, `-- --resume` (or `-- --resume SESSION_ID`) resumes a stored one, and `-- --resume --fork-session`
+starts a copy under a new id. Run the command from the same project directory the conversation was started in. The
+settings belong to the launched process only; the stored sessions and `~/.claude/settings.json` are not changed.
+
+What `kindi launch claude` sets for the process it starts - the same keys `kindi connect claude` writes, plus settings
+for Kindi's prompt cache:
 
 - `ANTHROPIC_BASE_URL` (the server's root; Kindi serves the Anthropic Messages API at `/v1/messages`), the model in
   `ANTHROPIC_MODEL`, the opus, sonnet and haiku aliases and the subagent model, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
@@ -103,8 +109,8 @@ Kindi's prompt cache:
   definitions out of the prompt, which makes the prompt smaller (and the first read faster)
 - `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi. A server key
   comes from `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
-- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code;
-  `--dry-run` prints the settings and the command without starting Claude Code
+- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
+  (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
   the command prints a note. If `~/.claude/settings.json` sets the same `env` keys or an `apiKeyHelper`, the command
   prints a note; it never edits the file. Only `claude` is supported; the other agents take their settings from
