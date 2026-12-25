@@ -95,6 +95,8 @@ def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
 # requests, web tools or GitHub MCP server; Kindi serves one request at a time). COPILOT_OFFLINE needs no GitHub token.
 COPILOT_PROVIDER_PREFIX = "COPILOT_PROVIDER_"
 COPILOT_PROVIDERS_CONFIG = "COPILOT_PROVIDERS_CONFIG"
+COPILOT_NO_LEAN = ("--lean is not available for copilot: COPILOT_OFFLINE=true already disables GitHub and built-in "
+                   "MCP servers")
 
 
 def copilot_settings_env(server, out_limit):
@@ -116,6 +118,9 @@ def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     no inherited Copilot provider settings (a providers file or a foreign key/token would win over this launch), and
     the server's key when it has one (never written to a file)"""
     env = dict(os.environ if base_env is None else base_env)
+    if server.needs_key and key_env in GITHUB_TOKEN_VARS:
+        raise K.ConnectError("--key-env must not name %s: GitHub tokens are removed from the Copilot CLI environment; "
+                             "set another variable to the server's api_key" % key_env)
     token = env.get(key_env) if server.needs_key else None
     for k in list(env):
         if (k in GITHUB_TOKEN_VARS or k in (COPILOT_PROVIDERS_CONFIG, "COPILOT_AUTO_UPDATE")
@@ -204,22 +209,44 @@ def user_settings_notes(agent, env):
     return notes
 
 
+def copilot_cmd(exe, agent_args=(), which=None):
+    """the command that starts GitHub Copilot CLI with the agent arguments. On Windows an npm .cmd/.bat shim is run
+    through Node and the npm loader (node_modules/@github/copilot/npm-loader.js), so cmd.exe does not interpret
+    characters such as &, % or > in the arguments; any other executable is started directly"""
+    args = list(agent_args or ())
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        d = os.path.dirname(os.path.abspath(exe))
+        for loader in (os.path.join(d, "node_modules", "@github", "copilot", "npm-loader.js"),
+                       os.path.join(os.path.dirname(d), "@github", "copilot", "npm-loader.js")):
+            if os.path.isfile(loader):
+                node = os.path.join(d, "node.exe")
+                if not os.path.isfile(node):
+                    node = (which or shutil.which)("node")
+                if node:
+                    return [node, loader] + args
+    return [exe] + args
+
+
 def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
                    base_env=None, lean=False):
     """start GitHub Copilot CLI connected to server by its environment only; returns its exit code"""
     if lean:
-        raise K.ConnectError("--lean is not available for copilot: COPILOT_OFFLINE=true already disables GitHub "
-                             "and built-in MCP servers")
+        raise K.ConnectError(COPILOT_NO_LEAN)
     exe = exe or shutil.which("copilot")
     if not exe:
         raise K.ConnectError("copilot (GitHub Copilot CLI) is not on PATH: install GitHub Copilot CLI first")
     env = copilot_env(server, out_limit, base_env, key_env)
     settings = copilot_settings_env(server, out_limit)
     saved_providers = copilot_saved_providers(env)
+    cmd = copilot_cmd(exe, agent_args)
+    shim = os.name == "nt" and exe.lower().endswith((".cmd", ".bat"))
     K.say("GitHub Copilot CLI -> %s (model %s, context %d, output %d)" % (server.v1 + "/chat/completions",
                                                                           server.model, server.ctx, out_limit))
     for n in copilot_settings_notes(env, base_env):
         K.say("note: " + n)
+    if shim and cmd[0] == exe:
+        K.say("note: %s is a .cmd shim that Node could not run directly; cmd.exe may interpret &, %% or > in the "
+              "arguments (install the WinGet copilot.exe or put node on PATH)" % exe)
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))
@@ -227,7 +254,7 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
             K.say("  COPILOT_PROVIDERS_CONFIG=<temporary empty providers file>")
         if server.needs_key:
             K.say("  COPILOT_PROVIDER_API_KEY=(from the environment)")
-        K.say("  command: %s%s" % (exe, "".join(" " + a for a in agent_args)))
+        K.say("  command: %s" % " ".join(cmd))
         K.say("dry run: nothing started, no file changed")
         return 0
     d = None
@@ -235,12 +262,14 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
         if saved_providers:
             # an older Copilot CLI lets a saved providers.json win over the environment provider; an explicit empty
             # providers file (no key in it) makes the environment provider win on every version
-            d = tempfile.mkdtemp(prefix="kindi-launch-")
-            pc = os.path.join(d, "providers.json")
-            with open(pc, "w", encoding="utf-8") as f:
-                json.dump({"providers": [], "models": []}, f)
+            try:
+                d = tempfile.mkdtemp(prefix="kindi-launch-")
+                pc = os.path.join(d, "providers.json")
+                with open(pc, "w", encoding="utf-8") as f:
+                    json.dump({"providers": [], "models": []}, f)
+            except OSError as e:
+                raise K.ConnectError("could not create the temporary providers file: %s" % e)
             env[COPILOT_PROVIDERS_CONFIG] = pc
-        cmd = [exe] + list(agent_args or ())
         try:
             r = (runner or subprocess.run)(cmd, env=env)
         except KeyboardInterrupt:
@@ -250,7 +279,10 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
         return r.returncode if r is not None else 0
     finally:
         if d:
-            shutil.rmtree(d, ignore_errors=True)
+            try:
+                shutil.rmtree(d)
+            except OSError:
+                K.say("note: could not remove the temporary providers file at %s" % d)
 
 
 def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
@@ -365,8 +397,10 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
         agent_id = a.agent.lower()
         if agent_id not in LAUNCH_AGENTS:
             raise K.ConnectError(supported_message())
-        if a.ctx is not None and a.ctx < 1:
-            raise K.ConnectError("--ctx must be at least 1 token")
+        if agent_id == "copilot" and a.lean:
+            raise K.ConnectError(COPILOT_NO_LEAN)
+        if a.ctx is not None and a.ctx < 2:
+            raise K.ConnectError("--ctx must be at least 2 tokens")
         if a.output is not None and a.output < 1:
             raise K.ConnectError("--output must be at least 1 token")
         server = resolve_server(a, cfg, probe)

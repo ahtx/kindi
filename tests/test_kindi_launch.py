@@ -16,6 +16,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kindi import connect as K  # noqa: E402
@@ -245,6 +246,8 @@ class CopilotLaunchTest(unittest.TestCase):
         self._old = {k: os.environ.get(k) for k in ("COPILOT_HOME", "GITHUB_TOKEN", "GH_TOKEN",
                                                     "COPILOT_GITHUB_TOKEN")}
         os.environ["COPILOT_HOME"] = self.tmp
+        for k in ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN"):
+            os.environ.pop(k, None)
         self.server = K.Server("http://127.0.0.1:8093", "bonsai2-27b", 96000, models=["bonsai2-27b"])
 
     def tearDown(self):
@@ -254,6 +257,12 @@ class CopilotLaunchTest(unittest.TestCase):
             else:
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def base_env(self, **extra):
+        """an isolated child environment: never the developer's own ~/.copilot or GitHub tokens"""
+        env = {"PATH": "/usr/bin", "COPILOT_HOME": self.tmp}
+        env.update(extra)
+        return env
 
     # ------------------------------------------------------------------ the environment for Copilot CLI
 
@@ -285,7 +294,7 @@ class CopilotLaunchTest(unittest.TestCase):
                 "COPILOT_PROVIDER_HEADERS": "X-Gateway: x", "COPILOT_PROVIDER_API_KEY_COMMAND": "echo key",
                 "COPILOT_PROVIDERS_CONFIG": os.path.join(self.tmp, "providers.json"),
                 "COPILOT_MODEL": "old-model", "COPILOT_PROVIDER_BASE_URL": "http://elsewhere:1/v1",
-                "COPILOT_AUTO_UPDATE": "false"}
+                "COPILOT_AUTO_UPDATE": "false", "COPILOT_OFFLINE": "false"}
         before = dict(base)
         env = launch.copilot_env(self.server, 8192, base_env=base)
         for k in ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY",
@@ -301,12 +310,12 @@ class CopilotLaunchTest(unittest.TestCase):
 
     def test_copilot_env_with_server_key_uses_key_env(self):
         self.server.needs_key = True
-        env = launch.copilot_env(self.server, 8192, base_env={"KINDI_API_KEY": "secret"})
+        env = launch.copilot_env(self.server, 8192, base_env=self.base_env(KINDI_API_KEY="secret"))
         self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "secret")
-        env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_KINDI_KEY": "from-custom"},
+        env = launch.copilot_env(self.server, 8192, base_env=self.base_env(COPILOT_KINDI_KEY="from-custom"),
                                  key_env="COPILOT_KINDI_KEY")
         self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "from-custom")
-        env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "explicit"},
+        env = launch.copilot_env(self.server, 8192, base_env=self.base_env(COPILOT_PROVIDER_API_KEY="explicit"),
                                  key_env="COPILOT_PROVIDER_API_KEY")
         self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "explicit")
         self.assertNotIn("COPILOT_PROVIDER_API_KEY", launch.copilot_settings_env(self.server, 8192))
@@ -314,14 +323,21 @@ class CopilotLaunchTest(unittest.TestCase):
     def test_copilot_env_with_server_key_missing_key(self):
         self.server.needs_key = True
         with self.assertRaises(K.ConnectError) as cm:
-            launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "foreign"})
+            launch.copilot_env(self.server, 8192, base_env=self.base_env(COPILOT_PROVIDER_API_KEY="foreign"))
         self.assertIn("KINDI_API_KEY", str(cm.exception))
         with self.assertRaises(K.ConnectError) as cm:
-            launch.copilot_env(self.server, 8192, base_env={}, key_env="MY_KINDI_KEY")
+            launch.copilot_env(self.server, 8192, base_env=self.base_env(), key_env="MY_KINDI_KEY")
         self.assertIn("MY_KINDI_KEY", str(cm.exception))
 
+    def test_copilot_env_rejects_github_token_as_key_env(self):
+        self.server.needs_key = True
+        for var in launch.GITHUB_TOKEN_VARS:
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.copilot_env(self.server, 8192, base_env=self.base_env(**{var: "ghp_x"}), key_env=var)
+            self.assertIn(var, str(cm.exception))
+
     def test_copilot_env_ignores_foreign_provider_api_key_when_keyless(self):
-        env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "foreign"})
+        env = launch.copilot_env(self.server, 8192, base_env=self.base_env(COPILOT_PROVIDER_API_KEY="foreign"))
         self.assertNotIn("COPILOT_PROVIDER_API_KEY", env)
 
     # ------------------------------------------------------------------ dry run
@@ -332,7 +348,7 @@ class CopilotLaunchTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = launch.launch("copilot", self.server, 8192, agent_args=["-p", "hello"], exe="copilot",
-                               dry_run=True, runner=boom, base_env={"PATH": "/usr/bin"})
+                               dry_run=True, runner=boom, base_env=self.base_env())
         self.assertEqual(rc, 0)
         text = out.getvalue()
         self.assertIn("http://127.0.0.1:8093/v1/chat/completions", text)
@@ -352,7 +368,7 @@ class CopilotLaunchTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
-                               runner=FakeRunner(), base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+                               runner=FakeRunner(), base_env=self.base_env())
         self.assertEqual(rc, 0)
         self.assertIn("COPILOT_PROVIDERS_CONFIG=<temporary empty providers file>", out.getvalue())
         self.assertEqual(os.listdir(self.tmp), ["providers.json"])            # no temporary file on a dry run
@@ -362,16 +378,39 @@ class CopilotLaunchTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
-                          runner=FakeRunner(), base_env={"KINDI_API_KEY": "secret-key"})
+                          runner=FakeRunner(), base_env=self.base_env(KINDI_API_KEY="secret-key"))
         text = out.getvalue()
         self.assertIn("COPILOT_PROVIDER_API_KEY=(from the environment)", text)
         self.assertNotIn("secret-key", text)
 
+    def test_launch_copilot_dry_run_masks_saved_provider_and_server_keys(self):
+        self.server.needs_key = True
+        self.write_home("providers.json", json.dumps({
+            "providers": [{"name": "other", "type": "openai", "apiKey": "saved-secret",
+                           "baseUrl": "http://elsewhere:1/v1"}],
+            "models": [{"id": "m", "provider": "other"}]}))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
+                               runner=FakeRunner(), base_env=self.base_env(KINDI_API_KEY="kindi-secret"))
+        self.assertEqual(rc, 0)
+        text = out.getvalue() + err.getvalue()
+        self.assertIn("COPILOT_PROVIDER_API_KEY=(from the environment)", text)
+        self.assertIn("COPILOT_PROVIDERS_CONFIG=<temporary empty providers file>", text)
+        self.assertNotIn("kindi-secret", text)
+        self.assertNotIn("saved-secret", text)
+
     def test_launch_copilot_dry_run_creates_no_files(self):
+        self.write_home("providers.json", json.dumps({"providers": [{"name": "o"}], "models": []}))
+
+        def launch_dirs():
+            return set(n for n in os.listdir(tempfile.gettempdir()) if n.startswith("kindi-launch-"))
+        before = launch_dirs()
         with contextlib.redirect_stdout(io.StringIO()):
             launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
-                          runner=FakeRunner(), base_env={"PATH": "/usr/bin"})
-        self.assertEqual(os.listdir(self.tmp), [])
+                          runner=FakeRunner(), base_env=self.base_env())
+        self.assertEqual(os.listdir(self.tmp), ["providers.json"])
+        self.assertEqual(launch_dirs() - before, set())                     # no temporary launch dir created
 
     # ------------------------------------------------------------------ launch
 
@@ -380,7 +419,7 @@ class CopilotLaunchTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = launch.launch("copilot", self.server, 8192, agent_args=["--continue"],
                                exe=r"C:\fake\copilot.exe", runner=r,
-                               base_env={"PATH": "/usr/bin", "GITHUB_TOKEN": "ghp_x"})
+                               base_env=self.base_env(GITHUB_TOKEN="ghp_x"))
         self.assertEqual(rc, 7)                                            # Copilot CLI's exit code
         self.assertEqual(len(r.calls), 1)
         c = r.calls[0]
@@ -397,8 +436,36 @@ class CopilotLaunchTest(unittest.TestCase):
             raise OSError("No such file or directory")
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(K.ConnectError) as cm:
-                launch.launch("copilot", self.server, 8192, exe="copilot", runner=broken, base_env={})
+                launch.launch("copilot", self.server, 8192, exe="copilot", runner=broken, base_env=self.base_env())
         self.assertIn("could not start", str(cm.exception))
+
+    def test_launch_copilot_temp_setup_error_is_reported(self):
+        self.write_home("providers.json", json.dumps({"providers": [{"name": "o"}], "models": []}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(launch.tempfile, "mkdtemp", side_effect=OSError("disk full")):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+                                  base_env=self.base_env())
+        self.assertIn("could not create the temporary providers file", str(cm.exception))
+
+    def test_launch_copilot_cleanup_failure_prints_note(self):
+        self.write_home("providers.json", json.dumps({"providers": [{"name": "o"}], "models": []}))
+        paths = []
+
+        def runner(cmd, env=None):
+            paths.append(env["COPILOT_PROVIDERS_CONFIG"])
+            return types.SimpleNamespace(returncode=0)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                with mock.patch.object(launch.shutil, "rmtree", side_effect=OSError("busy")):
+                    rc = launch.launch("copilot", self.server, 8192, exe="copilot", runner=runner,
+                                       base_env=self.base_env())
+        finally:
+            if paths:
+                shutil.rmtree(os.path.dirname(paths[0]), ignore_errors=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("could not remove the temporary providers file", out.getvalue())
 
     # ------------------------------------------------------------------ Copilot settings and notes
 
@@ -446,7 +513,7 @@ class CopilotLaunchTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             launch.launch("copilot", self.server, 8192, exe="copilot", runner=r,
-                          base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp, "KINDI_API_KEY": "kindi-secret"})
+                          base_env=self.base_env(KINDI_API_KEY="kindi-secret"))
         c = r.calls[0]
         self.assertEqual(c["providers_config"], {"providers": [], "models": []})
         self.assertNotIn("kindi-secret", json.dumps(c["providers_config"]))   # no key in the temporary file
@@ -493,10 +560,12 @@ class CopilotLaunchTest(unittest.TestCase):
         self.write_home("settings.json", json.dumps({"model": "bonsai2-27b"}))
         self.write_home("providers.json", json.dumps({"providers": [], "models": []}))
         out = io.StringIO()
+        r = FakeRunner()
         with contextlib.redirect_stdout(out):
-            launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+            launch.launch("copilot", self.server, 8192, exe="copilot", runner=r,
                           base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
         self.assertNotIn("note:", out.getvalue())
+        self.assertNotIn("COPILOT_PROVIDERS_CONFIG", r.calls[0]["env"])   # empty providers.json needs no temp file
 
     def test_copilot_notes_removed_github_tokens(self):
         base = {"PATH": "/usr/bin", "COPILOT_HOME": self.tmp, "GITHUB_TOKEN": "ghp_secret",
@@ -587,13 +656,31 @@ class CopilotLaunchTest(unittest.TestCase):
             self.assertIn("--output must be at least 1", err)
             self.assertEqual(r.calls, [])
 
-    def test_cli_copilot_rejects_non_positive_ctx(self):
-        for value in ("0", "-1"):
+    def test_cli_copilot_rejects_ctx_below_two(self):
+        for value in ("0", "-1", "1"):
             r = FakeRunner()
             rc, out, err = self.cli(["copilot", "--ctx", value], r)
             self.assertEqual(rc, 2)
-            self.assertIn("--ctx must be at least 1", err)
+            self.assertIn("--ctx must be at least 2", err)
             self.assertEqual(r.calls, [])
+
+    def test_cli_launch_rejects_invalid_limits_for_both_agents(self):
+        for agent in ("claude", "copilot"):
+            for args in (["--ctx", "0"], ["--ctx", "1"], ["--output", "0"], ["--output", "-1"]):
+                r = FakeRunner()
+                rc, out, err = self.cli([agent] + args, r)
+                self.assertEqual(rc, 2, (agent, args))
+                self.assertTrue("must be at least" in err, err)
+                self.assertEqual(r.calls, [])
+
+    def test_cli_copilot_agent_args_like_launcher_options_pass_through(self):
+        r = FakeRunner()
+        rc, out, err = self.cli(["copilot", "--output", "1024", "--", "--model", "X", "--dry-run"], r)
+        self.assertEqual(rc, 0)
+        c = r.calls[0]
+        self.assertEqual(c["cmd"][1:], ["--model", "X", "--dry-run"])
+        self.assertEqual(c["env"]["COPILOT_MODEL"], "bonsai2-27b")            # launcher option, not the agent's
+        self.assertEqual(c["env"]["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"], "1024")
 
     def test_cli_copilot_server_key_missing(self):
         self.server.needs_key = True
@@ -637,11 +724,74 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertIn("COPILOT_OFFLINE", err)
         self.assertEqual(r.calls, [])                                       # nothing started
 
+    def test_cli_copilot_lean_is_rejected_before_probe_or_path(self):
+        def boom_probe(*a, **k):
+            raise AssertionError("an invalid option must be rejected before probing the server")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = launch.main(["copilot", "--lean"], {}, probe=boom_probe, which=lambda name: None,
+                             runner=FakeRunner())
+        self.assertEqual(rc, 2)
+        self.assertIn("--lean", err.getvalue())
+
+    # ------------------------------------------------------------------ Windows npm .cmd shim
+
+    def make_shim(self, bindir, global_layout=False):
+        os.makedirs(bindir, exist_ok=True)
+        cmd = os.path.join(bindir, "copilot.cmd")
+        with open(cmd, "w", encoding="utf-8") as f:
+            f.write("@echo off\r\n")
+        if global_layout:
+            loader = os.path.join(bindir, "node_modules", "@github", "copilot", "npm-loader.js")
+        else:
+            loader = os.path.join(os.path.dirname(bindir), "@github", "copilot", "npm-loader.js")
+        os.makedirs(os.path.dirname(loader), exist_ok=True)
+        with open(loader, "w", encoding="utf-8") as f:
+            f.write("// fake npm-loader\n")
+        return cmd, loader
+
+    def test_copilot_cmd_runs_exe_directly(self):
+        cmd = launch.copilot_cmd(r"C:\fake\copilot.exe", ["-p", "a&b"], which=lambda n: None)
+        self.assertEqual(cmd, [r"C:\fake\copilot.exe", "-p", "a&b"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows npm .cmd shim")
+    def test_copilot_cmd_runs_npm_shim_through_node(self):
+        node = r"C:\node\node.exe"
+        args = ["-p", "a&b", "x>y", "%MYV%", "hello^world"]
+        # npm global install: <prefix>\copilot.cmd + <prefix>\node_modules\@github\copilot\npm-loader.js
+        cmd, loader = self.make_shim(os.path.join(self.tmp, "global"), global_layout=True)
+        self.assertEqual(launch.copilot_cmd(cmd, args, which=lambda n: node), [node, loader] + args)
+        # node_modules\.bin layout: node_modules\.bin\copilot.cmd + node_modules\@github\copilot\npm-loader.js
+        cmd, loader = self.make_shim(os.path.join(self.tmp, "local", "node_modules", ".bin"))
+        self.assertEqual(launch.copilot_cmd(cmd, args, which=lambda n: node), [node, loader] + args)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("node"), "needs Windows and Node")
+    def test_launch_copilot_npm_shim_passes_arguments_literally(self):
+        bindir = os.path.join(self.tmp, "node_modules", ".bin")
+        cmd, loader = self.make_shim(bindir)
+        out_file = os.path.join(self.tmp, "argv.json")
+        with open(loader, "w", encoding="utf-8") as f:
+            f.write('require("fs").writeFileSync(process.env.ARGV_OUT, JSON.stringify(process.argv.slice(2)));\n')
+        args = ["-p", "a&b", "x>y", "%MYV%", "hello^world"]
+        env = self.base_env(ARGV_OUT=out_file)
+        env["SystemRoot"] = os.environ.get("SystemRoot", r"C:\Windows")   # Node needs it for its crypto setup
+        old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("copilot", self.server, 8192, agent_args=args, exe=cmd, base_env=env)
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        with open(out_file, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), args)                          # literal, not cmd.exe-parsed
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "y")))     # "x>y" did not redirect a file
+
     def test_launch_copilot_lean_raises(self):
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(K.ConnectError) as cm:
                 launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(), lean=True,
-                              base_env={"PATH": "/usr/bin"})
+                              base_env=self.base_env())
         self.assertIn("--lean", str(cm.exception))
 
     def test_supported_message_names_both_agents(self):

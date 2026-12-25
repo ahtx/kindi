@@ -136,9 +136,11 @@ kindi launch copilot -- --resume           # pick a stored session (or: -- --res
 
 Run it on the computer where GitHub Copilot CLI runs (`copilot` must be on `PATH`). On Windows the WinGet install
 puts `copilot.exe` in `%LOCALAPPDATA%\Microsoft\WinGet\Links`; add that folder to `PATH` (or use the install script
-or `npm install -g @github/copilot`) if `kindi launch copilot` says it is not on `PATH`. With Kindi in a container,
-use the wrapper `bin/kindi` (`bin\kindi.cmd` on Windows) or `python3 -m kindi launch copilot` from the Kindi source
-folder, as for Claude Code.
+or `npm install -g @github/copilot`) if `kindi launch copilot` says it is not on `PATH`. On Windows, when `copilot`
+is the npm `.cmd` shim, the command starts it through Node with the npm loader instead of `cmd.exe`, so characters
+such as `&`, `%` or `>` in arguments after `--` reach Copilot CLI literally (if Node cannot be found, it prints a
+note and falls back to the shim). With Kindi in a container, use the wrapper `bin/kindi` (`bin\kindi.cmd` on
+Windows) or `python3 -m kindi launch copilot` from the Kindi source folder, as for Claude Code.
 
 Copilot CLI's stored sessions are kept in `$COPILOT_HOME` (default `~/.copilot`) and resume as usual:
 `-- --continue` continues the most recent conversation, `-- --resume` (or `-- --resume SESSION_ID`) picks a stored
@@ -170,7 +172,8 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
   never holds a key, and the user's file is not changed
 - a server key comes from `KINDI_API_KEY` (or `--key-env`) into `COPILOT_PROVIDER_API_KEY` in the child environment
   only, never written to a file and shown as `(from the environment)` on `--dry-run`; when the key is missing the
-  command stops with a message naming the variable
+  command stops with a message naming the variable. `--key-env` must not name `GITHUB_TOKEN`, `GH_TOKEN` or
+  `COPILOT_GITHUB_TOKEN` (those are removed from the child environment)
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Copilot CLI
   (`-p ...`, `--continue`, `--resume ...`); `--dry-run` prints the settings and command without starting it.
 
