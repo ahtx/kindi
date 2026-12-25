@@ -7840,7 +7840,8 @@ class Engine:
     def _stage_ready(self):
         """INK2_PREFILL_STAGE: prefill windows copy each visit's expert union host -> card once (DMA, side stream) and run the
         grouped kernels from VRAM, instead of reading the pinned arena from inside the kernels. The staging area is the decode
-        slot region (its cache is emptied by slot_reset after the window). False when native slots are off."""
+        slot region (its cache is emptied by slot_reset after the window). False when native slots are off, or when the region
+        cannot hold one visit's host-resident experts (a small INK2_SLOT_MB)."""
         if getattr(self, "_stage_cfg", None) is None:
             xp = self.xp
             ok = bool(self.nat and self.slot_on and self.host_registered and self.nat_classes
@@ -7849,6 +7850,9 @@ class Engine:
                 self._stage_base = min(c["bg"] for c in self.nat_classes)
                 self._tg0 = xp.asnumpy(self.off_tbl_gu0).astype(np.int64)
                 self._td0 = xp.asnumpy(self.off_tbl_dn0).astype(np.int64)
+                half, _ = self._stage_geometry()
+                ok = half <= self.arena_nat.size - 256 - self._stage_base
+            if ok:
                 self._stg_stream = xp.cuda.Stream(non_blocking=True)
             self._stage_cfg = ok
         return self._stage_cfg
