@@ -108,7 +108,7 @@ class GuardTest(unittest.TestCase):
 
     def test_guard_script_is_embedded_in_install_ps1(self):
         src = guard_source()
-        for name in ("servers", "state_of", "crash_looping", "data_mount", "warm_mount", "repair", "check", "main"):
+        for name in ("servers", "state_of", "crash_looping", "data_mount", "probe_name", "warm_mount", "repair", "check", "main"):
             self.assertIn("def %s(" % name, src)
 
     def test_install_ps1_wires_the_guard(self):
@@ -200,6 +200,17 @@ class GuardTest(unittest.TestCase):
             f.write("{not json")
         self.assertEqual(self.g.servers(), [])
 
+    def test_servers_reject_invalid_container_names(self):
+        # a value that docker would read as an option (or a malformed name) must never reach the docker command line
+        self.write_servers([{"container": "kindi"},
+                            {"container": "--privileged"},
+                            {"container": "kindi; rm -rf /"},
+                            {"container": "kindi 2"},
+                            {"container": ".kindi"},
+                            {"container": ""},
+                            {"container": 7}])
+        self.assertEqual([s["container"] for s in self.g.servers()], ["kindi"])
+
     # ------------------------------------------------------------------ crash-loop detection
 
     def test_crash_looping(self):
@@ -221,12 +232,20 @@ class GuardTest(unittest.TestCase):
         d = self.docker(states={"kindi": self.restarting})
         self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
         self.assertEqual(d.calls[0], ["inspect", "--format", MOUNT_FMT, "kindi"])
-        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup", "--entrypoint", "/bin/true",
+        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup-kindi", "--entrypoint", "/bin/true",
                                                   "-v", "/home/user/.kindi:/data", "kindi:1.2.2", "true"]])
         # the throwaway container is removed before the create and after it; the real container is restarted last
-        self.assertEqual([c[-1] for c in d.calls_of("rm")], ["kindi-mount-warmup", "kindi-mount-warmup"])
+        self.assertEqual([c[-1] for c in d.calls_of("rm")], ["kindi-mount-warmup-kindi", "kindi-mount-warmup-kindi"])
         self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
         self.assertEqual(d.names(), ["inspect", "rm", "create", "rm", "restart"])
+
+    def test_warmup_probe_name_is_per_container(self):
+        # a shared probe name would let rm -f remove a user's container and make servers clash
+        self.assertEqual(self.g.probe_name("kindi-2"), "kindi-mount-warmup-kindi-2")
+        d = self.docker(states={"kindi-2": self.restarting}, mounts={"kindi-2": "/home/user/.kindi"})
+        self.assertTrue(self.g.repair({"container": "kindi-2", "image": "kindi:1.2.2"}))
+        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup-kindi-2", "--entrypoint", "/bin/true",
+                                                  "-v", "/home/user/.kindi:/data", "kindi:1.2.2", "true"]])
 
     def test_repair_falls_back_to_the_container_image(self):
         # the image tag in install.json was removed, but the image the container runs still exists

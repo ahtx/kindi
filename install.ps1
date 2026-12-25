@@ -779,11 +779,12 @@ container here with the same /data mount, which makes Docker Desktop mount the f
 """
 import json
 import os
+import re
 import subprocess
 import time
 
 INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
-PROBE = "kindi-mount-warmup"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 POLL_SECONDS = 15
 RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
 MAX_REPAIRS = 3             # repairs on one container that do not end the loop: then it is not a missing mount
@@ -809,12 +810,14 @@ def _docker(args, timeout=120):
 
 
 def servers(path=None):
-    """The servers that install.sh recorded in install.json."""
+    """The servers that install.sh recorded in install.json, with safe container names only: a name that starts with
+    '-' (or contains spaces) would be read by docker as an option."""
     out = []
     try:
         with open(path or INSTALL_JSON, encoding="utf-8") as f:
             for s in json.load(f).get("servers", []):
-                if isinstance(s, dict) and s.get("container"):
+                c = s.get("container") if isinstance(s, dict) else None
+                if isinstance(c, str) and NAME_RE.match(c):
                     out.append(s)
     except Exception:
         pass
@@ -863,13 +866,20 @@ def container_id(container):
     return out if code == 0 and out else None
 
 
-def warm_mount(source, image):
+def probe_name(container):
+    """The throwaway container for this server: its own name, so rm -f cannot remove a user's container and two
+    servers cannot remove each other's probe."""
+    return "kindi-mount-warmup-" + container
+
+
+def warm_mount(source, image, container):
     """Create a throwaway container with source:/data from inside this distribution. Docker Desktop's WSL
     integration mounts the folder again for this create; the mount stays after the container is removed."""
-    _docker(["rm", "-f", PROBE], timeout=30)
-    code, _ = _docker(["create", "--name", PROBE, "--entrypoint", "/bin/true", "-v", source + ":/data", image, "true"],
+    probe = probe_name(container)
+    _docker(["rm", "-f", probe], timeout=30)
+    code, _ = _docker(["create", "--name", probe, "--entrypoint", "/bin/true", "-v", source + ":/data", image, "true"],
                       timeout=60)
-    _docker(["rm", "-f", PROBE], timeout=30)
+    _docker(["rm", "-f", probe], timeout=30)
     return code == 0
 
 
@@ -880,11 +890,11 @@ def repair(server):
     if not src:
         return False
     image = server.get("image")
-    warmed = bool(image) and warm_mount(src, image)
+    warmed = bool(image) and warm_mount(src, image, name)
     if not warmed:
         other = container_image(name)
         if other and other != image:
-            warmed = warm_mount(src, other)
+            warmed = warm_mount(src, other, name)
     if not warmed:
         log("%s: could not create the throwaway container with %s:/data" % (name, src))
         return False
