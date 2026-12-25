@@ -1,0 +1,127 @@
+
+Per-token budget before changing anything (nsys, `--cuda-graph-trace=node`, 8 real decode tokens at
+ctx 24,576, 105.3 ms/token = 9.5 tok/s; script `bench_cpu_ab.py` gives 9.31 end to end):
+- (a) kernel busy 102.5 ms in 3,889 launches: expert GEMV w4_gemv_tbl4 27.4 + q8_gemv_tblx 6.3 (33.7, 32%);
+  dense/head q8_gemv_wv 17.9 (17%); slot_copy 17.3 (miss staging, 5 ms of it even with every pick a hit,
+  so about 12 ms is the PCIe misses) + slot_lookup 2.7; attention 11.4; res_attn 5.0; the remaining
+  small kernels (gates, rms, casts, cupy elementwise, router chain with a 1.3 ms radix sort) about 14.8.
+- (b) idle gaps between kernels inside the graph: 2.7 ms (2.6%) over 3,888 gaps.
+- (c) PCIe + expert miss: the slot_copy 12 ms above; the miss reads are staged, not zero-copy in steady
+  state. memcpy nodes 0.27 ms.
+Gaps + all sub-30 us kernels are ~17 ms (17%), but they are 2,700 launches of 1-3 us each, not one
+fusable block; the big three (expert GEMV, dense Q8, miss staging) are 70% of the step.
+
+What the measurements say about the real bottleneck: decode is not launch- or gap-bound. The expert
+GEMV runs at 53-75 GB/s of a measured 150 GB/s read roofline (gu 23.9 MB in 305 us, dn 11.9 MB in 222 us)
+and the dense Q8 GEMV at ~110 GB/s: they are per-weight ALU bound (I2F is quarter rate on sm_61; a no-ALU
+variant of the NVFP4 kernel runs 235 us instead of 308) and per-row latency bound. Reaching 15 tok/s needs
+a ~2x cheaper weight decode (dp4a over int8 activations, a numerics change) and fewer misses, not fusion.
+
+Landed (each red/green; GPU tests run on the P4, one class per process):
+- `w4_gemv_tbl4p`, two rows per warp with the next row's weight loads issued first (decode w4_gemv_tbl at
+  nblk_row <= 48). Bitwise equal to w4_gemv_tbl4 (checked incl. id -1 picks). gu 305 -> 287 us, dn 221 ->
+  190 us. 9.31 -> 9.45. tests/test_inkling2_w4_decode_gemv.py (red on the old kernel: dn 221 > 212 us).
+  Tried and dropped: prefetching before the x staging (no gain), 4 rows per warp (slower, spills).
+- `route_top8`, the single-token router (sigmoid, bias, top-8, renormalise) as one kernel: ~12 cupy launches
+  and a 26 us radix sort per visit gone. Bitwise equal to the cupy chain (ties: higher expert index first;
+  8-term sum as adjacent pairs, which is cupy's order). 9.45 -> 9.68. tests/test_inkling2_route_top8.py
+  (real routers of every block, random + exact-tie logits; mutation `j > i` -> `j < i` turns the tie test red;
+
+The history of the lighthouse is a history of patience. Before electric lamps, a keeper climbed the spiral stairs every evening to trim wicks, polish brass reflectors, and wind the clockwork that turned the lens. In storms the work continued through the night, because a dark tower was worse than no tower at all: sailors who trusted it would steer toward the rocks it was meant to warn them from.
+
+Consider a simple question in arithmetic. If a train leaves a station at nine in the morning travelling at sixty miles an hour, and a second train leaves the same station an hour later at ninety miles an hour, when does the second train catch the first? The first train has a head start of sixty miles, and the second gains thirty miles each hour, so it catches up after two hours, at eleven o'clock.
+
+Photosynthesis converts light energy into chemical energy stored in glucose. In the light-dependent reactions, chlorophyll absorbs photons and drives the splitting of water, releasing oxygen and producing ATP and NADPH. In the Calvin cycle, those carriers power the fixation of carbon dioxide into sugars. Nearly all life on Earth depends, directly or indirectly, on this chain of reactions.
+
+Dear Maria, thank you for your letter. The garden is doing well this spring; the tomatoes are in, the beans are climbing the old fence, and the neighbour's cat has decided that the new raised bed is hers. I hope the move went smoothly. Write soon and tell me about the new house, and whether the piano survived the stairs.
+
+        core_n = self.core_end - self.core_start
+        n_stored = n_logical - (self.n_loops - 1) * core_n
+        self.loop = LoopPlan(n_stored, self.core_start, self.core_end, self.n_loops)
+        assert self.loop.n_logical == n_logical, (self.loop.n_logical, n_logical)
+
+        self.n_logical = n_logical
+        self.n_embd = int(kv[a + ".embedding_length"])
+        self.n_ff = int(kv[a + ".feed_forward_length"])
+        self.n_head = arr(a + ".attention.head_count", n_logical)
+        self.n_head_kv = arr(a + ".attention.head_count", n_logical) and arr(a + ".attention.head_count_kv", n_logical)
+        self.n_head_k = int(kv[a + ".attention.key_length"])
+        self.n_head_v = int(kv[a + ".attention.value_length"])
+        self.n_exp = int(kv[a + ".expert_count"])
+        self.n_exp_used = int(kv[a + ".expert_used_count"])
+        self.n_ff_exp = int(kv[a + ".expert_feed_forward_length"])
+        self.n_vocab = int(kv[a + ".vocab_size"])
+        self.n_vocab_unpad = int(kv[a + ".vocab_size_unpadded"])
+        self.swa = int(kv[a + ".attention.sliding_window"])
+        self.swa_pattern = arr(a + ".attention.sliding_window_pattern", n_logical)
+        self.l_cache = int(kv[a + ".shortconv.l_cache"])
+        self.n_relative = int(kv[a + ".attention.relative_length"])
+        self.relative_extent = int(kv[a + ".attention.relative_extent"])
+        self.qk_clip = float(kv[a + ".attention.qk_clip"])
+        self.rel_clip = float(kv[a + ".attention.relative_clip"])
+        self.log_scale_floor = int(kv[a + ".attention.log_scale_floor"])
+        self.log_scale_alpha = float(kv[a + ".attention.log_scale_alpha"])
+        self.mlp_gate_softcap = float(kv[a + ".activation.situ_beta"])
+        self.mlp_up_softcap = float(kv[a + ".activation.situ_linear_beta"])
+        self.l_cache = int(kv[a + ".shortconv.l_cache"])        # short-convolution taps per channel
+        self.attn_res_block = int(kv[a + ".attn_res.block_size"])
+        self.softcap = float(kv.get(a + ".final_logit_softcapping", 0.0))
+        self.exp_scale = float(kv.get(a + ".expert_weights_scale", 1.0))
+
+    # -- inventory ---------------------------------------------------------
+
+    TENSOR_RE = re.compile(r"^blk\.(\d+)\.([a-z_0-9.]+)$")
+    # exact bytes per element-group for the standard GGML types in this file;
+    # fork-specific packed types (30, 40 here) are sized by region diff instead.
+    GGML_BYTES = {0: lambda n: 4 * n, 8: lambda n: (n // 32) * 34}
+
+    def inventory(self, g):
+        """Classify every tensor of the file: per stored block -> {suffix: (ne, ggml_type, nbytes)}.
+
+        nbytes is exact for F32/Q8_0; the fork's packed expert type is sized by the
+        offset region between consecutive expert stacks (the file interleaves small
+        metadata tensors and big stacks, so a plain next-offset diff overshoots).
+        """
+        tens = sorted(g.tensors, key=lambda t: t[3])            # file order by offset
+        sizes = {}
+        for i, (name, ne, ty, off) in enumerate(tens):
+            n = 1
+            for d in ne:
+                n *= d
+            if ty in self.GGML_BYTES:
+                sizes[name] = self.GGML_BYTES[ty](n)
+        # packed expert stacks: size by the next LARGER-offset tensor that is not a
+        # small metadata vector (avoids counting the inter-region gaps)
+        packed = [t for t in tens if t[2] not in self.GGML_BYTES and t[0].endswith(".weight")]
+        for i, (name, ne, ty, off) in enumerate(packed):
+            nxt = packed[i + 1][3] if i + 1 < len(packed) else None
+            if nxt is not None and nxt > off:
+                sizes[name] = nxt - off
+        blocks, other = {}, {}
+        for name, ne, ty, off in tens:
+            m = self.TENSOR_RE.match(name)
+            if not m:
+                other[name] = (ne, ty, sizes.get(name))
+                continue
+            ib, suffix = int(m.group(1)), m.group(2)
+            if ib >= self.loop.n_stored:
+                raise ValueError("tensor %s: block %d past stored count %d" % (name, ib, self.loop.n_stored))
+            blocks.setdefault(ib, {})[suffix] = (ne, ty, sizes.get(name))
+        return blocks, other
+
+    def moe_bytes(self, g):
+        """Expert bytes per stored block: ffn_gate_up_exps + ffn_down_exps sizes."""
+        blocks, _ = self.inventory(g)
+        out = {}
+        for ib, ts in blocks.items():
+            b = 0
+            for key in ("ffn_gate_up_exps.weight", "ffn_down_exps.weight"):
+                if key in ts and ts[key][2]:
+                    b += ts[key][2]
+            if b:
+                out[ib] = b // self.n_exp         # per-expert bytes (stacked tensor)
+        return out
+
+
+def _tensor_bytes(t, next_off):
+    """Exact byte size of tensor t: until the next tensor's offset (or the file end)."""

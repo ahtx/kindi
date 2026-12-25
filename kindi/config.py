@@ -25,6 +25,8 @@ DEFAULTS = {
     "ctx": "24576",                     # requested context; each backend clamps it to available device memory
     "slots": "1",                       # requests written at the same time (decode slots, plan engine with KINDI_TC=1)
     "lora": "",                         # LoRA adapter: a PEFT folder / file, or the hash of one converted into the pack
+    "inkling_engine": "upstream",       # Inkling-2-Mini: upstream (kindi's own engine) | p4 (the small-card engine, kindi/inkling2p)
+    "exact": "0",                       # Inkling p4 engine only: 1 = exact mode, every default that changes the computed function off (docs/INKLING2P.md)
     "head": "exact",                    # exact | fast (shortlist head, ~15% faster, approximate)
     "fast_clusters": "256",             # clusters scored by the fast head
     "tandem_vram_mb": "0",              # tandem GPU ceiling in MiB (0: no ceiling)
@@ -39,6 +41,10 @@ DEFAULTS = {
     "turn_keep": "4",                   # saved turns: conversations kept on disk (the newest turn of each)
     "turn_disk_mb": "4096",             # saved turns: disk space they may use
     "turn_min": "64",                   # saved turns: shortest conversation worth saving (tokens)
+    "conv_block": "1024",               # Inkling p4 engine: block prefix cache, tokens per block (multiple of 64)
+    "conv_ram_mb": "",                  # ... host RAM for blocks (empty: min(4096, 25% of MemAvailable) at start)
+    "conv_disk_mb": "",                 # ... disk for blocks (empty: min(65536, 50% of free space))
+    "conv_dir": "",                     # ... directory (empty: <state_dir>/inkling2-blocks)
     "repeat_stop": "0",                 # 1: stop a reply caught in a repeating loop (close it while thinking)
     "lookup": "5",                      # Nanbeige: prompt-lookup drafting, up to this many tokens per check (0: off)
     "mtp_head": "",                     # Nanbeige: an MTP head file, a second draft source (empty: none)
@@ -57,7 +63,8 @@ DEFAULTS = {
     "repeat_last_n": "64",              # the tokens that repeat_penalty looks at (-1: the whole context)
 }
 
-INT_KEYS = {"queue_max", "max_body_mb", "rate_limit_per_min", "repeat_stop", "lookup", "draft_k", "port", "ctx", "slots", "tandem_vram_mb", "tandem_reserve_mb", "fast_clusters", "checkpoint_every", "checkpoint_budget_mb", "prefix_max", "prefix_min", "park_max",
+EMPTY_INT_OK = {"conv_ram_mb", "conv_disk_mb"}     # empty = not set: the block cache suggests a size at start
+INT_KEYS = {"exact", "conv_block", "conv_ram_mb", "conv_disk_mb", "queue_max", "max_body_mb", "rate_limit_per_min", "repeat_stop", "lookup", "draft_k", "port", "ctx", "slots", "tandem_vram_mb", "tandem_reserve_mb", "fast_clusters", "checkpoint_every", "checkpoint_budget_mb", "prefix_max", "prefix_min", "park_max",
             "turn_save", "turn_keep", "turn_disk_mb", "turn_min",
             "max_tokens", "top_k", "repeat_last_n"}
 FLOAT_KEYS = {"temperature", "top_p", "min_p", "repeat_penalty"}
@@ -157,6 +164,7 @@ def _use_selection(env_pack, env_name):
 
 def load(explicit=None, overrides=None):
     vals = dict(DEFAULTS)
+    set_by_user = set()                 # the keys the user set (file, KINDI_<KEY>, flags), not the built-in defaults
     source, file_pack = None, False
     for p in _candidates(explicit):
         if p and os.path.exists(p):
@@ -167,6 +175,7 @@ def load(explicit=None, overrides=None):
                     if k not in DEFAULTS:
                         raise SystemExit("kindi: unknown config key %r in %s" % (k, p))
                     vals[k] = v
+                    set_by_user.add(k)
             file_pack = cp.has_option("kindi", "pack")
             source = p
             break
@@ -177,6 +186,7 @@ def load(explicit=None, overrides=None):
         e = os.environ.get("KINDI_" + k.upper())
         if e is not None:
             vals[k] = e
+            set_by_user.add(k)
     if "KINDI_PACK" in os.environ:
         pack_source = "KINDI_PACK in the environment"
         sel = _use_selection(os.environ["KINDI_PACK"], os.environ.get("KINDI_MODEL_NAME"))
@@ -186,16 +196,33 @@ def load(explicit=None, overrides=None):
                 vals["model_name"] = "auto"
             pack_source = "kindi use %s (%s), which replaces KINDI_PACK=%s" % (sel.get("model", "?"), sel["path"],
                                                                               os.environ["KINDI_PACK"])
+    if vals["inkling_engine"].strip() == "p4" or os.environ.get("KINDI_INKLING_ENGINE") == "p4" or (overrides or {}).get("inkling_engine") == "p4":
+        from .inkling2p.exact import from_env     # KINDI_EXACT / KINDI_FAST=0 / INK2_EXACT=1: only read for the p4 engine
+        try:
+            want = from_env(os.environ)
+        except ValueError as e:
+            raise SystemExit("kindi: %s (KINDI_EXACT / KINDI_FAST / INK2_EXACT)" % e)
+        if want is not None:
+            vals["exact"] = "1" if want else "0"
+            set_by_user.add("exact")
     for k, v in (overrides or {}).items():
         if v is not None:
             vals[k] = str(v)
+            set_by_user.add(k)
             if k == "pack":
                 pack_source = "--pack on the command line"
     cfg = Config()
+    cfg.explicit = frozenset(set_by_user)
     for k, v in vals.items():
         v = v.strip()
-        if k in INT_KEYS:
-            cfg[k] = int(v)
+        if k == "exact":
+            from .inkling2p.exact import parse_bool
+            try:
+                cfg[k] = int(parse_bool(v))
+            except ValueError as e:
+                raise SystemExit("kindi: exact: %s" % e)
+        elif k in INT_KEYS:
+            cfg[k] = v if (v == "" and k in EMPTY_INT_OK) else int(v)
         elif k in FLOAT_KEYS:
             cfg[k] = float(v)
         elif k in PATH_KEYS:
@@ -211,8 +238,8 @@ def load(explicit=None, overrides=None):
             cfg["model_name"] = m["model_id"]
         elif m.get("model") == "Ternary-Bonsai-2.5-27B":
             cfg["model_name"] = "bonsai25-27b"
-        elif m.get("backend") in ("kindi_gemma4", "kindi_lightning", "kindi_qwen4exp", "kindi_inkling2"):
-            cfg["model_name"] = m.get("model_id", "gemma4")
+        elif m.get("backend") in ("kindi_gemma4", "kindi_lightning", "kindi_qwen4exp", "kindi_inkling2", "kindi_inkling2p"):
+            cfg["model_name"] = m.get("model_id") or m.get("model_name") or m.get("model") or "gemma4"
         elif _bonsai_release(m):
             # a Ternary-Bonsai-2 release file, known by its sha256 whatever its file name (kindi.catalog_id)
             cfg["model_name"] = _bonsai_release(m).replace("bonsai-", "bonsai2-", 1)
@@ -225,6 +252,8 @@ def load(explicit=None, overrides=None):
                     break
             cfg["model_name"] = "bonsai2-%sb" % (size.group(1) if size else "2")
     _bonsai25_mtp(cfg)
+    if cfg["inkling_engine"] not in ("upstream", "p4"):
+        raise SystemExit("kindi: inkling_engine must be upstream or p4, not %r" % cfg["inkling_engine"])
     if cfg["head"] not in ("exact", "fast"):
         raise SystemExit("kindi: head must be exact or fast, not %r" % cfg["head"])
     cfg["source"] = source or "(built-in defaults)"
