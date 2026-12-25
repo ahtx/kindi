@@ -1,9 +1,9 @@
-"""Tests for `kindi launch claude` (kindi/launch.py): start Claude Code connected to a running Kindi server without
-changing the agent's settings file (the settings belong to that process only; stored Claude Code sessions can be
-resumed as usual).
+"""Tests for `kindi launch` (kindi/launch.py): start Claude Code or GitHub Copilot CLI connected to a running Kindi
+server without changing the agent's settings files (the settings belong to that process only; stored sessions can
+be resumed as usual).
 
-No server, Claude Code or network is needed: the tests fake the server probe, the `claude` path and the process
-runner, and point CLAUDE_CONFIG_DIR at a temporary folder.
+No server, agent CLI or network is needed: the tests fake the server probe, the agent path and the process runner,
+and point CLAUDE_CONFIG_DIR / COPILOT_HOME at temporary folders.
 
 Run with `python tests/test_kindi_launch.py` (standard library only), or with pytest.
 """
@@ -777,16 +777,16 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertIn("command: ", out.getvalue())
 
     @unittest.skipUnless(os.name == "nt", "Windows npm .cmd shim")
-    def test_launch_copilot_cmd_shim_without_node_prints_note(self):
+    def test_launch_copilot_cmd_shim_without_node_is_rejected(self):
         cmd, loader = self.make_shim(os.path.join(self.tmp, "node_modules", ".bin"))
-        out = io.StringIO()
+        r = FakeRunner()
         with mock.patch.object(launch.shutil, "which", return_value=None):
-            with contextlib.redirect_stdout(out):
-                rc = launch.launch("copilot", self.server, 8192, exe=cmd, dry_run=True, runner=FakeRunner(),
-                                   base_env=self.base_env())
-        self.assertEqual(rc, 0)
-        self.assertIn("cmd.exe may interpret", out.getvalue())
-        self.assertIn("command: %s" % cmd, out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("copilot", self.server, 8192, exe=cmd, runner=r, base_env=self.base_env())
+        self.assertIn("Node with the npm loader was not found", str(cm.exception))
+        self.assertIn("WinGet", str(cm.exception))
+        self.assertEqual(r.calls, [])                                     # nothing started through cmd.exe
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("node"), "needs Windows and Node")
     def test_launch_copilot_npm_shim_passes_arguments_literally(self):

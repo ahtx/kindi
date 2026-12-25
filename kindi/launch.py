@@ -245,8 +245,8 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     for n in copilot_settings_notes(env, base_env):
         K.say("note: " + n)
     if shim and cmd[0] == exe:
-        K.say("note: %s is a .cmd shim that Node could not run directly; cmd.exe may interpret &, %% or > in the "
-              "arguments (install the WinGet copilot.exe or put node on PATH)" % exe)
+        raise K.ConnectError("%s is a .cmd shim and Node with the npm loader was not found: install the WinGet "
+                             "copilot.exe or put node on PATH" % exe)
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))

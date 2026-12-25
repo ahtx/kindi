@@ -2,7 +2,7 @@
 # kindi: run the Kindi command line from this source tree without installing it.
 # Put this folder (bin) on PATH, or symlink this file into ~/.local/bin. Or copy this file next to your other
 # commands and set KINDI_SRC to the source folder.
-# Example: kindi launch claude --model bonsai2-27b
+# Example: kindi launch copilot --model bonsai2-27b   (or: kindi launch claude --model bonsai2-27b)
 self=$0
 while [ -L "$self" ]; do
   link=$(ls -ld -- "$self" | sed 's/.* -> //')
