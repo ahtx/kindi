@@ -194,6 +194,7 @@ class Tok(object):
         else:
             raise ValueError("unknown pre-tokenizer %r" % (pre,))
         self.pretoken = _pt
+        self.pre = pre
         self.vocab = vocab
         self.sid = {s: i for i, s in enumerate(vocab) if isinstance(s, str)}
         self.ranks = load_ranks(merges_path)
@@ -205,7 +206,9 @@ class Tok(object):
         self.cache = {}
 
     def encode(self, text):
-        nat = _fasttok.native_for(self, "qwen35", len(text)) if type(text) is str else None
+        # the native encoder of this class has the Qwen3.5 split rules only
+        nat = (_fasttok.native_for(self, "qwen35", len(text))
+               if type(text) is str and self.pre == "qwen35" else None)
         if nat is not None:
             r = nat.encode(text)
             if r is not None:

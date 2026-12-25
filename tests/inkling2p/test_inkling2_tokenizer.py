@@ -93,5 +93,28 @@ class PreTokenizer(unittest.TestCase):
             self.tok(pre="nope")
 
 
+class LongTextKeepsThePreTokenizer(unittest.TestCase):
+    """Long texts go through Kindi's native encoder (kindi.fasttok); it must split as the model's pattern does.
+    It was built with the Qwen3.5 rules whatever ``pre`` said: "512" became "5", "1", "2" (13% more tokens)."""
+
+    def encode(self, pre, text):
+        with tempfile.TemporaryDirectory() as d:
+            m = os.path.join(d, "merges.txt")
+            with open(m, "w", encoding="utf-8") as f:
+                f.write("5 1\n51 2\n")
+            vocab = [gpt2_bytes(chr(c)) for c in range(32, 127)] + ["51", "512", "<|a|>"]
+            tok = Tok(vocab, m, first_special=len(vocab) - 1, pre=pre)
+            return [vocab[i] for i in tok.encode(text)]
+
+    def test_digits_group_by_three_at_every_length(self):
+        for n in (1, 20000):
+            got = self.encode("inkling2", "512 " * n)
+            self.assertEqual(got[:3], ["512", gpt2_bytes(" "), "512"][:len(got)][:3])
+            self.assertEqual(got.count("512"), n)
+
+    def test_qwen_still_splits_digits(self):
+        self.assertNotIn("512", self.encode("qwen35", "512 " * 20000))
+
+
 if __name__ == "__main__":
     unittest.main()
