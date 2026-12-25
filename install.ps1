@@ -796,7 +796,8 @@ import subprocess
 import time
 
 INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+PROBE_LABEL = "kindi.guard.probe=1"
 POLL_SECONDS = 15
 RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
 MAX_REPAIRS = 3             # repairs on one container that do not end the loop: then it is not a missing mount
@@ -823,14 +824,20 @@ def _docker(args, timeout=120):
 
 
 def servers(path=None):
-    """The servers that install.sh recorded in install.json, with safe container names only: a name that starts with
-    '-' (or contains spaces) would be read by docker as an option."""
+    """The servers that install.sh recorded in install.json, with safe container names only: a leading '/' that
+    docker accepts is removed before the name is checked, and a name that is not a docker container name (an
+    option, spaces, a newline) is ignored."""
     out = []
     try:
         with open(path or INSTALL_JSON, encoding="utf-8") as f:
             for s in json.load(f).get("servers", []):
                 c = s.get("container") if isinstance(s, dict) else None
-                if isinstance(c, str) and NAME_RE.match(c):
+                if not isinstance(c, str):
+                    continue
+                c = c.lstrip("/")
+                if NAME_RE.fullmatch(c):
+                    s = dict(s)
+                    s["container"] = c
                     out.append(s)
     except Exception:
         pass
@@ -881,25 +888,47 @@ def container_id(container):
 
 
 def probe_name(container):
-    """The throwaway container for this server: its own name, so rm -f cannot remove a user's container and two
-    servers cannot remove each other's probe."""
+    """The throwaway container for this server: its own name, so two servers cannot remove each other's probe."""
     return "kindi-mount-warmup-" + container
+
+
+def valid_image(image):
+    """True when image is a docker image reference, not a value docker would read as an option."""
+    return (isinstance(image, str) and bool(image) and not image.startswith("-")
+            and not any(ch.isspace() for ch in image))
+
+
+def remove_probe(probe):
+    """Remove a leftover throwaway container from an interrupted repair, but only one this guard labelled: a user's
+    container that happens to have the same name is left alone."""
+    code, out = _docker(["inspect", "--format", '{{index .Config.Labels "kindi.guard.probe"}}', probe], timeout=30)
+    if code == 0 and out == "1":
+        _docker(["rm", "-f", probe], timeout=30)
 
 
 def warm_mount(source, image, container):
     """Create a throwaway container with source:/data from inside this distribution. Docker Desktop's WSL
     integration mounts the folder again for this create; the mount stays after the container is removed."""
+    if not valid_image(image):
+        return False
     probe = probe_name(container)
-    _docker(["rm", "-f", probe], timeout=30)
-    code, _ = _docker(["create", "--name", probe, "--entrypoint", "/bin/true", "-v", source + ":/data", image, "true"],
-                      timeout=60)
-    _docker(["rm", "-f", probe], timeout=30)
-    return code == 0
+    remove_probe(probe)
+    code, out = _docker(["create", "--name", probe, "--label", PROBE_LABEL, "--entrypoint", "/bin/true",
+                         "-v", source + ":/data", "--", image, "true"], timeout=60)
+    if code != 0:
+        return False
+    if out:
+        _docker(["rm", "-f", out], timeout=30)      # remove the container this create made, by its id
+    else:
+        remove_probe(probe)
+    return True
 
 
 def repair(server):
     """Mount the server's data folder again and restart its container. True when the container was restarted."""
-    name = server["container"]
+    name = server.get("container")
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        return False
     src = data_mount(name)
     if not src:
         return False

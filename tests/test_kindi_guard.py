@@ -19,6 +19,8 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALL_PS1 = os.path.join(os.path.dirname(HERE), "install.ps1")
 MOUNT_FMT = '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
+LABEL_FMT = '{{index .Config.Labels "kindi.guard.probe"}}'
+CREATED_PROBE_ID = "created-probe-id"
 
 
 def guard_source():
@@ -40,12 +42,14 @@ def load_guard():
 class FakeDocker(object):
     """Stands in for the guard's _docker(): answers `docker inspect` from tables and records every call."""
 
-    def __init__(self, states=None, mounts=None, images=None, fail_create=None, ids=None):
+    def __init__(self, states=None, mounts=None, images=None, fail_create=None, ids=None, labels=None, taken=None):
         self.states = states or {}
         self.mounts = mounts or {}
         self.images = images or {}
         self.fail_create = set(fail_create or ())
         self.ids = ids or {}
+        self.labels = labels or {}
+        self.taken = set(taken or ())
         self.restart_code = 0
         self.calls = []
 
@@ -63,10 +67,15 @@ class FakeDocker(object):
                 return (0, self.images[name]) if self.images.get(name) else (1, "")
             if fmt == "{{.Id}}":
                 return (0, self.ids[name]) if self.ids.get(name) else (1, "")
+            if fmt == LABEL_FMT:
+                return (0, self.labels[name]) if name in self.labels else (1, "")
             raise AssertionError("unexpected docker inspect format: %s" % fmt)
         if cmd == "create":
-            image = args[args.index("-v") + 2]
-            return (1 if image in self.fail_create else 0, "")
+            image = args[args.index("--") + 1]        # the image follows --, so it cannot be read as an option
+            probe = args[args.index("--name") + 1]
+            if image in self.fail_create or probe in self.taken:
+                return (1, "")
+            return (0, CREATED_PROBE_ID)
         if cmd == "rm":
             return (0, "")
         if cmd == "restart":
@@ -100,8 +109,9 @@ class GuardTest(unittest.TestCase):
         with open(self.install_json, "w", encoding="utf-8") as f:
             json.dump({"version": "1.2.2", "servers": servers}, f)
 
-    def docker(self, states=None, mounts=None, images=None, fail_create=None, ids=None):
-        d = FakeDocker(states, {"kindi": "/home/user/.kindi"} if mounts is None else mounts, images, fail_create, ids)
+    def docker(self, states=None, mounts=None, images=None, fail_create=None, ids=None, labels=None, taken=None):
+        d = FakeDocker(states, {"kindi": "/home/user/.kindi"} if mounts is None else mounts, images, fail_create, ids,
+                       labels, taken)
         self.g._docker = d
         return d
 
@@ -268,9 +278,20 @@ class GuardTest(unittest.TestCase):
                             {"container": "kindi; rm -rf /"},
                             {"container": "kindi 2"},
                             {"container": ".kindi"},
+                            {"container": "kindi\n"},
+                            {"container": "kindi\r\n"},
+                            {"container": "kindi\t"},
                             {"container": ""},
-                            {"container": 7}])
+                            {"container": 7},
+                            {"container": None}])
         self.assertEqual([s["container"] for s in self.g.servers()], ["kindi"])
+
+    def test_servers_accept_valid_names_and_normalize_a_leading_slash(self):
+        # docker accepts --name /kindi and shows it as kindi; the old fixed probe repaired it
+        self.write_servers([{"container": "Kindi"}, {"container": "kindi.2_x-Y"}, {"container": "kindi-"},
+                            {"container": "kindi."}, {"container": "/kindi"}])
+        self.assertEqual([s["container"] for s in self.g.servers()],
+                         ["Kindi", "kindi.2_x-Y", "kindi-", "kindi.", "kindi"])
 
     # ------------------------------------------------------------------ crash-loop detection
 
@@ -294,26 +315,53 @@ class GuardTest(unittest.TestCase):
         d = self.docker(states={"kindi": self.restarting})
         self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
         self.assertEqual(d.calls[0], ["inspect", "--format", MOUNT_FMT, "kindi"])
-        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup-kindi", "--entrypoint", "/bin/true",
-                                                  "-v", "/home/user/.kindi:/data", "kindi:1.2.2", "true"]])
-        # the throwaway container is removed before the create and after it; the real container is restarted last
-        self.assertEqual([c[-1] for c in d.calls_of("rm")], ["kindi-mount-warmup-kindi", "kindi-mount-warmup-kindi"])
+        self.assertEqual(d.calls[1], ["inspect", "--format", LABEL_FMT, "kindi-mount-warmup-kindi"])  # no leftover
+        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup-kindi", "--label",
+                                                  "kindi.guard.probe=1", "--entrypoint", "/bin/true",
+                                                  "-v", "/home/user/.kindi:/data", "--", "kindi:1.2.2", "true"]])
+        # the throwaway container is removed after the create, by the id docker create printed; restart is last
+        self.assertEqual(d.calls_of("rm"), [["rm", "-f", CREATED_PROBE_ID]])
         self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
-        self.assertEqual(d.names(), ["inspect", "rm", "create", "rm", "restart"])
+        self.assertEqual(d.names(), ["inspect", "inspect", "create", "rm", "restart"])
+
+    def test_repair_removes_a_labelled_leftover_probe_only(self):
+        d = self.docker(states={"kindi": self.restarting}, labels={"kindi-mount-warmup-kindi": "1"})
+        self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
+        self.assertEqual(d.calls_of("rm"), [["rm", "-f", "kindi-mount-warmup-kindi"], ["rm", "-f", CREATED_PROBE_ID]])
+
+    def test_repair_never_removes_a_user_container_with_the_probe_name(self):
+        # an unlabelled container with the probe name is the user's: create fails on the name, nothing is removed
+        d = self.docker(states={"kindi": self.restarting}, taken={"kindi-mount-warmup-kindi"})
+        self.assertFalse(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
+        self.assertEqual(d.calls_of("rm"), [])
+        self.assertEqual(d.calls_of("restart"), [])
+
+    def test_warm_mount_rejects_an_image_that_looks_like_an_option(self):
+        d = self.docker()
+        for bad in ("--privileged", "-v", "", "kindi:1.2.2 --privileged", "kindi:1.2.2\n", 7, None):
+            self.assertFalse(self.g.warm_mount("/home/user/.kindi", bad, "kindi"))
+        self.assertEqual(d.names(), [])
+
+    def test_repair_rejects_an_unsafe_container_name(self):
+        d = self.docker()
+        for bad in ("--privileged", "kindi\n", "kindi 2", "", None):
+            self.assertFalse(self.g.repair({"container": bad, "image": "kindi:1.2.2"}))
+        self.assertEqual(d.names(), [])
 
     def test_warmup_probe_name_is_per_container(self):
         # a shared probe name would let rm -f remove a user's container and make servers clash
         self.assertEqual(self.g.probe_name("kindi-2"), "kindi-mount-warmup-kindi-2")
         d = self.docker(states={"kindi-2": self.restarting}, mounts={"kindi-2": "/home/user/.kindi"})
         self.assertTrue(self.g.repair({"container": "kindi-2", "image": "kindi:1.2.2"}))
-        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup-kindi-2", "--entrypoint", "/bin/true",
-                                                  "-v", "/home/user/.kindi:/data", "kindi:1.2.2", "true"]])
+        self.assertEqual(d.calls_of("create"), [["create", "--name", "kindi-mount-warmup-kindi-2", "--label",
+                                                  "kindi.guard.probe=1", "--entrypoint", "/bin/true",
+                                                  "-v", "/home/user/.kindi:/data", "--", "kindi:1.2.2", "true"]])
 
     def test_repair_falls_back_to_the_container_image(self):
         # the image tag in install.json was removed, but the image the container runs still exists
         d = self.docker(states={"kindi": self.restarting}, images={"kindi": "sha256:abc123"}, fail_create={"kindi:1.2.2"})
         self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
-        imgs = [c[c.index("-v") + 2] for c in d.calls_of("create")]
+        imgs = [c[c.index("--") + 1] for c in d.calls_of("create")]
         self.assertEqual(imgs, ["kindi:1.2.2", "sha256:abc123"])
         self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
 
@@ -322,7 +370,7 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(self.g.repair({"container": "kindi"}))
         creates = d.calls_of("create")
         self.assertEqual(len(creates), 1)
-        self.assertEqual(creates[0][creates[0].index("-v") + 2], "sha256:abc123")
+        self.assertEqual(creates[0][creates[0].index("--") + 1], "sha256:abc123")
 
     def test_repair_does_nothing_without_a_data_mount(self):
         d = self.docker(states={"kindi": self.restarting}, mounts={})
