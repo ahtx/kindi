@@ -5,7 +5,7 @@ import time
 
 
 # Inkling-2: kindi's greedy next token against llama-server's on the same GGUF, teacher-forced
-# through the captured decode graph, for 9 short probes and every position of a fixed 430-token paragraph.
+# through the captured decode graph, for 10 short probes and every position of a fixed 430-token paragraph.
 # reference-inkling2.json is llama-server's answer per position (captured with a llama-server run over the same ids). llama-server's
 # own FP16 arithmetic moves its logits by a few tenths of a nat where its distribution is flat and depends on its
 # prompt cache, so INKLING2_MIN_AGREEMENT is the first green run's rate (386 of 429), not 100%.
