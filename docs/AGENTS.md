@@ -122,7 +122,8 @@ for Kindi's prompt cache:
 `kindi launch copilot` starts GitHub Copilot CLI connected to the running Kindi server without changing any Copilot
 settings file. It uses Copilot CLI's bring-your-own-key (BYOK) environment variables for this one process only, so
 `~/.copilot/settings.json` and `~/.copilot/providers.json` stay as they are and the next `copilot` without
-`kindi launch` uses your normal configuration again. No temporary settings file is written.
+`kindi launch` uses your normal configuration again. A temporary empty providers file is used only when
+`~/.copilot/providers.json` defines providers or models (see below); it is removed when Copilot CLI exits.
 
 ```sh
 kindi launch copilot                       # GitHub Copilot CLI -> the running Kindi server
@@ -154,8 +155,9 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
   output limit (a third of the context, at most 8,192, as in `kindi connect`)
 - `COPILOT_OFFLINE=true`: no GitHub sign-in, telemetry, update requests, web tools or GitHub MCP server; offline
   mode disables auto-update and telemetry, and BYOK needs no GitHub account. Kindi serves one request at a time.
-  (`COPILOT_AUTO_UPDATE=false` is deliberately not set: on a WinGet install it makes the launcher ignore the CLI
-  version Copilot already downloaded and run the older bundled one.)
+  (`COPILOT_AUTO_UPDATE=false` is deliberately not set and an inherited value is removed from the child
+  environment: on a WinGet install it makes the launcher ignore the CLI version Copilot already downloaded and run
+  the older bundled one.)
 - `GITHUB_TOKEN`, `GH_TOKEN` and `COPILOT_GITHUB_TOKEN` are removed from the child environment (a classic `ghp_`
   token stops Copilot CLI before any request, and no GitHub credential is needed). Inherited `COPILOT_PROVIDER_*`
   variables and `COPILOT_PROVIDERS_CONFIG` are removed too, so a saved providers file or a foreign key, bearer token,

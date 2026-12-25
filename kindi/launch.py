@@ -118,8 +118,9 @@ def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     env = dict(os.environ if base_env is None else base_env)
     token = env.get(key_env) if server.needs_key else None
     for k in list(env):
-        if k in GITHUB_TOKEN_VARS or k == COPILOT_PROVIDERS_CONFIG or k.startswith(COPILOT_PROVIDER_PREFIX):
-            env.pop(k, None)
+        if (k in GITHUB_TOKEN_VARS or k in (COPILOT_PROVIDERS_CONFIG, "COPILOT_AUTO_UPDATE")
+                or k.startswith(COPILOT_PROVIDER_PREFIX)):
+            env.pop(k, None)            # AUTO_UPDATE=false would make a WinGet install run its older bundled CLI
     env.update(copilot_settings_env(server, out_limit))
     if server.needs_key:
         if not token:
@@ -338,7 +339,8 @@ def resolve_server(a, cfg, probe=None):
 def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None):
     p = argparse.ArgumentParser(prog="kindi launch", description="start a coding agent connected to the running Kindi "
                                 "server without changing its settings file: %s" % ", ".join(LAUNCH_AGENTS))
-    p.add_argument("agent", help="the agent to start (%s); arguments after -- go to the agent" % ", ".join(LAUNCH_AGENTS))
+    p.add_argument("agent", help="the agent to start (%s); arguments after -- go to the agent"
+                   % ", ".join(LAUNCH_AGENTS))
     p.add_argument("--url", help="the Kindi server (default: the configured host and port, then the installer's "
                                  "servers)")
     p.add_argument("--model", help="the model id for the session (default: the first one the server lists)")
@@ -363,6 +365,10 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
         agent_id = a.agent.lower()
         if agent_id not in LAUNCH_AGENTS:
             raise K.ConnectError(supported_message())
+        if a.ctx is not None and a.ctx < 1:
+            raise K.ConnectError("--ctx must be at least 1 token")
+        if a.output is not None and a.output < 1:
+            raise K.ConnectError("--output must be at least 1 token")
         server = resolve_server(a, cfg, probe)
         exe_name, title = ("copilot", "GitHub Copilot CLI") if agent_id == "copilot" else ("claude", "Claude Code")
         exe = (which or shutil.which)(exe_name)

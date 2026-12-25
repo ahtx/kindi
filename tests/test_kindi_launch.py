@@ -237,7 +237,8 @@ class LaunchTest(unittest.TestCase):
 
 
 class CopilotLaunchTest(unittest.TestCase):
-    """`kindi launch copilot`: GitHub Copilot CLI configured by its BYOK environment only (no settings file)"""
+    """`kindi launch copilot`: GitHub Copilot CLI configured by its BYOK environment only (no settings file; a
+    temporary empty providers file only when the user's providers.json defines providers or models)"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="kindi-copilot-test-")
@@ -283,12 +284,13 @@ class CopilotLaunchTest(unittest.TestCase):
                 "COPILOT_PROVIDER_API_KEY": "foreign", "COPILOT_PROVIDER_BEARER_TOKEN": "bearer",
                 "COPILOT_PROVIDER_HEADERS": "X-Gateway: x", "COPILOT_PROVIDER_API_KEY_COMMAND": "echo key",
                 "COPILOT_PROVIDERS_CONFIG": os.path.join(self.tmp, "providers.json"),
-                "COPILOT_MODEL": "old-model", "COPILOT_PROVIDER_BASE_URL": "http://elsewhere:1/v1"}
+                "COPILOT_MODEL": "old-model", "COPILOT_PROVIDER_BASE_URL": "http://elsewhere:1/v1",
+                "COPILOT_AUTO_UPDATE": "false"}
         before = dict(base)
         env = launch.copilot_env(self.server, 8192, base_env=base)
         for k in ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY",
                   "COPILOT_PROVIDER_BEARER_TOKEN", "COPILOT_PROVIDER_HEADERS",
-                  "COPILOT_PROVIDER_API_KEY_COMMAND", "COPILOT_PROVIDERS_CONFIG"):
+                  "COPILOT_PROVIDER_API_KEY_COMMAND", "COPILOT_PROVIDERS_CONFIG", "COPILOT_AUTO_UPDATE"):
             self.assertNotIn(k, env)
         self.assertEqual(env["COPILOT_PROVIDER_BASE_URL"], "http://127.0.0.1:8093/v1")
         self.assertEqual(env["COPILOT_MODEL"], "bonsai2-27b")
@@ -441,16 +443,46 @@ class CopilotLaunchTest(unittest.TestCase):
             "models": [{"id": "m", "provider": "other"}]}))
         before = self.snapshot()
         r = FakeRunner()
-        with contextlib.redirect_stdout(io.StringIO()):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
             launch.launch("copilot", self.server, 8192, exe="copilot", runner=r,
                           base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp, "KINDI_API_KEY": "kindi-secret"})
         c = r.calls[0]
         self.assertEqual(c["providers_config"], {"providers": [], "models": []})
         self.assertNotIn("kindi-secret", json.dumps(c["providers_config"]))   # no key in the temporary file
         self.assertNotIn("saved-secret", json.dumps(c["providers_config"]))
+        self.assertNotIn("kindi-secret", out.getvalue())                   # neither key is printed
+        self.assertNotIn("saved-secret", out.getvalue())
         self.assertEqual(c["env"]["COPILOT_PROVIDER_API_KEY"], "kindi-secret")   # key still comes from the env
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(os.path.exists(c["env"]["COPILOT_PROVIDERS_CONFIG"]))
+
+    def test_launch_copilot_cleans_temp_providers_file_on_interrupt_and_error(self):
+        self.write_home("providers.json", json.dumps({
+            "providers": [{"name": "other", "type": "openai", "baseUrl": "http://elsewhere:1/v1"}],
+            "models": [{"id": "m", "provider": "other"}]}))
+        seen = []
+
+        def interrupt(cmd, env=None):
+            seen.append(env.get("COPILOT_PROVIDERS_CONFIG"))
+            raise KeyboardInterrupt
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = launch.launch("copilot", self.server, 8192, exe="copilot", runner=interrupt,
+                               base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertEqual(rc, 130)
+        self.assertTrue(seen[0] and not os.path.exists(seen[0]))           # temp dir removed on Ctrl+C
+
+        def boom(cmd, env=None):
+            seen.append(env.get("COPILOT_PROVIDERS_CONFIG"))
+            raise RuntimeError("runner failed")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                launch.launch("copilot", self.server, 8192, exe="copilot", runner=boom,
+                              base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertTrue(seen[1] and not os.path.exists(seen[1]))           # temp dir removed on error
+        self.assertEqual(os.listdir(self.tmp), ["providers.json"])         # the user's file is untouched
 
     def test_copilot_notes_absent_when_model_matches_or_files_missing(self):
         out = io.StringIO()
@@ -546,6 +578,22 @@ class CopilotLaunchTest(unittest.TestCase):
         rc, out, err = self.cli(["copilot", "--output", "96000"])
         self.assertEqual(rc, 2)
         self.assertIn("does not fit the context", err)
+
+    def test_cli_copilot_rejects_non_positive_output(self):
+        for value in ("0", "-1"):
+            r = FakeRunner()
+            rc, out, err = self.cli(["copilot", "--output", value], r)
+            self.assertEqual(rc, 2)
+            self.assertIn("--output must be at least 1", err)
+            self.assertEqual(r.calls, [])
+
+    def test_cli_copilot_rejects_non_positive_ctx(self):
+        for value in ("0", "-1"):
+            r = FakeRunner()
+            rc, out, err = self.cli(["copilot", "--ctx", value], r)
+            self.assertEqual(rc, 2)
+            self.assertIn("--ctx must be at least 1", err)
+            self.assertEqual(r.calls, [])
 
     def test_cli_copilot_server_key_missing(self):
         self.server.needs_key = True
