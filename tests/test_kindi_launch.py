@@ -378,6 +378,81 @@ class CopilotLaunchTest(unittest.TestCase):
                 launch.launch("copilot", self.server, 8192, exe="copilot", runner=broken, base_env={})
         self.assertIn("could not start", str(cm.exception))
 
+    # ------------------------------------------------------------------ Copilot settings and notes
+
+    def write_home(self, name, text):
+        with open(os.path.join(self.tmp, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def snapshot(self):
+        out = {}
+        for name in sorted(os.listdir(self.tmp)):
+            p = os.path.join(self.tmp, name)
+            if os.path.isfile(p):
+                with open(p, "rb") as f:
+                    out[name] = f.read()
+        return out
+
+    def test_launch_copilot_does_not_touch_copilot_settings(self):
+        self.write_home("settings.json", json.dumps({"model": "gpt-5.6-sol", "theme": "dark"}))
+        self.write_home("providers.json", json.dumps({
+            "providers": [{"name": "other", "type": "openai", "baseUrl": "http://elsewhere:1/v1"}],
+            "models": [{"id": "m", "provider": "other"}]}))
+        before = self.snapshot()
+        r = FakeRunner()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("copilot", self.server, 8192, exe="copilot", runner=r,
+                          base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertEqual(self.snapshot(), before)          # byte-for-byte unchanged, no file added
+        text = out.getvalue()
+        self.assertIn("sets model gpt-5.6-sol", text)
+        self.assertIn("COPILOT_MODEL=bonsai2-27b", text)
+        self.assertIn("providers.json defines custom providers or models", text)
+
+    def test_copilot_notes_absent_when_model_matches_or_files_missing(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+                          base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertNotIn("note:", out.getvalue())
+        self.write_home("settings.json", json.dumps({"model": "bonsai2-27b"}))
+        self.write_home("providers.json", json.dumps({"providers": [], "models": []}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+                          base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertNotIn("note:", out.getvalue())
+
+    def test_copilot_notes_removed_github_tokens(self):
+        base = {"PATH": "/usr/bin", "COPILOT_HOME": self.tmp, "GITHUB_TOKEN": "ghp_secret",
+                "GH_TOKEN": "ghp_other", "COPILOT_GITHUB_TOKEN": "ghp_third"}
+        out = io.StringIO()
+        r = FakeRunner()
+        with contextlib.redirect_stdout(out):
+            launch.launch("copilot", self.server, 8192, exe="copilot", runner=r, base_env=base)
+        text = out.getvalue()
+        self.assertIn("removed GITHUB_TOKEN, GH_TOKEN, COPILOT_GITHUB_TOKEN", text)
+        self.assertNotIn("ghp_", text)                     # names only, never values
+        self.assertNotIn("GITHUB_TOKEN", r.calls[0]["env"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+                          base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertNotIn("removed", out.getvalue())
+
+    def test_copilot_notes_ignore_invalid_json(self):
+        self.write_home("settings.json", "{not json")
+        self.write_home("providers.json", "[1, 2")
+        before = self.snapshot()
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = launch.launch("copilot", self.server, 8192, exe="copilot", runner=r,
+                               base_env={"PATH": "/usr/bin", "COPILOT_HOME": self.tmp})
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(r.calls), 1)
+        self.assertEqual(self.snapshot(), before)
+
     # ------------------------------------------------------------------ the command line
 
     def probe(self, url, key_env=K.KEY_ENV, model=None):

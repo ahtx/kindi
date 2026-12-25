@@ -123,6 +123,40 @@ def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     return env
 
 
+def copilot_home(env):
+    """the Copilot home directory of the child process: $COPILOT_HOME, else ~/.copilot"""
+    v = (env or {}).get("COPILOT_HOME")
+    return os.path.abspath(os.path.expanduser(v)) if v else os.path.join(K.home(), ".copilot")
+
+
+def copilot_settings_notes(env, base_env=None):
+    """notes when the Copilot home has settings that differ from this launch, or GitHub tokens were removed from
+    the child environment; the files are never changed"""
+    base = os.environ if base_env is None else base_env
+    notes = []
+    removed = [k for k in GITHUB_TOKEN_VARS if base.get(k)]
+    if removed:
+        notes.append("removed %s from Copilot CLI's environment (BYOK needs no GitHub token)" % ", ".join(removed))
+    home = copilot_home(env)
+    path = os.path.join(home, "settings.json")
+    try:
+        cfg, _ = K.load_json(K.read_text(path)[0], path)
+    except Exception:
+        cfg = None
+    if isinstance(cfg, dict) and cfg.get("model") and str(cfg["model"]) != str(env.get("COPILOT_MODEL")):
+        notes.append("%s sets model %s; the launch passes COPILOT_MODEL=%s for this run"
+                     % (path, cfg["model"], env.get("COPILOT_MODEL")))
+    path = os.path.join(home, "providers.json")
+    try:
+        cfg, _ = K.load_json(K.read_text(path)[0], path)
+    except Exception:
+        cfg = None
+    if isinstance(cfg, dict) and (cfg.get("providers") or cfg.get("models")):
+        notes.append("%s defines custom providers or models; the launch's environment provider is used for this run "
+                     "(Copilot CLI ignores the saved models)" % path)
+    return notes
+
+
 def supports_flag(exe, flag):
     """True when this Claude Code accepts the option `flag`: an older Claude Code has no
     --exclude-dynamic-system-prompt-sections and stops on an unknown option. Reads `claude --help`; when the help
@@ -166,6 +200,8 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     settings = copilot_settings_env(server, out_limit)
     K.say("GitHub Copilot CLI -> %s (model %s, context %d, output %d)" % (server.v1 + "/chat/completions",
                                                                           server.model, server.ctx, out_limit))
+    for n in copilot_settings_notes(env, base_env):
+        K.say("note: " + n)
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))
