@@ -65,6 +65,7 @@ int xs_acquire(int l, int n, const int* ids, const uint8_t** ptr);
 void xs_release(int l, int n, const int* ids);
 int xs_prefetch(int l, int n, const int* ids);
 
+enum { QX_IQ2_XXS = 16, QX_IQ2_XS = 17, QX_IQ1_M = 29 };
 enum { QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23, QX_Q2_0 = 42 };
 /* K-quant experts (qwen35moe files): only on the 256-value activation blocks (gate/up, and the down with qx_dn 256) */
 enum { QX_Q3_K = 11, QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14 };
@@ -112,6 +113,9 @@ static inline float qx_f16(const uint8_t* p) { uint16_t h; memcpy(&h, p, 2); ret
 static inline __attribute__((always_inline)) int qx_block(int ty, int* bytes) {
     switch (ty) {
     case QX_IQ2_S: *bytes = 82; return 256;
+    case QX_IQ2_XXS: *bytes = 66; return 256;
+    case QX_IQ2_XS: *bytes = 74; return 256;
+    case QX_IQ1_M: *bytes = 56; return 256;
     case QX_IQ3_XXS: *bytes = 98; return 256;
     case QX_IQ3_S: *bytes = 110; return 256;
     case QX_IQ4_XS: *bytes = 136; return 256;
@@ -161,9 +165,35 @@ static inline __attribute__((always_inline)) __m256i qx_q2_vec(const uint8_t* q)
     return _mm256_sub_epi8(_mm256_sub_epi8(_mm256_sub_epi8(_mm256_set1_epi8(-1), lo), hi), hi);
 }
 
+static void qx_codes_ref(int ty, const uint8_t* b, int j, int8_t c[32], int* m, float* dw);
 /* sub-block j (32 values) of a block: the codes, and m (two for IQ2_S: m[0] values 0-15, m[1] values 16-31) and dw */
 static inline __attribute__((always_inline)) __m256i qx_codes(int ty, const uint8_t* b, int j, int* m, float* dw) {
     switch (ty) {
+    case QX_IQ2_XXS: {                                    /* 4 grid rows, and one word of 4 sign indexes and the scale */
+        const uint8_t* qs = b + 2 + 8 * j;
+        uint32_t aux; memcpy(&aux, qs + 4, 4);
+        const __m256i mag = _mm256_setr_epi64x((long long)nbq_iq2xxs_grid[qs[0]], (long long)nbq_iq2xxs_grid[qs[1]],
+                                               (long long)nbq_iq2xxs_grid[qs[2]], (long long)nbq_iq2xxs_grid[qs[3]]);
+        const uint32_t sg = (uint32_t)nbq_ksigns_iq2xs[aux & 127] | ((uint32_t)nbq_ksigns_iq2xs[(aux >> 7) & 127] << 8) |
+                            ((uint32_t)nbq_ksigns_iq2xs[(aux >> 14) & 127] << 16) | ((uint32_t)nbq_ksigns_iq2xs[(aux >> 21) & 127] << 24);
+        m[0] = m[1] = 2 * (int)(aux >> 28) + 1; *dw = qx_f16(b) * 0.125f;
+        return qx_apply(mag, qx_signs(sg));
+    }
+    case QX_IQ2_XS: {                                     /* 4 words: 9-bit grid index, 7-bit sign index */
+        const uint8_t* qs = b + 2 + 8 * j;
+        uint16_t w[4]; memcpy(w, qs, 8);
+        const int sc = b[66 + j];
+        const __m256i mag = _mm256_setr_epi64x((long long)nbq_iq2xs_grid[w[0] & 511], (long long)nbq_iq2xs_grid[w[1] & 511],
+                                               (long long)nbq_iq2xs_grid[w[2] & 511], (long long)nbq_iq2xs_grid[w[3] & 511]);
+        const uint32_t sg = (uint32_t)nbq_ksigns_iq2xs[w[0] >> 9] | ((uint32_t)nbq_ksigns_iq2xs[w[1] >> 9] << 8) |
+                            ((uint32_t)nbq_ksigns_iq2xs[w[2] >> 9] << 16) | ((uint32_t)nbq_ksigns_iq2xs[w[3] >> 9] << 24);
+        m[0] = 2 * (sc & 15) + 1; m[1] = 2 * (sc >> 4) + 1; *dw = qx_f16(b) * 0.125f;
+        return qx_apply(mag, qx_signs(sg));
+    }
+    case QX_IQ1_M: {                                      /* 8 x (grid row of -1 / 0 / 1) * 8 +- 1 (the delta 1/8 at scale 1/8) */
+        int8_t c[32]; qx_codes_ref(ty, b, j, c, m, dw);
+        return _mm256_loadu_si256((const __m256i*)c);
+    }
     case QX_IQ2_S: {
         const float d = qx_f16(b);
         const uint8_t* qs = b + 2 + 4 * j;
@@ -522,7 +552,7 @@ static inline __attribute__((always_inline)) void qx_r256_k(const int ty, const 
     }
     for (int i = 0; i < np; i++) out[i] = A[i];
 }
-#define QX_TYPES(F) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_Q2_0) F(QX_Q6_K) F(QX_Q3_K) \
+#define QX_TYPES(F) F(QX_IQ2_XXS) F(QX_IQ2_XS) F(QX_IQ1_M) F(QX_IQ2_S) F(QX_IQ3_XXS) F(QX_IQ3_S) F(QX_IQ4_XS) F(QX_IQ4_NL) F(QX_Q2_0) F(QX_Q6_K) F(QX_Q3_K) \
                     F(QX_N_IQ3_XXS) F(QX_N_IQ3_S) F(QX_N_IQ2_S)
 
 /* nr rows (rb bytes apart) with np <= QX_NPMAX vectors: out[r * os + i]; returns 0 if the type or np has no copy
@@ -551,8 +581,47 @@ static int qx_rows256_k(int ty, int np, const uint8_t* row, long rb, int nr, int
 }
 
 /* ---------------------------------------------------------------- scalar reference (the test's second kernel) */
+static float qx_iq1m_d(const uint8_t* b) {               /* the fp16 scale is spread over the top nibbles of the 4 scale words */
+    uint16_t s[4]; memcpy(s, b + 48, 8);
+    const uint16_t h = (uint16_t)((s[0] >> 12) | ((s[1] >> 8) & 0xF0) | ((s[2] >> 4) & 0xF00) | (s[3] & 0xF000));
+    return _cvtsh_ss(h);
+}
 static void qx_codes_ref(int ty, const uint8_t* b, int j, int8_t c[32], int* m, float* dw) {
     switch (ty) {
+    case QX_IQ2_XXS: {
+        const uint8_t* qs = b + 2 + 8 * j;
+        uint32_t aux; memcpy(&aux, qs + 4, 4);
+        for (int l = 0; l < 4; l++) {
+            const uint64_t g = nbq_iq2xxs_grid[qs[l]];
+            const int sg = nbq_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+            for (int k = 0; k < 8; k++) { int v = (int)((g >> (8 * k)) & 255); c[8 * l + k] = (int8_t)((sg >> k) & 1 ? -v : v); }
+        }
+        m[0] = m[1] = 2 * (int)(aux >> 28) + 1; *dw = qx_f16(b) * 0.125f;
+        return;
+    }
+    case QX_IQ2_XS: {
+        const int sc = b[66 + j];
+        for (int l = 0; l < 4; l++) {
+            uint16_t w; memcpy(&w, b + 2 + 8 * j + 2 * l, 2);
+            const uint64_t g = nbq_iq2xs_grid[w & 511];
+            const int sg = nbq_ksigns_iq2xs[w >> 9];
+            for (int k = 0; k < 8; k++) { int v = (int)((g >> (8 * k)) & 255); c[8 * l + k] = (int8_t)((sg >> k) & 1 ? -v : v); }
+        }
+        m[0] = 2 * (sc & 15) + 1; m[1] = 2 * (sc >> 4) + 1; *dw = qx_f16(b) * 0.125f;
+        return;
+    }
+    case QX_IQ1_M: {
+        uint16_t sw; memcpy(&sw, b + 48 + 2 * (j >> 1), 2);
+        for (int l = 0; l < 4; l++) {
+            const int qh = b[32 + 2 * j + (l >> 1)];
+            const uint64_t g = nbq_iq1s_grid[b[4 * j + l] | ((qh << (8 - 4 * (l & 1))) & 0x700)];
+            const int dl = (qh >> (3 + 4 * (l & 1))) & 1 ? -1 : 1;
+            for (int k = 0; k < 8; k++) c[8 * l + k] = (int8_t)(8 * (int8_t)((g >> (8 * k)) & 255) + dl);
+        }
+        const int sh = 6 * (j & 1);
+        m[0] = 2 * ((sw >> sh) & 7) + 1; m[1] = 2 * ((sw >> (sh + 3)) & 7) + 1; *dw = qx_iq1m_d(b) * 0.125f;
+        return;
+    }
     case QX_IQ2_S: {
         const int qh = b[66 + j], sc = b[74 + j];
         for (int l = 0; l < 4; l++) {
@@ -728,7 +797,7 @@ int qx_dequant(int ty, const uint8_t* src, long n, float* out) {
     for (long bk = 0; bk < n / per; bk++) {
         const uint8_t* b = src + bk * bytes;
         float* o = out + bk * per;
-        const float d = qx_f16(b);
+        const float d = ty == QX_IQ1_M ? qx_iq1m_d(b) : qx_f16(b);
         for (int j = 0; j < per / 32; j++) {
             int8_t c[32]; int m[2]; float dw;
             qx_codes_ref(ty, b, j, c, m, &dw);
@@ -737,6 +806,8 @@ int qx_dequant(int ty, const uint8_t* src, long n, float* out) {
                 const float a = (float)abs(c[k]), sg = c[k] < 0 ? -1.f : 1.f;
                 float v;
                 switch (ty) {
+                case QX_IQ2_XXS: case QX_IQ2_XS: { const float s = (float)((m[ty == QX_IQ2_XS ? h : 0] - 1) / 2); v = d * (0.5f + s) * 0.25f * a * sg; break; }
+                case QX_IQ1_M: { const float s = (float)((m[h] - 1) / 2); v = d * (2.f * s + 1.f) * ((float)c[k] / 8.f); break; }
                 case QX_IQ2_S: { const float s = (float)((m[h] - 1) / 2); v = d * (0.5f + s) * 0.25f * a * sg; break; }
                 case QX_IQ3_XXS: { const float s = (float)((m[0] - 1) / 2); v = d * (0.5f + s) * 0.5f * a * sg; break; }
                 case QX_IQ3_S: v = d * (float)m[0] * a * sg; break;
