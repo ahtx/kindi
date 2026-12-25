@@ -122,23 +122,38 @@ class GuardTest(unittest.TestCase):
 
     def test_install_ps1_stops_the_guard_processes(self):
         # stopping conhost alone leaves wsl.exe and python3 running: stop the guard in the distribution and
-        # the Windows launchers (with their children) from both removal paths
+        # the Windows launcher (with its children) from the upgrade, switch and uninstall paths
         with open(INSTALL_PS1, encoding="utf-8") as f:
             text = f.read()
         self.assertIn("function Stop-Guard", text)
-        self.assertIn("'pkill', '-f', 'kindi-guard[.]py'", text)
+        self.assertIn("'^python3[[:space:]].*kindi-guard[.]py$'", text)
+        self.assertIn("'-u', 'root'", text)
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
-        self.assertIn("Stop-Guard $Distro $st.user", text)   # switch away from Docker Desktop
-        self.assertIn("Stop-Guard $d $st.user", text)        # uninstall
+        self.assertIn("Stop-Guard $Distro ([int]$st.guardPid)", text)   # upgrade and switch away
+        self.assertIn("Stop-Guard $d ([int]$st.guardPid)", text)        # uninstall
+        # uninstall stops the guard before install.sh --uninstall (which with -Purge deletes the lock file)
+        self.assertLess(text.index("Act 'stop and remove the Docker Desktop guard'"),
+                        text.index('Act "install.sh $($ua -join'))
 
     def test_install_ps1_finds_a_running_guard_by_its_command_line(self):
         # after a reboot the Startup item starts a guard whose PID is not guardPid in state.json: find it by its
-        # command line (kindi-guard.py with -d <distro>) so a re-run does not start a second guard and removal stops it
+        # command line so a re-run replaces it and removal stops it, but never match another distro's guard or an
+        # unrelated process that mentions the script
         with open(INSTALL_PS1, encoding="utf-8") as f:
             text = f.read()
         self.assertIn("function Get-GuardProcs", text)
-        self.assertGreaterEqual(text.count("Get-GuardProcs $Distro"), 2)
+        self.assertIn("if ($_.Name -ne 'conhost.exe') { return $false }", text)
+        self.assertIn("$cl -notmatch '--headless'", text)
+        self.assertIn("(?:-d|--distribution)", text)
+        self.assertIn("Get-GuardProcs $d $OldPid", text)
+        self.assertIn("Get-GuardProcs $Distro ([int]$st.guardPid)", text)
         self.assertNotIn("[regex]::Escape('kindi-guard.py')", text)   # guardPid alone is stale after a reboot
+
+    def test_install_ps1_only_claims_the_guard_runs_when_it_was_installed(self):
+        with open(INSTALL_PS1, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("$script:GuardInstalled = $true", text)
+        self.assertIn("$script:Mode -eq 'desktop' -and $script:GuardInstalled", text)
 
     # ------------------------------------------------------------------ one guard at a time
 
