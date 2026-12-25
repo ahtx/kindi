@@ -113,6 +113,7 @@ static __device__ __forceinline__ float f2h2f(float x) {       /* round to fp16 
 }
 #endif
 
+enum { T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ1_M = 29 };
 enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
        T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42, T_Q8R = 108 };
 #define PB 8
@@ -149,6 +150,7 @@ static __device__ int blk_bytes(int ty) {
     case T_Q8_0: case T_Q8R: return 34; case T_IQ4_NL: return 18; case T_Q2_0: return 18;
     case T_Q3_K: return 110; case T_Q4_K: return 144; case T_Q5_K: return 176; case T_Q6_K: return 210;
     case T_IQ3_XXS: return 98; case T_IQ3_S: return 110; case T_IQ2_S: return 82; case T_IQ4_XS: return 136;
+    case T_IQ2_XXS: return 66; case T_IQ2_XS: return 74; case T_IQ1_M: return 56;
     }
     return 0;
 }
@@ -161,6 +163,36 @@ static __device__ __forceinline__ int q3k_scale(const uint8_t* sc, int s) {
 /* the codes of values 4i .. 4i + 3 of 32-value sub-block j of block b (expert formats), with m and dw (qx_cpu.c) */
 static __device__ __forceinline__ int codes4(int ty, const uint8_t* b, int j, int i, int* m, float* dw) {
     switch (ty) {
+    case T_IQ2_XXS: {
+        const int l = i >> 1;
+        const uint32_t aux = u32(b + 6 + 8 * j);
+        const uint64_t g = nbq_iq2xxs_grid[b[2 + 8 * j + l]];
+        *m = 2 * (int)(aux >> 28) + 1;
+        *dw = __fmul_rn(f16(b), 0.125f);
+        return pack4((uint32_t)(g >> (32 * (i & 1))), nbq_ksigns_iq2xs[(aux >> (7 * l)) & 127] >> (4 * (i & 1)));
+    }
+    case T_IQ2_XS: {
+        const int l = i >> 1, sc = b[66 + j], w = b[2 + 8 * j + 2 * l] | (b[3 + 8 * j + 2 * l] << 8);
+        const uint64_t g = nbq_iq2xs_grid[w & 511];
+        *m = i < 4 ? 2 * (sc & 15) + 1 : 2 * (sc >> 4) + 1;
+        *dw = __fmul_rn(f16(b), 0.125f);
+        return pack4((uint32_t)(g >> (32 * (i & 1))), nbq_ksigns_iq2xs[w >> 9] >> (4 * (i & 1)));
+    }
+    case T_IQ1_M: {                                      /* codes 8 g + 8 delta = 8 g +- 1, dw = d / 8 (d spread over the scale words) */
+        const int l = i >> 1, qh = b[32 + 2 * j + (l >> 1)];
+        const uint64_t g = nbq_iq1s_grid[b[4 * j + l] | ((qh << (8 - 4 * (l & 1))) & 0x700)];
+        const int dl = (qh >> (3 + 4 * (l & 1))) & 1 ? -1 : 1;
+        const int w0 = b[48] | (b[49] << 8), w1 = b[50] | (b[51] << 8), w2 = b[52] | (b[53] << 8), w3 = b[54] | (b[55] << 8);
+        const int sw = b[48 + 2 * (j >> 1)] | (b[49 + 2 * (j >> 1)] << 8), sh = 6 * (j & 1) + (i >= 4 ? 3 : 0);
+        *m = 2 * ((sw >> sh) & 7) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)((w0 >> 12) | ((w1 >> 8) & 0xF0) | ((w2 >> 4) & 0xF00) | (w3 & 0xF000))), 0.125f);
+        uint32_t out = 0;
+        for (int k = 0; k < 4; k++) {
+            const int v = 8 * (int)(int8_t)(uint8_t)(g >> (8 * (4 * (i & 1) + k))) + dl;
+            out |= (uint32_t)(uint8_t)(int8_t)v << (8 * k);
+        }
+        return (int)out;
+    }
     case T_IQ2_S: {
         const int l = i >> 1, qh = b[66 + j], sc = b[74 + j];
         const uint64_t g = nbq_iq2s_grid[b[2 + 4 * j + l] | (((qh >> (2 * l)) & 3) << 8)];
@@ -6776,6 +6808,7 @@ XR24_KERNEL(k_xr24_wt32s, 32, 1)
 static __device__ __forceinline__ int mxf_fl(int ty) {
     switch (ty) {
     case T_Q6_K: case T_IQ4_XS: return 32;              /* 32 * 128 * 127 * 32;  127 * 32 * 127 * 32 */
+    case T_IQ2_XXS: case T_IQ2_XS:                      /* 43 * 31 */
     case T_IQ2_S: case T_IQ3_XXS: case T_Q5_K: return 64; /* 43 * 31, 62 * 31, 31 * 63 (* 127 * 64) */
     case T_Q4_K: return 128;                            /* 15 * 63 * 127 * 128 */
     default: return 256;                                /* Q3_K 4 * 32, IQ3_S 15 * 31, m = 1 formats */
