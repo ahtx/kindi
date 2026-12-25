@@ -39,11 +39,12 @@ def load_guard():
 class FakeDocker(object):
     """Stands in for the guard's _docker(): answers `docker inspect` from tables and records every call."""
 
-    def __init__(self, states=None, mounts=None, images=None, fail_create=None):
+    def __init__(self, states=None, mounts=None, images=None, fail_create=None, ids=None):
         self.states = states or {}
         self.mounts = mounts or {}
         self.images = images or {}
         self.fail_create = set(fail_create or ())
+        self.ids = ids or {}
         self.restart_code = 0
         self.calls = []
 
@@ -59,6 +60,8 @@ class FakeDocker(object):
                 return (0, self.mounts[name]) if self.mounts.get(name) else (1, "")
             if fmt == "{{.Image}}":
                 return (0, self.images[name]) if self.images.get(name) else (1, "")
+            if fmt == "{{.Id}}":
+                return (0, self.ids[name]) if self.ids.get(name) else (1, "")
             raise AssertionError("unexpected docker inspect format: %s" % fmt)
         if cmd == "create":
             image = args[args.index("-v") + 2]
@@ -96,8 +99,8 @@ class GuardTest(unittest.TestCase):
         with open(self.install_json, "w", encoding="utf-8") as f:
             json.dump({"version": "1.2.2", "servers": servers}, f)
 
-    def docker(self, states=None, mounts=None, images=None, fail_create=None):
-        d = FakeDocker(states, {"kindi": "/home/user/.kindi"} if mounts is None else mounts, images, fail_create)
+    def docker(self, states=None, mounts=None, images=None, fail_create=None, ids=None):
+        d = FakeDocker(states, {"kindi": "/home/user/.kindi"} if mounts is None else mounts, images, fail_create, ids)
         self.g._docker = d
         return d
 
@@ -296,6 +299,53 @@ class GuardTest(unittest.TestCase):
         last = {}
         self.assertEqual(self.g.check(1000.0, last), [])
         self.assertEqual(last, {"kindi": 1000.0})
+
+    # ------------------------------------------------------------------ giving up on a non-mount crash loop
+
+    def test_check_gives_up_after_three_repairs(self):
+        # a crash loop for another reason (a driver error, out of memory) is not fixed by the mount: stop after
+        # three repairs, log it once, and do not create throwaway containers or restart the server again
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs = {}, {}
+        t = 1000.0
+        for _ in range(3):
+            self.assertEqual(self.g.check(t, last, repairs), ["kindi"])
+            t += self.g.RETRY_SECONDS
+        d.calls[:] = []
+        self.assertEqual(self.g.check(t, last, repairs), [])
+        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), [])
+        self.assertEqual(d.calls_of("restart"), [])
+        self.assertEqual(d.calls_of("create"), [])
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if "still restarting" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("still restarting after 3 repairs: not a missing mount", lines[0])
+        self.assertIn("docker logs kindi", lines[0])
+
+    def test_give_up_resets_when_the_container_is_recreated(self):
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs = {}, {}
+        t = 1000.0
+        for _ in range(3):
+            self.g.check(t, last, repairs)
+            t += self.g.RETRY_SECONDS
+        self.assertEqual(self.g.check(t, last, repairs), [])        # gave up
+        d.ids["kindi"] = "cid2"                                    # install.sh re-created the container
+        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+        self.assertEqual(len(d.calls_of("restart")), 4)
+
+    def test_give_up_resets_after_the_container_has_been_running(self):
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs = {}, {}
+        t = 1000.0
+        for _ in range(3):
+            self.g.check(t, last, repairs)
+            t += self.g.RETRY_SECONDS
+        self.assertEqual(self.g.check(t, last, repairs), [])        # gave up
+        d.states["kindi"] = self.running                            # the server ran: the loop ended
+        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), [])
+        d.states["kindi"] = self.restarting                         # a new crash loop later
+        self.assertEqual(self.g.check(t + 2 * self.g.RETRY_SECONDS, last, repairs), ["kindi"])
 
 
 if __name__ == "__main__":

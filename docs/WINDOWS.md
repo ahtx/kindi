@@ -77,10 +77,14 @@ $env:OPENAI_BASE_URL = 'http://localhost:8093/v1'; $env:OPENAI_API_KEY = 'none'
 WSL2 stops an idle Linux system after a short time. With Docker Engine inside the `Kindi` distribution, a small hidden
 process (`Kindi WSL keep-alive` in the Startup folder) keeps it running, so the server is always ready after you sign
 in. With Docker Desktop, a hidden helper (`Kindi Docker Desktop guard` in the Startup folder) checks the servers every
-15 seconds. After a Docker Desktop restart, Docker Desktop starts the containers again before it has mounted the data
-folder of the `Kindi` distribution: `/data` is empty, the server cannot write its state and exits, and Docker restarts
-it in a loop. The guard creates a throwaway container with the same `/data` mount from inside the distribution (which
-makes Docker Desktop mount the folder again) and restarts the server. Its repairs are in `~/.kindi/kindi-guard.log` in
+15 seconds. It acts only on a container that Docker is restarting (`Restarting` in `docker inspect`); a container you
+stopped with `docker stop` is left alone. After a Docker Desktop restart, Docker Desktop starts the containers again
+before it has mounted the data folder of the `Kindi` distribution: `/data` is empty, the server cannot write its state
+and exits, and Docker restarts it in a loop. The guard creates a throwaway container with the same `/data` mount from
+inside the distribution (which makes Docker Desktop mount the folder again) and restarts the server. If a container is
+still restarting after 3 repairs, the guard stops trying (the log says it is not a missing-mount problem and points to
+`docker logs <container>`) and tries again only after the container has been running or was re-created. Only one guard
+runs at a time; uninstalling or switching to Docker Engine stops it. Its repairs are in `~/.kindi/kindi-guard.log` in
 the `Kindi` distribution.
 
 ## Options

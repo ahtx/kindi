@@ -786,6 +786,7 @@ INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
 PROBE = "kindi-mount-warmup"
 POLL_SECONDS = 15
 RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
+MAX_REPAIRS = 3             # repairs on one container that do not end the loop: then it is not a missing mount
 
 
 def log(msg):
@@ -856,6 +857,12 @@ def container_image(container):
     return out if code == 0 and out else None
 
 
+def container_id(container):
+    """The container's id: a new id means the container was re-created (a new crash loop to repair)."""
+    code, out = _docker(["inspect", "--format", "{{.Id}}", container], timeout=30)
+    return out if code == 0 and out else None
+
+
 def warm_mount(source, image):
     """Create a throwaway container with source:/data from inside this distribution. Docker Desktop's WSL
     integration mounts the folder again for this create; the mount stays after the container is removed."""
@@ -886,18 +893,36 @@ def repair(server):
     return code == 0
 
 
-def check(now, last_repair):
+def check(now, last_repair, repairs=None):
     """One pass over the Kindi servers: repair each container that is in a crash loop, at most once every
-    RETRY_SECONDS. Returns the containers repaired in this pass."""
+    RETRY_SECONDS and at most MAX_REPAIRS times while it keeps restarting. A container that has run, or that was
+    re-created (new id), starts with a fresh count. Returns the containers repaired in this pass."""
+    if repairs is None:
+        repairs = {}
     repaired = []
     for s in servers():
         name = s["container"]
-        if not crash_looping(state_of(name)):
+        st = state_of(name)
+        if not crash_looping(st):
+            if isinstance(st, dict) and st.get("Status") == "running" and not st.get("Restarting"):
+                repairs.pop(name, None)     # the server has been running: a later crash loop is repaired again
             continue
         if now - last_repair.get(name, 0.0) < RETRY_SECONDS:
             continue
+        cid = container_id(name)
+        entry = repairs.get(name)
+        if entry is None or (cid and entry.get("id") != cid):
+            entry = {"id": cid, "repairs": 0, "gave_up": False}
+            repairs[name] = entry
+        if entry["repairs"] >= MAX_REPAIRS:
+            if not entry["gave_up"]:
+                entry["gave_up"] = True
+                log("%s: still restarting after %d repairs: not a missing mount; see 'docker logs %s'"
+                    % (name, MAX_REPAIRS, name))
+            continue
         last_repair[name] = now
         if repair(s):
+            entry["repairs"] += 1
             repaired.append(name)
     return repaired
 
@@ -928,9 +953,10 @@ def main():
     if lock is None:
         return                  # another guard is already running
     last_repair = {}
+    repairs = {}
     while True:
         try:
-            check(time.time(), last_repair)
+            check(time.time(), last_repair, repairs)
         except Exception:
             pass
         time.sleep(POLL_SECONDS)
