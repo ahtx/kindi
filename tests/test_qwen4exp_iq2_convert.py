@@ -13,7 +13,7 @@ class Iq2Convert(unittest.TestCase):
         for ty in (16, 17, 29):
             fp = {"nextn": 0, "layers": 40, "_tensors": {"blk.3.ffn_gate_exps.weight": ([2048, 512, 256], ty)}}
             k = F.kernel_check(fp, "qwen")
-            self.assertEqual((k["card"], k["cpu"]), ([], []), "type %d" % ty)
+            self.assertEqual(k["card"], [], "type %d" % ty)          # (the CPU-only engine: test_qwen4exp_iq2_cpu_only.py)
         fp = {"nextn": 0, "layers": 40, "_tensors": {"blk.3.ffn_gate_exps.weight": ([2048, 512, 256], 19)}}      # IQ1_S: no kernel
         k = F.kernel_check(fp, "qwen")
         self.assertEqual([m[0] for m in k["card"]], ["IQ1_S"])

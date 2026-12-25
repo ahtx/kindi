@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Qwen4-35B-A3B files with IQ2_XXS, IQ2_XS and IQ1_M experts load (ISTA-DASLab's GSQ-RCO IQ3_XXS file). They need an
+  NVIDIA card; the CPU-only engine refuses them by name. Run only on a Tesla P4 so far.
+- Qwen4-35B-A3B on one Pascal card uses the adaptive expert cache and the mailbox pass by default
+  (`KINDI_QXG_ADAPT=0`, `KINDI_QXG_PASS=0` turn them off).
+
 ## 1.2.1 (2026-12-20)
 
 - Fixed: AMD (HIP) kernels failed to compile in 1.2.0. On Radeon cards, `kindi verify` stopped and the installer
