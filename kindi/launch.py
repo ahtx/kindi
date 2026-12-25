@@ -37,7 +37,8 @@ import tempfile
 
 from . import connect as K
 
-LAUNCH_AGENTS = ("claude",)
+LAUNCH_AGENTS = ("claude", "copilot")
+GITHUB_TOKEN_VARS = ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN")
 # Runtime settings for Claude Code with Kindi, given to this process only:
 #  --exclude-dynamic-system-prompt-sections: moves the per-machine sections (cwd, env info, git status) from the
 #    system prompt into the first user message, so the system prompt stays the same between requests and sessions
@@ -81,6 +82,40 @@ def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     return env
 
 
+# GitHub Copilot CLI is configured by its BYOK environment variables (copilot help providers-env): the OpenAI
+# completions API of the server, the model and the limits, and offline mode (no GitHub auth, telemetry, update
+# requests, web tools or GitHub MCP server; Kindi serves one request at a time). COPILOT_OFFLINE needs no GitHub token.
+COPILOT_PROVIDER_PREFIX = "COPILOT_PROVIDER_"
+COPILOT_PROVIDERS_CONFIG = "COPILOT_PROVIDERS_CONFIG"
+
+
+def copilot_settings_env(server, out_limit):
+    """the environment settings for GitHub Copilot CLI: the server as an OpenAI-compatible provider, the model and
+    limits (the prompt budget leaves room for the reply inside the server's context) and offline mode"""
+    return {
+        "COPILOT_PROVIDER_BASE_URL": server.v1,
+        "COPILOT_PROVIDER_TYPE": "openai",
+        "COPILOT_PROVIDER_WIRE_API": "completions",
+        "COPILOT_MODEL": server.model,
+        "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": str(max(1, server.ctx - out_limit)),
+        "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": str(out_limit),
+        "COPILOT_OFFLINE": "true",
+        "COPILOT_AUTO_UPDATE": "false",
+        "COPILOT_TELEMETRY_DISABLED": "true",
+    }
+
+
+def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
+    """the environment of the GitHub Copilot CLI child process: the launch settings only, with no GitHub token and
+    no inherited Copilot provider settings (a providers file or a foreign key/token would win over this launch)"""
+    env = dict(os.environ if base_env is None else base_env)
+    for k in list(env):
+        if k in GITHUB_TOKEN_VARS or k == COPILOT_PROVIDERS_CONFIG or k.startswith(COPILOT_PROVIDER_PREFIX):
+            env.pop(k, None)
+    env.update(copilot_settings_env(server, out_limit))
+    return env
+
+
 def supports_flag(exe, flag):
     """True when this Claude Code accepts the option `flag`: an older Claude Code has no
     --exclude-dynamic-system-prompt-sections and stops on an unknown option. Reads `claude --help`; when the help
@@ -114,11 +149,40 @@ def user_settings_notes(agent, env):
     return notes
 
 
+def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
+                   base_env=None):
+    """start GitHub Copilot CLI connected to server by its environment only; returns its exit code"""
+    exe = exe or shutil.which("copilot")
+    if not exe:
+        raise K.ConnectError("copilot (GitHub Copilot CLI) is not on PATH: install GitHub Copilot CLI first")
+    env = copilot_env(server, out_limit, base_env, key_env)
+    settings = copilot_settings_env(server, out_limit)
+    K.say("GitHub Copilot CLI -> %s (model %s, context %d, output %d)" % (server.v1 + "/chat/completions",
+                                                                          server.model, server.ctx, out_limit))
+    if dry_run:
+        for k in sorted(settings):
+            K.say("  %s=%s" % (k, settings[k]))
+        K.say("  command: %s%s" % (exe, "".join(" " + a for a in agent_args)))
+        K.say("dry run: nothing started, no file changed")
+        return 0
+    cmd = [exe] + list(agent_args or ())
+    try:
+        r = (runner or subprocess.run)(cmd, env=env)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as e:
+        raise K.ConnectError("could not start %s: %s" % (exe, e))
+    return r.returncode if r is not None else 0
+
+
 def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
            base_env=None, lean=False, has_flag=None):
     """start the agent connected to server without changing its settings file; returns its exit code"""
     if agent_id not in LAUNCH_AGENTS:
         raise K.ConnectError(supported_message())
+    if agent_id == "copilot":
+        return launch_copilot(server, out_limit, key_env, agent_args, exe=exe, dry_run=dry_run, runner=runner,
+                              base_env=base_env)
     agent = K.find_agent(agent_id)
     exe = exe or shutil.which("claude")
     if not exe:
@@ -166,8 +230,8 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
 
 
 def supported_message():
-    return ("kindi launch supports %s (Claude Code); the other agents keep their settings in files: use "
-            "'kindi connect AGENT' for them" % " and ".join(LAUNCH_AGENTS))
+    return ("kindi launch supports %s (Claude Code, GitHub Copilot CLI); the other agents keep their settings in "
+            "files: use 'kindi connect AGENT' for them" % " and ".join(LAUNCH_AGENTS))
 
 
 def resolve_server(a, cfg, probe=None):
@@ -222,9 +286,10 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
         if agent_id not in LAUNCH_AGENTS:
             raise K.ConnectError(supported_message())
         server = resolve_server(a, cfg, probe)
-        exe = (which or shutil.which)("claude")
+        exe_name, title = ("copilot", "GitHub Copilot CLI") if agent_id == "copilot" else ("claude", "Claude Code")
+        exe = (which or shutil.which)(exe_name)
         if not exe:
-            raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+            raise K.ConnectError("%s (%s) is not on PATH: install %s first" % (exe_name, title, title))
         return launch(agent_id, server, K.output_limit(server.ctx, a.output), a.key_env, agent_args, exe=exe,
                       dry_run=a.dry_run, runner=runner, lean=a.lean, has_flag=has_flag)
     except K.ConnectError as e:

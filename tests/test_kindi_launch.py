@@ -230,5 +230,93 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("not on PATH", err)
 
 
+class CopilotLaunchTest(unittest.TestCase):
+    """`kindi launch copilot`: GitHub Copilot CLI configured by its BYOK environment only (no settings file)"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kindi-copilot-test-")
+        self._old = {k: os.environ.get(k) for k in ("COPILOT_HOME", "GITHUB_TOKEN", "GH_TOKEN",
+                                                    "COPILOT_GITHUB_TOKEN")}
+        os.environ["COPILOT_HOME"] = self.tmp
+        self.server = K.Server("http://127.0.0.1:8093", "bonsai2-27b", 96000, models=["bonsai2-27b"])
+
+    def tearDown(self):
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ------------------------------------------------------------------ the environment for Copilot CLI
+
+    def test_copilot_settings_env(self):
+        env = launch.copilot_settings_env(self.server, 8192)
+        self.assertEqual(env["COPILOT_PROVIDER_BASE_URL"], "http://127.0.0.1:8093/v1")
+        self.assertEqual(env["COPILOT_PROVIDER_TYPE"], "openai")
+        self.assertEqual(env["COPILOT_PROVIDER_WIRE_API"], "completions")
+        self.assertEqual(env["COPILOT_MODEL"], "bonsai2-27b")
+        self.assertEqual(env["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"], "87808")   # ctx - output
+        self.assertEqual(env["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"], "8192")
+        self.assertEqual(env["COPILOT_OFFLINE"], "true")                       # no GitHub auth/telemetry/update
+        self.assertEqual(env["COPILOT_AUTO_UPDATE"], "false")
+        self.assertEqual(env["COPILOT_TELEMETRY_DISABLED"], "true")
+        self.assertNotIn("COPILOT_PROVIDER_API_KEY", env)
+
+    def test_copilot_settings_env_small_context(self):
+        server = K.Server("http://127.0.0.1:8093", "bonsai2-27b", 4096, models=["bonsai2-27b"])
+        env = launch.copilot_settings_env(server, 1280)
+        self.assertEqual(env["COPILOT_PROVIDER_BASE_URL"], "http://127.0.0.1:8093/v1")
+        self.assertEqual(env["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"], "2816")
+        self.assertEqual(env["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"], "1280")
+
+    def test_copilot_env_strips_github_tokens_and_foreign_provider_vars(self):
+        base = {"PATH": "/usr/bin", "COPILOT_HOME": self.tmp,
+                "GITHUB_TOKEN": "ghp_x", "GH_TOKEN": "ghp_y", "COPILOT_GITHUB_TOKEN": "ghp_z",
+                "COPILOT_PROVIDER_API_KEY": "foreign", "COPILOT_PROVIDER_BEARER_TOKEN": "bearer",
+                "COPILOT_PROVIDER_HEADERS": "X-Gateway: x", "COPILOT_PROVIDER_API_KEY_COMMAND": "echo key",
+                "COPILOT_PROVIDERS_CONFIG": os.path.join(self.tmp, "providers.json"),
+                "COPILOT_MODEL": "old-model", "COPILOT_PROVIDER_BASE_URL": "http://elsewhere:1/v1"}
+        before = dict(base)
+        env = launch.copilot_env(self.server, 8192, base_env=base)
+        for k in ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY",
+                  "COPILOT_PROVIDER_BEARER_TOKEN", "COPILOT_PROVIDER_HEADERS",
+                  "COPILOT_PROVIDER_API_KEY_COMMAND", "COPILOT_PROVIDERS_CONFIG"):
+            self.assertNotIn(k, env)
+        self.assertEqual(env["COPILOT_PROVIDER_BASE_URL"], "http://127.0.0.1:8093/v1")
+        self.assertEqual(env["COPILOT_MODEL"], "bonsai2-27b")
+        self.assertEqual(env["COPILOT_OFFLINE"], "true")
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["COPILOT_HOME"], self.tmp)                    # sessions/settings stay where they are
+        self.assertEqual(base, before)                                     # the parent environment is not changed
+
+    # ------------------------------------------------------------------ launch
+
+    def test_launch_spawns_copilot_with_agent_arguments(self):
+        r = FakeRunner(code=7)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = launch.launch("copilot", self.server, 8192, agent_args=["--continue"],
+                               exe=r"C:\fake\copilot.exe", runner=r,
+                               base_env={"PATH": "/usr/bin", "GITHUB_TOKEN": "ghp_x"})
+        self.assertEqual(rc, 7)                                            # Copilot CLI's exit code
+        self.assertEqual(len(r.calls), 1)
+        c = r.calls[0]
+        self.assertEqual(c["cmd"], [r"C:\fake\copilot.exe", "--continue"])  # arguments after -- verbatim
+        self.assertNotIn("--settings", c["cmd"])                           # no temporary settings file
+        self.assertEqual(c["env"]["COPILOT_PROVIDER_BASE_URL"], "http://127.0.0.1:8093/v1")
+        self.assertEqual(c["env"]["COPILOT_MODEL"], "bonsai2-27b")
+        self.assertEqual(c["env"]["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"], "87808")
+        self.assertEqual(c["env"]["COPILOT_OFFLINE"], "true")
+        self.assertNotIn("GITHUB_TOKEN", c["env"])
+
+    def test_launch_copilot_reports_a_runner_that_cannot_start(self):
+        def broken(cmd, env=None):
+            raise OSError("No such file or directory")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("copilot", self.server, 8192, exe="copilot", runner=broken, base_env={})
+        self.assertIn("could not start", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
