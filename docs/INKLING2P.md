@@ -75,8 +75,9 @@ start-up (they are not `KINDI_*` and are not in the generated reference); the on
 CPU-only tests run anywhere. Tests that need a GPU are gated by `INK2_GPU_TESTS=1` (and a pack in `INK2_TEST_PACK`,
 default `~/.kindi/pack-gsq`); tests that need model files read `INK2_TEST_GSQ`, `INK2_TEST_Q4XL`, `INK2_TEST_DSPARK`,
 `INK2_TEST_TEMPLATE`, `INK2_TEST_PROFILE` and skip with a reason when the path is unset or missing. Run one GPU class per
-process and stop any server holding the card first. Without `INK2_EXPERT_PROFILE` (the routing profile; `INK2_TEST_PROFILE` is passed on by the
-tests that need one) no expert arenas are built and some tests (slot pools, warm slot cache, host cap) fail or skip; tests of Q8 experts, `req4`
+process and stop any server holding the card first. `INK2_TEST_PROFILE` is a routing
+profile passed on by the tests that need one; without a profile the engine counts every expert the same (on the P4: the same decode speed within 2%).
+The tests of Q8 experts, `req4`
 and the llama.cpp oracle need the Q4_K_XL pack (`INK2_TEST_PACK=~/.kindi/pack`), the others the GSQ pack.
 
 ## Not covered
