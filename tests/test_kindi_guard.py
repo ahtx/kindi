@@ -7,6 +7,7 @@ embedded script is tested too), run it in a module namespace and replace its doc
 
 Run with `python tests/test_kindi_guard.py` (standard library only), or with pytest.
 """
+import errno
 import json
 import os
 import re
@@ -141,34 +142,55 @@ class GuardTest(unittest.TestCase):
 
     # ------------------------------------------------------------------ one guard at a time
 
-    def test_only_one_guard_runs_at_a_time(self):
-        # the Startup item and an installer run must not both guard; an exclusive non-blocking flock decides
-        import sys
-        first = None
-        calls = []
+    def _fake_fcntl(self, flock):
         fake = types.ModuleType("fcntl")
         fake.LOCK_EX = 2
         fake.LOCK_NB = 4
+        fake.flock = flock
+        import sys
+        old = sys.modules.get("fcntl")
+        sys.modules["fcntl"] = fake
+        return fake, old
+
+    def _restore_fcntl(self, old):
+        import sys
+        if old is None:
+            del sys.modules["fcntl"]
+        else:
+            sys.modules["fcntl"] = old
+
+    def test_only_one_guard_runs_at_a_time(self):
+        # the Startup item and an installer run must not both guard; an exclusive non-blocking flock decides
+        first = None
+        calls = []
         def flock(fd, op):
             calls.append(op)
             if len(calls) > 1:
-                raise OSError("another guard holds the lock")
-        fake.flock = flock
-        old = sys.modules.get("fcntl")
-        sys.modules["fcntl"] = fake
+                raise BlockingIOError(errno.EAGAIN, "another guard holds the lock")
+        fake, old = self._fake_fcntl(flock)
         try:
             first = self.g.acquire_lock()
             self.assertIsNotNone(first)
             self.assertIsNone(self.g.acquire_lock())
         finally:
-            if old is None:
-                del sys.modules["fcntl"]
-            else:
-                sys.modules["fcntl"] = old
+            self._restore_fcntl(old)
             if first is not None:
                 first.close()
         self.assertEqual(calls, [fake.LOCK_EX | fake.LOCK_NB] * 2)
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "kindi-guard.lock")))
+
+    def test_acquire_lock_does_not_hide_real_errors(self):
+        # a lock that cannot be used (permission, read-only, missing folder) must not look like "another guard"
+        def flock(fd, op):
+            raise OSError(errno.EINVAL, "flock not supported")
+        fake, old = self._fake_fcntl(flock)
+        try:
+            with self.assertRaises(OSError):
+                self.g.acquire_lock()
+            with self.assertRaises(OSError):
+                self.g.acquire_lock(os.path.join(self.tmp, "missing-folder", "kindi-guard.lock"))
+        finally:
+            self._restore_fcntl(old)
 
     def test_main_exits_when_another_guard_holds_the_lock(self):
         called = []
@@ -185,6 +207,29 @@ class GuardTest(unittest.TestCase):
         finally:
             self.g.time.sleep = old_sleep
         self.assertEqual(called, [])
+
+    def test_main_keeps_trying_when_the_lock_cannot_be_taken(self):
+        # an error (for example ~/.kindi is not writable yet) is logged and retried, not treated as "another guard"
+        results = [OSError("~/.kindi is not writable"), None]
+        def acquire():
+            r = results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        called, sleeps = [], []
+        self.g.acquire_lock = acquire
+        self.g.check = lambda *a: called.append(a)
+        old_sleep = self.g.time.sleep
+        self.g.time.sleep = lambda s: sleeps.append(s)
+        try:
+            self.g.main()           # first attempt errors (logged, sleeps), second returns None (guard running)
+        finally:
+            self.g.time.sleep = old_sleep
+        self.assertEqual(called, [])
+        self.assertEqual(sleeps, [self.g.POLL_SECONDS])
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("cannot take the guard lock", text)
 
     # ------------------------------------------------------------------ install.json
 

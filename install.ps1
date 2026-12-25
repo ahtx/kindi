@@ -777,6 +777,7 @@ cannot write its state there and exits, and Docker restarts it in a loop (port 8
 This guard checks the Kindi containers every POLL_SECONDS. When one is in that restart loop, it creates a throwaway
 container here with the same /data mount, which makes Docker Desktop mount the folder again, and restarts the server.
 """
+import errno
 import json
 import os
 import re
@@ -963,29 +964,39 @@ def check(now, last_repair, repairs=None):
 
 def acquire_lock(path=None):
     """Take an exclusive, non-blocking lock so only one guard runs (the Startup item and an installer run must not
-    both guard). Returns the open lock file (kept open while the guard runs), or None when another guard holds it."""
+    both guard). Returns the open lock file (kept open while the guard runs), or None when another guard holds it.
+    Raises OSError when the lock file cannot be opened or locked for a reason other than another guard."""
     if path is None:
         path = os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.lock")
-    try:
-        import fcntl
-    except ImportError:
-        return None
-    try:
-        f = open(path, "a+")
-    except Exception:
-        return None
+    import fcntl
+    f = open(path, "a+")
     try:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except Exception:
+    except OSError as e:
         f.close()
-        return None
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
     return f
 
 
 def main():
-    lock = acquire_lock()
-    if lock is None:
-        return                  # another guard is already running
+    lock = None
+    last_error = None
+    while lock is None:
+        try:
+            lock = acquire_lock()
+            last_error = None
+        except Exception as e:
+            # the lock file cannot be used (for example ~/.kindi is not writable yet): log it and retry,
+            # instead of silently disabling the guard
+            if str(e) != last_error:
+                log("cannot take the guard lock: %s" % e)
+                last_error = str(e)
+            time.sleep(POLL_SECONDS)
+            continue
+        if lock is None:
+            return                  # another guard is already running
     last_repair = {}
     repairs = {}
     while True:
