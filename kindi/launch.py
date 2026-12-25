@@ -105,8 +105,7 @@ def user_settings_notes(agent, env):
     if isinstance(ue, dict):
         for k in sorted(set(ue) & set(env)):
             if str(ue[k]) != str(env[k]):
-                notes.append("%s also sets env.%s (Claude Code applies the --settings file of this launch over it)"
-                             % (path, k))
+                notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
         if ue.get("ANTHROPIC_API_KEY"):
             notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
                          "want that)" % path)
@@ -127,7 +126,8 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
     env = claude_env(server, out_limit, base_env, key_env)
     settings = {"env": claude_settings_env(server, out_limit)}
     if has_flag is None:
-        has_flag = lambda flag: supports_flag(exe, flag)   # noqa: E731
+        # a dry run starts nothing, not even `claude --help`: the flag is shown as if this Claude Code has it
+        has_flag = (lambda flag: True) if dry_run else (lambda flag: supports_flag(exe, flag))   # noqa: E731
     extra = [f for f in CLAUDE_ARGS if has_flag(f)]
     dropped = [f for f in CLAUDE_ARGS if f not in extra]
     if lean:
@@ -158,6 +158,8 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
             r = (runner or subprocess.run)(cmd, env=env)
         except KeyboardInterrupt:
             return 130
+        except OSError as e:
+            raise K.ConnectError("could not start %s: %s" % (exe, e))
         return r.returncode if r is not None else 0
     finally:
         shutil.rmtree(d, ignore_errors=True)

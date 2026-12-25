@@ -163,8 +163,7 @@ class LaunchTest(unittest.TestCase):
             raise AssertionError("dry run must not start %s" % cmd)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = launch.launch("claude", self.server, 8192, exe="claude", dry_run=True, runner=boom,
-                               has_flag=lambda f: True)
+            rc = launch.launch("claude", self.server, 8192, exe="claude", dry_run=True, runner=boom)
         self.assertEqual(rc, 0)
         text = out.getvalue()
         self.assertIn("http://127.0.0.1:8093/v1/messages", text)
@@ -172,6 +171,13 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1:8093", text)
         self.assertIn("claude --settings <temporary settings file> --exclude-dynamic-system-prompt-sections", text)
         self.assertIn("dry run", text)
+
+    def test_launch_reports_a_runner_that_cannot_start(self):
+        def broken(cmd, env=None):
+            raise OSError("No such file or directory")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError):
+                launch.launch("claude", self.server, 8192, exe="claude", runner=broken, has_flag=lambda f: True)
 
     def test_launch_rejects_agents_without_environment_settings(self):
         with self.assertRaises(K.ConnectError):
