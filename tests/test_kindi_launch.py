@@ -534,6 +534,39 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_API_KEY"], "secret-key")
         self.assertNotIn("secret-key", out + err)                           # the key is never printed
 
+    def test_cli_copilot_not_installed(self):
+        rc, out, err = self.cli(["copilot"], which=lambda name: None)
+        self.assertEqual(rc, 2)
+        self.assertIn("copilot (GitHub Copilot CLI) is not on PATH", err)
+
+    def test_cli_copilot_lean_is_rejected(self):
+        r = FakeRunner()
+        rc, out, err = self.cli(["copilot", "--lean"], r)
+        self.assertEqual(rc, 2)
+        self.assertIn("--lean", err)
+        self.assertIn("COPILOT_OFFLINE", err)
+        self.assertEqual(r.calls, [])                                       # nothing started
+
+    def test_launch_copilot_lean_raises(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(), lean=True,
+                              base_env={"PATH": "/usr/bin"})
+        self.assertIn("--lean", str(cm.exception))
+
+    def test_supported_message_names_both_agents(self):
+        msg = launch.supported_message()
+        self.assertIn("claude and copilot", msg)
+
+    def test_cli_help_lists_both_agents(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                launch.main(["--help"])
+        text = out.getvalue()
+        self.assertIn("claude", text)
+        self.assertIn("copilot", text)
+
     def test_cli_copilot_server_key_from_custom_key_env(self):
         self.server.needs_key = True
         old = os.environ.get("MY_KINDI_KEY")

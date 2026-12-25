@@ -114,8 +114,64 @@ for Kindi's prompt cache:
   (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
   the command prints a note. If `~/.claude/settings.json` sets the same `env` keys, an `env.ANTHROPIC_API_KEY` or an
-  `apiKeyHelper`, the command prints a note; it never edits the file. Only `claude` is supported; the other agents
-  take their settings from files, so use `kindi connect` for them.
+  `apiKeyHelper`, the command prints a note; it never edits the file. Only `claude` and `copilot` are supported; the
+  other agents take their settings from files, so use `kindi connect` for them (see the next section for Copilot).
+
+## Run GitHub Copilot CLI without changing its settings: kindi launch copilot
+
+`kindi launch copilot` starts GitHub Copilot CLI connected to the running Kindi server without changing any Copilot
+settings file. It uses Copilot CLI's bring-your-own-key (BYOK) environment variables for this one process only, so
+`~/.copilot/settings.json` and `~/.copilot/providers.json` stay as they are and the next `copilot` without
+`kindi launch` uses your normal configuration again. No temporary settings file is written.
+
+```sh
+kindi launch copilot                       # GitHub Copilot CLI -> the running Kindi server
+kindi launch copilot --model bonsai2-27b   # the model id for this launch
+kindi launch copilot --dry-run             # show the server, the limits, the env and the command; start nothing
+kindi launch copilot -- -p "Reply with the single word: hello"
+kindi launch copilot -- --continue         # resume the most recent conversation in this directory
+kindi launch copilot -- --resume           # pick a stored session (or: -- --resume SESSION_ID)
+```
+
+Run it on the computer where GitHub Copilot CLI runs (`copilot` must be on `PATH`). On Windows the WinGet install
+puts `copilot.exe` in `%LOCALAPPDATA%\Microsoft\WinGet\Links`; add that folder to `PATH` (or use the install script
+or `npm install -g @github/copilot`) if `kindi launch copilot` says it is not on `PATH`. With Kindi in a container,
+use the wrapper `bin/kindi` (`bin\kindi.cmd` on Windows) or `python3 -m kindi launch copilot` from the Kindi source
+folder, as for Claude Code.
+
+Copilot CLI's stored sessions are kept in `$COPILOT_HOME` (default `~/.copilot`) and resume as usual:
+`-- --continue` continues the most recent conversation, `-- --resume` (or `-- --resume SESSION_ID`) picks a stored
+one. The settings belong to the launched process only; the stored sessions, settings and providers files are not
+changed. If `settings.json` sets `model`, or `providers.json` has providers or models, the command prints a note; it
+never edits the files.
+
+What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's BYOK environment):
+
+- `COPILOT_PROVIDER_BASE_URL` (`http://<host>:8093/v1`), `COPILOT_PROVIDER_TYPE=openai` and
+  `COPILOT_PROVIDER_WIRE_API=completions`: Kindi's OpenAI-compatible chat completions API
+- `COPILOT_MODEL`: the model id; `COPILOT_PROVIDER_MAX_PROMPT_TOKENS` is the context minus the output limit (the
+  prompt budget, leaving room for the reply inside Kindi's context) and `COPILOT_PROVIDER_MAX_OUTPUT_TOKENS` is the
+  output limit (a third of the context, at most 8,192, as in `kindi connect`)
+- `COPILOT_OFFLINE=true`, `COPILOT_AUTO_UPDATE=false` and `COPILOT_TELEMETRY_DISABLED=true`: no GitHub sign-in,
+  telemetry, update requests, web tools or GitHub MCP server; BYOK needs no GitHub account and Kindi serves one
+  request at a time
+- `GITHUB_TOKEN`, `GH_TOKEN` and `COPILOT_GITHUB_TOKEN` are removed from the child environment (a classic `ghp_`
+  token stops Copilot CLI before any request, and no GitHub credential is needed). Inherited `COPILOT_PROVIDER_*`
+  variables and `COPILOT_PROVIDERS_CONFIG` are removed too, so a saved providers file or a foreign key, bearer token,
+  headers or key command cannot override this launch or reach Kindi; the command prints a note when GitHub tokens
+  were removed
+- a server key comes from `KINDI_API_KEY` (or `--key-env`) into `COPILOT_PROVIDER_API_KEY` in the child environment
+  only, never written to a file and shown as `(from the environment)` on `--dry-run`; when the key is missing the
+  command stops with a message naming the variable
+- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Copilot CLI
+  (`-p ...`, `--continue`, `--resume ...`); `--dry-run` prints the settings and command without starting it.
+
+`--lean` is Claude Code only: GitHub Copilot CLI has no strict-MCP switch, and offline mode already leaves out the
+GitHub and built-in MCP servers. With GitHub Copilot CLI 1.0.129, a `-p` request in an empty working directory sends
+about 15.5k prompt tokens of system prompt and 19 tool definitions (no MCP tools offline), so the server's context
+must be larger than that (24,576 tokens or more). A repeated request shared 14,954 of its 15,556 prompt tokens with
+the previous one and resumed from a Kindi checkpoint at 2,048 tokens (see [PROMPT-CACHE.md](PROMPT-CACHE.md)).
+`kindi connect` does not cover GitHub Copilot CLI.
 
 ## What to set in any client
 

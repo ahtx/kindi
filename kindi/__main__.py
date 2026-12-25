@@ -12,9 +12,9 @@
   kindi head exact|fast         choose the output head of a running server (next request, no restart)
   kindi connect [AGENT]         point a coding agent (opencode, claude, codex, pi, hermes, openclaw) at the server;
                                 --dry-run shows the change, --undo AGENT puts the old settings back
-  kindi launch claude [-- ARGS] start Claude Code connected to the server without changing its settings (no config
-                                file is changed); --model, --ctx, --output, --url, --dry-run; after --: --continue,
-                                --resume resume a stored Claude Code session
+  kindi launch AGENT [-- ARGS]  start Claude Code or GitHub Copilot CLI connected to the server without changing its
+                                settings (no config file is changed); AGENT: claude, copilot; --model, --ctx,
+                                --output, --url, --dry-run; after --: agent arguments (--continue, --resume, -p ...)
   kindi info                    show the configuration, the pack and the GPU
   kindi intel-info              read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO
 Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N.

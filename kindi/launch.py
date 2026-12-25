@@ -7,22 +7,29 @@
   kindi launch claude --dry-run             show the server, the limits and the command; start nothing
   kindi launch claude -- --continue         everything after -- goes to Claude Code itself: --continue and
                                             --resume resume a stored Claude Code conversation
+  kindi launch copilot                      start GitHub Copilot CLI against the Kindi server
+  kindi launch copilot --model bonsai2-27b  the model id for this launch
+  kindi launch copilot --dry-run            show the server, the limits, the env and the command; start nothing
+  kindi launch copilot -- -p "hello"        everything after -- goes to Copilot CLI itself (--continue, --resume, -p)
 
 The base URL, model id, context and output limit come from the server, as with `kindi connect`, but they are given to
-this one process only: in its environment and in a temporary Claude Code settings file passed with --settings.
-The agent's own settings file (~/.claude/settings.json) is not changed, so the next `claude` without `kindi launch`
-uses your normal configuration again. Claude Code's stored sessions are not touched either: resume one with
-`kindi launch claude -- --continue` or `-- --resume`.
+this one process only. Claude Code gets them in its environment and in a temporary settings file passed with
+--settings; GitHub Copilot CLI gets them in its BYOK environment only (COPILOT_PROVIDER_*). Neither agent's own
+settings file is changed (~/.claude/settings.json, ~/.copilot/settings.json and providers.json), so the next run
+without `kindi launch` uses your normal configuration again. Stored sessions are not touched either: resume one with
+`kindi launch AGENT -- --continue` or `-- --resume`.
 
-Kindi's prompt cache reuses the tokens an earlier request ends with, so a Claude Code prompt is read again from the
-point where it changed. The launch therefore passes --exclude-dynamic-system-prompt-sections (the per-machine
-sections - cwd, env info, git status - move into the first user message, the system prompt stays the same) and
-CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 (no telemetry, error reports or update requests; Kindi serves one request
-at a time).
+Kindi's prompt cache reuses the tokens an earlier request ends with, so an agent prompt is read again from the point
+where it changed. For Claude Code the launch therefore passes --exclude-dynamic-system-prompt-sections (the
+per-machine sections - cwd, env info, git status - move into the first user message, the system prompt stays the
+same) and CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 (no telemetry, error reports or update requests; Kindi serves
+one request at a time). For GitHub Copilot CLI the launch sets COPILOT_OFFLINE=true (no GitHub sign-in, telemetry,
+update requests, web tools or GitHub MCP server) and removes GitHub tokens and inherited COPILOT_PROVIDER_* settings
+from the child environment; Copilot CLI has no --lean option here.
 
-Supported agents: claude (Claude Code). It reads the base URL, token and model from the environment. The other agents
-of `kindi connect` (opencode, codex, pi, hermes, openclaw) take their settings from files only: use
-`kindi connect AGENT` for those.
+Supported agents: claude (Claude Code) and copilot (GitHub Copilot CLI). Both read the base URL, token and model
+from the environment. The other agents of `kindi connect` (opencode, codex, pi, hermes, openclaw) take their
+settings from files only: use `kindi connect AGENT` for those.
 
 Runs on the computer where the agent runs (standard library only, Python 3.6 or later).
 """
@@ -191,8 +198,11 @@ def user_settings_notes(agent, env):
 
 
 def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
-                   base_env=None):
+                   base_env=None, lean=False):
     """start GitHub Copilot CLI connected to server by its environment only; returns its exit code"""
+    if lean:
+        raise K.ConnectError("--lean is not available for copilot: COPILOT_OFFLINE=true already disables GitHub "
+                             "and built-in MCP servers")
     exe = exe or shutil.which("copilot")
     if not exe:
         raise K.ConnectError("copilot (GitHub Copilot CLI) is not on PATH: install GitHub Copilot CLI first")
@@ -227,7 +237,7 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
         raise K.ConnectError(supported_message())
     if agent_id == "copilot":
         return launch_copilot(server, out_limit, key_env, agent_args, exe=exe, dry_run=dry_run, runner=runner,
-                              base_env=base_env)
+                              base_env=base_env, lean=lean)
     agent = K.find_agent(agent_id)
     exe = exe or shutil.which("claude")
     if not exe:
@@ -317,7 +327,7 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
                    "(default %s; Claude Code reads ANTHROPIC_AUTH_TOKEN, Copilot CLI receives it as "
                    "COPILOT_PROVIDER_API_KEY)" % K.KEY_ENV)
     p.add_argument("--lean", action="store_true", help="smaller prompt: no MCP servers (--strict-mcp-config "
-                   "--mcp-config {})")
+                   "--mcp-config {}); claude only")
     p.add_argument("--dry-run", action="store_true", help="show the server, the limits and the command; start nothing")
     argv = list(sys.argv[1:] if argv is None else argv)
     agent_args = []
