@@ -240,13 +240,16 @@ PAR_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
 def parse_tool_calls(text, tools):
     """-> (content before the first call, [OpenAI tool_calls])."""
-    schema = {}
+    schema, folded = {}, {}
     for t in tools or []:
         f = t.get("function", t)
         schema[f.get("name")] = ((f.get("parameters") or {}).get("properties") or {})
+        folded.setdefault(str(f.get("name")).lower(), f.get("name"))
     calls = []
     for m in TC_RE.finditer(text):
         name = m.group(1).strip()
+        if name not in schema:
+            name = folded.get(name.lower(), name)    # the model wrote `skill`, the client declared `Skill`
         props = schema.get(name, {})
         args = {}
         for pm in PAR_RE.finditer(m.group(2)):

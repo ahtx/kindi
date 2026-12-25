@@ -47,6 +47,8 @@ Each key can also be set from the environment as `KINDI_<KEY>` (for example `KIN
 | `ctx` | int | `24576` | requested context; each backend clamps it to available device memory |
 | `slots` | int | `1` | requests written at the same time (decode slots, plan engine with KINDI_TC=1) |
 | `lora` | string | (empty) | LoRA adapter: a PEFT folder / file, or the hash of one converted into the pack |
+| `inkling_engine` | string | `upstream` | Inkling-2-Mini: upstream (kindi's own engine) \| p4 (the small-card engine, kindi/inkling2p) |
+| `exact` | int | `0` | Inkling p4 engine only: 1 = exact mode, every default that changes the computed function off (docs/INKLING2P.md) |
 | `head` | string | `exact` | exact \| fast (shortlist head, ~15% faster, approximate) |
 | `fast_clusters` | int | `256` | clusters scored by the fast head |
 | `tandem_vram_mb` | int | `0` | tandem GPU ceiling in MiB (0: no ceiling) |
@@ -65,6 +67,10 @@ Each key can also be set from the environment as `KINDI_<KEY>` (for example `KIN
 | `turn_keep` | int | `4` | saved turns: conversations kept on disk (the newest turn of each) |
 | `turn_disk_mb` | int | `4096` | saved turns: disk space they may use |
 | `turn_min` | int | `64` | saved turns: shortest conversation worth saving (tokens) |
+| `conv_block` | int | `1024` | Inkling p4 engine: block prefix cache, tokens per block (multiple of 64) |
+| `conv_ram_mb` | int | (empty) | ... host RAM for blocks (empty: min(4096, 25% of MemAvailable) at start) |
+| `conv_disk_mb` | int | (empty) | ... disk for blocks (empty: min(65536, 50% of free space)) |
+| `conv_dir` | string | (empty) | ... directory (empty: <state_dir>/inkling2-blocks) |
 | `repeat_stop` | int | `0` | 1: stop a reply caught in a repeating loop (close it while thinking) |
 | `lookup` | int | `5` | Nanbeige: prompt-lookup drafting, up to this many tokens per check (0: off) |
 | `mtp_head` | string | (empty) | Nanbeige: an MTP head file, a second draft source (empty: none) |
@@ -220,12 +226,12 @@ variables, and are therefore not listed twice here.
 | `KINDI_CKPT_PINNED` | `"1" if _WDDM else "0"` | `kindi/cache.py:41` |
 | `KINDI_CKPT_STREAM` | (empty) | `kindi/cache.py:62` |
 | `KINDI_CKPT_VRAM` | `0` | `kindi/spec.py:576` |
-| `KINDI_CONFIG` | (unset) | `kindi/config.py:82` (+1 more) |
+| `KINDI_CONFIG` | (unset) | `kindi/config.py:89` (+1 more) |
 | `KINDI_CONSTRAIN_CALLS` | `0` | `kindi/call_guard.py:20` |
 | `KINDI_CONTAINER_PATH` | (unset) | `kindi/container.py:337` (+1 more) |
 | `KINDI_CPUX_FASTFMA` | `0` | `kindi/moe_cpu.py:43` (+1 more) |
 | `KINDI_CPUX_ISA` | (empty) | `kindi/cpu_isa.py:59` |
-| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:240` (+10 more) |
+| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:240` (+11 more) |
 | `KINDI_CPU_COMPACT` | `auto` | `kindi/cpu.py:663` |
 | `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:425` (+1 more) |
 | `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:1016` |
@@ -409,7 +415,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_G4_PAD` | `1` | `kindi/gemma4.py:565` |
 | `KINDI_G4_PARK_MAX` | `4` | `kindi/gemma4_cache.py:35` |
 | `KINDI_G4_PLE_HOST` | `auto` | `kindi/gemma4.py:452` |
-| `KINDI_G4_PREFILL_BATCH` | `512` | `kindi/server.py:461` |
+| `KINDI_G4_PREFILL_BATCH` | `512` | `kindi/server.py:468` |
 | `KINDI_G4_PROMPT_CACHE` | `1` | `kindi/gemma4_cache.py:33` |
 | `KINDI_G4_Q5_DP4A` | `1` | `kindi/gemma4.py:77` |
 | `KINDI_G4_RESERVE_MB` | `1024` | `kindi/gemma4.py:512` |

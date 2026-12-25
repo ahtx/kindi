@@ -159,13 +159,46 @@ def pretoken(text):
 
 
 
+def special_tail_start(vocab):
+    """Where a vocabulary's trailing run of special tokens begins: every entry from there to the
+    end is a ``<|...|>`` string and the entry before it is not. ``None`` without such a run.
+
+    Inkling-2-Mini's 200,058-entry vocabulary is the 199,998 base entries followed by its 60
+    special tokens (ids 199,998..200,057): its ``tokenizer.json`` lists exactly those as its
+    added tokens. Qwen3.5's begin at a fixed index (``FIRST_SPECIAL``); its callers pass that."""
+    def is_special(entry):
+        return isinstance(entry, str) and entry.startswith("<|") and entry.endswith("|>")
+
+    def at(i):
+        v = vocab[i]
+        return v[0] if isinstance(v, list) else v
+
+    last = len(vocab) - 1
+    if last < 0 or not is_special(at(last)):
+        return None
+    first = last
+    while first > 0 and is_special(at(first - 1)):
+        first -= 1
+    return first
+
+
 class Tok(object):
-    def __init__(self, vocab, merges_path):
+    def __init__(self, vocab, merges_path, first_special=248044, pre="qwen35"):
+        """``first_special``: the id the special tokens begin at. The default is Qwen3.5's
+        (``engine.FIRST_SPECIAL``); a shorter vocabulary, or one whose specials sit elsewhere,
+        must say so (``special_tail_start``), or its special tokens are spelled out as text."""
+        if pre == "inkling2":          # the model's own pattern (tokenizer.json): up to three digits per piece
+            from .inkling2p.pretok import pretoken as _pt
+        elif pre == "qwen35":
+            _pt = pretoken
+        else:
+            raise ValueError("unknown pre-tokenizer %r" % (pre,))
+        self.pretoken = _pt
         self.vocab = vocab
         self.sid = {s: i for i, s in enumerate(vocab) if isinstance(s, str)}
         self.ranks = load_ranks(merges_path)
         self.u2b = {v: k for k, v in _B2U.items()}
-        added = [s for s in (v[0] if isinstance(v, list) else v for v in vocab[248044:])
+        added = [s for s in (v[0] if isinstance(v, list) else v for v in vocab[first_special:])
                  if isinstance(s, str) and s.startswith("<") and s.endswith(">")]
         self.added = added
         self.split_re = re.compile("(" + "|".join(re.escape(s) for s in sorted(added, key=len, reverse=True)) + ")")
@@ -184,7 +217,7 @@ class Tok(object):
             if k % 2:
                 out.append(self.sid[part])
                 continue
-            for w in pretoken(part):
+            for w in self.pretoken(part):
                 ids = self.cache.get(w)
                 if ids is None:
                     pieces = bpe(gpt2_bytes(w), self.ranks)

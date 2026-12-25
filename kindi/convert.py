@@ -216,10 +216,15 @@ def choose_backend(g, gguf_path=None, force=None):
                      "(Llama, Mistral, Qwen2, Qwen3, Gemma 2/3, Phi-3) GGUF")
 
 
-def convert(gguf_path, out_dir, log=print, force=None):
+def convert(gguf_path, out_dir, log=print, force=None, inkling_engine="upstream"):
     t0 = time.time()
     selftest()
     g = GGUF(gguf_path)
+    if inkling_engine == "p4":                # the small-card Inkling-2 engine (kindi/inkling2p): its own pack and file-type checks
+        from .inkling2p import cli as p4_cli
+        if not p4_cli.is_inkling2(g):
+            raise SystemExit("kindi convert: --inkling-engine p4 expects an Inkling-2-Mini GGUF (architecture inkling2 or inkling2_loop)")
+        return p4_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
     from .fingerprint import check_convert
     check_convert(gguf_path, log=log)         # the family and the kernel check: a missing kernel stops here
     if choose_backend(g, gguf_path, force) == "gemma4":

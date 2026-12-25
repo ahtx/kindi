@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Experimental: an alternative Inkling-2-Mini engine for 8 GB-class cards (Pascal and later), `kindi/inkling2p`, selected with
+  `--inkling-engine p4` (config `inkling_engine`, `KINDI_INKLING_ENGINE`). It reads the Q4_K_XL and GSQ-RCO Q2_K_XL GGUF files
+  that the default Inkling engine does not load, with an expert slot cache, a host expert tier, quantised KV and a block prefix
+  cache. `--exact` turns off every default that changes the computed function; it is not bitwise and does not meet the
+  zero-non-tie gate. The default Inkling engine and all other models are unchanged. See [docs/INKLING2P.md](docs/INKLING2P.md).
+
 ## 1.2.1 (2026-12-20)
 
 - Fixed: AMD (HIP) kernels failed to compile in 1.2.0. On Radeon cards, `kindi verify` stopped and the installer
