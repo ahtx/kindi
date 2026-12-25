@@ -788,6 +788,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 POLL_SECONDS = 15
 RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
 MAX_REPAIRS = 3             # repairs on one container that do not end the loop: then it is not a missing mount
+RUNNING_SECONDS = 60        # the container must be seen running this long before the repair count is reset
 
 
 def log(msg):
@@ -838,8 +839,9 @@ def state_of(container):
 def crash_looping(state):
     """True while Docker is restarting the container again and again (a crash loop). With --restart unless-stopped
     Docker keeps starting a crashing container, so the loop shows as Restarting between attempts. False while the
-    server starts or loads the model, and for a container that exited: a user's docker stop also exits non-zero (the
-    server is PID 1 and has no SIGTERM handler, so Docker kills it with exit code 137)."""
+    server starts or loads the model, and for a container that exited: docker stop leaves the container exited
+    (exit code 0, or 137 when Docker kills it after the stop timeout), and the guard must leave a server the user
+    stopped alone."""
     if not isinstance(state, dict):
         return False
     return bool(state.get("Restarting"))
@@ -905,8 +907,9 @@ def repair(server):
 
 def check(now, last_repair, repairs=None):
     """One pass over the Kindi servers: repair each container that is in a crash loop, at most once every
-    RETRY_SECONDS and at most MAX_REPAIRS times while it keeps restarting. A container that has run, or that was
-    re-created (new id), starts with a fresh count. Returns the containers repaired in this pass."""
+    RETRY_SECONDS and at most MAX_REPAIRS attempts while it keeps restarting. The count resets when the container
+    has been seen running for RUNNING_SECONDS, when it is not restarting (stopped, re-created, or Docker Desktop
+    was restarted), or when its id changes. Returns the containers repaired in this pass."""
     if repairs is None:
         repairs = {}
     repaired = []
@@ -914,16 +917,37 @@ def check(now, last_repair, repairs=None):
         name = s["container"]
         st = state_of(name)
         if not crash_looping(st):
-            if isinstance(st, dict) and st.get("Status") == "running" and not st.get("Restarting"):
-                repairs.pop(name, None)     # the server has been running: a later crash loop is repaired again
-            continue
-        if now - last_repair.get(name, 0.0) < RETRY_SECONDS:
+            entry = repairs.get(name)
+            if entry is not None:
+                if isinstance(st, dict) and st.get("Status") == "running" and not st.get("Restarting"):
+                    if entry.get("running_since") is None:
+                        entry["running_since"] = now
+                    elif now - entry["running_since"] >= RUNNING_SECONDS:
+                        repairs.pop(name, None)     # the server has run: a later crash loop is repaired again
+                        last_repair.pop(name, None)
+                else:
+                    # stopped, created, or Docker Desktop unavailable: this loop is over (a missing-mount loop
+                    # after a Docker Desktop restart must be repaired again)
+                    repairs.pop(name, None)
+                    last_repair.pop(name, None)
             continue
         cid = container_id(name)
         entry = repairs.get(name)
-        if entry is None or (cid and entry.get("id") != cid):
-            entry = {"id": cid, "repairs": 0, "gave_up": False}
+        if entry is None:
+            entry = {"id": cid, "repairs": 0, "gave_up": False, "running_since": None}
             repairs[name] = entry
+        elif cid is not None:
+            entry["running_since"] = None
+            if entry.get("id") is None:
+                entry["id"] = cid                   # the id was not readable before: keep the count
+            elif entry["id"] != cid:
+                entry = {"id": cid, "repairs": 0, "gave_up": False, "running_since": None}
+                repairs[name] = entry               # re-created: a new container starts with a fresh count
+                last_repair.pop(name, None)         # and does not wait for the old container's cooldown
+        else:
+            entry["running_since"] = None
+        if now - last_repair.get(name, 0.0) < RETRY_SECONDS:
+            continue
         if entry["repairs"] >= MAX_REPAIRS:
             if not entry["gave_up"]:
                 entry["gave_up"] = True
@@ -931,8 +955,8 @@ def check(now, last_repair, repairs=None):
                     % (name, MAX_REPAIRS, name))
             continue
         last_repair[name] = now
+        entry["repairs"] += 1                       # a repair that fails counts too: do not retry forever
         if repair(s):
-            entry["repairs"] += 1
             repaired.append(name)
     return repaired
 

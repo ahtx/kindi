@@ -108,7 +108,8 @@ class GuardTest(unittest.TestCase):
 
     def test_guard_script_is_embedded_in_install_ps1(self):
         src = guard_source()
-        for name in ("servers", "state_of", "crash_looping", "data_mount", "probe_name", "warm_mount", "repair", "check", "main"):
+        for name in ("servers", "state_of", "crash_looping", "data_mount", "container_id", "probe_name",
+                     "warm_mount", "repair", "check", "acquire_lock", "main"):
             self.assertIn("def %s(" % name, src)
 
     def test_install_ps1_wires_the_guard(self):
@@ -222,7 +223,8 @@ class GuardTest(unittest.TestCase):
 
     def test_a_container_that_exited_is_not_repaired(self):
         # a crash loop shows as Restarting while Docker retries it; an exited container is not retried.
-        # docker stop waits for the SIGTERM timeout and kills the server (PID 1, no handler): exit code 137.
+        # docker stop leaves exit code 137 when Docker kills the container after the stop timeout (for example
+        # while the server is still loading the model) or 0 after a graceful shutdown; either way it stays stopped.
         self.assertFalse(self.g.crash_looping(self.exited))
         self.assertFalse(self.g.crash_looping(self.killed_by_docker_stop))
 
@@ -249,7 +251,7 @@ class GuardTest(unittest.TestCase):
 
     def test_repair_falls_back_to_the_container_image(self):
         # the image tag in install.json was removed, but the image the container runs still exists
-        d = self.docker(states={"kindi": self.exited}, images={"kindi": "sha256:abc123"}, fail_create={"kindi:1.2.2"})
+        d = self.docker(states={"kindi": self.restarting}, images={"kindi": "sha256:abc123"}, fail_create={"kindi:1.2.2"})
         self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
         imgs = [c[c.index("-v") + 2] for c in d.calls_of("create")]
         self.assertEqual(imgs, ["kindi:1.2.2", "sha256:abc123"])
@@ -296,6 +298,9 @@ class GuardTest(unittest.TestCase):
         d = self.docker(states={"kindi": self.stopped})
         self.assertEqual(self.g.check(1000.0, {}), [])
         self.assertEqual(d.names(), ["inspect"])    # no throwaway container and no restart
+        d = self.docker(states={"kindi": self.killed_by_docker_stop})
+        self.assertEqual(self.g.check(1000.0, {}), [])
+        self.assertEqual(d.names(), ["inspect"])    # a stopped container with exit code 137 is not repaired
 
     def test_check_does_nothing_when_docker_desktop_is_stopped(self):
         d = self.docker(states={})                  # docker inspect fails
@@ -309,7 +314,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(last, {"kindi": 1000.0})
         d.calls[:] = []
         self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS - 1, last), [])
-        self.assertEqual(d.names(), ["inspect"])    # the state is checked, nothing is created or restarted
+        self.assertEqual(d.names(), ["inspect", "inspect"])    # state and id only; nothing created or restarted
         self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS, last), ["kindi"])
 
     def test_check_remembers_a_failed_repair(self):
@@ -341,30 +346,93 @@ class GuardTest(unittest.TestCase):
         self.assertIn("still restarting after 3 repairs: not a missing mount", lines[0])
         self.assertIn("docker logs kindi", lines[0])
 
+    def _give_up(self, d):
+        last, repairs = {}, {}
+        t = 1000.0
+        for _ in range(3):
+            d_repair = self.g.check(t, last, repairs)
+            self.assertEqual(d_repair, ["kindi"])
+            t += self.g.RETRY_SECONDS
+        self.assertEqual(self.g.check(t, last, repairs), [])        # gave up (logged once)
+        return last, repairs, t
+
     def test_give_up_resets_when_the_container_is_recreated(self):
         d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
-        last, repairs = {}, {}
-        t = 1000.0
-        for _ in range(3):
-            self.g.check(t, last, repairs)
-            t += self.g.RETRY_SECONDS
-        self.assertEqual(self.g.check(t, last, repairs), [])        # gave up
+        last, repairs, t = self._give_up(d)
         d.ids["kindi"] = "cid2"                                    # install.sh re-created the container
-        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+        self.assertEqual(self.g.check(t + 1.0, last, repairs), ["kindi"])   # no old cooldown wait
         self.assertEqual(len(d.calls_of("restart")), 4)
 
-    def test_give_up_resets_after_the_container_has_been_running(self):
+    def test_give_up_resets_after_the_container_has_been_running_for_a_while(self):
         d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs, t = self._give_up(d)
+        d.states["kindi"] = self.running
+        t += self.g.POLL_SECONDS
+        self.assertEqual(self.g.check(t, last, repairs), [])        # running seen: start measuring
+        t += self.g.RUNNING_SECONDS
+        self.assertEqual(self.g.check(t, last, repairs), [])        # still running after RUNNING_SECONDS: reset
+        d.states["kindi"] = self.restarting                         # a new crash loop later
+        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+
+    def test_a_brief_running_phase_does_not_reset_give_up(self):
+        # a crash loop can show Status=running for a moment before it exits; one poll must not cancel the cap
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs, t = self._give_up(d)
+        d.states["kindi"] = self.running
+        self.assertEqual(self.g.check(t + self.g.POLL_SECONDS, last, repairs), [])
+        d.states["kindi"] = self.restarting
+        d.calls[:] = []
+        self.assertEqual(self.g.check(t + 2 * self.g.RETRY_SECONDS, last, repairs), [])
+        self.assertEqual(d.calls_of("restart"), [])
+        self.assertEqual(d.calls_of("create"), [])
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if "still restarting" in l]
+        self.assertEqual(len(lines), 1)
+
+    def test_give_up_resets_after_a_docker_desktop_restart(self):
+        # a later missing-mount loop on the same container id must still be repaired
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs, t = self._give_up(d)
+        d.states.pop("kindi")                                       # Docker Desktop is stopped (inspect fails)
+        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), [])
+        d.states["kindi"] = self.restarting                         # same id, missing-mount loop again
+        self.assertEqual(self.g.check(t + 2 * self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+
+    def test_give_up_resets_after_the_container_was_stopped(self):
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs, t = self._give_up(d)
+        d.states["kindi"] = self.stopped                            # the user stopped the server
+        self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), [])
+        d.states["kindi"] = self.restarting                         # started again, crash-looping
+        self.assertEqual(self.g.check(t + 2 * self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+
+    def test_check_gives_up_after_three_failed_repairs(self):
+        # a repair that cannot warm the mount or restart the container must not retry forever
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        d.restart_code = 1
         last, repairs = {}, {}
         t = 1000.0
         for _ in range(3):
-            self.g.check(t, last, repairs)
+            self.assertEqual(self.g.check(t, last, repairs), [])
             t += self.g.RETRY_SECONDS
-        self.assertEqual(self.g.check(t, last, repairs), [])        # gave up
-        d.states["kindi"] = self.running                            # the server ran: the loop ended
+        d.calls[:] = []
+        self.assertEqual(self.g.check(t, last, repairs), [])
         self.assertEqual(self.g.check(t + self.g.RETRY_SECONDS, last, repairs), [])
-        d.states["kindi"] = self.restarting                         # a new crash loop later
-        self.assertEqual(self.g.check(t + 2 * self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+        self.assertEqual(d.calls_of("restart"), [])
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if "still restarting" in l]
+        self.assertEqual(len(lines), 1)
+
+    def test_container_id_read_failure_does_not_lose_a_repair(self):
+        d = self.docker(states={"kindi": self.restarting})          # {{.Id}} fails on the first pass
+        last, repairs = {}, {}
+        self.assertEqual(self.g.check(1000.0, last, repairs), ["kindi"])
+        d.ids["kindi"] = "cid1"
+        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+        self.assertEqual(self.g.check(1000.0 + 2 * self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+        d.calls[:] = []
+        self.assertEqual(self.g.check(1000.0 + 3 * self.g.RETRY_SECONDS, last, repairs), [])   # gave up after 3
+        self.assertEqual(d.calls_of("restart"), [])
 
 
 if __name__ == "__main__":
