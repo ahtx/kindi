@@ -35,9 +35,11 @@ exact and default modes never share blocks (the default fingerprint is unchanged
 ## Measured, 2026-12-04, Tesla P4, Q4_K_XL, reference `kindi/reference-inkling2.json`
 
 Reference: llama-server answers (top-1 and top-2 gap) for 10 probes and 429 paragraph positions (439), teacher-forced
-through the decode graph. Two gates are reported on every `kindi verify`:
+through the decode graph.
 The paragraph is stored one character per token (430 tokens), which is unusual input for the model. Both programs got the same
 ids, so the comparison is fair, but the mismatch rate may differ on normally tokenised text (not measured).
+
+Two gates are reported on every `kindi verify`:
 
 - ours: every probe matches, at least 90% of paragraph positions, tie gap 0.01 (kindi/inkling2p/verify.py);
 - upstream's: zero non-tie mismatches, tie gap 0.08, over all positions. Upstream's rule also lets a mismatch pass when
