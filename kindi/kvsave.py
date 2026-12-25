@@ -244,10 +244,11 @@ class _Dense(object):
                 "meta": {"kind": "dense", "nM": len(Ms), "nC": len(Cs), "nK": len(eng.Kc)}}
 
     def state_import(self, blob):
-        from .cache import _to_dev
+        from .cache import _restore_state
         r, eng = self.r, self.r.eng
         m, a = blob["meta"], blob["arrays"]
-        if m.get("kind") != "dense" or m.get("nM") != len(eng.M) or m.get("nK") != len(eng.Kc):
+        if (m.get("kind") != "dense" or m.get("nM") != len(eng.M) or m.get("nC") != len(eng.conv)
+                or m.get("nK") != len(eng.Kc) or m.get("nK") != len(eng.Vc)):
             raise ValueError("not a state of this engine")
         n = len(blob["tokens"])
         if n >= eng.ctx:
@@ -256,10 +257,8 @@ class _Dense(object):
             r._park()                       # the active conversation is kept (parked), as for any other switch
         Ms = [a["M%d" % i] for i in range(m["nM"])]
         Cs = [a["C%d" % i] for i in range(m["nC"])]
-        r._set_state(Ms, Cs)
-        for i in range(len(eng.Kc)):
-            _to_dev(eng.Kc[i], n, a["K%d" % i])
-            _to_dev(eng.Vc[i], n, a["V%d" % i])
+        kv = [a["K%d" % i] for i in range(m["nK"])] + [a["V%d" % i] for i in range(m["nK"])]
+        _restore_state(eng, Ms, Cs, kv, n)
         r.tokens = list(blob["tokens"])
         r.ckpt = {n: (Ms, Cs)}
 

@@ -800,10 +800,38 @@ def tc_hp_for(man):
     return "1" if hb == 4096 else None
 
 
+def _check_ctx_positive(ctx, pack):
+    if int(ctx or 0) <= 0:
+        # issue #106: ctx 0 ("the largest context that fits") is sized by the Lightning and Nanbeige engines only;
+        # here it reached the prompt cache as a zero divisor
+        raise SystemExit("kindi: KINDI_CTX=%s (the largest context that fits) is not available for %s yet. "
+                         "Set a context size instead, for example KINDI_CTX=65536" % (ctx, os.path.basename(pack.rstrip("/\\"))))
+
+
 def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None, tandem="off", cpu_layers=None, gpu=None):
     """Engine on one GPU, or the two-card tensor parallel engine (kindi.tp) when the weights do not fit one card and
     two GPUs are present. KINDI_TP=1 / 0 forces the choice. tandem="cpu-first" or "gpu-first" splits the dense model
     between the CPU engine and one GPU engine."""
+    try:
+        _man0 = load_json(os.path.join(pack, "kindi_pack.json"))
+    except (OSError, ValueError):
+        _man0 = None
+    if isinstance(_man0, dict) and (_man0.get("backend") == "kindi_arc_a770"
+            or (os.environ.get("KINDI_ARC_A770", "") == "1"
+                and str(_man0.get("model") or "").lower().startswith("ternary-bonsai"))):
+        # Alchemist (Arc A770) packs use the OpenCL engine in kindi/arc/a770 through the same serve/verify commands.
+        if str(tandem or "off").strip().lower() not in ("", "off"):
+            raise SystemExit("kindi: tandem is not supported on the Intel Arc A770 engine")
+        if lora is not None and lora[0]:
+            raise SystemExit("kindi: LoRA adapters are not supported on the Intel Arc A770 engine")
+        _check_ctx_positive(ctx, pack)
+        from .packcheck import check, PackError
+        try:
+            check(pack, "size")
+        except PackError as e:
+            raise SystemExit("kindi: %s" % e)
+        from .arc.a770.engine import ArcEngine
+        return ArcEngine(pack, ctx=ctx, log=log)
     if os.environ.get("KINDI_DEVICE", "gpu") == "intel":
         # KINDI_DEVICE=intel names no engine. Intel Arc runs through its own command (kindi arc, install.sh --gpu arc);
         # refuse loudly instead of silently running the CPU engine under an Intel name.
@@ -820,11 +848,7 @@ def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None, tandem="off
             log("the fast head is not available in tandem mode: exact head")
         return TandemEngine(pack, ctx=ctx, cpu_layers=cpu_layers, mode=mode, log=log, gpu=gpu)
     from .packcheck import check, PackError
-    if int(ctx or 0) <= 0:
-        # issue #106: ctx 0 ("the largest context that fits") is sized by the Lightning and Nanbeige engines only;
-        # here it reached the prompt cache as a zero divisor
-        raise SystemExit("kindi: KINDI_CTX=%s (the largest context that fits) is not available for %s yet. "
-                         "Set a context size instead, for example KINDI_CTX=65536" % (ctx, os.path.basename(pack.rstrip("/\\"))))
+    _check_ctx_positive(ctx, pack)
     try:
         check(pack, "size")                # B16: a pack file that changed size after kindi convert stops here
     except PackError as e:
