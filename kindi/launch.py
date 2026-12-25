@@ -107,12 +107,19 @@ def copilot_settings_env(server, out_limit):
 
 def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     """the environment of the GitHub Copilot CLI child process: the launch settings only, with no GitHub token and
-    no inherited Copilot provider settings (a providers file or a foreign key/token would win over this launch)"""
+    no inherited Copilot provider settings (a providers file or a foreign key/token would win over this launch), and
+    the server's key when it has one (never written to a file)"""
     env = dict(os.environ if base_env is None else base_env)
+    token = env.get(key_env) if server.needs_key else None
     for k in list(env):
         if k in GITHUB_TOKEN_VARS or k == COPILOT_PROVIDERS_CONFIG or k.startswith(COPILOT_PROVIDER_PREFIX):
             env.pop(k, None)
     env.update(copilot_settings_env(server, out_limit))
+    if server.needs_key:
+        if not token:
+            raise K.ConnectError("the server needs an API key: set %s to the server's api_key before running kindi "
+                                 "launch" % key_env)
+        env["COPILOT_PROVIDER_API_KEY"] = token
     return env
 
 
@@ -269,7 +276,8 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
     p.add_argument("--output", type=int, help="the output limit for the session (default: a third of the context, at "
                    "most %d)" % K.OUTPUT_MAX)
     p.add_argument("--key-env", default=K.KEY_ENV, help="the environment variable that holds the server's key "
-                   "(default %s; Claude Code reads ANTHROPIC_AUTH_TOKEN)" % K.KEY_ENV)
+                   "(default %s; Claude Code reads ANTHROPIC_AUTH_TOKEN, Copilot CLI receives it as "
+                   "COPILOT_PROVIDER_API_KEY)" % K.KEY_ENV)
     p.add_argument("--lean", action="store_true", help="smaller prompt: no MCP servers (--strict-mcp-config "
                    "--mcp-config {})")
     p.add_argument("--dry-run", action="store_true", help="show the server, the limits and the command; start nothing")

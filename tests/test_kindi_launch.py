@@ -290,6 +290,31 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertEqual(env["COPILOT_HOME"], self.tmp)                    # sessions/settings stay where they are
         self.assertEqual(base, before)                                     # the parent environment is not changed
 
+    def test_copilot_env_with_server_key_uses_key_env(self):
+        self.server.needs_key = True
+        env = launch.copilot_env(self.server, 8192, base_env={"KINDI_API_KEY": "secret"})
+        self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "secret")
+        env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_KINDI_KEY": "from-custom"},
+                                 key_env="COPILOT_KINDI_KEY")
+        self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "from-custom")
+        env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "explicit"},
+                                 key_env="COPILOT_PROVIDER_API_KEY")
+        self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "explicit")
+        self.assertNotIn("COPILOT_PROVIDER_API_KEY", launch.copilot_settings_env(self.server, 8192))
+
+    def test_copilot_env_with_server_key_missing_key(self):
+        self.server.needs_key = True
+        with self.assertRaises(K.ConnectError) as cm:
+            launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "foreign"})
+        self.assertIn("KINDI_API_KEY", str(cm.exception))
+        with self.assertRaises(K.ConnectError) as cm:
+            launch.copilot_env(self.server, 8192, base_env={}, key_env="MY_KINDI_KEY")
+        self.assertIn("MY_KINDI_KEY", str(cm.exception))
+
+    def test_copilot_env_ignores_foreign_provider_api_key_when_keyless(self):
+        env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "foreign"})
+        self.assertNotIn("COPILOT_PROVIDER_API_KEY", env)
+
     # ------------------------------------------------------------------ launch
 
     def test_launch_spawns_copilot_with_agent_arguments(self):
@@ -368,6 +393,51 @@ class CopilotLaunchTest(unittest.TestCase):
         rc, out, err = self.cli(["copilot", "--output", "96000"])
         self.assertEqual(rc, 2)
         self.assertIn("does not fit the context", err)
+
+    def test_cli_copilot_server_key_missing(self):
+        self.server.needs_key = True
+        old = os.environ.pop("KINDI_API_KEY", None)
+        try:
+            r = FakeRunner()
+            rc, out, err = self.cli(["copilot"], r)
+        finally:
+            if old is not None:
+                os.environ["KINDI_API_KEY"] = old
+        self.assertEqual(rc, 2)
+        self.assertIn("KINDI_API_KEY", err)
+        self.assertEqual(r.calls, [])                                       # nothing started
+
+    def test_cli_copilot_server_key_from_env(self):
+        self.server.needs_key = True
+        old = os.environ.get("KINDI_API_KEY")
+        os.environ["KINDI_API_KEY"] = "secret-key"
+        try:
+            r = FakeRunner()
+            rc, out, err = self.cli(["copilot"], r)
+        finally:
+            if old is None:
+                os.environ.pop("KINDI_API_KEY", None)
+            else:
+                os.environ["KINDI_API_KEY"] = old
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_API_KEY"], "secret-key")
+        self.assertNotIn("secret-key", out + err)                           # the key is never printed
+
+    def test_cli_copilot_server_key_from_custom_key_env(self):
+        self.server.needs_key = True
+        old = os.environ.get("MY_KINDI_KEY")
+        os.environ["MY_KINDI_KEY"] = "secret-two"
+        try:
+            r = FakeRunner()
+            rc, out, err = self.cli(["copilot", "--key-env", "MY_KINDI_KEY"], r)
+        finally:
+            if old is None:
+                os.environ.pop("MY_KINDI_KEY", None)
+            else:
+                os.environ["MY_KINDI_KEY"] = old
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_API_KEY"], "secret-two")
+        self.assertNotIn("secret-two", out + err)
 
 
 if __name__ == "__main__":
