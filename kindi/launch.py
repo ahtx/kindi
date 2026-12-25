@@ -169,6 +169,8 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))
+        if server.needs_key:
+            K.say("  COPILOT_PROVIDER_API_KEY=(from the environment)")
         K.say("  command: %s%s" % (exe, "".join(" " + a for a in agent_args)))
         K.say("dry run: nothing started, no file changed")
         return 0

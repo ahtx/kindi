@@ -315,6 +315,42 @@ class CopilotLaunchTest(unittest.TestCase):
         env = launch.copilot_env(self.server, 8192, base_env={"COPILOT_PROVIDER_API_KEY": "foreign"})
         self.assertNotIn("COPILOT_PROVIDER_API_KEY", env)
 
+    # ------------------------------------------------------------------ dry run
+
+    def test_launch_copilot_dry_run_starts_nothing(self):
+        def boom(cmd, env=None):
+            raise AssertionError("dry run must not start %s" % cmd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("copilot", self.server, 8192, agent_args=["-p", "hello"], exe="copilot",
+                               dry_run=True, runner=boom, base_env={"PATH": "/usr/bin"})
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("http://127.0.0.1:8093/v1/chat/completions", text)
+        self.assertIn("model bonsai2-27b, context 96000, output 8192", text)
+        self.assertIn("COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:8093/v1", text)
+        self.assertIn("COPILOT_MODEL=bonsai2-27b", text)
+        self.assertIn("COPILOT_OFFLINE=true", text)
+        self.assertNotIn("COPILOT_PROVIDER_API_KEY", text)
+        self.assertIn("command: copilot -p hello", text)
+        self.assertIn("dry run: nothing started, no file changed", text)
+
+    def test_launch_copilot_dry_run_masks_server_key(self):
+        self.server.needs_key = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
+                          runner=FakeRunner(), base_env={"KINDI_API_KEY": "secret-key"})
+        text = out.getvalue()
+        self.assertIn("COPILOT_PROVIDER_API_KEY=(from the environment)", text)
+        self.assertNotIn("secret-key", text)
+
+    def test_launch_copilot_dry_run_creates_no_files(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
+                          runner=FakeRunner(), base_env={"PATH": "/usr/bin"})
+        self.assertEqual(os.listdir(self.tmp), [])
+
     # ------------------------------------------------------------------ launch
 
     def test_launch_spawns_copilot_with_agent_arguments(self):
