@@ -813,7 +813,8 @@ import tempfile
 import time
 
 INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
-FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "kindi-guard.log")
+FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "kindi-guard-%s.log"
+                            % (os.getuid() if hasattr(os, "getuid") else "user"))
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 PROBE_LABEL_KEY = "kindi.guard.probe"
 PROBE_LABEL_VALUE = "1"
@@ -826,9 +827,12 @@ RUNNING_SECONDS = 60        # the container must be seen running this long befor
 
 def log(msg):
     line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     for path in (os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.log"), FALLBACK_LOG):
         try:
-            with open(path, "a", encoding="utf-8") as f:
+            with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as f:
                 f.write(line)
             return
         except Exception:
@@ -919,6 +923,12 @@ def container_created(container):
     return out if code == 0 and out else None
 
 
+def container_exists(container):
+    """True when a container (or image) with this name exists."""
+    code, out = _docker(["inspect", "--format", "{{.Id}}", container], timeout=30)
+    return code == 0 and bool(out)
+
+
 def docker_available():
     """True when the Docker daemon answers (docker version): an inspect failure while it does is transient."""
     code, out = _docker(["version", "--format", "{{.Server.Version}}"], timeout=15)
@@ -957,7 +967,9 @@ def warm_mount(source, image, container):
         code, out = _docker(["create", "--name", probe, "--label", PROBE_LABEL, "--entrypoint", "/bin/true",
                              "-v", source + ":/data", "--", image, "true"], timeout=60)
         if code != 0:
-            continue                                # the name is taken by something that is not our probe: try another
+            if container_exists(probe):
+                continue                            # the probe name belongs to another container: try the next name
+            return False                            # create failed for another reason (image, daemon, ...)
         if out and len(out.split()) == 1:
             _docker(["rm", "-f", out], timeout=30)  # remove the container this create made, by its id
         else:
@@ -993,7 +1005,7 @@ def repair(server):
 
 def _new_entry(cid, created=None):
     return {"id": cid, "created": created, "repairs": 0, "completed": 0, "gave_up": False,
-            "running_since": None, "started_at": None}
+            "running_since": None, "started_at": None, "down": 0}
 
 
 def check(now, last_repair, repairs=None):
@@ -1013,6 +1025,7 @@ def check(now, last_repair, repairs=None):
             entry = repairs.get(name)
             if entry is not None:
                 if isinstance(st, dict) and st.get("Status") == "running" and not st.get("Restarting"):
+                    entry["down"] = 0
                     started = st.get("StartedAt")
                     if entry.get("running_since") is None or entry.get("started_at") != started:
                         entry["running_since"] = now
@@ -1020,9 +1033,16 @@ def check(now, last_repair, repairs=None):
                     elif now - entry["running_since"] >= RUNNING_SECONDS:
                         repairs.pop(name, None)     # same start still running: the loop is over
                         last_repair.pop(name, None)
+                elif st is None:
+                    entry["down"] = entry.get("down", 0) + 1
+                    if entry["down"] < 2:
+                        continue                    # one unavailable poll is not a confirmed Docker Desktop outage
+                    # Docker Desktop was unavailable for two polls in a row: a new missing-mount loop after
+                    # the restart must be repaired again
+                    repairs.pop(name, None)
+                    last_repair.pop(name, None)
                 else:
-                    # stopped, created, or Docker Desktop itself is unavailable: this loop is over (a new
-                    # missing-mount loop after a Docker Desktop restart must be repaired again)
+                    # stopped or created: this loop is over
                     repairs.pop(name, None)
                     last_repair.pop(name, None)
             continue
@@ -1030,6 +1050,7 @@ def check(now, last_repair, repairs=None):
         if entry is not None:
             entry["running_since"] = None
             entry["started_at"] = None
+            entry["down"] = 0
         cid = container_id(name)
         if entry is None:
             entry = _new_entry(cid, container_created(name) if cid is None else None)
@@ -1037,14 +1058,24 @@ def check(now, last_repair, repairs=None):
         elif cid is not None:
             if entry.get("id") is None:
                 now_created = container_created(name)
-                if entry.get("created") and now_created == entry["created"]:
-                    entry["id"] = cid               # same container; the id was just unreadable before
-                else:
-                    entry = _new_entry(cid)         # re-created while the id was unreadable
+                if entry.get("created") and now_created and now_created != entry["created"]:
+                    entry = _new_entry(cid, now_created)   # re-created; the id was unreadable before
                     repairs[name] = entry
                     last_repair.pop(name, None)
+                else:
+                    entry["id"] = cid           # same container (or its creation time is unknown): keep the count
+                    if not entry.get("created") and now_created:
+                        entry["created"] = now_created
             elif entry["id"] != cid:
-                entry = _new_entry(cid)             # re-created: a fresh count, no old cooldown wait
+                entry = _new_entry(cid, container_created(name))   # re-created: fresh count, no old cooldown
+                repairs[name] = entry
+                last_repair.pop(name, None)
+        else:
+            now_created = container_created(name)
+            if entry.get("created") is None and now_created:
+                entry["created"] = now_created
+            elif entry.get("created") and now_created and now_created != entry["created"]:
+                entry = _new_entry(None, now_created)       # re-created while the id is still unreadable
                 repairs[name] = entry
                 last_repair.pop(name, None)
         if now - last_repair.get(name, 0.0) < RETRY_SECONDS:

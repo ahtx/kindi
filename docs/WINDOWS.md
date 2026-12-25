@@ -85,7 +85,8 @@ inside the distribution (which makes Docker Desktop mount the folder again) and 
 still restarting after 3 repair attempts, the guard stops trying (the log says whether the repairs completed and
 points to `docker logs <container>`). It tries again after the container has been running for a minute, was stopped,
 re-created or restarted by Docker Desktop. Only one guard runs at a time; uninstalling or switching to Docker Engine
-stops it. Its repairs are in `~/.kindi/kindi-guard.log` in the `Kindi` distribution.
+stops it. Its repairs are in `~/.kindi/kindi-guard.log` in the `Kindi` distribution (if that folder cannot be written,
+`kindi-guard-<uid>.log` in its temporary folder).
 
 ## Options
 

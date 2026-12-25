@@ -71,16 +71,18 @@ class FakeDocker(object):
             if fmt == "{{.Image}}":
                 return (0, self.images[name]) if self.images.get(name) else (1, "")
             if fmt == "{{.Id}}":
-                return (0, self.ids[name]) if self.ids.get(name) else (1, "")
+                if name in self.ids or name in self.taken or name in self.labels:
+                    return (0, self.ids.get(name, "id-" + name))
+                return (1, "")
             if fmt == "{{.Created}}":
                 return (0, self.created[name]) if self.created.get(name) else (1, "")
             if fmt == LABEL_FMT:
-                # docker inspect prints the id and an empty label for an existing unlabelled container (rc 0);
-                # a missing container fails (rc 1)
+                # docker inspect (with .strip() in _docker) prints the id and an empty label for an existing
+                # unlabelled container (rc 0); a missing container fails (rc 1)
                 if name in self.labels:
                     return (0, "%s %s" % (self.ids.get(name, "id-" + name), self.labels[name]))
                 if name in self.taken:
-                    return (0, "%s " % self.ids.get(name, "id-" + name))
+                    return (0, self.ids.get(name, "id-" + name))
                 return (1, "")
             raise AssertionError("unexpected docker inspect format: %s" % fmt)
         if cmd == "create":
@@ -263,11 +265,16 @@ class GuardTest(unittest.TestCase):
         import sys
         called = []
         self.g.check = lambda *a: called.append(a)
+        def no_sleep(s):
+            raise AssertionError("main slept instead of exiting when fcntl is missing")
+        old_sleep = self.g.time.sleep
+        self.g.time.sleep = no_sleep
         old = sys.modules.get("fcntl")
         sys.modules["fcntl"] = None             # import fcntl raises ImportError
         try:
             self.g.main()                       # returns at once, does not retry
         finally:
+            self.g.time.sleep = old_sleep
             if old is None:
                 del sys.modules["fcntl"]
             else:
@@ -436,8 +443,7 @@ class GuardTest(unittest.TestCase):
         d = self.docker(states={"kindi": self.restarting}, images={"kindi": "sha256:abc123"}, fail_create={"kindi:1.2.2"})
         self.assertTrue(self.g.repair({"container": "kindi", "image": "kindi:1.2.2"}))
         imgs = [c[c.index("--") + 1] for c in d.calls_of("create")]
-        self.assertEqual(imgs[0], "kindi:1.2.2")
-        self.assertEqual(imgs[-1], "sha256:abc123")
+        self.assertEqual(imgs, ["kindi:1.2.2", "sha256:abc123"])   # no duplicate attempt on an image failure
         self.assertEqual(d.calls_of("restart"), [["restart", "kindi"]])
 
     def test_repair_uses_the_container_image_when_install_json_has_none(self):
@@ -491,15 +497,14 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(d.names(), ["inspect", "version"])
 
     def test_check_respects_the_retry_cooldown(self):
-        d = self.docker(states={"kindi": self.restarting})
-        last = {}
-        self.assertEqual(self.g.check(1000.0, last), ["kindi"])
+        d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
+        last, repairs = {}, {}
+        self.assertEqual(self.g.check(1000.0, last, repairs), ["kindi"])
         self.assertEqual(last, {"kindi": 1000.0})
         d.calls[:] = []
-        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS - 1, last), [])
-        # state, id and (id unreadable) .Created only; nothing created or restarted
-        self.assertEqual(d.names(), ["inspect", "inspect", "inspect"])
-        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS, last), ["kindi"])
+        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS - 1, last, repairs), [])
+        self.assertEqual(d.names(), ["inspect", "inspect"])    # state and id only; nothing created or restarted
+        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS, last, repairs), ["kindi"])
 
     def test_check_remembers_a_failed_repair(self):
         d = self.docker(states={"kindi": self.restarting})
@@ -576,15 +581,16 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
 
     def test_give_up_resets_after_a_docker_desktop_restart(self):
-        # a later missing-mount loop on the same container id must still be repaired
+        # a later missing-mount loop on the same container id must still be repaired after a confirmed outage
         d = self.docker(states={"kindi": self.restarting}, ids={"kindi": "cid1"})
         last, repairs, t = self._give_up(d)
         d.states.pop("kindi")                                       # Docker Desktop is stopped (inspect fails)
         d.available = False
-        self.assertEqual(self.g.check(t + 1.0, last, repairs), [])
+        self.assertEqual(self.g.check(t + 1.0, last, repairs), [])  # one unavailable poll is not enough
+        self.assertEqual(self.g.check(t + 2.0, last, repairs), [])  # two in a row: outage confirmed, reset
         d.available = True
         d.states["kindi"] = self.restarting                         # same id, missing-mount loop again
-        self.assertEqual(self.g.check(t + 2.0, last, repairs), ["kindi"])   # no old cooldown wait
+        self.assertEqual(self.g.check(t + 3.0, last, repairs), ["kindi"])   # no old cooldown wait
 
     def test_a_single_failed_inspect_does_not_reset_give_up(self):
         # Docker is up (docker version answers) but one inspect fails: this is not a Docker Desktop outage
@@ -651,6 +657,39 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.g.check(t, last, repairs), [])                # gave up
         d.ids["kindi"] = "cid-new"
         d.created["kindi"] = "created-2"                                    # re-created while the id was unreadable
+        self.assertEqual(self.g.check(t + 1.0, last, repairs), ["kindi"])
+
+    def test_an_unreadable_created_time_does_not_reset_the_cap(self):
+        d = self.docker(states={"kindi": self.restarting}, created={"kindi": "created-1"})
+        last, repairs = {}, {}
+        self.assertEqual(self.g.check(1000.0, last, repairs), ["kindi"])    # id unreadable, created = created-1
+        d.ids["kindi"] = "cid1"
+        d.created.pop("kindi")                                              # .Created now unreadable (None)
+        d.calls[:] = []
+        self.assertEqual(self.g.check(1000.0 + 5.0, last, repairs), [])     # cooldown kept, cap kept
+        self.assertEqual(repairs["kindi"]["repairs"], 1)
+        self.assertEqual(self.g.check(1000.0 + self.g.RETRY_SECONDS, last, repairs), ["kindi"])
+        self.assertEqual(repairs["kindi"]["repairs"], 2)
+
+    def test_unknown_created_time_then_readable_keeps_the_count(self):
+        d = self.docker(states={"kindi": self.restarting})                  # id and .Created both unreadable
+        last, repairs = {}, {}
+        self.assertEqual(self.g.check(1000.0, last, repairs), ["kindi"])
+        d.ids["kindi"] = "cid1"
+        d.created["kindi"] = "created-1"
+        d.calls[:] = []
+        self.assertEqual(self.g.check(1000.0 + 5.0, last, repairs), [])     # still inside the cooldown
+        self.assertEqual(repairs["kindi"]["repairs"], 1)
+
+    def test_recreated_while_the_id_is_still_unreadable_starts_fresh(self):
+        d = self.docker(states={"kindi": self.restarting}, created={"kindi": "created-1"})
+        last, repairs = {}, {}
+        t = 1000.0
+        for _ in range(3):
+            self.assertEqual(self.g.check(t, last, repairs), ["kindi"])
+            t += self.g.RETRY_SECONDS
+        self.assertEqual(self.g.check(t, last, repairs), [])                # gave up
+        d.created["kindi"] = "created-2"                                    # re-created; .Id still unreadable
         self.assertEqual(self.g.check(t + 1.0, last, repairs), ["kindi"])
 
     def test_a_restart_during_the_running_phase_does_not_reset_give_up(self):
