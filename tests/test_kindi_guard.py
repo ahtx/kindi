@@ -115,6 +115,17 @@ class GuardTest(unittest.TestCase):
         self.assertIn("$AppName Docker Desktop guard.lnk", text)
         self.assertIn("--exec python3", text)
 
+    def test_install_ps1_stops_the_guard_processes(self):
+        # stopping conhost alone leaves wsl.exe and python3 running: stop the guard in the distribution and
+        # the Windows launchers (with their children) from both removal paths
+        with open(INSTALL_PS1, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("function Stop-Guard", text)
+        self.assertIn("'pkill', '-f', 'kindi-guard[.]py'", text)
+        self.assertIn("ParentProcessId=$($p.ProcessId)", text)
+        self.assertIn("Stop-Guard $Distro $st.user", text)   # switch away from Docker Desktop
+        self.assertIn("Stop-Guard $d $st.user", text)        # uninstall
+
     # ------------------------------------------------------------------ install.json
 
     def test_servers_read_install_json(self):

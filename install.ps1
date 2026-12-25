@@ -160,6 +160,27 @@ function Get-DistroVersion([string]$d) {   # 1 or 2, from 'wsl -l -v'
   }
   return 0
 }
+# The Windows processes of the Docker Desktop guard for distribution $d (the hidden conhost.exe and its wsl.exe).
+function Get-GuardProcs([string]$d) {
+  $re = '-d\s+"?' + [regex]::Escape($d) + '"?(\s|$)'
+  @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -and $_.CommandLine -match 'kindi-guard\.py' -and $_.CommandLine -match $re
+  })
+}
+function Stop-Guard([string]$d, [string]$user) {
+  # Stop the guard in the distribution first (pkill ends the python3 guard, which also ends the wsl.exe child), then
+  # any Windows launcher left, with its children: stopping conhost.exe alone leaves wsl.exe and python3 running.
+  # The bracket keeps pkill -f from matching a shell that runs it.
+  if ($d -and $user) {
+    try { Invoke-Wsl @('-d', $d, '-u', $user, '--exec', 'pkill', '-f', 'kindi-guard[.]py') -Capture | Out-Null } catch { }
+  }
+  foreach ($p in @(Get-GuardProcs $d)) {
+    foreach ($k in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.ProcessId)" -ErrorAction SilentlyContinue)) {
+      Stop-Process -Id $k.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+}
 # Run a bash script (text) in the distribution as USER; the file goes to the data folder and WSL reads it from the
 # Windows drive (wslpath gives its Linux path).
 function Invoke-WslScript([string]$Name, [string]$Body, [string]$User = 'root', [string[]]$ScriptArgs = @(), [switch]$Capture) {
@@ -982,11 +1003,7 @@ function Add-WindowsItems($st) {
   if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0))) {
     # an earlier install used Docker Desktop and this one does not: remove its guard
     Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
-      $old = [int]$st.guardPid
-      if ($old -gt 0) {
-        $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
-        if ($pr -and $pr.CommandLine -match [regex]::Escape('kindi-guard.py')) { Stop-Process -Id $old -Force }
-      }
+      Stop-Guard $Distro $st.user
       Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
       Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
       Set-Prop $st 'guardPid' 0
@@ -1031,11 +1048,7 @@ function Remove-Kindi {
   } | Out-Null
   $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
   Act 'stop and remove the Docker Desktop guard' {
-    $old = [int]$st.guardPid
-    if ($old -gt 0) {
-      $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
-      if ($pr -and $pr.CommandLine -match [regex]::Escape('kindi-guard.py')) { Stop-Process -Id $old -Force }
-    }
+    Stop-Guard $d $st.user
     Remove-Item -Force -ErrorAction SilentlyContinue $startup
   } | Out-Null
   if ($names -contains $d) {
