@@ -152,14 +152,20 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
 - `COPILOT_MODEL`: the model id; `COPILOT_PROVIDER_MAX_PROMPT_TOKENS` is the context minus the output limit (the
   prompt budget, leaving room for the reply inside Kindi's context) and `COPILOT_PROVIDER_MAX_OUTPUT_TOKENS` is the
   output limit (a third of the context, at most 8,192, as in `kindi connect`)
-- `COPILOT_OFFLINE=true`, `COPILOT_AUTO_UPDATE=false` and `COPILOT_TELEMETRY_DISABLED=true`: no GitHub sign-in,
-  telemetry, update requests, web tools or GitHub MCP server; BYOK needs no GitHub account and Kindi serves one
-  request at a time
+- `COPILOT_OFFLINE=true`: no GitHub sign-in, telemetry, update requests, web tools or GitHub MCP server; offline
+  mode disables auto-update and telemetry, and BYOK needs no GitHub account. Kindi serves one request at a time.
+  (`COPILOT_AUTO_UPDATE=false` is deliberately not set: on a WinGet install it makes the launcher ignore the CLI
+  version Copilot already downloaded and run the older bundled one.)
 - `GITHUB_TOKEN`, `GH_TOKEN` and `COPILOT_GITHUB_TOKEN` are removed from the child environment (a classic `ghp_`
   token stops Copilot CLI before any request, and no GitHub credential is needed). Inherited `COPILOT_PROVIDER_*`
   variables and `COPILOT_PROVIDERS_CONFIG` are removed too, so a saved providers file or a foreign key, bearer token,
   headers or key command cannot override this launch or reach Kindi; the command prints a note when GitHub tokens
   were removed
+- if `~/.copilot/providers.json` has providers or models, the command passes a temporary empty providers file with
+  `COPILOT_PROVIDERS_CONFIG` (removed when Copilot CLI exits) so the launch's environment provider is used. A saved
+  `providers.json` wins over the environment provider on older CLI versions (1.0.98); this works on 1.0.98 and
+  1.0.129, and the server key is still sent as `COPILOT_PROVIDER_API_KEY` from the environment. The temporary file
+  never holds a key, and the user's file is not changed
 - a server key comes from `KINDI_API_KEY` (or `--key-env`) into `COPILOT_PROVIDER_API_KEY` in the child environment
   only, never written to a file and shown as `(from the environment)` on `--dry-run`; when the key is missing the
   command stops with a message naming the variable
@@ -167,11 +173,11 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
   (`-p ...`, `--continue`, `--resume ...`); `--dry-run` prints the settings and command without starting it.
 
 `--lean` is Claude Code only: GitHub Copilot CLI has no strict-MCP switch, and offline mode already leaves out the
-GitHub and built-in MCP servers. With GitHub Copilot CLI 1.0.129, a `-p` request in an empty working directory sends
-about 15.5k prompt tokens of system prompt and 19 tool definitions (no MCP tools offline), so the server's context
-must be larger than that (24,576 tokens or more). A repeated request shared 14,954 of its 15,556 prompt tokens with
-the previous one and resumed from a Kindi checkpoint at 2,048 tokens (see [PROMPT-CACHE.md](PROMPT-CACHE.md)).
-`kindi connect` does not cover GitHub Copilot CLI.
+GitHub and built-in MCP servers. Verified on Windows with GitHub Copilot CLI 1.0.98 and 1.0.129. With 1.0.129, a
+`-p` request in an empty working directory sends about 15.5k prompt tokens of system prompt and 19 tool definitions
+(no MCP tools offline), so the server's context must be larger than that (24,576 tokens or more). A repeated
+request shared 14,954 of its 15,556 prompt tokens with the previous one and resumed from a Kindi checkpoint at
+2,048 tokens (see [PROMPT-CACHE.md](PROMPT-CACHE.md)). `kindi connect` does not cover GitHub Copilot CLI.
 
 ## What to set in any client
 

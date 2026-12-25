@@ -14,9 +14,10 @@
 
 The base URL, model id, context and output limit come from the server, as with `kindi connect`, but they are given to
 this one process only. Claude Code gets them in its environment and in a temporary settings file passed with
---settings; GitHub Copilot CLI gets them in its BYOK environment only (COPILOT_PROVIDER_*). Neither agent's own
-settings file is changed (~/.claude/settings.json, ~/.copilot/settings.json and providers.json), so the next run
-without `kindi launch` uses your normal configuration again. Stored sessions are not touched either: resume one with
+--settings; GitHub Copilot CLI gets them in its BYOK environment only (COPILOT_PROVIDER_*; a saved providers.json is
+ignored for the run through a temporary empty providers file). Neither agent's own settings file is changed
+(~/.claude/settings.json, ~/.copilot/settings.json and providers.json), so the next run without `kindi launch` uses
+your normal configuration again. Stored sessions are not touched either: resume one with
 `kindi launch AGENT -- --continue` or `-- --resume`.
 
 Kindi's prompt cache reuses the tokens an earlier request ends with, so an agent prompt is read again from the point
@@ -106,9 +107,7 @@ def copilot_settings_env(server, out_limit):
         "COPILOT_MODEL": server.model,
         "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": str(max(1, server.ctx - out_limit)),
         "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": str(out_limit),
-        "COPILOT_OFFLINE": "true",
-        "COPILOT_AUTO_UPDATE": "false",
-        "COPILOT_TELEMETRY_DISABLED": "true",
+        "COPILOT_OFFLINE": "true",              # also disables auto-update and telemetry; keeps a cached newer CLI
     }
 
 
@@ -136,6 +135,16 @@ def copilot_home(env):
     return os.path.abspath(os.path.expanduser(v)) if v else os.path.join(K.home(), ".copilot")
 
 
+def copilot_saved_providers(env):
+    """the path of the user's providers.json when it defines providers or models, else None (never changed)"""
+    path = os.path.join(copilot_home(env), "providers.json")
+    try:
+        cfg, _ = K.load_json(K.read_text(path)[0], path)
+    except Exception:
+        return None
+    return path if isinstance(cfg, dict) and (cfg.get("providers") or cfg.get("models")) else None
+
+
 def copilot_settings_notes(env, base_env=None):
     """notes when the Copilot home has settings that differ from this launch, or GitHub tokens were removed from
     the child environment; the files are never changed"""
@@ -153,14 +162,11 @@ def copilot_settings_notes(env, base_env=None):
     if isinstance(cfg, dict) and cfg.get("model") and str(cfg["model"]) != str(env.get("COPILOT_MODEL")):
         notes.append("%s sets model %s; the launch passes COPILOT_MODEL=%s for this run"
                      % (path, cfg["model"], env.get("COPILOT_MODEL")))
-    path = os.path.join(home, "providers.json")
-    try:
-        cfg, _ = K.load_json(K.read_text(path)[0], path)
-    except Exception:
-        cfg = None
-    if isinstance(cfg, dict) and (cfg.get("providers") or cfg.get("models")):
+    path = copilot_saved_providers(env)
+    if path:
         notes.append("%s defines custom providers or models; the launch's environment provider is used for this run "
-                     "(Copilot CLI ignores the saved models)" % path)
+                     "(a temporary empty providers file is passed with COPILOT_PROVIDERS_CONFIG; Copilot CLI ignores "
+                     "the saved models)" % path)
     return notes
 
 
@@ -208,6 +214,7 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
         raise K.ConnectError("copilot (GitHub Copilot CLI) is not on PATH: install GitHub Copilot CLI first")
     env = copilot_env(server, out_limit, base_env, key_env)
     settings = copilot_settings_env(server, out_limit)
+    saved_providers = copilot_saved_providers(env)
     K.say("GitHub Copilot CLI -> %s (model %s, context %d, output %d)" % (server.v1 + "/chat/completions",
                                                                           server.model, server.ctx, out_limit))
     for n in copilot_settings_notes(env, base_env):
@@ -215,19 +222,34 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))
+        if saved_providers:
+            K.say("  COPILOT_PROVIDERS_CONFIG=<temporary empty providers file>")
         if server.needs_key:
             K.say("  COPILOT_PROVIDER_API_KEY=(from the environment)")
         K.say("  command: %s%s" % (exe, "".join(" " + a for a in agent_args)))
         K.say("dry run: nothing started, no file changed")
         return 0
-    cmd = [exe] + list(agent_args or ())
+    d = None
     try:
-        r = (runner or subprocess.run)(cmd, env=env)
-    except KeyboardInterrupt:
-        return 130
-    except OSError as e:
-        raise K.ConnectError("could not start %s: %s" % (exe, e))
-    return r.returncode if r is not None else 0
+        if saved_providers:
+            # an older Copilot CLI lets a saved providers.json win over the environment provider; an explicit empty
+            # providers file (no key in it) makes the environment provider win on every version
+            d = tempfile.mkdtemp(prefix="kindi-launch-")
+            pc = os.path.join(d, "providers.json")
+            with open(pc, "w", encoding="utf-8") as f:
+                json.dump({"providers": [], "models": []}, f)
+            env[COPILOT_PROVIDERS_CONFIG] = pc
+        cmd = [exe] + list(agent_args or ())
+        try:
+            r = (runner or subprocess.run)(cmd, env=env)
+        except KeyboardInterrupt:
+            return 130
+        except OSError as e:
+            raise K.ConnectError("could not start %s: %s" % (exe, e))
+        return r.returncode if r is not None else 0
+    finally:
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
