@@ -164,10 +164,10 @@ function Get-DistroVersion([string]$d) {   # 1 or 2, from 'wsl -l -v'
 # The Windows processes of the Docker Desktop guard that run "python3 .../kindi-guard.py" for distribution $d or for
 # the previous guard distribution $OldDistro: the hidden conhost.exe (--headless) and its wsl.exe children. Each
 # process must name the exact distribution (-d/--distribution), so another distro's guard is never matched.
-function Get-GuardProcs([string]$d, [string]$OldDistro = '') {
-  $guardRe = '(?:^|\s)python3\s+"?[^"]*kindi-guard\.py"?(?:\s|$)'
+function Get-GuardProcs([string]$d, [string[]]$OldDistro = @()) {
+  $guardRe = '--exec\s+python3\s+(?:"[^"]*kindi-guard\.py"|[^"\s]*kindi-guard\.py)(?:\s|$)'
   $distroRe = '(?:^|\s)(?:-d|--distribution)\s+(?:"([^"]+)"|([^\s"]+))'
-  $want = @($d, $OldDistro | Where-Object { $_ } | Select-Object -Unique)
+  $want = @(@($d) + @($OldDistro) | Where-Object { $_ } | Select-Object -Unique)
   @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     if ($_.Name -notin @('conhost.exe', 'wsl.exe')) { return $false }
     $cl = $_.CommandLine
@@ -178,12 +178,15 @@ function Get-GuardProcs([string]$d, [string]$OldDistro = '') {
     return ($want -contains $procDistro)
   })
 }
-function Stop-Guard([string]$d, [string]$OldDistro = '', [string]$User = '') {
-  # Stop the guard in each distribution first: pkill matches only the exact guard script path (as the recorded user,
-  # or root when none is known), not an editor or a shell that mentions the file; it ends python3 and its wsl.exe
-  # child. Then stop the Windows launcher tree: stopping conhost.exe alone leaves wsl.exe and python3 running. The
-  # bracket keeps pkill -f from matching its own command.
-  foreach ($one in @($d, $OldDistro | Where-Object { $_ } | Select-Object -Unique)) {
+function Stop-Guard([string]$d, [string[]]$OldDistro = @(), [string]$User = '') {
+  # Stop the guard in each distribution that has guard processes first: pkill matches only the exact guard script
+  # path (as the recorded user, or root when none is known), not an editor or a shell that mentions the file; it
+  # ends python3 and its wsl.exe child. A distribution without a guard is not started. Then stop the Windows
+  # launcher tree: stopping conhost.exe alone leaves wsl.exe and python3 running. The bracket keeps pkill -f from
+  # matching its own command.
+  $cands = @(@($d) + @($OldDistro) | Where-Object { $_ } | Select-Object -Unique)
+  foreach ($one in $cands) {
+    if (@(Get-GuardProcs $one).Count -eq 0) { continue }
     $lp = ''
     try { $lp = Invoke-Wsl @('-d', $one, '-u', 'root', '--exec', 'wslpath', '-a', (Join-Path $KHome 'kindi-guard.py')) -Capture } catch { }
     $lp = @("$lp" -split "`n" | Where-Object { $_.StartsWith('/') })[0]
@@ -200,7 +203,7 @@ function Stop-Guard([string]$d, [string]$OldDistro = '', [string]$User = '') {
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
   }
 }
-function Wait-GuardGone([string]$d, [string]$OldDistro = '', [int]$Tries = 20) {
+function Wait-GuardGone([string]$d, [string[]]$OldDistro = @(), [int]$Tries = 20) {
   for ($i = 0; $i -lt $Tries; $i++) {
     if (@(Get-GuardProcs $d $OldDistro).Count -eq 0) { return $true }
     Start-Sleep -Milliseconds 250
@@ -437,7 +440,7 @@ function Select-Distro($st) {
     $script:NewDistro = $true
     Set-Prop $st 'createdDistro' $true
   }
-  if ($st.distro -and $st.distro -ne $Distro) { Set-Prop $st 'prevDistro' $st.distro }
+  if ($st.distro -and $st.distro -ne $Distro -and -not $st.prevDistro) { Set-Prop $st 'prevDistro' $st.distro }
   Set-Prop $st 'distro' $Distro
   Save-State $st   # now, so that a later failure does not leave a distribution that the next run takes for a foreign one
 }
@@ -1222,41 +1225,45 @@ function Add-WindowsItems($st) {
     } else {
       $conhost = Join-Path $env:WINDIR 'System32\conhost.exe'
       $ga = "--headless `"$WslExe`" -d `"$Distro`" -u `"$($st.user)`" --exec python3 `"$lp`""
-      $oldGuardDistro = if ($st.guardDistro) { "$($st.guardDistro)" } elseif ($st.prevDistro) { "$($st.prevDistro)" } else { '' }
+      $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
       Act "keep the servers working after a Docker Desktop restart: a hidden guard at sign-in ($startup), started now" {
         $sh = New-Object -ComObject WScript.Shell
         $l = $sh.CreateShortcut($startup); $l.TargetPath = $conhost; $l.Arguments = $ga; $l.WindowStyle = 7; $l.Description = "Re-mounts the $AppName data folder when Docker Desktop restarts"; $l.Save()
         # a guard from an earlier install (or one started by the Startup item after a reboot) keeps its old script
         # in memory or is not in state.json: stop it, wait for the lock to be released, then start the new guard
-        Stop-Guard $Distro $oldGuardDistro "$($st.user)"
-        Wait-GuardGone $Distro $oldGuardDistro | Out-Null
-        $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
-        Start-Sleep -Milliseconds 500
-        if (-not $p.HasExited) {
-          Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
-          $script:GuardInstalled = $true
+        Stop-Guard $Distro $oldGuardDistros "$($st.user)"
+        if (-not (Wait-GuardGone $Distro $oldGuardDistros)) {
+          Note "the Docker Desktop guard did not stop in time; keeping the running guard."
+          $live = @(Get-GuardProcs $Distro $oldGuardDistros) | Select-Object -First 1
+          if ($live) { Set-Prop $st 'guardPid' $live.ProcessId; $script:GuardInstalled = $true }
         } else {
-          $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
-          if ($live) {
-            Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
+          $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
+          if (-not $p.WaitForExit(1000)) {
+            Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
             $script:GuardInstalled = $true
+          } else {
+            $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
+            if ($live) {
+              Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
+              $script:GuardInstalled = $true
+            }
           }
         }
       } | Out-Null
     }
   }
   $gstartup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
-  $oldGuardDistro = if ($st.guardDistro) { "$($st.guardDistro)" } elseif ($st.prevDistro) { "$($st.prevDistro)" } else { '' }
-  if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0) -or (@(Get-GuardProcs $Distro $oldGuardDistro).Count -gt 0))) {
+  $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
+  if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0) -or (@(Get-GuardProcs $Distro $oldGuardDistros).Count -gt 0))) {
     # an earlier install used Docker Desktop and this one does not: remove its guard
     Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
-      Stop-Guard $Distro $oldGuardDistro "$($st.user)"
-      Wait-GuardGone $Distro $oldGuardDistro | Out-Null
+      Stop-Guard $Distro $oldGuardDistros "$($st.user)"
+      if (-not (Wait-GuardGone $Distro $oldGuardDistros)) { Note "the Docker Desktop guard did not stop in time." }
       Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
       Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
       Set-Prop $st 'guardPid' 0; Set-Prop $st 'guardDistro' ''; Set-Prop $st 'prevDistro' ''
     } | Out-Null
-  }
+  } elseif ($script:Mode -ne 'desktop') { Set-Prop $st 'prevDistro' '' }
 }
 
 function Show-Done($st) {
@@ -1279,14 +1286,7 @@ function Remove-Kindi {
   $d = $Distro; if ($st.distro) { $d = $st.distro }
   Write-Host "$AppName for Windows: uninstall" -ForegroundColor White
   $names = @(Get-Distros)
-  $gd = if ($st.guardDistro) { "$($st.guardDistro)" } else { '' }
-  if ($Purge) {
-    Act 'stop the Docker Desktop guard before purging ~/.kindi' {
-      # -Purge deletes ~/.kindi, including the guard's lock file: stop the guard before the lock is unlinked
-      Stop-Guard $d $gd "$($st.user)"
-      Wait-GuardGone $d $gd | Out-Null
-    } | Out-Null
-  }
+  $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
   if ($names -contains $d -and $st.user) {
     $ua = @('--uninstall'); if ($Purge) { $ua += '--purge' }; if ($Yes) { $ua += '--yes' }
     Act "install.sh $($ua -join ' ') in '$d' (removes the Kindi containers and image)" {
@@ -1298,14 +1298,14 @@ function Remove-Kindi {
     $old = [int]$st.keepAlivePid
     if ($old -gt 0) {
       $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
-      if ($pr -and $pr.CommandLine -match [regex]::Escape("-d $d --exec /bin/sleep infinity")) { Stop-Process -Id $old -Force }
+      if ($pr -and $pr.CommandLine -match [regex]::Escape("-d $d --exec /bin/sleep infinity")) { Stop-Process -Id $old -Force -ErrorAction SilentlyContinue }
     }
     Remove-Item -Force -ErrorAction SilentlyContinue $startup
   } | Out-Null
   $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
   Act 'stop and remove the Docker Desktop guard' {
-    Stop-Guard $d $gd "$($st.user)"
-    Wait-GuardGone $d $gd | Out-Null
+    Stop-Guard $d $oldGuardDistros "$($st.user)"
+    if (-not (Wait-GuardGone $d $oldGuardDistros)) { Note "the Docker Desktop guard did not stop in time." }
     Remove-Item -Force -ErrorAction SilentlyContinue $startup
   } | Out-Null
   if ($names -contains $d) {

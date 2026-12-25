@@ -154,14 +154,13 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertIn("function Stop-Guard", text)
         self.assertIn("'^python3[[:space:]]+' + [regex]::Escape($lp) + '$'", text)
+        self.assertIn("if (@(Get-GuardProcs $one).Count -eq 0) { continue }", text)   # no boot of a guardless distro
         self.assertIn("function Wait-GuardGone", text)
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
-        self.assertIn('Stop-Guard $Distro $oldGuardDistro "$($st.user)"', text)   # upgrade and switch away
-        self.assertIn('Stop-Guard $d $gd "$($st.user)"', text)                    # uninstall
-        # -Purge stops the guard before install.sh deletes ~/.kindi (and its lock file); the shortcut is removed
-        # only by the final guard act, after install.sh has run
-        self.assertLess(text.index("Act 'stop the Docker Desktop guard before purging ~/.kindi'"),
-                        text.index('Act "install.sh $($ua -join'))
+        self.assertIn('Stop-Guard $Distro $oldGuardDistros "$($st.user)"', text)   # upgrade and switch away
+        self.assertIn('Stop-Guard $d $oldGuardDistros "$($st.user)"', text)        # uninstall
+        self.assertIn("Stop-Process -Id $old -Force -ErrorAction SilentlyContinue", text)
+        # the guard is stopped and its shortcut removed after install.sh, as before (a failed uninstall keeps it)
         self.assertGreater(text.index("Act 'stop and remove the Docker Desktop guard'"),
                            text.index('Act "install.sh $($ua -join'))
 
@@ -175,13 +174,14 @@ class GuardTest(unittest.TestCase):
         self.assertIn("if ($_.Name -notin @('conhost.exe', 'wsl.exe')) { return $false }", text)
         self.assertIn("$cl -notmatch '--headless'", text)
         self.assertIn("(?:-d|--distribution)", text)
+        self.assertIn(r"--exec\s+python3", text)
         self.assertIn("Get-GuardProcs $d $OldDistro", text)
-        self.assertIn("Get-GuardProcs $Distro $oldGuardDistro", text)
+        self.assertIn("Get-GuardProcs $Distro $oldGuardDistros", text)
         self.assertNotIn("[regex]::Escape('kindi-guard.py')", text)   # guardPid alone is stale after a reboot
-        self.assertIn("function Wait-GuardGone", text)
-        self.assertIn("Get-GuardProcs $Distro $oldGuardDistro", text)
         self.assertIn("Set-Prop $st 'guardDistro' $Distro", text)
         self.assertIn("Set-Prop $st 'prevDistro' $st.distro", text)   # Select-Distro keeps the old distro
+        self.assertIn("@($st.guardDistro, $st.prevDistro)", text)     # both candidates are kept
+        self.assertIn("-not $st.prevDistro", text)                    # the first old distro is not overwritten
 
     def test_install_ps1_only_claims_the_guard_runs_when_it_was_installed(self):
         with open(INSTALL_PS1, encoding="utf-8") as f:
