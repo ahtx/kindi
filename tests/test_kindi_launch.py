@@ -213,7 +213,7 @@ class LaunchTest(unittest.TestCase):
     def test_cli_unknown_agent(self):
         rc, out, err = self.cli(["codex"])
         self.assertEqual(rc, 2)
-        self.assertIn("kindi launch supports claude", err)
+        self.assertIn("kindi launch supports claude and copilot", err)
 
     def test_cli_server_not_answering(self):
         def down(url, key_env=K.KEY_ENV, model=None):
@@ -316,6 +316,58 @@ class CopilotLaunchTest(unittest.TestCase):
             with self.assertRaises(K.ConnectError) as cm:
                 launch.launch("copilot", self.server, 8192, exe="copilot", runner=broken, base_env={})
         self.assertIn("could not start", str(cm.exception))
+
+    # ------------------------------------------------------------------ the command line
+
+    def probe(self, url, key_env=K.KEY_ENV, model=None):
+        s = K.Server(url, self.server.model, self.server.ctx, needs_key=self.server.needs_key,
+                     models=list(self.server.models))
+        if model:
+            s.model = model
+        return s
+
+    def cli(self, argv, runner=None, which=lambda name: r"C:\fake\copilot.exe"):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = launch.main(argv, {}, runner=runner or FakeRunner(), probe=self.probe, which=which,
+                             has_flag=lambda f: True)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_copilot_passes_options_and_agent_args(self):
+        r = FakeRunner()
+        seen = []
+
+        def which(name):
+            seen.append(name)
+            return r"C:\fake\copilot.exe"
+        rc, out, err = self.cli(["copilot", "--model", "M", "--ctx", "4096", "--output", "1024",
+                                 "--url", "http://127.0.0.1:9999", "--", "-p", "hello"], r, which=which)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, ["copilot"])
+        self.assertEqual(len(r.calls), 1)
+        c = r.calls[0]
+        self.assertEqual(c["cmd"][1:], ["-p", "hello"])                    # arguments after --, verbatim
+        self.assertEqual(c["env"]["COPILOT_MODEL"], "M")
+        self.assertEqual(c["env"]["COPILOT_PROVIDER_BASE_URL"], "http://127.0.0.1:9999/v1")
+        self.assertEqual(c["env"]["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"], "3072")   # ctx 4096 - output 1024
+        self.assertEqual(c["env"]["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"], "1024")
+        self.assertNotIn("--settings", c["cmd"])
+        self.assertNotIn("--exclude-dynamic-system-prompt-sections", c["cmd"])
+
+    def test_cli_copilot_default_output_limit(self):
+        r = FakeRunner()
+        self.cli(["copilot", "--ctx", "4096"], r)
+        self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"], "1280")
+        self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"], "2816")
+        r = FakeRunner()
+        self.cli(["copilot"], r)
+        self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"], "8192")
+        self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"], "87808")
+
+    def test_cli_copilot_output_at_least_ctx_is_rejected(self):
+        rc, out, err = self.cli(["copilot", "--output", "96000"])
+        self.assertEqual(rc, 2)
+        self.assertIn("does not fit the context", err)
 
 
 if __name__ == "__main__":
