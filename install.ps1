@@ -811,16 +811,13 @@ def state_of(container):
 
 
 def crash_looping(state):
-    """True when Docker restarts a container that ended with an error (a crash loop). False while the server starts
-    or loads the model, and after a stop (docker stop: exit code 0)."""
+    """True while Docker is restarting the container again and again (a crash loop). With --restart unless-stopped
+    Docker keeps starting a crashing container, so the loop shows as Restarting between attempts. False while the
+    server starts or loads the model, and for a container that exited: a user's docker stop also exits non-zero (the
+    server is PID 1 and has no SIGTERM handler, so Docker kills it with exit code 137)."""
     if not isinstance(state, dict):
         return False
-    if state.get("Restarting"):
-        return True
-    try:
-        return state.get("Status") == "exited" and int(state.get("ExitCode") or 0) != 0
-    except Exception:
-        return False
+    return bool(state.get("Restarting"))
 
 
 def data_mount(container):

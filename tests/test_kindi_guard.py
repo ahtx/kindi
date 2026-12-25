@@ -87,6 +87,7 @@ class GuardTest(unittest.TestCase):
         self.restarting = {"Status": "restarting", "Running": True, "Restarting": True, "ExitCode": 1}
         self.exited = {"Status": "exited", "Running": False, "Restarting": False, "ExitCode": 1}
         self.stopped = {"Status": "exited", "Running": False, "Restarting": False, "ExitCode": 0}
+        self.killed_by_docker_stop = {"Status": "exited", "Running": False, "Restarting": False, "ExitCode": 137}
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -133,11 +134,16 @@ class GuardTest(unittest.TestCase):
 
     def test_crash_looping(self):
         self.assertTrue(self.g.crash_looping(self.restarting))
-        self.assertTrue(self.g.crash_looping(self.exited))
         self.assertFalse(self.g.crash_looping(self.running))    # starting or loading the model
         self.assertFalse(self.g.crash_looping(self.stopped))    # docker stop: not started again
         self.assertFalse(self.g.crash_looping(None))            # Docker Desktop is not running
         self.assertFalse(self.g.crash_looping({}))
+
+    def test_a_container_that_exited_is_not_repaired(self):
+        # a crash loop shows as Restarting while Docker retries it; an exited container is not retried.
+        # docker stop waits for the SIGTERM timeout and kills the server (PID 1, no handler): exit code 137.
+        self.assertFalse(self.g.crash_looping(self.exited))
+        self.assertFalse(self.g.crash_looping(self.killed_by_docker_stop))
 
     # ------------------------------------------------------------------ repair
 
