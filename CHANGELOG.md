@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.2.2 (2026-12-25)
+
+- Fixed: on the CUDA 10.2 image, Kindi stopped at start on NVIDIA cards with compute capability 8.0 or later, such
+  as the RTX 30 and RTX 40 series. The error was CUDA_ERROR_INVALID_PTX (#113). The int8 prompt kernels now load on
+  these cards, and `KINDI_CHUNK_MMA=0` is no longer needed. Thanks to LakerNetman for the report.
+- Fixed: on the CUDA 10.2 image (Python 3.6), prompts failed with HTTP 500 when they started with the same 4 KB as an
+  earlier prompt. Agent sessions and repeated long prompts hit it (#123). Thanks to Immac for the report and to
+  dareljohnson for the fix and its tests (#125). Each release is now checked on Python 3.6.
+- Fixed: on Python 3.6, Kindi could not read the timestamps of saved chat sessions.
+- Fixed: Qwen4-35B-A3B on NVIDIA cards: the check of drafts of 6 to 8 tokens used wrong values in the K-quant layers.
+- Fixed: Qwen4-35B-A3B on NVIDIA cards: a draft window that changed size could stop the request with "window pass:
+  layer 1 failed or timed out".
+- Fixed: Qwen3.8-Flash-Next: `/v1/tokenize` counted 0 tokens, and the context check before a stream did not see the
+  prompt.
+- Fixed: on Windows without WSL, the disk speed test of the expert tier reported a speed for reads that did not run.
+  The tier placement used that speed.
+- Fixed: a dry run (`dry_run`), `/v1/messages/count_tokens` and `/v1/tokenize` returned 0 tokens with HTTP 200 when
+  the prompt count failed with an internal error. They now return HTTP 500 with the error.
+
 ## 1.2.1 (2026-12-20)
 
 - Fixed: AMD (HIP) kernels failed to compile in 1.2.0. On Radeon cards, `kindi verify` stopped and the installer

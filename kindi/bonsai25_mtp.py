@@ -64,7 +64,10 @@ def convert(source, destination):
         np.savez(path, **out)
         os.replace(path, dest)
     finally:
-        Path(path).unlink(missing_ok=True)
+        try:                                    # (Python 3.6 has no unlink(missing_ok=))
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
 
 
 if __name__ == "__main__":
