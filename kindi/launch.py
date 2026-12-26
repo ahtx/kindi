@@ -133,6 +133,13 @@ def user_settings_notes(agent, env):
         if ue.get("ANTHROPIC_API_KEY"):
             notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
                          "want that)" % path)
+        if ue.get("ANTHROPIC_AUTH_TOKEN"):
+            notes.append("%s sets env.ANTHROPIC_AUTH_TOKEN; Claude Code sends it to Kindi too (remove it if you do not "
+                         "want that)" % path)
+        for k in CLAUDE_PROVIDER_SWITCHES:
+            if ue.get(k):
+                notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
+                             "Kindi)" % (path, k))
     if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
         notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
     return notes

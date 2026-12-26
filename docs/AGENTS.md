@@ -121,9 +121,10 @@ for Kindi's prompt cache:
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
   (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
-  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys, an `env.ANTHROPIC_API_KEY` or an
-  `apiKeyHelper`, the command prints a note; it never edits the file. Only `claude` is supported; the other agents
-  take their settings from files, so use `kindi connect` for them.
+  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys, an `env.ANTHROPIC_API_KEY` or
+  `env.ANTHROPIC_AUTH_TOKEN`, a `CLAUDE_CODE_USE_*` provider switch, or an `apiKeyHelper`, the command prints a note;
+  it never edits the file. Only `claude` is supported; the other agents take their settings from files, so use
+  `kindi connect` for them.
 
 ## What to set in any client
 
