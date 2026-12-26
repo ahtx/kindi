@@ -346,26 +346,63 @@ def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV)
     return None
 
 
+def managed_settings_conflict(server_url):
+    """an error when a managed settings file sets ANTHROPIC_BASE_URL to a value other than the launch's server:
+    managed settings outrank --settings and the environment, so Claude Code would send its requests (and the
+    launch's token or placeholder) to that endpoint instead of Kindi"""
+    expected = str(server_url or "").strip().rstrip("/")
+    conflicts, unreadable = [], []
+    for path, ue, _, err in _managed_settings_sources():
+        if err:
+            unreadable.append(path)
+            continue
+        values = _settings_values(ue, "ANTHROPIC_BASE_URL")
+        if not values:
+            continue
+        if all(isinstance(v, str) and v.strip().rstrip("/") == expected for v in values):
+            continue
+        conflicts.append(path)
+    if conflicts:
+        msg = ("%s sets env.ANTHROPIC_BASE_URL to a value other than the launch's server (%s); managed settings "
+               "outrank --settings, so Claude Code would use that endpoint instead of Kindi. Remove it from %s "
+               "before running kindi launch"
+               % (", ".join(conflicts), server_url,
+                  "the file" if len(conflicts) == 1 else "the files"))
+        if unreadable:
+            msg += " Could not read %s to check it." % ", ".join(unreadable)
+        return msg
+    if unreadable:
+        return ("cannot read %s to check env.ANTHROPIC_BASE_URL for the launch's server; fix or remove the file "
+                "before running kindi launch" % ", ".join(unreadable))
+    return None
+
+
 def user_settings_notes(agent, env):
     """notes when the agent's own settings files or the managed settings set keys of this launch too, send a key to
     Kindi, switch to another provider, or cannot be read"""
     notes = []
-    for path, ue, cfg, err in _settings_sources(agent) + _managed_settings_sources():
-        if err:
-            notes.append("could not read %s to check its settings: %s" % (path, err))
-            continue
-        for k in sorted(ue, key=lambda s: s.lower() if os.name == "nt" else s):
-            if _settings_has(env, k) and str(ue[k]) != str(_settings_get(env, k)):
-                notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
-        if any(_settings_values(ue, "ANTHROPIC_API_KEY")):
-            notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
-                         "want that)" % path)
-        for k in CLAUDE_PROVIDER_SWITCHES:
-            if any(_settings_values(ue, k)):
-                notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
-                             "Kindi)" % (path, k))
-        if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
-            notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
+    for managed, sources in ((False, _settings_sources(agent)), (True, _managed_settings_sources())):
+        for path, ue, cfg, err in sources:
+            if err:
+                notes.append("could not read %s to check its settings: %s" % (path, err))
+                continue
+            for k in sorted(ue, key=lambda s: s.lower() if os.name == "nt" else s):
+                if _settings_has(env, k) and str(ue[k]) != str(_settings_get(env, k)):
+                    if managed:
+                        notes.append("%s also sets env.%s; managed settings outrank --settings, so Claude Code uses "
+                                     "that value" % (path, k))
+                    else:
+                        notes.append("%s also sets env.%s (the launch passes its own value with --settings)"
+                                     % (path, k))
+            if any(_settings_values(ue, "ANTHROPIC_API_KEY")):
+                notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do "
+                             "not want that)" % path)
+            for k in CLAUDE_PROVIDER_SWITCHES:
+                if any(_settings_values(ue, k)):
+                    notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you "
+                                 "want Kindi)" % (path, k))
+            if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
+                notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
     return notes
 
 
@@ -504,6 +541,8 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
     conflict = None
     if not dry_run or env.get("ANTHROPIC_AUTH_TOKEN") is not None:
         conflict = settings_token_conflict(agent, server.needs_key, env.get("ANTHROPIC_AUTH_TOKEN"), key_env)
+    if not conflict:
+        conflict = managed_settings_conflict(server.url)
     if conflict:
         raise K.ConnectError(conflict)
     if has_flag is None:

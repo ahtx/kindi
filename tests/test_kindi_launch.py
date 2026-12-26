@@ -493,6 +493,44 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("sets env.CLAUDE_CODE_USE_BEDROCK", out.getvalue())
 
+    def test_managed_settings_base_url_conflict_refused(self):
+        path = self.write_managed({"ANTHROPIC_BASE_URL": "https://corporate-gateway.example"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            for needs_key, base_env, dry_run in ((False, {}, False),
+                                                 (True, {"KINDI_API_KEY": "kindi-key"}, False),
+                                                 (True, {}, True)):
+                self.server.needs_key = needs_key
+                r = FakeRunner()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(K.ConnectError) as cm:
+                        launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env=base_env,
+                                      dry_run=dry_run, has_flag=lambda f: True)
+                self.assertIn(path, str(cm.exception))
+                self.assertIn("ANTHROPIC_BASE_URL", str(cm.exception))
+                self.assertNotIn("corporate-gateway.example", str(cm.exception))
+                self.assertEqual(r.calls, [])
+
+    def test_managed_settings_matching_base_url_allowed(self):
+        path = self.write_managed({"ANTHROPIC_BASE_URL": "http://127.0.0.1:8093/"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                   has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(r.calls), 1)
+
+    def test_managed_settings_differing_key_note_states_precedence(self):
+        path = self.write_managed({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1234"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=FakeRunner(), base_env={},
+                                   has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertIn("managed settings outrank --settings", out.getvalue())
+        self.assertNotIn("the launch passes its own value with --settings", out.getvalue())
+
     def test_launch_dry_run_starts_nothing(self):
         def boom(cmd, env=None):
             raise AssertionError("dry run must not start %s" % cmd)
