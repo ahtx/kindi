@@ -7,7 +7,7 @@ Docker, checks the GPU, and runs the normal Kindi installer inside. Then Windows
 
 On Windows with an NVIDIA card, you can also use the native Kindi package without WSL. Download
 `kindi-VERSION-windows-x64.zip` from the [latest release](https://github.com/ahtx/kindi/releases/latest) (for Kindi
-1.3.1: `kindi-1.3.1-windows-x64.zip`). Extract it and run `Install Kindi.cmd` inside the extracted folder.
+1.3.2: `kindi-1.3.2-windows-x64.zip`). Extract it and run `Install Kindi.cmd` inside the extracted folder.
 See [the native Windows requirements](INSTALL.md#native-windows-without-wsl) for model support.
 
 ## Install
@@ -133,6 +133,28 @@ distribution that the installer did not make (`-Distro`) is never deleted: only 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Kindi\install.ps1" -Uninstall
 ```
+
+## Checks, logs, reset and uninstall (native Kindi)
+
+These commands work in the native package (`kindi.exe`) and in a Linux or WSL2 install:
+
+| Command | What it does |
+|---|---|
+| `kindi check` | The first-run checks: the Kindi folders can be written, the free disk space, the NVIDIA driver and its CUDA version, the Visual C++ runtime, and the runtime libraries (numpy, CuPy). The setup runs it once after the install. `--json` gives the same rows for programs |
+| `kindi logs` | Shows the log folder, the newest files and the last error. `--open` opens the folder, `--tail N` shows the last lines of the newest file, `--path` prints the folder only |
+| `kindi reset` | Deletes the caches (GPU kernels, CPU libraries), the saved prompt openings and turns, and the downloaded runtimes, such as cuBLAS. It lists each folder with its size and asks first. The models, chat sessions, logs and `kindi.conf` stay, unless you add `--models`, `--sessions`, `--logs` or `--config`. `--dry-run` only lists. If a Kindi server answers on the configured port, it stops and tells you to stop the server first |
+| `kindi uninstall` | Removes the installed native package, the same as Settings > Apps > Kindi > Uninstall. It stops Kindi Monitor and the Kindi programs that run from the install folder first. The models and settings stay unless you add `--purge` |
+
+All Kindi programs write their logs to one folder: `%LOCALAPPDATA%\Kindi\logs` on Windows, and `~/.kindi/logs` on
+Linux. `KINDI_LOG_DIR` sets another folder. The folder holds these files:
+
+- `kindi-DATE.log`: each error that stopped a `kindi` command, with the time, the version and the command line;
+- `crash-*.log`: the stack of a native crash (send this file with a bug report);
+- `serve-PORT.log`: the output of a server that Kindi Monitor started;
+- `monitor.log`: Kindi Monitor's actions;
+- `setup.log`: the install and uninstall.
+
+Kindi deletes its own `kindi-*` and `crash-*` files after 30 days. `KINDI_ERROR_LOG=0` turns the error log off.
 
 ## Problems
 

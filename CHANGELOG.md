@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.2 (2026-12-26)
+
+- New: `kindi check`, `kindi logs`, `kindi reset` and `kindi uninstall`; one log folder for every Kindi program.
+- Fixed: the Windows package did not include msvcp140.dll, so CuPy did not load on a PC without the Visual C++
+  redistributable.
+
 ## 1.3.1 (2026-12-26)
 
 - The installer's list now shows Qwen4-35B-A3B-TableFree on NVIDIA cards with 4 GB or more (compute capability 5.0
