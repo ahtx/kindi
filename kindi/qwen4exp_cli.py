@@ -163,6 +163,20 @@ def verify_ctx(rows, default=8192):
     return 0 if need <= default else (need + 1023) // 1024 * 1024
 
 
+def rows_within(rows, ctx, log=print):
+    """the reference rows whose prompt fits a context of ctx positions. The engine's context can be
+    smaller than verify_ctx asked for: KINDI_QXG_LMAX in the environment wins (the installer runs the gate with the
+    service's settings, 8,192 on a card with less than 11,000 MiB free), and the context fit lowers it on a small
+    card. A longer row ran past the caches the expert plan kept room for: a Quadro M4000 8 GB ran out of card memory
+    in the 32,768-token row (#138). Such a row is left out with a note; the service never reads a prompt that long."""
+    keep = [r for r in rows if len(r["ids"]) <= ctx]
+    for r in rows:
+        if len(r["ids"]) > ctx:
+            log("the %d-token row is left out: the engine's context here is %d positions (KINDI_QXG_LMAX; the server "
+                "takes prompts up to that length)" % (len(r["ids"]), ctx))
+    return keep
+
+
 def verify(cfg, man, log=print):
     rp = reference(man.get("model_id") or MODEL_ID)
     check_shards(man)
@@ -196,7 +210,9 @@ def verify(cfg, man, log=print):
         needed = max(len(row["ids"]) + len(row["gen"]) for row in rows)
         model = CPUDecode(man["model_path"], ctx=max(int(cfg["ctx"]), needed), log=log).model
     else:
-        model = Engine(man["model_path"], ctx=verify_ctx(rows), log=log).gm
+        eng = Engine(man["model_path"], ctx=verify_ctx(rows), log=log)
+        model = eng.gm
+        rows = rows_within(rows, eng.ctx, log=log)
     from .verify import witness_rows
     s = gate(model, rows, log=log, witness=witness_rows(rp))
     log("%s: %d of %d tokens the reference's top-1, %d misses at near-ties (%.0f s)" % (

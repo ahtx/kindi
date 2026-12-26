@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.4 (2026-12-26)
+
+- Fixed: on a card with less than 11 GB free, such as a Quadro M4000 8 GB, installing Qwen4-35B-A3B or
+  Qwen4-35B-A3B-TableFree stopped with "CUDA out of memory" during `kindi verify` (#138). The installer sets the
+  service's context to 8,192 tokens on such a card, and the check still read its 32,768-token reference prompt.
+  `kindi verify` now leaves out reference prompts longer than the engine's context and says so.
+- Fixed: on Linux, loading Qwen4-35B-A3B or Qwen4-35B-A3B-TableFree with page-locked experts (`KINDI_QXG_PIN=1`)
+  could be stopped by systemd-oomd right after another program freed its memory. The copy of the experts now runs in
+  256 MB slices, waits while memory pressure is high, and uses huge pages only where the kernel does not compact
+  memory synchronously. On an RTX 3090 with 60 GB of RAM, the load that was stopped now finishes, with memory pressure
+  at about 1% (it was 82-97%), and read and write speeds stay within 1%. When free RAM is too short to page-lock the
+  experts, the server uses staging copies instead and says so in its log; `KINDI_QXG_PIN_COPY=force` locks them anyway.
+
 ## 1.3.3 (2026-12-26)
 
 - Fixed: exact mode (`KINDI_FAST=0`) on the CPU engine now gives the same output as reading the prompt one token at a

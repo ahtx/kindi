@@ -632,6 +632,49 @@ class _AnonCopy(__import__("mmap").mmap):
     """the anonymous mapping that holds the routed experts' copy (K0, Model._pin_copy)"""
 
 
+def _meminfo(key):
+    """/proc/meminfo's KEY in bytes, or None (not Linux)"""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith(key + ":"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _mem_available():
+    return _meminfo("MemAvailable")
+
+
+def _mem_total():
+    return _meminfo("MemTotal")
+
+
+def _mem_pressure():
+    """the host's memory pressure, "some" avg10 of /proc/pressure/memory (percent), or None"""
+    try:
+        with open("/proc/pressure/memory") as f:
+            for line in f:
+                if line.startswith("some"):
+                    return float(line.split("avg10=")[1].split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _thp_sync_defrag():
+    """True when a MADV_HUGEPAGE fault compacts memory synchronously (THP defrag "always" or "madvise")"""
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/defrag") as f:
+            v = f.read()
+    except OSError:
+        return False
+    sel = v[v.find("[") + 1:v.find("]")] if "[" in v else v.strip()
+    return sel in ("always", "madvise")
+
+
 def pin_flags(mm):
     """cuMemHostRegister flags for expert pages in mm: mapped into the card's address space (0x02), and read-only
     (0x08) for the model file's read-only mapping. The writable anonymous copy (K0, Model._pin_copy) is registered
@@ -1762,6 +1805,15 @@ class Model(object):
         for n in names:
             offs[n] = total
             total += (sizes[n] + page - 1) // page * page
+        avail = _mem_available()
+        margin = max(4 << 30, int(0.1 * (_mem_total() or 0)))
+        if avail is not None and avail < total + margin and os.environ.get("KINDI_QXG_PIN_COPY", "1") != "force":
+            # (1.3.4) the copy would leave less than the margin: the anonymous memory and then its lock would push
+            # the host into reclaim (systemd-oomd kills on memory pressure); staging copies instead
+            self.log("not enough free RAM to page-lock the experts (%.1f GB needed, %.1f GB available, %.1f GB kept "
+                     "free): staging copies instead, slower expert swaps; KINDI_QXG_PIN_COPY=force locks them anyway"
+                     % (total / 1e9, avail / 1e9, margin / 1e9))
+            return 0
         t0 = time.time()
         try:
             # private anonymous memory (a plain mmap(-1) is MAP_SHARED: shmem pages), locked without READ_ONLY
@@ -1773,19 +1825,43 @@ class Model(object):
         except (OSError, ValueError, OverflowError) as e:
             self.log("KINDI_QXG_PIN_COPY: no anonymous mapping of %.1f GB (%s)" % (total / 1e9, e))
             return 0
-        if hasattr(anon, "madvise") and hasattr(mmap, "MADV_HUGEPAGE"):
-            try:
-                anon.madvise(mmap.MADV_HUGEPAGE)
-            except OSError:
-                pass
+        # (1.3.4) transparent huge pages only where a huge-page fault does not compact memory synchronously: with
+        # THP defrag "always" or "madvise", every 2 MB fault of the 12.6 GB copy may stall in direct compaction, and
+        # those stalls are memory pressure (reality 12-26: 4 systemd-oomd kills of the first load after Muse Glimmer
+        # stopped, pressure 82-94% for 20 s with little page scanning, compact_stall 0.8 M / compact_fail 0.7 M).
+        # KINDI_QXG_PIN_COPY_THP=1 asks for them anyway, 0 never
+        thp = os.environ.get("KINDI_QXG_PIN_COPY_THP", "auto")
+        if thp == "1" or (thp != "0" and not _thp_sync_defrag()):
+            if hasattr(anon, "madvise") and hasattr(mmap, "MADV_HUGEPAGE"):
+                try:
+                    anon.madvise(mmap.MADV_HUGEPAGE)
+                except OSError:
+                    pass
         dst = np.frombuffer(anon, np.uint8)
 
-        def copy(n):                                      # (numpy copies release the GIL: 8 threads)
+        def copy(job):                                    # (numpy copies release the GIL: 4 threads)
+            n, lo, hi = job
             mm, base, ne, ty = m.w.t[n]
-            dst[offs[n]:offs[n] + sizes[n]] = np.frombuffer(mm, np.uint8, sizes[n], base)
+            dst[offs[n] + lo:offs[n] + hi] = np.frombuffer(mm, np.uint8, hi - lo, base + lo)
 
-        with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as ex:
-            list(ex.map(copy, names))
+        # (1.3.4) paced: slices of 256 MB in groups of 4; before each group, while the host's memory pressure (some
+        # avg10, /proc/pressure/memory) is above KINDI_QXG_PIN_COPY_PSI (default 10%), wait (at most 120 s in all)
+        sl = 256 << 20
+        jobs = [(n, lo, min(sizes[n], lo + sl)) for n in names for lo in range(0, sizes[n], sl)]
+        psi_max = float(os.environ.get("KINDI_QXG_PIN_COPY_PSI", "10") or 0)
+        waited = 0.0
+        nt = max(1, min(4, os.cpu_count() or 1))
+        with ThreadPoolExecutor(nt) as ex:
+            for i in range(0, len(jobs), nt):
+                while psi_max > 0 and waited < 120:
+                    p = _mem_pressure()
+                    if p is None or p <= psi_max:
+                        break
+                    time.sleep(0.25)
+                    waited += 0.25
+                list(ex.map(copy, jobs[i:i + nt]))
+        if waited:
+            self.log("KINDI_QXG_PIN_COPY: paced, %.1f s of waits for memory pressure above %g%%" % (waited, psi_max))
         old = {n: m.w.t[n] for n in names}
         for n in names:
             mm, base, ne, ty = old[n]
