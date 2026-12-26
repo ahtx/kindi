@@ -193,9 +193,10 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertIn('Act "remove the WSL keep-alive (Docker Engine is not used)"', text)
         self.assertIn("  if ($script:Mode -eq 'desktop') {", text)
-        self.assertNotIn("} elseif ($script:Mode -eq 'desktop') {", text)
-        self.assertIn('Get-HiddenHelper "-d $Distro --exec /bin/sleep infinity"', text)
-        self.assertIn('Stop-HiddenHelper "-d $Distro --exec /bin/sleep infinity"', text)
+        self.assertNotIn("elseif ($script:Mode -eq 'desktop')", text)
+        # the removal condition: either the Startup item or a running keep-alive (not the Startup item alone)
+        self.assertIn('if ((Test-Path $kstartup) -or @(Get-HiddenHelper "-d $Distro --exec /bin/sleep infinity").Count) {', text)
+        self.assertIn('Stop-HiddenHelper "-d $Distro --exec /bin/sleep infinity" | Out-Null', text)
         self.assertLess(text.index('Act "remove the WSL keep-alive (Docker Engine is not used)"'),
                         text.index("  if ($script:Mode -eq 'desktop') {"))
 

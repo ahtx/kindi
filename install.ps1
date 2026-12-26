@@ -200,11 +200,11 @@ function Get-GuardProcs([string]$d, [string[]]$OldDistro = @()) {
   })
 }
 function Stop-Guard([string]$d, [string[]]$OldDistro = @(), [string]$User = '') {
-  # Stop the guard in each distribution that has guard processes first: pkill matches only a full command line
-  # that is 'python3 <exact guard script path>' (anchored ^...$, as the recorded user, or root when none is
-  # known), so it matches neither an editor, a shell that mentions the file, nor pkill itself; it ends python3
-  # and its wsl.exe child. An old distribution without a guard is not started. Then stop the Windows launcher
-  # tree: stopping conhost.exe alone leaves wsl.exe and python3 running.
+  # Stop the guard in the current distribution, and in any old distribution that still has guard processes:
+  # pkill matches only a full command line that is 'python3 <exact guard script path>' (anchored ^...$, as the
+  # recorded user, or root when none is known), so it matches neither an editor, a shell that mentions the file,
+  # nor pkill itself; it ends python3. An old distribution without a guard is not started. Then stop the Windows
+  # launcher tree: stopping conhost.exe alone leaves wsl.exe and python3 running.
   $cands = @(@($d) + @($OldDistro) | Where-Object { $_ } | Select-Object -Unique)
   foreach ($one in $cands) {
     # always pkill in the current distribution (an orphaned Linux guard has no Windows process to find); an old
