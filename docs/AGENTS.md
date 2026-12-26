@@ -215,30 +215,22 @@ tokens with the previous one and resumed from a Kindi checkpoint at 2,048 tokens
 
 ## Running `kindi launch` beside a container or in WSL
 
-Run `kindi launch` on the computer (or WSL distro) where the agent runs: Claude Code and Copilot CLI keep their
-settings and stored sessions in that system's home folder (`~/.claude`, `~/.copilot`), and the launcher must start
-the agent there. With Kindi in a container or WSL, the launcher still only talks HTTP to the server (`--url` chooses
-a server elsewhere; the default is `127.0.0.1:8093`).
+Run `kindi launch` where the agent runs: Claude Code and Copilot CLI keep their settings and sessions in that
+system's home folder (`~/.claude`, `~/.copilot`). The launcher only talks HTTP to the server (`--url` chooses a
+server elsewhere; the default is `127.0.0.1:8093`).
 
-- **Where the installer keeps the source.** `install.sh` (also used by `install.ps1` inside its `Kindi` WSL distro)
-  unpacks each release's source into `~/.kindi/src-<version>` in the Linux system where Kindi is installed. On a
-  Windows install that is the **`Kindi` WSL distro** (for example `/home/<user>/.kindi/src-1.2.2`), not `C:` and
-  not your default WSL distro; the container mounts that folder as `/data`. No new directory is created for
-  `launch`: a release that includes `kindi launch` puts `kindi/launch.py` and `bin/kindi` in that same source
-  folder.
-- **Getting the `kindi` command.** The installers do not yet put a `kindi` wrapper on `PATH` or copy the source to
-  the Windows side. From the source folder run `python3 -m kindi launch ...` (or set `PYTHONPATH` to the folder and
-  run it from elsewhere), or use its `bin/kindi` wrapper (`bin\kindi.cmd` on Windows) by putting `bin/` on `PATH`,
-  symlinking `bin/kindi` into `~/.local/bin/kindi`, or setting `KINDI_SRC` to the source folder. For a Windows-side
-  agent, copy or clone the source to Windows and run `bin\kindi.cmd` from there; for an agent in another WSL distro,
-  copy or extract the source into that distro (for example `/home/<user>/kindi-src`) and link `bin/kindi` into
-  `~/.local/bin` (make sure `~/.local/bin` comes before the Windows drive paths in WSL on `PATH`).
-- **WSL line endings and wrapper paths.** A Windows checkout opened from WSL has CRLF line endings, so
-  `bin/kindi` cannot run from there; use a Linux checkout/clone (or `git archive`), or run `python3 -m kindi` from
-  the Windows drive in WSL (Python accepts CRLF). Do not run the Windows Git Bash wrapper (`~/.local/bin/kindi`
-  calling `/c/...`) in WSL: `/c` is a Git Bash path, not a WSL path.
-- **Node for npm Copilot installs.** On every OS the npm `copilot` entry is a Node script, so `node` must be on
-  `PATH`; the install-script and Homebrew builds are native binaries.
+- **Source folder.** `install.sh` (and `install.ps1` in its `Kindi` WSL distro) unpacks the release into
+  `~/.kindi/src-<version>` in the Linux system where Kindi is installed; on Windows that is the `Kindi` WSL distro
+  (the container mounts it as `/data`).
+- **The `kindi` command.** The installers do not put a wrapper on `PATH` yet. From the source folder run
+  `python3 -m kindi launch ...`, or put `bin/` on `PATH`, symlink `bin/kindi` into `~/.local/bin`, or set `KINDI_SRC`
+  to the source folder. In another WSL distro, use a Linux copy of the source and link `bin/kindi` into
+  `~/.local/bin` (before any Windows drive paths on `PATH`). On Windows, copy the source to Windows and run
+  `bin\kindi.cmd`.
+- **Line endings and wrapper paths.** A Windows checkout opened from WSL has CRLF line endings, so `bin/kindi`
+  cannot run from there: use a Linux clone, or run `python3 -m kindi` from the Windows drive (Python accepts CRLF).
+  Do not run the Windows Git Bash wrapper in WSL (`/c/...` is a Git Bash path, not a WSL path).
+- **Node for npm Copilot installs.** `node` must be on `PATH`; the install-script and Homebrew builds are native.
 
 ## What to set in any client
 
