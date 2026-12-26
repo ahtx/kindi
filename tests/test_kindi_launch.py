@@ -411,6 +411,88 @@ class LaunchTest(unittest.TestCase):
                                   has_flag=lambda f: True)
         self.assertIn("could not create the temporary settings file", str(cm.exception))
 
+    @unittest.skipUnless(os.name == "nt", "Windows .cmd shim")
+    def test_launch_refuses_windows_cmd_shim(self):
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("claude", self.server, 8192, exe=r"C:\fake\claude.cmd", runner=r,
+                              has_flag=lambda f: True)
+        self.assertIn("claude.exe", str(cm.exception))
+        self.assertEqual(r.calls, [])
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = launch.launch("claude", self.server, 8192, exe=r"C:\fake\claude.cmd", runner=r, dry_run=True,
+                               has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls, [])
+
+    def test_claude_help_probe_uses_sanitized_env(self):
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append((cmd, kwargs.get("env")))
+            return types.SimpleNamespace(stdout="--exclude-dynamic-system-prompt-sections")
+
+        old = object()
+        with mock.patch.object(launch.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(launch.subprocess, "Popen",
+                                  return_value=types.SimpleNamespace(wait=lambda: 0)), \
+                mock.patch.object(launch.signal, "getsignal", return_value=old), \
+                mock.patch.object(launch.signal, "signal", return_value=old):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude",
+                                   base_env={"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x",
+                                             "ANTHROPIC_AUTH_TOKEN": "personal", "CLAUDE_CODE_USE_BEDROCK": "1"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen[0][0], ["claude", "--help"])
+        env = seen[0][1]
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "kindi")
+        self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", env)
+
+    def write_managed(self, env_dict):
+        path = os.path.join(self.tmp, "managed-settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"env": env_dict}, f)
+        return path
+
+    def test_managed_settings_token_conflict_refused(self):
+        path = self.write_managed({"ANTHROPIC_AUTH_TOKEN": "managed-token"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
+            self.assertIn(path, str(cm.exception))
+            self.assertNotIn("managed-token", str(cm.exception))
+            self.assertEqual(r.calls, [])
+            self.server.needs_key = True
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError):
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                                  base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+            self.assertEqual(r.calls, [])
+
+    def test_managed_settings_placeholder_allowed(self):
+        path = self.write_managed({"ANTHROPIC_AUTH_TOKEN": "kindi"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+
+    def test_managed_settings_provider_switch_noted(self):
+        path = self.write_managed({"CLAUDE_CODE_USE_BEDROCK": "1"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=FakeRunner(),
+                                   has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertIn("sets env.CLAUDE_CODE_USE_BEDROCK", out.getvalue())
+
     def test_launch_dry_run_starts_nothing(self):
         def boom(cmd, env=None):
             raise AssertionError("dry run must not start %s" % cmd)
@@ -673,6 +755,13 @@ class LaunchTest(unittest.TestCase):
         rc, out, err = self.cli(["claude"], which=lambda name: None)
         self.assertEqual(rc, 2)
         self.assertIn("not on PATH", err)
+
+    def test_cli_dry_run_without_claude_installed(self):
+        r = FakeRunner()
+        rc, out, err = self.cli(["claude", "--dry-run"], r, which=lambda name: None)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("claude --settings <temporary settings file>", out)
+        self.assertEqual(r.calls, [])
 
     # ------------------------------------------------------------------ the wrappers
 
@@ -1356,6 +1445,13 @@ class CopilotLaunchTest(unittest.TestCase):
         rc, out, err = self.cli(["copilot"], which=lambda name: None)
         self.assertEqual(rc, 2)
         self.assertIn("copilot (GitHub Copilot CLI) is not on PATH", err)
+
+    def test_cli_copilot_dry_run_without_copilot_installed(self):
+        r = FakeRunner()
+        rc, out, err = self.cli(["copilot", "--dry-run"], r, which=lambda name: None)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("command: copilot", out)
+        self.assertEqual(r.calls, [])
 
     def test_cli_copilot_lean_is_rejected(self):
         r = FakeRunner()

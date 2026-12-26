@@ -88,7 +88,8 @@ the Kindi source folder (`~/.kindi/src-VERSION`), or use the wrapper `bin/kindi`
 other commands and set `KINDI_SRC` to the source folder. The wrappers and the module need only the Python standard
 library. On Windows, use the native Claude Code installer (`claude.exe`): an npm install gives `claude.cmd`, and
 Windows starts a `.cmd` file through `cmd.exe`, which can interpret characters such as `&`, `%` or `>` in arguments
-after `--`.
+after `--`. `kindi launch claude` therefore refuses a `.cmd` or `.bat` Claude Code for a real launch (and never runs
+it for the `--help` check); `--dry-run` still prints the command.
 On WSL installs the source folder is inside the `Kindi` WSL distro, not on Windows: see
 [Running `kindi launch` beside a container or in WSL](#running-kindi-launch-beside-a-container-or-in-wsl) below.
 
@@ -125,7 +126,7 @@ for Kindi's prompt cache:
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect` (`--ctx` at least 2 tokens, `--output` at
   least 1); arguments after `--` go to Claude Code (`--continue`, `--resume`, `-p ...`; `--settings` and
   `--managed-settings` are not allowed there because the launch manages settings); `--dry-run` prints the settings
-  and the command without starting Claude Code
+  and the command without starting Claude Code, and works even when `claude` is not on `PATH`
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
   the command prints a note. Claude Code's settings precedence is `--settings` (the launch's temporary file) over
   the current directory's `.claude/settings.json` and `.claude/settings.local.json`, `~/.claude/settings.json` and the
@@ -134,9 +135,14 @@ for Kindi's prompt cache:
   is not sent to Kindi. For a server with a key the temporary file carries no key (it comes from
   `KINDI_API_KEY`/`--key-env` in the environment); if the user settings or the current directory's project/local
   settings set `ANTHROPIC_AUTH_TOKEN` to a different value (or to an empty or non-string value), or cannot be read,
-  the command stops with an error instead of sending it to Kindi. Other differing settings keys, an
+  the command stops with an error instead of sending it to Kindi. The `claude --help` check runs with the same
+  cleaned environment. Machine-wide managed settings (`CLAUDE_CODE_MANAGED_SETTINGS_PATH` when set, otherwise
+  `%ProgramData%\ClaudeCode\managed-settings.json` on Windows, `/Library/Application Support/ClaudeCode/managed-settings.json`
+  on macOS or `/etc/claude-code/managed-settings.json` on Linux) outrank `--settings`; if they set
+  `ANTHROPIC_AUTH_TOKEN` to a value other than the launch's (the placeholder `kindi` or the server key), or cannot be
+  read, the command stops for both keyless and keyed servers. Other differing settings keys, an
   `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the files are never edited.
-  Machine-wide managed settings are not inspected. Only `claude` and `copilot` are supported; the other agents take
+  Only `claude` and `copilot` are supported; the other agents take
   their settings from files, so use `kindi connect` for them (see the next section for Copilot).
 
 ## Run GitHub Copilot CLI without changing its settings: kindi launch copilot
@@ -156,7 +162,8 @@ kindi launch copilot -- --continue         # resume the most recent conversation
 kindi launch copilot -- --resume           # pick a stored session (or: -- --resume SESSION_ID)
 ```
 
-Run it on the computer where GitHub Copilot CLI runs (`copilot` must be on `PATH`). On Windows the WinGet install
+Run it on the computer where GitHub Copilot CLI runs (a real launch needs `copilot` on `PATH`; `--dry-run` works
+without it). On Windows the WinGet install
 puts `copilot.exe` in `%LOCALAPPDATA%\Microsoft\WinGet\Links`; add that folder to `PATH` (or use the install script
 or `npm install -g @github/copilot`) if `kindi launch copilot` says it is not on `PATH`. On Linux and macOS install
 it with the install script (`curl -fsSL https://gh.io/copilot-install | bash`; `$HOME/.local/bin` for a non-root
