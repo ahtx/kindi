@@ -453,7 +453,7 @@ PREV=""
 [ -f "$STATE" ] && PREV=$(cat "$STATE") && info "found an earlier install (${STATE}): this run upgrades or repairs it"
 
 # ------------------------------------------------------------------------------------------------ 1. machine
-step "Check the machine" "Kindi runs on 64-bit Linux: on an NVIDIA GPU from the Quadro K420 (Kepler) up, on an AMD RDNA2, RDNA3 or RDNA 3.5 GPU, or on the CPU."
+step "Check the machine" "Kindi runs on 64-bit Linux: on an NVIDIA GPU from the Quadro K420 (Kepler) up, on an AMD RDNA2, RDNA3, RDNA 3.5, RDNA4 or gfx906 (Vega 20) GPU, or on the CPU."
 [ "$(uname -s)" = Linux ] || die "Kindi needs Linux (found $(uname -s))"
 [ "$(uname -m)" = x86_64 ] || die "Kindi needs an x86-64 CPU (found $(uname -m))"
 OS_ID=$(. /etc/os-release 2>/dev/null && echo "${ID:-unknown}") || OS_ID=unknown
@@ -600,9 +600,10 @@ for p in /sys/class/kfd/kfd/topology/nodes/*/properties; do
   [ "$gfx" = gfx1030 ] && name="${name:-Radeon RX 6800/6900, PRO W6800 (Navi 21)}"
   [ "$gfx" = gfx1201 ] && name="${name:-Radeon AI PRO R9700 / RX 9070 (Navi 48)}"
   [ "$gfx" = gfx1200 ] && name="${name:-Radeon RX 9060 (Navi 44)}"
+  [ "$gfx" = gfx906 ] && name="${name:-Radeon VII / Radeon Pro VII / MI50 (Vega 20)}"
   case "$gfx" in
-    gfx103[0-6]|gfx110[0-3]|gfx115[0-2]|gfx120[01]) ;;
-    *) warn "AMD GPU ${bus} (${name:-$gfx}, ${gfx}): Kindi supports AMD RDNA2 (gfx1030-gfx1036), RDNA3 (gfx1100-gfx1103), RDNA 3.5 (gfx1150-gfx1152) and RDNA4 (gfx1200, gfx1201) GPUs only (the experimental Vulkan engine, --gpu vulkan, runs Ternary Bonsai 2 2B and 4B on it)"; continue ;;
+    gfx906|gfx103[0-6]|gfx110[0-3]|gfx115[0-2]|gfx120[01]) ;;
+    *) warn "AMD GPU ${bus} (${name:-$gfx}, ${gfx}): Kindi supports AMD RDNA2 (gfx1030-gfx1036), RDNA3 (gfx1100-gfx1103), RDNA 3.5 (gfx1150-gfx1152), RDNA4 (gfx1200, gfx1201) and gfx906 (Vega 20, experimental) GPUs only (the experimental Vulkan engine, --gpu vulkan, runs Ternary Bonsai 2 2B and 4B on it)"; continue ;;
   esac
   # an APU (the 780M) has a small carve-out and uses system memory (GTT): count the larger one
   m=$vram; [ "$gtt" -gt "$m" ] && [ "$vram" -lt 8192 ] && m=$gtt
@@ -610,7 +611,7 @@ for p in /sys/class/kfd/kfd/topology/nodes/*/properties; do
 done
 NA=${#AGFX[@]}
 for k in $(seq 0 $((NA - 1))); do
-  case "${AGFX[$k]}" in gfx1030|gfx1103|gfx1151|gfx1152|gfx1201) nm="" ;; *) nm=" (not yet measured with Kindi; the Radeon PRO W6800, 780M, 840M, 8060S and AI PRO R9700 are)" ;; esac
+  case "${AGFX[$k]}" in gfx906|gfx1030|gfx1103|gfx1151|gfx1152|gfx1201) nm="" ;; *) nm=" (not yet measured with Kindi; the Radeon PRO W6800, 780M, 840M, 8060S and AI PRO R9700 are)" ;; esac
   ok "AMD GPU ${k}: ${ANAME[$k]}, ${AGFX[$k]}, ${AMEM[$k]} MiB usable${nm}"
 done
 if [ "$IS_WSL" = 1 ] && [ "$NA" = 0 ] && [ "$NG" = 0 ]; then
@@ -975,8 +976,9 @@ find_pair() {     # -> "a b": the first two NVIDIA card positions that run one m
 }
 amd_models() {    # AMD GPU position -> the models that run on it, the best first
   local V=${AMEM[$1]} m=""
-  if [[ "${AGFX[$1]}" == gfx115* || "${AGFX[$1]}" == gfx103* ]]; then
-    # RDNA 3.5 (the Radeon 840M) and RDNA2 (the Radeon PRO W6800): the Ternary-Bonsai-2 models were measured; Nemotron was not
+  if [[ "${AGFX[$1]}" == gfx906 || "${AGFX[$1]}" == gfx115* || "${AGFX[$1]}" == gfx103* ]]; then
+    # gfx906 (Vega 20), RDNA 3.5 (the Radeon 840M) and RDNA2 (the Radeon PRO W6800): the Ternary-Bonsai-2 models were
+    # measured; Nemotron was not
     [ "$V" -ge 12000 ] && m="27b"
     [ "$V" -ge 4000 ] && m="$m 9b"
     [ "$V" -ge 2500 ] && m="$m 4b"
@@ -1404,8 +1406,9 @@ gpu_args() {
   return 0
 }
 # AMD: ROCm 6.3 for RDNA3 (gfx110x, the measured 780M setup), ROCm 7 (HIP 7.16) for RDNA 3.5 (gfx115x), which ROCm 6.3
-# does not know, and for RDNA2 (gfx103x, measured on HIP 7.16). image_of BACKEND [SERVER]
-rocm_image() { case "$1" in gfx115*|gfx103*) echo "kindi-rocm7:${IMAGE_TAG}" ;; *) echo "kindi-rocm:${IMAGE_TAG}" ;; esac; }
+# does not know, and for RDNA2 (gfx103x, measured on HIP 7.16). gfx906 (Vega 20) uses the rocm7 image too (ROCm 10.1
+# base in 1.3.1; ~2x faster than the rocm6 image on gfx906 with the gfx906 sdot4 patch). image_of BACKEND [SERVER]
+rocm_image() { case "$1" in gfx906|gfx115*|gfx103*) echo "kindi-rocm7:${IMAGE_TAG}" ;; *) echo "kindi-rocm:${IMAGE_TAG}" ;; esac; }
 # The 1.0 models on AMD GPUs (HIP engines with PyTorch for ROCm): their own image, named here in one place, so that the
 # image chosen for 1.0 (the full kindi-rocm image with PyTorch, or a slim PyTorch-only image) is a one-line change.
 ROCM_1X_IMAGE="${KINDI_ROCM_1X_IMAGE:-kindi-rocm-torch}"        # the image name (its tag is IMAGE_TAG), or a full reference
@@ -1437,7 +1440,7 @@ for e in $IMAGES; do
   b=${e%%|*}; IMAGE=${e#*|}; PREBUILT=0
   if [ "$b" = rocm ] && [[ "$IMAGE" == kindi-rocm7:* ]]; then
     DOCKERFILE=docker/Dockerfile.rocm7
-    step "Build the Kindi image (${IMAGE})" "The image holds ROCm 7 (HIP 7.16, for RDNA 3.5 GPUs: the Radeon 840M and 8060S), CuPy 14.2 and Kindi. The first build downloads about 9 GB and takes 10-20 minutes."
+    step "Build the Kindi image (${IMAGE})" "The image holds ROCm 10.1 (base rocm/dev-ubuntu-24.04:10.1.0-full; HIP 7.19), CuPy 14.2 and Kindi for RDNA 3.5 and gfx906 (Vega 20, with the gfx906 sdot4 patch). The first build downloads about 9 GB and takes 10-20 minutes."
   elif [ "${KINDI_PREBUILT_IMAGE:-0}" = 1 ] && $DOCKER image inspect "$IMAGE" >/dev/null 2>&1; then
     # KINDI_PREBUILT_IMAGE=1: an image that is already on this machine (pulled, or built and tested before) is used as
     # it is: not rebuilt, not relabelled
