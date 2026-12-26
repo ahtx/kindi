@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,19 @@ def user_settings_notes(agent, env):
     return notes
 
 
+def launch_agent(cmd, env):
+    """start the agent and wait for it; while it runs Ctrl+C (SIGINT) belongs to the agent, not to this launcher"""
+    try:
+        child = subprocess.Popen(cmd, env=env)
+    except OSError as e:
+        raise K.ConnectError("could not start %s: %s" % (cmd[0], e))
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)   # set after the child starts: an ignored signal is inherited
+    try:
+        return child.wait()
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
 def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
            base_env=None, lean=False, has_flag=None):
     """start the agent connected to server without changing its settings file; returns its exit code"""
@@ -160,12 +174,14 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
             json.dump(settings, f, indent=2)
         cmd = [exe, "--settings", sp] + extra + list(agent_args or ())
         try:
-            r = (runner or subprocess.run)(cmd, env=env)
+            if runner is not None:
+                r = runner(cmd, env=env)
+                return r.returncode if r is not None else 0
+            return launch_agent(cmd, env)
         except KeyboardInterrupt:
             return 130
         except OSError as e:
             raise K.ConnectError("could not start %s: %s" % (exe, e))
-        return r.returncode if r is not None else 0
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

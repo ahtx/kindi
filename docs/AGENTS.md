@@ -92,6 +92,8 @@ Claude Code's stored sessions are kept and resume as usual: `-- --continue` cont
 this directory, `-- --resume` (or `-- --resume SESSION_ID`) resumes a stored one, and `-- --resume --fork-session`
 starts a copy under a new id. Run the command from the same project directory the conversation was started in. The
 settings belong to the launched process only; the stored sessions and `~/.claude/settings.json` are not changed.
+While Claude Code runs, Ctrl+C goes to Claude Code (the launcher ignores SIGINT while it waits), so it interrupts the
+current reply or clears the input as usual; the launcher exits with Claude Code's exit code when it exits.
 
 What `kindi launch claude` sets for the process it starts - the same keys `kindi connect claude` writes, plus settings
 for Kindi's prompt cache:

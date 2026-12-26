@@ -12,10 +12,14 @@ import io
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kindi import connect as K  # noqa: E402
@@ -198,6 +202,81 @@ class LaunchTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(K.ConnectError):
                 launch.launch("claude", self.server, 8192, exe="claude", runner=broken, has_flag=lambda f: True)
+
+    def test_launch_reports_a_popen_that_cannot_start(self):
+        with mock.patch.object(launch.subprocess, "Popen", side_effect=OSError("No such file or directory")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
+        self.assertIn("could not start", str(cm.exception))
+
+    def test_launch_ignores_sigint_while_the_agent_runs(self):
+        events = []
+        old = object()
+        child = types.SimpleNamespace(wait=lambda: 7)
+
+        def popen(*a, **k):
+            events.append("popen")
+            return child
+
+        def fake_signal(sig, handler):
+            events.append((sig, handler))
+            return old
+
+        with mock.patch.object(launch.subprocess, "Popen", side_effect=popen) as popen_mock, \
+                mock.patch.object(launch.signal, "signal", side_effect=fake_signal):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
+        self.assertEqual(rc, 7)
+        self.assertEqual(len(popen_mock.call_args_list), 1)
+        self.assertEqual(events, ["popen", (signal.SIGINT, signal.SIG_IGN), (signal.SIGINT, old)])
+
+    def _wait_for_file(self, path, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            if os.path.exists(path):
+                return
+            time.sleep(0.05)
+        self.fail("timed out waiting for %s" % path)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group SIGINT test")
+    def test_launch_ctrl_c_goes_to_the_agent_posix(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        agent = os.path.join(self.tmp, "fake-claude")
+        with open(agent, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "import os, signal, sys, time\n"
+                    "def on_int(sig, frm):\n"
+                    "    open(os.environ['KINDI_TEST_INT'], 'w').write('interrupted')\n"
+                    "    sys.exit(7)\n"
+                    "signal.signal(signal.SIGINT, on_int)\n"
+                    "open(os.environ['KINDI_TEST_READY'], 'w').write('ready')\n"
+                    "while True: time.sleep(0.05)\n")
+        os.chmod(agent, 0o755)
+        result = os.path.join(self.tmp, "result.txt")
+        ready = os.path.join(self.tmp, "ready")
+        marker = os.path.join(self.tmp, "interrupted")
+        helper = os.path.join(self.tmp, "run-launch.py")
+        with open(helper, "w", encoding="utf-8") as f:
+            f.write("import os, sys\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "from kindi import connect as K, launch\n"
+                    "server = K.Server('http://127.0.0.1:8093', 'bonsai2-27b', 96000)\n"
+                    "rc = launch.launch('claude', server, 8192, exe=sys.argv[2], has_flag=lambda f: True,\n"
+                    "                   base_env=dict(os.environ))\n"
+                    "open(sys.argv[3], 'w').write(str(rc))\n")
+        env = dict(os.environ, KINDI_TEST_READY=ready, KINDI_TEST_INT=marker, CLAUDE_CONFIG_DIR=self.tmp)
+        proc = subprocess.Popen([sys.executable, helper, repo, agent, result], env=env, start_new_session=True)
+        try:
+            self._wait_for_file(ready)
+            os.killpg(proc.pid, signal.SIGINT)
+            self.assertEqual(proc.wait(timeout=20), 0)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        with open(result, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "7")                    # the agent's own exit code, not 130
+        self.assertTrue(os.path.exists(marker))                # the agent received Ctrl+C
 
     def test_launch_rejects_agents_without_environment_settings(self):
         with self.assertRaises(K.ConnectError):
