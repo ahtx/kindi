@@ -83,15 +83,16 @@ def claude_settings_env(server, out_limit):
 
 
 def _env_get(env, key):
-    """the value of KEY in env; on Windows environment names are not case-sensitive"""
-    if key in env:
-        return env[key]
-    if os.name == "nt":
-        u = key.upper()
-        for k, v in env.items():
-            if k.upper() == u:
-                return v
-    return None
+    """the value of KEY in env; on Windows environment names are not case-sensitive (an empty exact entry does not
+    hide a non-empty case variant)"""
+    v = env.get(key)
+    if v or os.name != "nt":
+        return v
+    u = key.upper()
+    for k, val in env.items():
+        if k.upper() == u and val:
+            return val
+    return v
 
 
 def _drop_env(env, names):
@@ -151,7 +152,7 @@ def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV, require_key
     no inherited Copilot provider settings (a providers file or a foreign key/token would win over this launch), and
     the server's key when it has one (never written to a file)"""
     env = dict(os.environ if base_env is None else base_env)
-    if server.needs_key and key_env.upper() in GITHUB_TOKEN_VARS:
+    if key_env.upper() in GITHUB_TOKEN_VARS:
         raise K.ConnectError("--key-env must not name %s: GitHub tokens are removed from the Copilot CLI environment; "
                              "set another variable to the server's api_key" % key_env)
     token = _env_get(env, key_env) if server.needs_key else None
@@ -362,9 +363,9 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     for n in copilot_settings_notes(env, base_env):
         K.say("note: " + n)
     if shim and cmd[0] == exe:
-        raise K.ConnectError("%s is a .cmd shim and Node with the npm loader was not found (node must be on PATH and "
-                             "node_modules/@github/copilot/npm-loader.js next to the shim): install the WinGet "
-                             "copilot.exe or reinstall Copilot CLI with npm" % exe)
+        raise K.ConnectError("%s is a .cmd shim and Node with the npm loader was not found (node on PATH or node.exe "
+                             "beside the shim, and the @github/copilot npm-loader.js in the package's node_modules): "
+                             "install the WinGet copilot.exe or reinstall Copilot CLI with npm" % exe)
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))
@@ -377,18 +378,18 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
         return 0
     d = None
     try:
-        if saved_providers:
-            # an older Copilot CLI lets a saved providers.json win over the environment provider; an explicit empty
-            # providers file (no key in it) makes the environment provider win on every version
-            try:
-                d = tempfile.mkdtemp(prefix="kindi-launch-")
-                pc = os.path.join(d, "providers.json")
-                with open(pc, "w", encoding="utf-8") as f:
-                    json.dump({"providers": [], "models": []}, f)
-            except OSError as e:
-                raise K.ConnectError("could not create the temporary providers file: %s" % e)
-            env[COPILOT_PROVIDERS_CONFIG] = pc
         try:
+            if saved_providers:
+                # an older Copilot CLI lets a saved providers.json win over the environment provider; an explicit
+                # empty providers file (no key in it) makes the environment provider win on every version
+                try:
+                    d = tempfile.mkdtemp(prefix="kindi-launch-")
+                    pc = os.path.join(d, "providers.json")
+                    with open(pc, "w", encoding="utf-8") as f:
+                        json.dump({"providers": [], "models": []}, f)
+                except OSError as e:
+                    raise K.ConnectError("could not create the temporary providers file: %s" % e)
+                env[COPILOT_PROVIDERS_CONFIG] = pc
             if runner is not None:
                 r = runner(cmd, env=env)
                 return r.returncode if r is not None else 0

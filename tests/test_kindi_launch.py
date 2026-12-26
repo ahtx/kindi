@@ -807,11 +807,22 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertIn("MY_KINDI_KEY", str(cm.exception))
 
     def test_copilot_env_rejects_github_token_as_key_env(self):
+        for needs_key in (True, False):
+            self.server.needs_key = needs_key
+            for var in launch.GITHUB_TOKEN_VARS:
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.copilot_env(self.server, 8192, base_env=self.base_env(**{var: "ghp_x"}), key_env=var)
+                self.assertIn(var, str(cm.exception))
+
+    @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
+    def test_copilot_env_windows_empty_exact_key_does_not_shadow_variant(self):
         self.server.needs_key = True
-        for var in launch.GITHUB_TOKEN_VARS:
-            with self.assertRaises(K.ConnectError) as cm:
-                launch.copilot_env(self.server, 8192, base_env=self.base_env(**{var: "ghp_x"}), key_env=var)
-            self.assertIn(var, str(cm.exception))
+        base = {"PATH": "/usr/bin", "COPILOT_HOME": self.tmp, "KINDI_API_KEY": "", "Kindi_Api_Key": "secret",
+                "GITHUB_TOKEN": "", "Github_Token": "ghp_x"}
+        env = launch.copilot_env(self.server, 8192, base_env=base)
+        self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "secret")
+        notes = launch.copilot_settings_notes(env, base)
+        self.assertTrue(any("removed GITHUB_TOKEN" in n for n in notes), notes)
 
     def test_copilot_env_ignores_foreign_provider_api_key_when_keyless(self):
         env = launch.copilot_env(self.server, 8192, base_env=self.base_env(COPILOT_PROVIDER_API_KEY="foreign"))
@@ -1069,6 +1080,21 @@ class CopilotLaunchTest(unittest.TestCase):
                 shutil.rmtree(os.path.dirname(paths[0]), ignore_errors=True)
         self.assertEqual(rc, 0)
         self.assertIn("could not remove the temporary providers file", out.getvalue())
+
+    def test_launch_copilot_interrupt_during_temp_setup_returns_130_and_cleans(self):
+        self.write_home("providers.json", json.dumps({"providers": [{"name": "o"}], "models": []}))
+        written = []
+
+        def dump(obj, f, *a, **k):
+            written.append(f.name)
+            raise KeyboardInterrupt
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(launch.json, "dump", side_effect=dump):
+            rc = launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+                               base_env=self.base_env())
+        self.assertEqual(rc, 130)
+        self.assertEqual(len(written), 1)
+        self.assertFalse(os.path.exists(os.path.dirname(written[0])))      # temp dir removed on Ctrl+C
 
     # ------------------------------------------------------------------ Copilot settings and notes
 
