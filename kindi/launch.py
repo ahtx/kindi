@@ -384,12 +384,14 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
                 raise K.ConnectError("could not create the temporary providers file: %s" % e)
             env[COPILOT_PROVIDERS_CONFIG] = pc
         try:
-            r = (runner or subprocess.run)(cmd, env=env)
+            if runner is not None:
+                r = runner(cmd, env=env)
+                return r.returncode if r is not None else 0
+            return launch_agent(cmd, env)       # Ctrl+C reaches Copilot CLI while it runs
         except KeyboardInterrupt:
             return 130
         except OSError as e:
             raise K.ConnectError("could not start %s: %s" % (exe, e))
-        return r.returncode if r is not None else 0
     finally:
         if d:
             try:

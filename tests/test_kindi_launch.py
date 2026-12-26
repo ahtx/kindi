@@ -916,6 +916,87 @@ class CopilotLaunchTest(unittest.TestCase):
                 launch.launch("copilot", self.server, 8192, exe="copilot", runner=broken, base_env=self.base_env())
         self.assertIn("could not start", str(cm.exception))
 
+    def test_launch_copilot_ignores_sigint_while_the_agent_runs(self):
+        events = []
+        old = object()
+        child = types.SimpleNamespace(wait=lambda: 7)
+
+        def popen(*a, **k):
+            events.append("popen")
+            return child
+
+        def fake_signal(sig, handler):
+            events.append((sig, handler))
+            return old
+
+        with mock.patch.object(launch.subprocess, "Popen", side_effect=popen) as popen_mock, \
+                mock.patch.object(launch.signal, "getsignal", return_value=old), \
+                mock.patch.object(launch.signal, "signal", side_effect=fake_signal):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("copilot", self.server, 8192, exe="copilot", base_env=self.base_env())
+        self.assertEqual(rc, 7)
+        self.assertEqual(len(popen_mock.call_args_list), 1)
+        self.assertEqual(events[1], "popen")
+        self.assertEqual(events[0][0], signal.SIGINT)
+        self.assertTrue(callable(events[0][1]))                   # caught handler during spawn: child resets to default
+        self.assertEqual(events[2], (signal.SIGINT, signal.SIG_IGN))   # Ctrl+C belongs to Copilot CLI while it runs
+        self.assertEqual(events[3], (signal.SIGINT, old))
+
+    def test_launch_copilot_reports_a_popen_that_cannot_start(self):
+        with mock.patch.object(launch.subprocess, "Popen", side_effect=OSError("No such file or directory")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("copilot", self.server, 8192, exe="copilot", base_env=self.base_env())
+        self.assertIn("could not start", str(cm.exception))
+
+    def _wait_for_file(self, path, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            if os.path.exists(path):
+                return
+            time.sleep(0.05)
+        self.fail("timed out waiting for %s" % path)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group SIGINT test")
+    def test_launch_copilot_ctrl_c_goes_to_the_agent_posix(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        agent = os.path.join(self.tmp, "fake-copilot")
+        with open(agent, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "import os, signal, sys, time\n"
+                    "def on_int(sig, frm):\n"
+                    "    open(os.environ['KINDI_TEST_INT'], 'w').write('interrupted')\n"
+                    "    sys.exit(7)\n"
+                    "signal.signal(signal.SIGINT, on_int)\n"
+                    "open(os.environ['KINDI_TEST_READY'], 'w').write('ready')\n"
+                    "while True: time.sleep(0.05)\n")
+        os.chmod(agent, 0o755)
+        result = os.path.join(self.tmp, "result.txt")
+        ready = os.path.join(self.tmp, "ready")
+        marker = os.path.join(self.tmp, "interrupted")
+        helper = os.path.join(self.tmp, "run-launch-copilot.py")
+        with open(helper, "w", encoding="utf-8") as f:
+            f.write("import os, sys\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "from kindi import connect as K, launch\n"
+                    "server = K.Server('http://127.0.0.1:8093', 'bonsai2-27b', 96000)\n"
+                    "rc = launch.launch('copilot', server, 8192, exe=sys.argv[2], base_env=dict(os.environ))\n"
+                    "open(sys.argv[3], 'w').write(str(rc))\n")
+        env = dict(os.environ, KINDI_TEST_READY=ready, KINDI_TEST_INT=marker, COPILOT_HOME=self.tmp)
+        for k in ("GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN"):
+            env.pop(k, None)
+        proc = subprocess.Popen([sys.executable, helper, repo, agent, result], env=env, start_new_session=True)
+        try:
+            self._wait_for_file(ready)
+            os.killpg(proc.pid, signal.SIGINT)
+            self.assertEqual(proc.wait(timeout=20), 0)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        with open(result, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "7")                    # Copilot CLI's own exit code, not 130
+        self.assertTrue(os.path.exists(marker))                # Copilot CLI received Ctrl+C
+
     def test_launch_copilot_temp_setup_error_is_reported(self):
         self.write_home("providers.json", json.dumps({"providers": [{"name": "o"}], "models": []}))
         with contextlib.redirect_stdout(io.StringIO()):
