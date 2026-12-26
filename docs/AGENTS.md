@@ -137,12 +137,14 @@ for Kindi's prompt cache:
   settings set `ANTHROPIC_AUTH_TOKEN` to a different value (or to an empty or non-string value), or cannot be read,
   the command stops with an error instead of sending it to Kindi. The `claude --help` check runs with the same
   cleaned environment. Machine-wide managed settings (`CLAUDE_CODE_MANAGED_SETTINGS_PATH` when set, otherwise
-  `%ProgramData%\ClaudeCode\managed-settings.json` on Windows, `/Library/Application Support/ClaudeCode/managed-settings.json`
-  on macOS or `/etc/claude-code/managed-settings.json` on Linux) outrank `--settings`; if they set
-  `ANTHROPIC_AUTH_TOKEN` to a value other than the launch's (the placeholder `kindi` or the server key), or set
-  `ANTHROPIC_BASE_URL` to a value other than the launch's server, or cannot be read, the command stops for both
-  keyless and keyed servers. Other differing settings keys (managed settings outrank `--settings`), an
-  `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the files are never edited.
+  `%ProgramFiles%\ClaudeCode\managed-settings.json` on Windows, `/Library/Application Support/ClaudeCode/managed-settings.json`
+  on macOS or `/etc/claude-code/managed-settings.json` on Linux, and the `managed-settings.d/*.json` drop-ins beside
+  them) outrank `--settings`; if they set `ANTHROPIC_AUTH_TOKEN` to a value other than the launch's (the placeholder
+  `kindi` or the server key), or set `ANTHROPIC_BASE_URL` to a value other than the launch's server, or cannot be
+  read, the command stops for both keyless and keyed servers. Other differing settings keys (managed settings outrank
+  `--settings`), an `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the files are
+  never edited. Managed settings delivered only through the Windows registry, macOS managed preferences or a remote
+  server are not inspected.
   Only `claude` and `copilot` are supported; the other agents take
   their settings from files, so use `kindi connect` for them (see the next section for Copilot).
 

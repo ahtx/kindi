@@ -514,11 +514,79 @@ class LaunchTest(unittest.TestCase):
         path = self.write_managed({"ANTHROPIC_BASE_URL": "http://127.0.0.1:8093/"})
         with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
             r = FakeRunner()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                   has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(r.calls), 1)
+        self.assertNotIn("managed settings outrank --settings", out.getvalue())
+
+    def test_managed_settings_base_url_case_and_default_port_match(self):
+        path = self.write_managed({"ANTHROPIC_BASE_URL": "HTTP://127.0.0.1:8093"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
                                    has_flag=lambda f: True)
         self.assertEqual(rc, 0)
         self.assertEqual(len(r.calls), 1)
+        plain = K.Server("http://127.0.0.1", "bonsai2-27b", 96000, models=["bonsai2-27b"])
+        path = self.write_managed({"ANTHROPIC_BASE_URL": "http://127.0.0.1:80/"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", plain, 8192, exe="claude", runner=r, base_env={}, has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(r.calls), 1)
+
+    def write_dropin(self, name, env_dict):
+        d = os.path.join(self.tmp, "managed-settings.d")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, name)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"env": env_dict}, f)
+        return path
+
+    def test_managed_settings_dropin_base_url_conflict_refused(self):
+        base = self.write_managed({})
+        drop = self.write_dropin("50-gateway.json", {"ANTHROPIC_BASE_URL": "https://corporate-gateway.example"})
+        self.write_dropin(".hidden.json", {"ANTHROPIC_BASE_URL": "https://hidden.example"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[base]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(drop, str(cm.exception))
+        self.assertIn("ANTHROPIC_BASE_URL", str(cm.exception))
+        self.assertNotIn("corporate-gateway.example", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    def test_managed_settings_dropin_token_conflict_refused(self):
+        base = self.write_managed({})
+        drop = self.write_dropin("10-token.json", {"ANTHROPIC_AUTH_TOKEN": "managed-token"})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[base]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(drop, str(cm.exception))
+        self.assertNotIn("managed-token", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows managed settings folder")
+    def test_managed_settings_default_path_windows(self):
+        old = os.environ.pop("CLAUDE_CODE_MANAGED_SETTINGS_PATH", None)
+        try:
+            paths = launch._managed_settings_paths()
+        finally:
+            if old is not None:
+                os.environ["CLAUDE_CODE_MANAGED_SETTINGS_PATH"] = old
+        prog = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        self.assertIn(os.path.join(prog, "ClaudeCode", "managed-settings.json"), paths)
+        self.assertFalse(any("ProgramData" in p for p in paths))
 
     def test_managed_settings_differing_key_note_states_precedence(self):
         path = self.write_managed({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1234"})

@@ -281,7 +281,7 @@ def _managed_settings_paths():
         p = os.path.abspath(os.path.expanduser(env_path))
         paths.append(os.path.join(p, "managed-settings.json") if os.path.isdir(p) else p)
     if os.name == "nt":
-        base = os.environ.get("ProgramData") or r"C:\ProgramData"
+        base = os.environ.get("ProgramFiles") or r"C:\Program Files"
         paths.append(os.path.join(base, "ClaudeCode", "managed-settings.json"))
     elif sys.platform == "darwin":
         paths.append("/Library/Application Support/ClaudeCode/managed-settings.json")
@@ -290,10 +290,26 @@ def _managed_settings_paths():
     return paths
 
 
+def _managed_settings_dropins(path):
+    """the managed-settings.d/*.json drop-in files beside a managed settings file (sorted, dot-files skipped)"""
+    d = os.path.join(os.path.dirname(os.path.abspath(path)), "managed-settings.d")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    return [os.path.join(d, n) for n in names
+            if n.endswith(".json") and not n.startswith(".") and os.path.isfile(os.path.join(d, n))]
+
+
 def _managed_settings_sources():
-    """(path, env block, document, error) for the managed settings files that exist; they outrank --settings"""
+    """(path, env block, document, error) for the managed settings files that exist, managed-settings.json and its
+    managed-settings.d/*.json drop-ins; they outrank --settings"""
     seen, out = set(), []
+    candidates = []
     for p in _managed_settings_paths():
+        candidates.append(p)
+        candidates.extend(_managed_settings_dropins(p))
+    for p in candidates:
         n = os.path.normcase(os.path.abspath(p))
         if n in seen:
             continue
@@ -346,11 +362,28 @@ def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV)
     return None
 
 
+def _norm_base_url(u):
+    """a base URL for comparison: surrounding space, a trailing slash, scheme/host case and a default port do not
+    matter; None for a non-string value"""
+    if not isinstance(u, str):
+        return None
+    s = u.strip().rstrip("/")
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]+)(.*)$", s)
+    if not m:
+        return s
+    scheme, netloc, rest = m.group(1).lower(), m.group(2).lower(), m.group(3)
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    return "%s://%s%s" % (scheme, netloc, rest)
+
+
 def managed_settings_conflict(server_url):
     """an error when a managed settings file sets ANTHROPIC_BASE_URL to a value other than the launch's server:
     managed settings outrank --settings and the environment, so Claude Code would send its requests (and the
     launch's token or placeholder) to that endpoint instead of Kindi"""
-    expected = str(server_url or "").strip().rstrip("/")
+    expected = _norm_base_url(server_url)
     conflicts, unreadable = [], []
     for path, ue, _, err in _managed_settings_sources():
         if err:
@@ -359,7 +392,7 @@ def managed_settings_conflict(server_url):
         values = _settings_values(ue, "ANTHROPIC_BASE_URL")
         if not values:
             continue
-        if all(isinstance(v, str) and v.strip().rstrip("/") == expected for v in values):
+        if all(_norm_base_url(v) is not None and _norm_base_url(v) == expected for v in values):
             continue
         conflicts.append(path)
     if conflicts:
@@ -387,7 +420,13 @@ def user_settings_notes(agent, env):
                 notes.append("could not read %s to check its settings: %s" % (path, err))
                 continue
             for k in sorted(ue, key=lambda s: s.lower() if os.name == "nt" else s):
-                if _settings_has(env, k) and str(ue[k]) != str(_settings_get(env, k)):
+                if not _settings_has(env, k):
+                    continue
+                have, want = ue[k], _settings_get(env, k)
+                if (managed and k.upper() == "ANTHROPIC_BASE_URL" and _norm_base_url(have) is not None
+                        and _norm_base_url(have) == _norm_base_url(want)):
+                    continue
+                if str(have) != str(want):
                     if managed:
                         notes.append("%s also sets env.%s; managed settings outrank --settings, so Claude Code uses "
                                      "that value" % (path, k))
