@@ -14,6 +14,10 @@
                                 --dry-run shows the change, --undo AGENT puts the old settings back
   kindi info                    show the configuration, the pack and the GPU
   kindi intel-info              read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO
+  kindi check                   first-run checks: folders, disk, NVIDIA driver, runtime libraries
+  kindi logs                    the log folder (one for every Kindi program) and the last error
+  kindi reset                   delete the caches, saved state and downloaded runtimes (--models: the models too)
+  kindi uninstall               remove the installed Kindi for Windows (--purge: the models and settings too)
 Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N.
 Tandem: verify/bench/serve/chat accept --tandem cpu-first|gpu-first --tandem-cpu-layers N|LIST|gdn:N
         and --tandem-gpu auto|plan|plain (the plan engine owner frees the offloaded layers' VRAM),
@@ -576,6 +580,9 @@ def main(argv=None):
         except (SystemExit, Exception):  # noqa: BLE001 - connect also works without a usable config
             cfg = {}
         return connect.main(args[1:], cfg)
+    if args and args[0] in ("check", "logs", "reset", "uninstall"):   # housekeeping (kindi/upkeep.py), own options
+        from . import upkeep
+        return upkeep.main(args, lambda path: C.load(path))
     if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
         if args[0] == "plan":
             if len(args) > 1 and args[1] == "--tiers":           # kindi plan --tiers FILE: the expert tiers (4A)
@@ -692,6 +699,11 @@ def main(argv=None):
     s = sub.add_parser("use", help="download a model, build its pack and select it")
     s.add_argument("model")
     s.add_argument("--gguf", help="use this GGUF file instead of downloading it")
+    for name, what in (("check", "first-run checks: folders, disk, NVIDIA driver, runtime libraries"),
+                       ("logs", "the log folder and the last error (kindi logs --help)"),
+                       ("reset", "delete the caches, saved state and downloaded runtimes (kindi reset --help)"),
+                       ("uninstall", "remove the installed Kindi for Windows (kindi uninstall --help)")):
+        sub.add_parser(name, help=what, add_help=False)      # listed in kindi --help; kindi/upkeep.py parses them
     s = sub.add_parser("runtime", help="Windows: get NVIDIA cuBLAS for Nemotron E4B (kindi use nemotron-e4b does it too)")
     s.add_argument("part", choices=["cublas"])
     s.add_argument("--from", dest="wheel", metavar="FILE",
@@ -738,4 +750,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from . import errlog                       # errors that stop a command are also kept in one log folder
+    sys.exit(errlog.run(main))

@@ -2,18 +2,22 @@
 Kindi for Windows: the per-user setup (no administrator prompt). It ships inside the runtime folder.
 
   powershell -ExecutionPolicy Bypass -File setup.ps1 [-Dir DIR] [-NoAutostart] [-NoPath]
-  powershell -ExecutionPolicy Bypass -File setup.ps1 -Uninstall [-Purge]
+  powershell -ExecutionPolicy Bypass -File setup.ps1 -Uninstall [-Purge] [-WaitPid N,M] [-Pause]
 
 Install: copies this folder to %LOCALAPPDATA%\Programs\Kindi (or -Dir), adds the Start menu items (Kindi Monitor,
 Kindi Shell), starts Kindi Monitor at sign-in (unless -NoAutostart), puts kindi.exe on the user PATH (unless -NoPath)
 and adds an entry in Settings > Apps. Everything is per user: HKCU and the user's own folders.
-Uninstall: stops Kindi Monitor, removes all of that again. The models and settings (%USERPROFILE%\.kindi,
-%APPDATA%\Kindi) stay unless -Purge. Kindi servers started by the monitor are stopped by the user first (the monitor's
-STOP), not by the uninstaller.
+After the install, `kindi check` runs once and shows the first-run checks (folders, disk, driver, runtime libraries).
+Uninstall: stops Kindi Monitor and the Kindi programs that run from the install folder (by their path, never by name
+alone), and removes all of that again. The models and settings (%USERPROFILE%\.kindi, %APPDATA%\Kindi) stay unless
+-Purge; -Purge also deletes ~\.cache\kindi and %LOCALAPPDATA%\Kindi (the logs). -WaitPid: wait first for these
+processes to end (`kindi uninstall` runs a copy of this script and exits). -Pause: wait a few seconds at the end.
+Its log, and the install's: %LOCALAPPDATA%\Kindi\logs\setup.log.
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
 #>
 [CmdletBinding()]
-param([string]$Dir = "", [switch]$Uninstall, [switch]$Purge, [switch]$NoAutostart, [switch]$NoPath)
+param([string]$Dir = "", [switch]$Uninstall, [switch]$Purge, [switch]$NoAutostart, [switch]$NoPath,
+      [string]$WaitPid = "", [switch]$Pause)
 $ErrorActionPreference = "Stop"
 # Folders: the environment first, then the shell's known folder, then a path under the profile. GetFolderPath returns an
 # empty string when the profile is redirected (a changed USERPROFILE) and for a few unusual accounts.
@@ -33,6 +37,13 @@ $menu = Join-Path $programs "Kindi"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $appKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kindi"
 function Say($m) { Write-Host "kindi setup: $m" }
+# one log folder for every Kindi program (kindi/errlog.py); KINDI_LOG_DIR replaces it
+$logDir = if ($env:KINDI_LOG_DIR) { $env:KINDI_LOG_DIR } else { Join-Path $localApp "Kindi\logs" }
+$logging = $false
+try { New-Item -ItemType Directory -Force $logDir | Out-Null; Start-Transcript -Append -Path (Join-Path $logDir "setup.log") | Out-Null; $logging = $true } catch { }
+function EndLog { if ($script:logging) { try { Stop-Transcript | Out-Null } catch { }; $script:logging = $false } }
+function Finish([int]$code) { EndLog; if ($Pause) { Start-Sleep -Seconds 8 }; exit $code }
+trap { Say "stopped: $_"; Finish 1 }
 
 function UserPath([string]$add, [string]$remove) {
     # the user PATH from the registry, unexpanded, so %VARIABLES% in it stay as they are
@@ -62,20 +73,40 @@ function Shortcut($path, $target, $arguments, $desc) {
     $l.Save()
 }
 
+function InDir([string]$p) { $p -and $p.StartsWith($Dir.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase) }
+function StopKindiPrograms {
+    # the Kindi servers and commands that run from the install folder hold its files open; by path and PID only
+    Get-CimInstance Win32_Process | Where-Object { (InDir $_.ExecutablePath) -and $_.ProcessId -ne $PID } | ForEach-Object {
+        Say "stopping $($_.Name) (PID $($_.ProcessId))"
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($Uninstall) {
+    foreach ($w in @($WaitPid -split "," | Where-Object { $_ -match "^\d+$" })) {
+        $p = Get-Process -Id ([int]$w) -ErrorAction SilentlyContinue
+        if ($p) { Say "waiting for PID $w to end"; [void]$p.WaitForExit(60000) }
+    }
     StopMonitor
+    StopKindiPrograms
     Remove-ItemProperty -Path $runKey -Name "KindiMonitor" -ErrorAction SilentlyContinue
     UserPath "" $Dir
     if (Test-Path $menu) { Remove-Item -Recurse -Force $menu }
     if (Test-Path $appKey) { Remove-Item -Recurse -Force $appKey }
     if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir; Say "removed $Dir" }
     if ($Purge) {
-        foreach ($p in @(($profileDir | Where-Object { $_ } | ForEach-Object { Join-Path $_ ".kindi" }), ($roamApp | Where-Object { $_ } | ForEach-Object { Join-Path $_ "Kindi" }), (Join-Path $localApp "Kindi"))) {
+        Say "Kindi is uninstalled; deleting the models, settings, caches and logs (-Purge)"
+        EndLog
+        foreach ($p in @(($profileDir | Where-Object { $_ } | ForEach-Object { Join-Path $_ ".kindi" }), ($profileDir | Where-Object { $_ } | ForEach-Object { Join-Path $_ ".cache\kindi" }), ($roamApp | Where-Object { $_ } | ForEach-Object { Join-Path $_ "Kindi" }), (Join-Path $localApp "Kindi"))) {
             if (Test-Path $p) { Remove-Item -Recurse -Force $p; Say "removed $p" }
         }
-    } else { Say "kept the models and settings (%USERPROFILE%\.kindi, %APPDATA%\Kindi); -Purge removes them" }
-    Say "Kindi is uninstalled"
-    exit 0
+    } else {
+        Say "kept the models and settings (%USERPROFILE%\.kindi, %APPDATA%\Kindi) and the logs ($logDir); -Purge removes them"
+        Say "Kindi is uninstalled"
+    }
+    # the copy that `kindi uninstall` ran from %TEMP% (it is in memory now)
+    if ((Split-Path -Leaf $PSCommandPath) -like "kindi-uninstall-*.ps1") { Remove-Item -Force $PSCommandPath -ErrorAction SilentlyContinue }
+    Finish 0
 }
 
 foreach ($f in "kindi.exe", "kindi-monitor.exe", "python\python.exe") {
@@ -106,4 +137,8 @@ foreach ($kv in @{ DisplayName = "Kindi"; DisplayVersion = $ver; Publisher = "Am
 }
 Start-Process (Join-Path $Dir "kindi-monitor.exe")
 Say "installed Kindi $ver in $Dir"
+Say "first-run checks (kindi check):"
+& (Join-Path $Dir "kindi.exe") check
+if ($LASTEXITCODE -ne 0) { Say "Kindi is installed, but a check above failed: fix it, then run kindi check again" }
 Say "Kindi Monitor is in the tray; Start > Kindi > Kindi Shell has kindi.exe (kindi use bonsai-2b, kindi serve)"
+Finish 0

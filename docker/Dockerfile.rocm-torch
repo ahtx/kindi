@@ -5,10 +5,10 @@
 # run time with that hipRTC for the card (RDNA2 gfx103x, RDNA3 gfx110x, RDNA 3.5 gfx115x, RDNA4 gfx120x). The
 # Bonsai / Nemotron CuPy engines stay in docker/Dockerfile.rocm.
 #
-#   docker build -t kindi-rocm-torch:1.3.1 -f docker/Dockerfile.rocm-torch --build-arg KINDI_VERSION=1.3.1 .
+#   docker build -t kindi-rocm-torch:1.3.2 -f docker/Dockerfile.rocm-torch --build-arg KINDI_VERSION=1.3.2 .
 #   docker run -d --name kindi --device /dev/kfd --device /dev/dri \
 #       --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
-#       --security-opt seccomp=unconfined -p 127.0.0.1:8093:8093 -v kindi-data:/data kindi-rocm-torch:1.3.1
+#       --security-opt seccomp=unconfined -p 127.0.0.1:8093:8093 -v kindi-data:/data kindi-rocm-torch:1.3.2
 # Radeon 780M (gfx1103): also -e HSA_OVERRIDE_GFX_VERSION=11.0.2 -e HSA_ENABLE_SDMA=0 (see docs/AMD.md).
 FROM ubuntu:24.04
 

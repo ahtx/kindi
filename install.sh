@@ -22,7 +22,7 @@
 {
 set -euo pipefail
 
-KINDI_VERSION="1.3.1"
+KINDI_VERSION="1.3.2"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
