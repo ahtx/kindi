@@ -225,17 +225,19 @@ installer's servers).
 
 - **Source folder.** `install.sh` (and `install.ps1` in its `Kindi` WSL distro) unpacks the release into
   `~/.kindi/src-<version>` in the Linux system where Kindi is installed; on Windows that is the `Kindi` WSL distro,
-  and the container mounts that `~/.kindi` folder as `/data` (so the source is `/data/src-<version>` there).
+  and the installer's container mounts that `~/.kindi` folder as `/data` (so the source is `/data/src-<version>`
+  there).
 - **The `kindi` command.** The installers do not put a wrapper on `PATH` yet. From the source folder run
   `python3 -m kindi launch ...`, or use its `bin/kindi` wrapper (`bin\kindi.cmd` on Windows): put `bin/` on `PATH` or
   symlink `bin/kindi` into `~/.local/bin`; a wrapper copied elsewhere finds the source with `KINDI_SRC`. In another
-  WSL distro, use a Linux copy of the source and link `bin/kindi` into `~/.local/bin` (before any Windows drive paths
-  on `PATH`). On Windows, copy the source to Windows and run `bin\kindi.cmd` (it needs Python 3: `py -3` or `python`;
-  without it, use the installed `kindi.exe`).
+  WSL distro, link `bin/kindi` from a git checkout (on the Windows drive or in a Linux copy) into `~/.local/bin`
+  (before any Windows drive paths on `PATH`). On Windows, copy the source to Windows and run `bin\kindi.cmd` (it needs
+  Python 3 on Windows: `py -3` or `python`; the native Windows package also installs `kindi.exe`, which needs no
+  separate Python).
 - **Line endings and wrapper paths.** Git keeps `bin/kindi` LF in a Windows checkout (`.gitattributes`), so it can be
-  run through WSL from the Windows drive; a copy with CRLF line endings (for example from a zip) cannot: use
-  `python3 -m kindi` there (Python accepts CRLF) or a Linux clone. Do not run the Windows Git Bash wrapper in WSL
-  (`/c/...` is a Git Bash path, not a WSL path).
+  run through WSL from the Windows drive; a copy with CRLF line endings (for example from an older checkout or an
+  editor) cannot: use `python3 -m kindi` there (Python accepts CRLF) or a Linux clone. Do not run the Windows Git
+  Bash wrapper in WSL (`/c/...` is a Git Bash path, not a WSL path).
 - **Node for npm Copilot installs.** `node` must be on `PATH`; the install-script and Homebrew builds are native.
 
 ## What to set in any client
