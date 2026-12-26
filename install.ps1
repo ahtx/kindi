@@ -14,7 +14,8 @@ What it does, in order (every step prints what it is about to do and why):
      distribution) and the NVIDIA container toolkit; checks that the GPU reaches WSL;
   5. runs the Linux installer (install.sh) inside it: models, checks, the server;
   6. checks that the server answers on this PC at http://localhost:8093, and adds the Start-menu items
-     (Kindi Console, Kindi Shell, Uninstall Kindi), a desktop shortcut and an entry in Settings > Apps.
+     (Kindi Console, Kindi Shell, Uninstall Kindi), a desktop shortcut, an entry in Settings > Apps and a helper
+     that keeps the servers running (the Docker Desktop guard, or the WSL keep-alive for Docker Engine).
 Run it again to upgrade or repair. It never asks for or stores a password or a key.
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only.
 #>
@@ -61,6 +62,7 @@ $KHome = Join-Path $env:LOCALAPPDATA $AppName
 $StateFile = Join-Path $KHome 'state.json'
 if (-not $DistroDir) { $DistroDir = Join-Path $KHome 'wsl' }
 $script:StepNo = 0
+$script:GuardInstalled = $false
 
 # ------------------------------------------------------------------------------------------------ helpers
 function Say([string]$t) { Write-Host "    $t" }
@@ -97,7 +99,7 @@ function Save-State($s) {
 }
 function Get-State {
   if (Test-Path $StateFile) { try { return (Get-Content $StateFile -Raw | ConvertFrom-Json) } catch { } }
-  return [pscustomobject]@{ distro = $Distro; createdDistro = $false; dockerMode = ''; user = ''; keepAlivePid = 0 }
+  return [pscustomobject]@{ distro = $Distro; createdDistro = $false; dockerMode = ''; user = ''; keepAlivePid = 0; guardPid = 0; guardDistro = ''; prevDistro = '' }
 }
 function Set-Prop($o, [string]$n, $v) {
   if ($o.PSObject.Properties[$n]) { $o.$n = $v } else { $o | Add-Member -NotePropertyName $n -NotePropertyValue $v }
@@ -179,6 +181,57 @@ function Get-DistroVersion([string]$d) {   # 1 or 2, from 'wsl -l -v'
     if ($c.Count -ge 3 -and $c[0] -eq $d) { return [int]$c[-1] }
   }
   return 0
+}
+# The Windows processes of the Docker Desktop guard that run "python3 .../kindi-guard.py" for distribution $d or for
+# the previous guard distribution $OldDistro: the hidden conhost.exe (--headless) and its wsl.exe children. Each
+# process must name the exact distribution (-d/--distribution), so another distro's guard is never matched.
+function Get-GuardProcs([string]$d, [string[]]$OldDistro = @()) {
+  $guardRe = '--exec\s+python3\s+(?:"[^"]*kindi-guard\.py"|[^"\s]*kindi-guard\.py)(?:\s|$)'
+  $distroRe = '(?:^|\s)(?:-d|--distribution)\s+(?:"([^"]+)"|([^\s"]+))'
+  $want = @(@($d) + @($OldDistro) | Where-Object { $_ } | Select-Object -Unique)
+  @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.Name -notin @('conhost.exe', 'wsl.exe')) { return $false }
+    $cl = $_.CommandLine
+    if (-not $cl -or ($cl -notmatch $guardRe)) { return $false }
+    if ($_.Name -eq 'conhost.exe' -and ($cl -notmatch '--headless')) { return $false }
+    if (-not ($cl -match $distroRe)) { return $false }
+    $procDistro = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+    return ($want -contains $procDistro)
+  })
+}
+function Stop-Guard([string]$d, [string[]]$OldDistro = @(), [string]$User = '') {
+  # Stop the guard in the current distribution, and in any old distribution that still has guard processes:
+  # pkill matches only a full command line that is 'python3 <exact guard script path>' (anchored ^...$, as the
+  # recorded user, or root when none is known), so it matches neither an editor, a shell that mentions the file,
+  # nor pkill itself; it ends python3. An old distribution without a guard is not started. Then stop the Windows
+  # launcher tree: stopping conhost.exe alone leaves wsl.exe and python3 running.
+  $cands = @(@($d) + @($OldDistro) | Where-Object { $_ } | Select-Object -Unique)
+  foreach ($one in $cands) {
+    # always pkill in the current distribution (an orphaned Linux guard has no Windows process to find); an old
+    # distribution is only touched when a guard process for it exists, so a stopped distro is never booted
+    if ($one -ne $d -and @(Get-GuardProcs $one).Count -eq 0) { continue }
+    $lp = ''
+    try { $lp = Invoke-Wsl @('-d', $one, '-u', 'root', '--exec', 'wslpath', '-a', (Join-Path $KHome 'kindi-guard.py')) -Capture } catch { }
+    $lp = @("$lp" -split "`n" | Where-Object { $_.StartsWith('/') })[0]
+    if ($lp) {
+      $re = '^python3[[:space:]]+' + [regex]::Escape($lp) + '$'
+      $u = if ($User) { $User } else { 'root' }
+      try { Invoke-Wsl @('-d', $one, '-u', $u, '--exec', 'pkill', '-f', $re) -Capture | Out-Null } catch { }
+    }
+  }
+  foreach ($p in @(Get-GuardProcs $d $OldDistro)) {
+    foreach ($k in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.ProcessId)" -ErrorAction SilentlyContinue)) {
+      Stop-Process -Id $k.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+}
+function Wait-GuardGone([string]$d, [string[]]$OldDistro = @(), [int]$Tries = 20) {
+  for ($i = 0; $i -lt $Tries; $i++) {
+    if (@(Get-GuardProcs $d $OldDistro).Count -eq 0) { return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  return $false
 }
 # Run a bash script (text) in the distribution as USER; the file goes to the data folder and WSL reads it from the
 # Windows drive (wslpath gives its Linux path).
@@ -410,6 +463,7 @@ function Select-Distro($st) {
     $script:NewDistro = $true
     Set-Prop $st 'createdDistro' $true
   }
+  if ($st.distro -and $st.distro -ne $Distro -and -not $st.prevDistro) { Set-Prop $st 'prevDistro' $st.distro }
   Set-Prop $st 'distro' $Distro
   Save-State $st   # now, so that a later failure does not leave a distribution that the next run takes for a foreign one
 }
@@ -758,8 +812,377 @@ while ($true) {
 }
 '@
 
+# The Docker Desktop guard, run by python3 inside the Kindi distribution. Docker Desktop mounts a folder of the
+# distribution into its engine only on demand: when a docker command run inside the distribution creates a container
+# with that folder as a bind mount. After a Docker Desktop restart its engine starts the Kindi containers again
+# (--restart unless-stopped) without that mount, so /data is empty, the server cannot write its state and exits, and
+# Docker restarts it in a loop until someone runs a docker command inside the distribution. This guard does that:
+# when a server crash-loops, it creates a throwaway container with the same /data mount and restarts the server.
+$GuardScript = @'
+#!/usr/bin/env python3
+"""Kindi Docker Desktop guard, run inside the Kindi WSL distribution (install.ps1 starts it hidden at sign-in).
+
+Docker Desktop mounts a folder of this distribution into its engine on demand: when a docker command run inside the
+distribution creates a container with that folder as a bind mount. When Docker Desktop restarts, the engine starts
+the Kindi containers again (--restart unless-stopped) without that mount: /data is an empty folder, the server
+cannot write its state there and exits, and Docker restarts it in a loop (port 8093 does not answer).
+
+This guard checks the Kindi containers every POLL_SECONDS. When one is in that restart loop, it creates a throwaway
+container here with the same /data mount, which makes Docker Desktop mount the folder again, and restarts the server.
+"""
+import errno
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+
+INSTALL_JSON = os.path.join(os.path.expanduser("~"), ".kindi", "install.json")
+FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "kindi-guard-%s.log"
+                            % (os.getuid() if hasattr(os, "getuid") else "user"))
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+PROBE_LABEL_KEY = "kindi.guard.probe"
+PROBE_LABEL_VALUE = "1"
+PROBE_LABEL = PROBE_LABEL_KEY + "=" + PROBE_LABEL_VALUE
+POLL_SECONDS = 15
+RETRY_SECONDS = 60          # a container that still crash-loops is repaired at most this often
+MAX_REPAIRS = 3             # repair attempts on one container that do not end the loop: then it is not a missing mount
+RUNNING_SECONDS = 60        # the container must be seen running this long before the repair count is reset
+
+
+def log(msg):
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    for path in (os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.log"), FALLBACK_LOG):
+        try:
+            with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as f:
+                f.write(line)
+            return
+        except Exception:
+            pass
+
+
+def _docker(args, timeout=120):
+    """Run the docker CLI of this distribution (Docker Desktop's WSL integration): (exit code, stdout)."""
+    try:
+        p = subprocess.run(["docker"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True, timeout=timeout)
+        return p.returncode, (p.stdout or "").strip()
+    except Exception:
+        return 1, ""
+
+
+def normalize_name(name):
+    """A docker container name: docker accepts one leading '/' and strips it (it never strips two)."""
+    if isinstance(name, str) and name.startswith("/"):
+        return name[1:]
+    return name
+
+
+def servers(path=None):
+    """The servers that install.sh recorded in install.json, with safe container names only: a leading '/' that
+    docker accepts is removed before the name is checked, and a name that is not a docker container name (an
+    option, spaces, a newline) is ignored."""
+    out = []
+    try:
+        with open(path or INSTALL_JSON, encoding="utf-8") as f:
+            for s in json.load(f).get("servers", []):
+                c = normalize_name(s.get("container")) if isinstance(s, dict) else None
+                if isinstance(c, str) and NAME_RE.fullmatch(c):
+                    s = dict(s)
+                    s["container"] = c
+                    out.append(s)
+    except Exception:
+        pass
+    return out
+
+
+def state_of(container):
+    """The State of the container (docker inspect), or None when Docker does not answer (Docker Desktop stopped)."""
+    code, out = _docker(["inspect", "--format", "{{json .State}}", container], timeout=30)
+    if code != 0 or not out:
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def crash_looping(state):
+    """True while Docker is restarting the container again and again (a crash loop). With --restart unless-stopped
+    Docker keeps starting a crashing container, so the loop shows as Restarting between attempts. False while the
+    server starts or loads the model, and for a container that exited: docker stop leaves the container exited
+    (exit code 0, or 137 when Docker kills it after the stop timeout), and the guard must leave a server the user
+    stopped alone."""
+    if not isinstance(state, dict):
+        return False
+    return bool(state.get("Restarting"))
+
+
+def data_mount(container):
+    """The folder of this distribution that the container mounts at /data."""
+    code, out = _docker(["inspect", "--format",
+                         '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}', container],
+                        timeout=30)
+    return out if code == 0 and out else None
+
+
+def container_image(container):
+    """The image id of the container, for the throwaway container when the image tag that install.json recorded
+    is gone."""
+    code, out = _docker(["inspect", "--format", "{{.Image}}", container], timeout=30)
+    return out if code == 0 and out else None
+
+
+def container_id(container):
+    """The container's id: a new id means the container was re-created (a new crash loop to repair)."""
+    code, out = _docker(["inspect", "--format", "{{.Id}}", container], timeout=30)
+    return out if code == 0 and out else None
+
+
+def container_created(container):
+    """The container's creation time, used to tell whether it was re-created while its id was unreadable."""
+    code, out = _docker(["inspect", "--format", "{{.Created}}", container], timeout=30)
+    return out if code == 0 and out else None
+
+
+def container_exists(container):
+    """True when a container (or image) with this name exists."""
+    code, out = _docker(["inspect", "--format", "{{.Id}}", container], timeout=30)
+    return code == 0 and bool(out)
+
+
+def docker_available():
+    """True when the Docker daemon answers (docker version): an inspect failure while it does is transient."""
+    code, out = _docker(["version", "--format", "{{.Server.Version}}"], timeout=15)
+    return code == 0 and bool(out)
+
+
+def probe_name(container):
+    """The throwaway container for this server: its own name, so two servers cannot remove each other's probe."""
+    return "kindi-mount-warmup-" + container
+
+
+def valid_image(image):
+    """True when image is a docker image reference, not a value docker would read as an option."""
+    return (isinstance(image, str) and bool(image) and not image.startswith("-")
+            and not any(ch.isspace() for ch in image))
+
+
+def remove_probe(probe):
+    """Remove a leftover throwaway container from an interrupted repair, but only one this guard labelled: a user's
+    container that happens to have the same name is left alone. The id comes from the same inspect, so rm -f
+    cannot hit a container created under that name after the check."""
+    code, out = _docker(["inspect", "--format",
+                         '{{.Id}} {{index .Config.Labels "' + PROBE_LABEL_KEY + '"}}', probe], timeout=30)
+    parts = out.split(" ", 1)
+    if code == 0 and len(parts) == 2 and parts[0] and parts[1].strip() == PROBE_LABEL_VALUE:
+        _docker(["rm", "-f", parts[0]], timeout=30)
+
+
+def warm_mount(source, image, container):
+    """Create a throwaway container with source:/data from inside this distribution. Docker Desktop's WSL
+    integration mounts the folder again for this create; the mount stays after the container is removed."""
+    if not valid_image(image) or not isinstance(container, str) or not NAME_RE.fullmatch(container):
+        return False
+    for probe in (probe_name(container), probe_name(container) + "-%d" % os.getpid()):
+        remove_probe(probe)
+        code, out = _docker(["create", "--name", probe, "--label", PROBE_LABEL, "--entrypoint", "/bin/true",
+                             "-v", source + ":/data", "--", image, "true"], timeout=60)
+        if code != 0:
+            if container_exists(probe):
+                continue                            # the probe name belongs to another container: try the next name
+            return False                            # create failed for another reason (image, daemon, ...)
+        if out and len(out.split()) == 1:
+            _docker(["rm", "-f", out], timeout=30)  # remove the container this create made, by its id
+        else:
+            remove_probe(probe)
+        return True
+    return False
+
+
+def repair(server):
+    """Mount the server's data folder again and restart its container. True when the container was restarted."""
+    name = normalize_name(server.get("container"))
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        return False
+    src = data_mount(name)
+    if not src:
+        return False
+    image = server.get("image")
+    warmed = bool(image) and warm_mount(src, image, name)
+    if not warmed:
+        other = container_image(name)
+        if other and other != image:
+            warmed = warm_mount(src, other, name)
+    if not warmed:
+        log("%s: could not create the throwaway container with %s:/data" % (name, src))
+        return False
+    code, _ = _docker(["restart", name], timeout=300)
+    if code != 0:
+        log("%s: mounted %s again, but restarting the container failed (docker exit code %s)" % (name, src, code))
+        return False
+    log("%s: mounted %s again, restarted the container" % (name, src))
+    return True
+
+
+def _new_entry(cid, created=None):
+    return {"id": cid, "created": created, "repairs": 0, "completed": 0, "gave_up": False,
+            "running_since": None, "started_at": None, "down": 0}
+
+
+def check(now, last_repair, repairs=None):
+    """One pass over the Kindi servers: repair each container that is in a crash loop, at most once every
+    RETRY_SECONDS and at most MAX_REPAIRS attempts while it keeps restarting. The count resets when the same
+    container start has been seen running for RUNNING_SECONDS, when the container is stopped or re-created, or
+    after a Docker Desktop restart; a reset also clears the cooldown so the new loop is repaired at once."""
+    if repairs is None:
+        repairs = {}
+    repaired = []
+    for s in servers():
+        name = s["container"]
+        st = state_of(name)
+        if not crash_looping(st):
+            if st is None and docker_available():
+                continue                            # one inspect failed while Docker is up: keep the count
+            entry = repairs.get(name)
+            if entry is not None:
+                if isinstance(st, dict) and st.get("Status") == "running" and not st.get("Restarting"):
+                    entry["down"] = 0
+                    started = st.get("StartedAt")
+                    if entry.get("running_since") is None or entry.get("started_at") != started:
+                        entry["running_since"] = now
+                        entry["started_at"] = started
+                    elif now - entry["running_since"] >= RUNNING_SECONDS:
+                        repairs.pop(name, None)     # same start still running: the loop is over
+                        last_repair.pop(name, None)
+                elif st is None:
+                    # Docker Desktop is unavailable (inspect and docker version both fail): a new missing-mount
+                    # loop after the restart must be repaired again
+                    repairs.pop(name, None)
+                    last_repair.pop(name, None)
+                else:
+                    # stopped or created: this loop is over
+                    repairs.pop(name, None)
+                    last_repair.pop(name, None)
+            continue
+        entry = repairs.get(name)
+        if entry is not None:
+            entry["running_since"] = None
+            entry["started_at"] = None
+            entry["down"] = 0
+        cid = container_id(name)
+        if entry is None:
+            entry = _new_entry(cid, container_created(name) if cid is None else None)
+            repairs[name] = entry
+        elif cid is not None:
+            if entry.get("id") is None:
+                now_created = container_created(name)
+                if entry.get("created") and now_created and now_created != entry["created"]:
+                    entry = _new_entry(cid, now_created)   # re-created; the id was unreadable before
+                    repairs[name] = entry
+                    last_repair.pop(name, None)
+                else:
+                    entry["id"] = cid           # same container (or its creation time is unknown): keep the count
+                    if not entry.get("created") and now_created:
+                        entry["created"] = now_created
+            elif entry["id"] != cid:
+                entry = _new_entry(cid, container_created(name))   # re-created: fresh count, no old cooldown
+                repairs[name] = entry
+                last_repair.pop(name, None)
+        else:
+            now_created = container_created(name)
+            if entry.get("created") is None and now_created:
+                entry["created"] = now_created
+            elif entry.get("created") and now_created and now_created != entry["created"]:
+                entry = _new_entry(None, now_created)       # re-created while the id is still unreadable
+                repairs[name] = entry
+                last_repair.pop(name, None)
+        if now - last_repair.get(name, 0.0) < RETRY_SECONDS:
+            continue
+        if entry["repairs"] >= MAX_REPAIRS:
+            if not entry["gave_up"]:
+                entry["gave_up"] = True
+                if entry["completed"] >= MAX_REPAIRS:
+                    log("%s: still restarting after %d repairs: not a missing mount; see 'docker logs %s'"
+                        % (name, MAX_REPAIRS, name))
+                else:
+                    log("%s: still restarting after %d repair attempts (%d completed): see 'docker logs %s'"
+                        % (name, MAX_REPAIRS, entry["completed"], name))
+            continue
+        last_repair[name] = now
+        entry["repairs"] += 1                       # a repair that fails counts too: do not retry forever
+        if repair(s):
+            entry["completed"] += 1
+            repaired.append(name)
+    return repaired
+
+
+def acquire_lock(path=None):
+    """Take an exclusive, non-blocking lock so only one guard runs (the Startup item and an installer run must not
+    both guard). Returns the open lock file (kept open while the guard runs), or None when another guard holds it.
+    Raises OSError when the lock file cannot be opened or locked for a reason other than another guard, and
+    ImportError when this Python has no fcntl."""
+    if path is None:
+        path = os.path.join(os.path.dirname(INSTALL_JSON), "kindi-guard.lock")
+    import fcntl
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        f.close()
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+    return f
+
+
+def main():
+    lock = None
+    last_error = None
+    while lock is None:
+        try:
+            lock = acquire_lock()
+        except ImportError as e:
+            log("cannot take the guard lock: %s" % e)
+            return                  # this Python has no fcntl (the guard runs in Linux): fail fast
+        except OSError as e:
+            # the lock file cannot be used (for example ~/.kindi is not writable yet): log it and retry
+            if str(e) != last_error:
+                log("cannot take the guard lock: %s" % e)
+                last_error = str(e)
+            time.sleep(POLL_SECONDS)
+            continue
+        if lock is None:
+            return                  # another guard is already running
+    last_repair = {}
+    repairs = {}
+    seen_errors = {}
+    while True:
+        try:
+            check(time.time(), last_repair, repairs)
+            seen_errors.clear()             # a good pass: log the next failure of each kind again
+        except Exception as e:
+            # a bug in check() must not be silent (the guard would stop watching the servers): log the first
+            # failure of each kind (exception type) once, like the lock errors, and log that type again when its
+            # message changes; one entry per type keeps the state small
+            kind = type(e).__name__
+            msg = "%s" % e
+            if seen_errors.get(kind) != msg:
+                log("check failed: %s: %s" % (kind, msg))
+                seen_errors[kind] = msg
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
+'@
+
 function Add-WindowsItems($st) {
-  Step 'Add Kindi to Windows' 'Start-menu items, a desktop shortcut, the Settings > Apps entry, and a task that keeps WSL2 running for the server.'
+  Step 'Add Kindi to Windows' 'Start-menu items, a desktop shortcut, the Settings > Apps entry, and a helper that keeps the servers running.'
   Act "save the installer and the console in $KHome" {
     Save-Self | Out-Null
     $c = $ConsoleScript.Replace('__DISTRO__', $Distro).Replace('__USER__', $st.user).Replace('__APP__', $AppName)
@@ -817,6 +1240,70 @@ function Add-WindowsItems($st) {
       } | Out-Null
     }
   }
+  if ($script:Mode -eq 'desktop') {
+    # Docker Desktop starts the Kindi containers again when it restarts, but it mounts the data folder of this WSL
+    # distribution only on demand: when a docker command run inside the distribution creates a container with that
+    # mount. Without the mount /data is empty, the server cannot write its state there and exits, and Docker restarts
+    # it in a loop. This guard runs inside the distribution from sign-in: when a server crash-loops it creates a
+    # throwaway container with the same /data mount here (Docker Desktop mounts the folder again), then restarts the
+    # server.
+    $guard = Join-Path $KHome 'kindi-guard.py'
+    $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
+    Act "save the Docker Desktop guard in $KHome" {
+      [IO.File]::WriteAllText($guard, ($GuardScript -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+    } | Out-Null
+    $lp = ''; $have = $true
+    if (-not ($DryRun -or $Check)) {
+      $lp = Invoke-Wsl @('-d', $Distro, '-u', 'root', '--exec', 'wslpath', '-a', $guard) -Capture
+      $lp = @($lp -split "`n" | Where-Object { $_.StartsWith('/') })[0]
+      Invoke-Wsl @('-d', $Distro, '-u', $st.user, '--exec', 'python3', '--version') -Capture | Out-Null
+      $have = ($lp -and $script:WslCode -eq 0)
+    }
+    if (-not $have) {
+      Note "the Docker Desktop guard needs python3 in '$Distro' and the Windows drive mounted there (automount in /etc/wsl.conf): not installed. If a server stops in a restart loop after a Docker Desktop restart, re-run this installer, or run 'wsl -d $Distro -- docker run --rm --entrypoint /bin/true -v ~/.kindi:/data <image> true' and then 'wsl -d $Distro -- docker restart <container>'."
+    } else {
+      $conhost = Join-Path $env:WINDIR 'System32\conhost.exe'
+      $ga = "--headless `"$WslExe`" -d `"$Distro`" -u `"$($st.user)`" --exec python3 `"$lp`""
+      $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
+      Act "keep the servers working after a Docker Desktop restart: a hidden guard at sign-in ($startup), started now" {
+        $sh = New-Object -ComObject WScript.Shell
+        $l = $sh.CreateShortcut($startup); $l.TargetPath = $conhost; $l.Arguments = $ga; $l.WindowStyle = 7; $l.Description = "Re-mounts the $AppName data folder when Docker Desktop restarts"; $l.Save()
+        # a guard from an earlier install (or one started by the Startup item after a reboot) keeps its old script
+        # in memory or is not in state.json: stop it, wait for the lock to be released, then start the new guard
+        Stop-Guard $Distro $oldGuardDistros "$($st.user)"
+        if (-not (Wait-GuardGone $Distro $oldGuardDistros)) {
+          # do not start a second guard while one is alive (it could be in another distro); keep its tracking
+          Note "the Docker Desktop guard did not stop in time; not starting a second guard. Re-run the installer or sign out."
+        } else {
+          $p = Start-Process -FilePath $conhost -ArgumentList $ga -WindowStyle Hidden -PassThru
+          if (-not $p.WaitForExit(1000)) {
+            Set-Prop $st 'guardPid' $p.Id; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
+            $script:GuardInstalled = $true
+          } else {
+            $live = @(Get-GuardProcs $Distro) | Select-Object -First 1
+            if ($live) {
+              Set-Prop $st 'guardPid' $live.ProcessId; Set-Prop $st 'guardDistro' $Distro; Set-Prop $st 'prevDistro' ''
+              $script:GuardInstalled = $true
+            }
+          }
+        }
+      } | Out-Null
+    }
+  }
+  $gstartup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
+  $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
+  if ($script:Mode -ne 'desktop' -and ((Test-Path $gstartup) -or ([int]$st.guardPid -gt 0) -or (@(Get-GuardProcs $Distro $oldGuardDistros).Count -gt 0))) {
+    # an earlier install used Docker Desktop and this one does not: remove its guard
+    Act 'remove the Docker Desktop guard (Docker Desktop is not used)' {
+      Stop-Guard $Distro $oldGuardDistros "$($st.user)"
+      # remove the Startup item and script in every case, so a guard that did not stop cannot be restarted at login
+      Remove-Item -Force -ErrorAction SilentlyContinue $gstartup
+      Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $KHome 'kindi-guard.py')
+      if (Wait-GuardGone $Distro $oldGuardDistros) {
+        Set-Prop $st 'guardPid' 0; Set-Prop $st 'guardDistro' ''; Set-Prop $st 'prevDistro' ''
+      } else { Note "the Docker Desktop guard did not stop in time; it may run until '$Distro' restarts." }
+    } | Out-Null
+  } elseif ($script:Mode -ne 'desktop') { Set-Prop $st 'prevDistro' '' }
 }
 
 function Show-Done($st) {
@@ -827,6 +1314,7 @@ function Show-Done($st) {
   $sv = @(); if (-not ($DryRun -or $Check)) { $sv = @(Get-Servers $st) }
   foreach ($s in $sv) { Say "$($s.container)  http://localhost:$($s.port)/v1  $($s.model), $($s.ctx) tokens" }
   Say "Start menu > $AppName > $AppName Console: status, chat, logs and the API settings."
+  if ($script:Mode -eq 'desktop' -and $script:GuardInstalled) { Say "Docker Desktop guard: a hidden helper in '$Distro' runs from sign-in and re-mounts the data folder after a Docker Desktop restart (~/.kindi/kindi-guard.log, or kindi-guard-<uid>.log in its temp folder, holds its repairs)." }
   if ($script:Bridge) { Say "Start menu > $AppName > Kindi Bridge: the agent workspace (or 'wsl -d $Distro -- bash -lc kindi-bridge')." }
   Say "OpenAI clients on Windows: OPENAI_BASE_URL=http://localhost:$(if ($sv.Count) { $sv[0].port } else { 8093 })/v1  OPENAI_API_KEY=none"
   Say "Linux shell: wsl -d $Distro      Run this installer again to upgrade or repair; Settings > Apps > $AppName to remove it."
@@ -838,6 +1326,14 @@ function Remove-Kindi {
   $d = $Distro; if ($st.distro) { $d = $st.distro }
   Write-Host "$AppName for Windows: uninstall" -ForegroundColor White
   $names = @(Get-Distros)
+  $oldGuardDistros = @($st.guardDistro, $st.prevDistro) | Where-Object { $_ } | Select-Object -Unique
+  if ($Purge) {
+    Act 'stop the Docker Desktop guard before purging ~/.kindi' {
+      # -Purge deletes ~/.kindi, including the guard's lock file: stop the guard before the lock is unlinked
+      Stop-Guard $d $oldGuardDistros "$($st.user)"
+      if (-not (Wait-GuardGone $d $oldGuardDistros)) { Note "the Docker Desktop guard did not stop in time." }
+    } | Out-Null
+  }
   if ($names -contains $d -and $st.user) {
     $ua = @('--uninstall'); if ($Purge) { $ua += '--purge' }; if ($Yes) { $ua += '--yes' }
     Act "install.sh $($ua -join ' ') in '$d' (removes the Kindi containers and image)" {
@@ -847,6 +1343,12 @@ function Remove-Kindi {
   $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName WSL keep-alive.lnk"
   Act 'stop and remove the keep-alive process' {
     Stop-HiddenHelper "-d $d --exec /bin/sleep infinity" | Out-Null       # conhost, its wsl.exe child and the sleep
+    Remove-Item -Force -ErrorAction SilentlyContinue $startup
+  } | Out-Null
+  $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"
+  Act 'stop and remove the Docker Desktop guard' {
+    Stop-Guard $d $oldGuardDistros "$($st.user)"
+    if (-not (Wait-GuardGone $d $oldGuardDistros)) { Note "the Docker Desktop guard did not stop in time." }
     Remove-Item -Force -ErrorAction SilentlyContinue $startup
   } | Out-Null
   if ($names -contains $d) {

@@ -45,7 +45,7 @@ can close it: the install goes on in its own window. Every run writes a log to `
 | 3. A Linux system for Kindi | A new WSL2 distribution with the name `Kindi`. It is Ubuntu 24.04 from Canonical, with a sha256 check. Your other WSL distributions do not change. If `Kindi` exists, the installer reuses it |
 | 4. Docker and the GPU | If you have Docker Desktop, Kindi uses it. If not, the installer puts Docker Engine and the NVIDIA container toolkit into the `Kindi` distribution. Then the installer checks that the GPU is visible inside WSL2 |
 | 5. The Kindi installer | `install.sh` runs inside WSL2. It shows the setups for your GPU, the recommended one first, downloads and checks the model, and starts the server |
-| 6. Windows items | A check that `http://localhost:8093` answers on Windows, Start-menu items, a desktop shortcut, and an entry in Settings > Apps |
+| 6. Windows items | A check that `http://localhost:8093` answers on Windows, Start-menu items, a desktop shortcut, an entry in Settings > Apps, and a hidden helper that keeps the servers running (the Docker Desktop guard, or the WSL keep-alive with Docker Engine) |
 
 Run the same command again to upgrade or repair Kindi. The installer keeps the models that you downloaded.
 
@@ -76,7 +76,17 @@ $env:OPENAI_BASE_URL = 'http://localhost:8093/v1'; $env:OPENAI_API_KEY = 'none'
 
 WSL2 stops an idle Linux system after a short time. With Docker Engine inside the `Kindi` distribution, a small hidden
 process (`Kindi WSL keep-alive` in the Startup folder) keeps it running, so the server is always ready after you sign
-in. With Docker Desktop, Docker Desktop keeps the server running.
+in. With Docker Desktop, a hidden helper (`Kindi Docker Desktop guard` in the Startup folder) checks the servers every
+15 seconds. It acts only on a container that Docker is restarting (`Restarting` in `docker inspect`); a container you
+stopped with `docker stop` is left alone. After a Docker Desktop restart, Docker Desktop starts the containers again
+before it has mounted the data folder of the `Kindi` distribution: `/data` is empty, the server cannot write its state
+and exits, and Docker restarts it in a loop. The guard creates a throwaway container with the same `/data` mount from
+inside the distribution (which makes Docker Desktop mount the folder again) and restarts the server. If a container is
+still restarting after 3 repair attempts, the guard stops trying (the log says whether the repairs completed and
+points to `docker logs <container>`). It tries again after the container has been running for a minute, was stopped,
+re-created or restarted by Docker Desktop. Only one guard runs at a time; uninstalling or switching to Docker Engine
+stops it. Its repairs are in `~/.kindi/kindi-guard.log` in the `Kindi` distribution (if that folder cannot be written,
+`kindi-guard-<uid>.log` in its temporary folder).
 
 ## Options
 
@@ -157,5 +167,6 @@ Kindi deletes its own `kindi-*` and `crash-*` files after 30 days. `KINDI_ERROR_
 | "Docker Desktop does not answer in 'Kindi'" | Docker Desktop > Settings > Resources > WSL integration: turn on `Kindi`, then Apply & restart. Or use `-DockerMode engine` |
 | "does not answer ... from Windows" | WSL2 forwards `localhost` by default. If `.wslconfig` has `localhostForwarding=false`, remove it and run `wsl --shutdown` |
 | "systemd did not start" | Run `wsl --update` (WSL 0.67.6 or newer is needed), then run the installer again |
+| a server does not answer after a Docker Desktop restart (`docker ps` shows the container `Restarting`) | Install again (the installer starts the Docker Desktop guard), or by hand: `wsl -d Kindi -- docker run --rm --entrypoint /bin/true -v ~/.kindi:/data IMAGE true` (IMAGE is `image` in `~/.kindi/install.json`, for example `kindi:1.3.2`), then `wsl -d Kindi -- docker restart kindi`. The log of the guard is `~/.kindi/kindi-guard.log` in `Kindi` (or `kindi-guard-<uid>.log` in its temporary folder if that folder cannot be written) |
 
 The Linux installer's own messages are in [INSTALL.md](INSTALL.md) and [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
