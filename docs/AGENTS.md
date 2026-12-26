@@ -123,13 +123,15 @@ for Kindi's prompt cache:
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
   (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
-  the command prints a note. Claude Code prefers values in `~/.claude/settings.json` over `--settings` and the
-  environment: if its `env` block sets `ANTHROPIC_AUTH_TOKEN` to a different value than this launch uses (the
-  placeholder `kindi` for a keyless server, which `kindi connect claude` writes, or `KINDI_API_KEY`/`--key-env` for a
-  server with a key), the command stops with an error instead of sending that token to Kindi. Other differing
-  settings keys, an `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the file is never
-  edited. Only `claude` is supported; the other agents take their settings from files, so use `kindi connect` for
-  them.
+  the command prints a note. Claude Code's settings precedence is `--settings` (the launch's temporary file) over
+  project/local `.claude/settings*.json`, `~/.claude/settings.json` and the environment. For a keyless server the
+  temporary file sets the placeholder `ANTHROPIC_AUTH_TOKEN=kindi` (what `kindi connect claude` writes), so a personal
+  token in your settings is not sent to Kindi. For a server with a key the temporary file carries no key (it comes
+  from `KINDI_API_KEY`/`--key-env` in the environment); if a user, project or local settings file sets
+  `ANTHROPIC_AUTH_TOKEN` to a different value (or to an empty or non-string value), or cannot be read, the command
+  stops with an error instead of sending it to Kindi. Other differing settings keys, an `env.ANTHROPIC_API_KEY`, a
+  provider switch or an `apiKeyHelper` produce a note; the files are never edited. Only `claude` is supported; the
+  other agents take their settings from files, so use `kindi connect` for them.
 
 ## What to set in any client
 

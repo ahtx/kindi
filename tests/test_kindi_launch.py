@@ -221,16 +221,15 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", out.getvalue())   # the placeholder is the intended value: no note
 
-    def test_launch_refuses_settings_auth_token(self):
-        path = self.write_settings({"ANTHROPIC_AUTH_TOKEN": "personal-token"})
+    def test_launch_allows_settings_token_when_keyless(self):
+        self.write_settings({"ANTHROPIC_AUTH_TOKEN": "personal-token"})
         r = FakeRunner()
-        with contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(K.ConnectError) as cm:
-                launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
-        self.assertIn("ANTHROPIC_AUTH_TOKEN", str(cm.exception))
-        self.assertIn(path, str(cm.exception))
-        self.assertNotIn("personal-token", str(cm.exception))      # never print the token
-        self.assertEqual(r.calls, [])                              # nothing started
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls[0]["settings"]["env"]["ANTHROPIC_AUTH_TOKEN"], "kindi")   # --settings outranks user settings
+        self.assertIn("also sets env.ANTHROPIC_AUTH_TOKEN", out.getvalue())
 
     def test_launch_keyed_settings_token_must_match(self):
         self.server.needs_key = True
@@ -249,6 +248,85 @@ class LaunchTest(unittest.TestCase):
             rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r,
                                base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
         self.assertEqual(rc, 0)
+
+    def test_launch_keyed_refuses_project_and_local_settings_tokens(self):
+        self.server.needs_key = True
+        proj = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(proj, ".claude"))
+        oldcwd = os.getcwd()
+        os.chdir(proj)
+        try:
+            for name in ("settings.json", "settings.local.json"):
+                with open(os.path.join(proj, ".claude", name), "w", encoding="utf-8") as f:
+                    json.dump({"env": {"ANTHROPIC_AUTH_TOKEN": "project-token"}}, f)
+                r = FakeRunner()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(K.ConnectError) as cm:
+                        launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                                      base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+                self.assertIn(name, str(cm.exception))
+                self.assertNotIn("project-token", str(cm.exception))
+                self.assertEqual(r.calls, [])
+                os.remove(os.path.join(proj, ".claude", name))
+        finally:
+            os.chdir(oldcwd)
+
+    def test_launch_keyed_refuses_empty_or_null_settings_token(self):
+        self.server.needs_key = True
+        for value in (None, "", 123):
+            self.write_settings({"ANTHROPIC_AUTH_TOKEN": value})
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                                  base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+            self.assertIn("ANTHROPIC_AUTH_TOKEN", str(cm.exception))
+            self.assertEqual(r.calls, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
+    def test_windows_case_variant_settings_keys_are_detected(self):
+        self.server.needs_key = True
+        self.write_settings({"anthropic_auth_token": "case-token"})
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                              base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN", str(cm.exception))
+        self.assertNotIn("case-token", str(cm.exception))
+        self.server.needs_key = False
+        self.write_settings({"claude_code_use_bedrock": "1", "anthropic_api_key": "sk-ant-x"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("claude", self.server, 8192, exe="claude", runner=FakeRunner(),
+                               has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertIn("sets env.CLAUDE_CODE_USE_BEDROCK", out.getvalue())
+        self.assertIn("sets env.ANTHROPIC_API_KEY", out.getvalue())
+
+    def test_launch_keyed_refuses_unreadable_settings(self):
+        self.server.needs_key = True
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                              base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+        self.assertIn(path, str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    def test_launch_keyless_notes_unreadable_settings(self):
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("claude", self.server, 8192, exe="claude", runner=FakeRunner(),
+                               has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertIn("could not read", out.getvalue())
 
     def test_launch_dry_run_starts_nothing(self):
         def boom(cmd, env=None):

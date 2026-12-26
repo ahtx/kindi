@@ -122,48 +122,110 @@ def supports_flag(exe, flag):
     return flag in (r.stdout or "")
 
 
-def _agent_settings(agent):
-    """(env block, path, document) of the agent's user settings file; the document is None when missing or invalid"""
-    path = agent.paths()[0]
-    try:
-        cfg, _ = K.load_json(K.read_text(path)[0], path)
-    except Exception:
-        return {}, path, None
-    ue = cfg.get("env") if isinstance(cfg, dict) else None
-    return (ue if isinstance(ue, dict) else {}), path, cfg
+def _settings_get(ue, key):
+    """the value of KEY in a settings env block; on Windows env names are not case-sensitive"""
+    if key in ue:
+        return ue[key]
+    if os.name == "nt":
+        u = key.upper()
+        for k, v in ue.items():
+            if k.upper() == u:
+                return v
+    return None
 
 
-def settings_token_conflict(agent, expected_token, key_env=K.KEY_ENV):
-    """an error when the user settings file sets ANTHROPIC_AUTH_TOKEN to a value Claude Code would send to Kindi
-    instead of the launch's placeholder or server key (Claude Code prefers the user settings over --settings/env)"""
-    ue, path, _ = _agent_settings(agent)
-    token = ue.get("ANTHROPIC_AUTH_TOKEN")
-    if not token or (expected_token is not None and str(token) == str(expected_token)):
+def _settings_has(ue, key):
+    if key in ue:
+        return True
+    return os.name == "nt" and any(k.upper() == key.upper() for k in ue)
+
+
+def _settings_sources(agent):
+    """(path, env block, document, error) for the user settings and every project/local .claude settings file from
+    the current directory upward; files that exist but cannot be parsed have error set"""
+    paths, seen = [], set()
+
+    def add(p):
+        n = os.path.normcase(os.path.abspath(p))
+        if n not in seen:
+            seen.add(n)
+            paths.append(p)
+
+    for p in agent.paths()[:1]:
+        add(p)
+    d = os.getcwd()
+    while True:
+        add(os.path.join(d, ".claude", "settings.json"))
+        add(os.path.join(d, ".claude", "settings.local.json"))
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    out = []
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            cfg, _ = K.load_json(K.read_text(p)[0], p)
+        except Exception as e:
+            out.append((p, {}, None, str(e)))
+            continue
+        ue = cfg.get("env") if isinstance(cfg, dict) else None
+        out.append((p, ue if isinstance(ue, dict) else {}, cfg, None))
+    return out
+
+
+def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV):
+    """an error when a server with a key is launched but a user, project or local settings file sets
+    ANTHROPIC_AUTH_TOKEN to a different value: the temporary --settings file carries no token then, so Claude Code
+    sends the settings token to Kindi instead of the environment key. A keyless launch puts the placeholder `kindi`
+    in --settings, which outranks the settings files."""
+    if not needs_key:
         return None
-    if expected_token == "kindi":
-        return ("%s sets env.ANTHROPIC_AUTH_TOKEN, which Claude Code prefers over the launch's placeholder and would "
-                "send it to Kindi; remove it (or set it to \"kindi\") before running kindi launch" % path)
-    return ("%s sets env.ANTHROPIC_AUTH_TOKEN, which Claude Code prefers over %s and would send it to Kindi instead; "
-            "remove it (or set it to the server's api_key) before running kindi launch" % (path, key_env))
+    conflicts, unreadable = [], []
+    for path, ue, _, err in _settings_sources(agent):
+        if err:
+            unreadable.append(path)
+            continue
+        if not _settings_has(ue, "ANTHROPIC_AUTH_TOKEN"):
+            continue
+        token = _settings_get(ue, "ANTHROPIC_AUTH_TOKEN")
+        if expected_token is not None and isinstance(token, str) and token == expected_token:
+            continue
+        conflicts.append(path)
+    if conflicts:
+        msg = ("%s sets env.ANTHROPIC_AUTH_TOKEN to a value other than the launch's server key (%s); Claude Code "
+               "would send it to Kindi instead. Remove it from the file before running kindi launch"
+               % (", ".join(conflicts), key_env))
+        if unreadable:
+            msg += " Could not read %s to check it." % ", ".join(unreadable)
+        return msg
+    if unreadable:
+        return ("cannot read %s to check env.ANTHROPIC_AUTH_TOKEN for the server key; fix or remove the file before "
+                "running kindi launch" % ", ".join(unreadable))
+    return None
 
 
 def user_settings_notes(agent, env):
-    """notes when the agent's own settings file sets keys of this launch too, sends a key to Kindi, or switches to
-    another provider"""
-    ue, path, cfg = _agent_settings(agent)
+    """notes when the agent's own settings files set keys of this launch too, send a key to Kindi, switch to another
+    provider, or cannot be read"""
     notes = []
-    for k in sorted(set(ue) & set(env)):
-        if str(ue[k]) != str(env[k]):
-            notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
-    if ue.get("ANTHROPIC_API_KEY"):
-        notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not want "
-                     "that)" % path)
-    for k in CLAUDE_PROVIDER_SWITCHES:
-        if ue.get(k):
-            notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
-                         "Kindi)" % (path, k))
-    if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
-        notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
+    for path, ue, cfg, err in _settings_sources(agent):
+        if err:
+            notes.append("could not read %s to check its settings: %s" % (path, err))
+            continue
+        for k in sorted(ue, key=lambda s: s.lower() if os.name == "nt" else s):
+            if _settings_has(env, k) and str(ue[k]) != str(_settings_get(env, k)):
+                notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
+        if _settings_get(ue, "ANTHROPIC_API_KEY"):
+            notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
+                         "want that)" % path)
+        for k in CLAUDE_PROVIDER_SWITCHES:
+            if _settings_get(ue, k):
+                notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
+                             "Kindi)" % (path, k))
+        if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
+            notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
     return notes
 
 
@@ -204,7 +266,7 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
         raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
     env = claude_env(server, out_limit, base_env, key_env, require_key=not dry_run)
     settings = {"env": claude_settings_env(server, out_limit)}
-    conflict = settings_token_conflict(agent, env.get("ANTHROPIC_AUTH_TOKEN"), key_env)
+    conflict = settings_token_conflict(agent, server.needs_key, env.get("ANTHROPIC_AUTH_TOKEN"), key_env)
     if conflict:
         raise K.ConnectError(conflict)
     if has_flag is None:
