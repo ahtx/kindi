@@ -122,6 +122,17 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "kindi")
         self.assertNotIn("personal", env.values())
 
+    @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
+    def test_child_env_drops_windows_case_variant_keys(self):
+        base = {"PATH": "/usr/bin", "Anthropic_Api_Key": "sk-ant-x", "Anthropic_Auth_Token": "personal",
+                "Claude_Code_Use_Bedrock": "1", "claude_code_use_vertex": "1"}
+        env = launch.claude_env(self.server, 8192, base_env=base)
+        self.assertEqual(env.get("ANTHROPIC_AUTH_TOKEN"), "kindi")      # placeholder only
+        self.assertNotIn("personal", env.values())
+        self.assertNotIn("sk-ant-x", env.values())
+        self.assertFalse(any(k.upper() in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX") for k in env))
+        self.assertEqual(base["Anthropic_Api_Key"], "sk-ant-x")         # parent not changed
+
     # ------------------------------------------------------------------ launch
 
     def test_launch_spawns_claude_with_a_temporary_settings_file(self):

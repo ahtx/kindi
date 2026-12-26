@@ -69,21 +69,39 @@ def claude_settings_env(server, out_limit):
     return env
 
 
+def _env_get(env, key):
+    """the value of KEY in env; on Windows environment names are not case-sensitive"""
+    if key in env:
+        return env[key]
+    if os.name == "nt":
+        u = key.upper()
+        for k, v in env.items():
+            if k.upper() == u:
+                return v
+    return None
+
+
+def _drop_env(env, names):
+    """remove NAMES from env; on Windows match the names case-insensitively"""
+    names = set(names)
+    for k in list(env):
+        if k in names or (os.name == "nt" and k.upper() in names):
+            env.pop(k, None)
+
+
 def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     """the environment of the Claude Code child process: the session settings, the server's key when it has one (from
     key_env only), and no Anthropic API key or inherited auth token (they must not go to Kindi)"""
     base = os.environ if base_env is None else base_env
-    token = base.get(key_env) if server.needs_key else None
+    token = _env_get(base, key_env) if server.needs_key else None
     env = dict(base)
+    _drop_env(env, ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLAUDE_PROVIDER_SWITCHES)
     env.update(claude_settings_env(server, out_limit))
     if server.needs_key:
         if not token:
             raise K.ConnectError("the server needs an API key: set %s to the server's api_key before running kindi "
                                  "launch" % key_env)
         env["ANTHROPIC_AUTH_TOKEN"] = token
-    env.pop("ANTHROPIC_API_KEY", None)
-    for k in CLAUDE_PROVIDER_SWITCHES:
-        env.pop(k, None)
     return env
 
 
