@@ -401,7 +401,7 @@ ENGINES = {
                 "card": {"*": {143, 0, 30}}, "cpu": {"*": {143, 0, 30}}},
     "qwen": {"what": "Kindi Flash-Next / qwen MoE engine (qwen4exp_gpu, qx_gpu card experts, qx_cpu CPU experts)",
              "card": {"experts": QX_EXPERTS, "*": _qwen_dense_types()},
-             "cpu": {"experts": QX_EXPERTS, "*": _qwen_dense_types()}},
+             "cpu": {"experts": QX_EXPERTS - {16, 17, 29}, "*": _qwen_dense_types()}},   # (fn_cpu.py: no kernels for these)
     "kq": {"what": "Kindi K/I-quant engine (nanbeige.py; host layers nbq_cpu.c)",
            "card": {"*": {0, 12, 13, 14, 18, 21, 22}}, "cpu": {"*": {0, 18}}},
     "lightning": {"what": "Kindi Lightning engine (Nemotron-H MoE, lightning.cu)",
