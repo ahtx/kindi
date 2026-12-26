@@ -474,8 +474,10 @@ class Kernels(object):
                 ("-DXG_Q6T=%d" % int(os.environ.get("KINDI_QXG_Q6T", "1"))).encode(),
                 ("-DXG_KQ5=%d" % int(os.environ.get("KINDI_QXG_KQ5", "3"))).encode(),
                 ("-DXG_IDENSE=%d" % int(self.IDENSE)).encode(), ("-DXW_W=%d" % self.XW_W).encode()]
-        # KINDI_QXG_CFLAGS (development): extra -D options for kernel experiments, space separated
-        opts += [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split() if o.startswith("-D")]
+        # KINDI_QXG_CFLAGS (development): extra -D options for kernel experiments, space separated; -lineinfo for
+        # compute-sanitizer / Nsight source lines (no effect on the code)
+        opts += [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split()
+                 if o.startswith("-D") or o == "-lineinfo"]
         if arch.startswith("sm_") and int(arch[3:]) < 70 and os.environ.get("KINDI_QXG_DLCM", "auto") != "0":
             opts.append(b"-Xptxas=-dlcm=ca")    # the PTX path's CU_JIT_CACHE_MODE, set at compile time for a cubin
         return opts

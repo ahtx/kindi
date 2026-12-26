@@ -25,6 +25,8 @@ from contextlib import ExitStack
 # the layer-major prompt's large, short-lived buffers otherwise leave reserved but unusable blocks behind, and the
 # drafted long read peaked above the plain one (B62, 3060: 11.39 against 11.07 GB). Rented RTX 3080 test machine: the drafted read
 # peak 9.53 -> 9.31 GiB, reads and bits unchanged. A PYTORCH_CUDA_ALLOC_CONF set by the caller is kept.
+# not with the staged stream unless asked (KINDI_QXG_EXPSEG=1; _staged_expseg_off): see _alloc_failure
+_EXPSEG_OURS = "KINDI_QXG_EXPSEG" not in os.environ and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
 if os.environ.get("KINDI_QXG_EXPSEG", "1") == "1":
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
@@ -71,6 +73,37 @@ def _resident_window_planned(devices):
     card plan reserves their memory (Model._context_bytes)"""
     return (os.environ.get("KINDI_QXG_RESIDENT_WINDOW", "1") == "1" and len(devices) == 1 and not _qxg.is_hip()
             and os.environ.get("KINDI_QXG_PASS", "0") != "1")
+
+
+# KINDI_MTP_BUILTIN=auto (opt-in): the reserve (KINDI_MTP_AUTO_RESERVE_GB) the auto rule adds to the card's share of the file and the
+# context: the drafting buffers (0.87 GB, k 2), the layer-major prompt (1.74 GB at 2,048-token chunks), the plan's fit
+# margin (1.0) and the CUDA context, graphs and work buffers. RTX 3090 (12-25, 20,480 context): the plan beside the
+# head still had 6.2 GB above every expert; a 16-20 GB card does not hold the file with the head.
+MTP_AUTO_RESERVE_GB = float(os.environ.get("KINDI_MTP_AUTO_RESERVE_GB", "4.0"))
+
+
+def builtin_mtp_choice(setting, fast, n_cards, hip, free_bytes, need_bytes, tablefree=True):
+    """draft with a model file's built-in MTP head? (on, reason). setting: KINDI_MTP_BUILTIN, "0" (the 1.3 default) or
+    "1", or "auto" (opt-in): on in fast mode on one CUDA card that holds the whole file with the head (every expert
+    resident: RTX 3090, TableFree k 2 writes 93.3 against 78.0 without the head, the same tokens in 8 of 8 chats).
+    Exact mode (KINDI_FAST=0) stays plain; on smaller cards the head's memory goes to experts instead. free_bytes and
+    need_bytes: the card's free memory and what the file, the head and the context need on it (None: unknown).
+    tablefree: the file is Qwen4-35B-A3B-TableFree (auto is measured there only; other files with a head: 1 turns it on)"""
+    if setting == "1":
+        return True, "KINDI_MTP_BUILTIN=1"
+    if setting == "0":
+        return False, "KINDI_MTP_BUILTIN=0"
+    if not tablefree:
+        return False, "auto: measured on Qwen4-35B-A3B-TableFree only"
+    if not fast:
+        return False, "auto: exact mode (KINDI_FAST=0) decodes plain"
+    if hip or n_cards != 1:
+        return False, "auto: one CUDA card only"
+    if free_bytes is None or need_bytes is None:
+        return False, "auto: the card's fit is unknown"
+    if free_bytes < need_bytes:
+        return False, "auto: the file with the head needs %.1f GB, %.1f GB free" % (need_bytes / 1e9, free_bytes / 1e9)
+    return True, "auto: the file with the head fits (%.1f of %.1f GB free)" % (need_bytes / 1e9, free_bytes / 1e9)
 
 
 def _window_tokens():
@@ -212,6 +245,54 @@ def env(key, default=None):
     if v is not None:
         return v
     return _PROFILE.get(key, default)
+
+
+def _alloc_failure(e):
+    """a card allocation that failed with a CUDA driver error instead of torch's out-of-memory error: with expandable
+    segments torch maps memory with cuMemCreate / cuMemMap, whose failures surface as "CUDA driver error: ...".
+    desktop RTX 3080 10 GB (WSL), staged stream, a 32,768-token prompt: the layer-major batch's buffers (16,384
+    tokens, about 1 GB each) failed with "CUDA driver error: device not ready" in 1.2.2 and 1.3.0 alike, and the
+    error went past the out-of-memory retries to the caller"""
+    if isinstance(e, torch.cuda.OutOfMemoryError) or not isinstance(e, RuntimeError):
+        return False
+    s = str(e)
+    return "CUDA driver error" in s and ("not ready" in s or "out of memory" in s)
+
+
+def _expseg_on():
+    """True when torch's caching allocator was set to expandable segments"""
+    return "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+
+
+def _expseg_off_now(log=None):
+    """new card allocations in plain segments from now on (torch.cuda.memory._set_allocator_settings) -> True if done"""
+    try:
+        torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+    except (AttributeError, RuntimeError) as e:
+        if log:
+            log("expandable segments could not be turned off (%s)" % e)
+        return False
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"
+    if log:
+        log("card allocations without expandable segments from here on")
+    return True
+
+
+def _staged_expseg_off(log=None):
+    """the staged stream's reads with the plain caching allocator, unless KINDI_QXG_EXPSEG or
+    PYTORCH_CUDA_ALLOC_CONF was set by the caller (then theirs is kept). The staged stream's long reads failed in
+    expandable segments (_alloc_failure); the reads cost nothing measurable without them (RTX 3080, TableFree, staged,
+    512 / 2,048 / 4,096 tokens: 668 / 1,800 / 2,567 against 693 / 1,829 / 2,544 tok/s, within the card's spread).
+    -> True when it turned them off"""
+    if not _EXPSEG_OURS or not _expseg_on():
+        return False
+    if not _expseg_off_now():                        # (an older torch: a failure then names KINDI_QXG_EXPSEG=0)
+        if log:
+            log("staged stream: expandable segments could not be turned off")
+        return False
+    if log:
+        log("staged stream: the caching allocator without expandable segments (KINDI_QXG_EXPSEG=1 keeps them)")
+    return True
 
 
 class _CopyAttributes(ctypes.Structure):
@@ -880,12 +961,41 @@ class Model(object):
         from kindi.qwen35moe_ref import open_model
         self.ref = open_model(path, mtp=mtp)     # the config, the file's tensors, and the host-side helpers
         self.ref.gdn_heads = "tile"
-        # an MTP head built into the model file (unsloth's Qwen4-35B-A3B UD files: blk.L and its nextn tensors, aliased
-        # to the MTP file's names by qwen4exp_ref.alias_builtin_mtp): drafted with when KINDI_MTP_BUILTIN=1 (off by
-        # default until its acceptance is measured); otherwise its tensors are left out (no card or host copies)
+        # an MTP head built into the model file (unsloth's Qwen4-35B-A3B UD files, TableFree: blk.L and its nextn
+        # tensors, aliased to the MTP file's names by qwen4exp_ref.alias_builtin_mtp): drafted with by
+        # builtin_mtp_choice: off by default in 1.3 (KINDI_MTP_BUILTIN=0; kbench on the RTX 3090: drafting dropped the
+        # prompt reuse of agent turns and saved no time). 1 turns it on; auto opts into the fit rule (fast mode, one card
+        # holding the file with the head). Otherwise its tensors are left out (no card or host copies)
+        self.mtp_auto = False
         if getattr(self.ref, "nextn", 0) and not mtp:
-            if os.environ.get("KINDI_MTP", "1") != "0" and os.environ.get("KINDI_MTP_BUILTIN", "0") == "1":
+            setting = os.environ.get("KINDI_MTP_BUILTIN", "0")
+            free_b = need_b = None
+            tablefree = getattr(self.ref, "n_exp", 0) == 256 and not getattr(self.ref, "ple_layers", [0])
+            if setting not in ("0", "1") and tablefree and len(devices) == 1 and not _qxg.is_hip():
+                # (_context_bytes records the window and prompt reserves as it goes: put back, the plan counts them)
+                kept = {k: self.__dict__[k] for k in ("_draft_bytes", "_draft_window", "_prompt_bytes")
+                        if k in self.__dict__}
+                try:
+                    self.devices = [torch.device("cuda", d) for d in devices]       # (_context_bytes reads it)
+                    free_b = torch.cuda.mem_get_info(self.devices[0])[0]
+                    need_b = (sum(Q.nbytes(t[3], int(np.prod(t[2]))) for n, t in self.ref.w.t.items()
+                                  if n not in ("token_embd.weight", "per_layer_token_embd.weight"))
+                              + self._context_bytes(range(self.ref.L))
+                              + MTP_AUTO_RESERVE_GB * 1e9)
+                except Exception as e:  # noqa: BLE001 (no estimate: the head stays out)
+                    log("built-in MTP head: no fit estimate (%s)" % e)
+                    free_b = need_b = None
+                for k in ("_draft_bytes", "_draft_window", "_prompt_bytes"):
+                    self.__dict__.pop(k, None)
+                self.__dict__.update(kept)
+            on, why = builtin_mtp_choice(setting, os.environ.get("KINDI_FAST", "1") == "1", len(devices),
+                                         _qxg.is_hip(), free_b, need_b, tablefree)
+            if os.environ.get("KINDI_MTP", "1") == "0":
+                on, why = False, "KINDI_MTP=0"
+            log("built-in MTP head: %s (%s)" % ("drafting" if on else "left out", why))
+            if on:
                 mtp = path
+                self.mtp_auto = setting not in ("0", "1")
             else:
                 from kindi.qwen4exp_ref import drop_builtin_mtp
                 drop_builtin_mtp(self.ref.w, self.ref.L)
@@ -1259,6 +1369,12 @@ class Model(object):
         # is at least KINDI_MTP_MIN_HOT_GB (0 since B38: drafting pays with the head's small cache); logged
         hot_gb = sum(self.hot_count[l] * eb[l] for l in range(self.L)) / 1e9
         self.draft_ok = bool(self.mtp) and hot_gb >= float(os.environ.get("KINDI_MTP_MIN_HOT_GB", "0"))
+        if self.mtp_auto and not self.all_on_cards:
+            # the auto rule's estimate missed (the plan left experts on the CPU beside the head): no drafting
+            # (qwen4exp_gen can_draft); KINDI_MTP_BUILTIN=0 gives those experts the head's memory
+            self.draft_ok = False
+            self.log("built-in MTP head (auto): the plan left experts off the card beside it: drafting off; "
+                     "KINDI_MTP_BUILTIN=0 gives the card's memory to the experts")
         if self.mtp:
             self.log("drafting %s: %.2f GB of experts on the cards beside the head (KINDI_MTP_MIN_HOT_GB %s)" % (
                 "pays (draft_ok)" if self.draft_ok else "would not pay (draft_ok false)", hot_gb,
@@ -1870,6 +1986,8 @@ class Model(object):
         # 1024 with the stream: as fast as 4096 on the 3060 (B3: 131 against 126 tok/s at 4K), and its chunk buffers
         # (reserved in the expert plan) are a quarter, so about 0.8 GB more of the card holds experts while decoding
         self.prompt_chunk = int(os.environ.get("KINDI_QXG_CHUNK") or (1024 if self.stream else 256))
+        if self.stream and self._staged_stream:
+            _staged_expseg_off(self.log if hasattr(self, "log") else None)
         # the prompt layer by layer (each expert streamed once per KINDI_QXG_LM_TOK tokens, not once per chunk):
         # KINDI_QXG_LAYER_MAJOR: auto (default with the stream: on when the card memory allows, decided in the
         # expert plan), 1, 0
@@ -4336,7 +4454,9 @@ class Model(object):
                 _PROFILE.update((PROFILE_DRAFT if tap is not None else PROFILE_PLAIN)[
                     int(st["pos"] + len(ids) > PROFILE_LONG)])
             try:
-                return self._logits_lm(ids, last_n, st, pc, tap, draft_prefill_retry, _draft_prefix, _prompt_checkpoints)
+                out = self._lm_read(ids, last_n, st, pc, tap, draft_prefill_retry, _draft_prefix, _prompt_checkpoints)
+                if out is not None:
+                    return out
             finally:
                 if getattr(self, "profile", False):
                     _PROFILE.clear()
@@ -4413,6 +4533,67 @@ class Model(object):
                      % (pc, t, avail / 1e9, min(pc, n), need(min(pc, n)) / 1e9))
         return t
 
+    def _lm_read(self, ids, last_n, st, pc, tap=None, draft_prefill_retry=False, draft_prefix=None,
+                 prompt_checkpoints=()):
+        """_logits_lm, with the recovery from a failed card allocation (_alloc_failure; torch's own out-of-memory
+        error keeps its path: the server's _read retries): a read from an empty state (no tap, checkpoints or drafted
+        prefix) is read again with half the layer-major batch (KINDI_QXG_LM_TOK) down to max(chunk, 2,048) tokens,
+        and then returns None, so logits() reads it chunk by chunk. Each retry starts from a new state (the failed read
+        had changed the recurrent states). A read on a kept state raises torch's out-of-memory error instead, so the
+        server drops the state and reads the prompt again from the start. A pick's row does not depend on its batch,
+        so a retried read has the same bits. In expandable segments (KINDI_QXG_EXPSEG=1, or a caller's
+        PYTORCH_CUDA_ALLOC_CONF) the failure leaves torch's allocator unusable, so there it stops with an error that
+        names KINDI_QXG_EXPSEG=0 instead."""
+        fresh = (st["pos"] == 0 and st.get("ids") is None and tap is None and not prompt_checkpoints
+                 and draft_prefix is None and not draft_prefill_retry)
+        floor = max(pc, 2048)
+        self._lm_tok_last = 0
+        try:
+            while True:
+                try:
+                    return self._logits_lm(ids, last_n, st, pc, tap, draft_prefill_retry, draft_prefix,
+                                           prompt_checkpoints)
+                except RuntimeError as e:
+                    if not _alloc_failure(e):
+                        raise
+                    why = str(e).splitlines()[0][:160]
+                # (outside the except block: its frames hold the failed read's tensors)
+                # in expandable segments the failed map leaves torch's allocator broken: on the same card (torch 2.6,
+                # RTX 3080, KINDI_QXG_EXPSEG=1, 32K staged read, 12-25) a retry in the same segments hit
+                # "!handles_.at(i) INTERNAL ASSERT FAILED", and one in plain segments without emptying the cache
+                # stopped making progress (5 minutes, against 55 s for the read). So no retry and no out-of-memory error
+                # (the server's retry would run into the same): a plain error that names the setting
+                if _expseg_on():
+                    raise RuntimeError("kindi: %s while reading a %d-token prompt: the card's memory allocator failed in "
+                                       "expandable segments and cannot be reused in this process; restart Kindi with "
+                                       "KINDI_QXG_EXPSEG=0" % (why, len(ids)))
+                self._lm_release()
+                if not fresh:
+                    raise torch.cuda.OutOfMemoryError("kindi: %s (a %d-token read on a kept state)" % (why, len(ids)))
+                st.clear()
+                st.update(self.new_state())
+                cur = int(getattr(self, "_lm_tok_last", 0) or floor)
+                if cur <= floor:
+                    self.log("prompt read of %d tokens: %s with a %d-token layer-major batch; reading it chunk by "
+                             "chunk" % (len(ids), why, cur))
+                    return None
+                self._lm_retry_cap = max(floor, cur // 2 // pc * pc)
+                self.log("prompt read of %d tokens: %s with a %d-token layer-major batch; reading it again with "
+                         "%d" % (len(ids), why, cur, self._lm_retry_cap))
+        finally:
+            self._lm_retry_cap = None
+
+    def _lm_release(self):
+        """the layer-major read's buffers given back before a retry, and the cached blocks to the driver"""
+        self._dq = None
+        self._prefetched = None
+        self._prefetch_bank = None
+        self._prefetch_reusable = None
+        for d in self.devices:
+            with torch.cuda.device(d):
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+
     def _logits_lm(self, ids, last_n, st, pc, tap=None, draft_prefill_retry=False, draft_prefix=None,
                    prompt_checkpoints=()):
         """the prompt layer by layer (KINDI_QXG_LAYER_MAJOR, phase G): for each layer every chunk of pc tokens runs its
@@ -4480,6 +4661,11 @@ class Model(object):
             lm_tok = min(lm_tok, nominal_chunks * pc)
             lm_tok = self._lm_fit(lm_tok, pc, min(lm_tok, 3072 if tap is not None else 4096))
             batch_budget = min(batch_budget, lm_tok)
+        cap = getattr(self, "_lm_retry_cap", None)
+        if cap:                                              # (_lm_read's retry after a failed allocation)
+            lm_tok = max(pc, min(lm_tok, cap) // pc * pc)
+            batch_budget = min(batch_budget, lm_tok)
+        self._lm_tok_last = lm_tok
         if flash_checkpoint and lm_tok >= len(ids) and not getattr(self, "_reported_flash_checkpoint", False):
             self.log("Flash-Next: one expert batch for the %d-token draft checkpoint" % len(ids))
             self._reported_flash_checkpoint = True
@@ -4740,6 +4926,13 @@ class Model(object):
                        card_hit=round(t["card_picks"] / max(1, t["picks"]), 4))
         if dec is not None and getattr(dec, "fetch", None) is not None:
             out["fetch_on"] = True
+        caches = {id(c): c for c in getattr(self, "cache_of", {}).values() if getattr(c, "adapt", None) is not None}
+        if caches:                                    # the adaptive card cache's counters (cumulative)
+            agg = {}
+            for c in caches.values():
+                for k, v in (c.stats() or {}).items():
+                    agg[k] = agg.get(k, 0) + v if isinstance(v, int) else v
+            out["adaptive_cache"] = agg
         return out
 
     def decoder(self, lmax=None):

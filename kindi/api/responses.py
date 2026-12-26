@@ -43,11 +43,18 @@ def _text(value, where):
                         raise ValueError("%s has a text block without a string text" % where)
                     out.append(part["text"])
                 elif kind in ("input_image", "image_url"):
-                    raise ValueError("%s: image input is not supported by this server" % where)
+                    url = part.get("image_url")
+                    if isinstance(url, dict):
+                        url = url.get("url")
+                    if not isinstance(url, str) or not url:
+                        raise ValueError("%s: an image block needs image_url (file_id images are not supported)" % where)
+                    out.append({"type": "image_url", "image_url": {"url": url, "detail": part.get("detail") or "auto"}})
                 else:
                     raise ValueError("%s: unsupported content block %r" % (where, kind))
             else:
                 raise ValueError("%s has a content block that is not an object" % where)
+        if any(isinstance(o, dict) for o in out):        # images: chat content parts, text and images in order
+            return [o if isinstance(o, dict) else {"type": "text", "text": o} for o in out]
         return "".join(out)
     raise ValueError("%s must be a string or a list of text blocks" % where)
 

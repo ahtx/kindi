@@ -808,6 +808,14 @@ except ImportError:
     _PARK_DEFAULT = "0"
 
 
+
+def _text_prefix(T):
+    """T up to its first image row (a negative pseudo-id; kindi/vision/seq.py)"""
+    for i, t in enumerate(T):
+        if t < 0:
+            return T[:i]
+    return T
+
 class Runner(object):
     """The engine plus the cache. self.tokens = the tokens whose effect is in the engine state."""
 
@@ -1082,6 +1090,7 @@ class Runner(object):
                 self._restore(self.ckpt[start])
                 del self.tokens[start:]
                 if (start >= self.prefix_min and L < nS and L <= opening_end + 16
+                        and min(self.tokens[:start], default=0) >= 0       # (image rows: not saved to disk)
                         and not self.openings.has(self.tokens[:start])):
                     self.openings.save(self.tokens[:start], *self.ckpt[start])
             else:
@@ -1091,8 +1100,11 @@ class Runner(object):
         for p in [p for p in self.ckpt if p > start]:
             del self.ckpt[p]
         self._enforce()                           # after the trim (issue #26)
-        hit = None if off else self.openings.best(T, start, len(T) - 1)
-        turn = None if off else self.turns.best(T, max(start, hit[1] if hit else 0), len(T) - 1)
+        # saved openings and turns hold token ids only (int32 keys): a prompt with image rows (negative pseudo-ids,
+        # kindi/vision/seq.py) looks up its text before the first image
+        Tt = _text_prefix(T)
+        hit = None if off else self.openings.best(Tt, start, len(Tt) - 1)
+        turn = None if off else self.turns.best(Tt, max(start, hit[1] if hit else 0), len(Tt) - 1)
         if turn is not None:                      # a saved turn (after a restart) that goes further than any opening
             try:
                 p, Ms, Cs = self.turns.load(turn[0])
@@ -1101,7 +1113,7 @@ class Runner(object):
                 self.turns.drop(turn[0])
                 self.eng.reset()
                 self.tokens, self.ckpt, start = [], {}, 0
-                hit = None if off else self.openings.best(T, 0, len(T) - 1)
+                hit = None if off else self.openings.best(Tt, 0, len(Tt) - 1)
             else:
                 self.tokens = list(T[:p])
                 self.ckpt = {p: (Ms, Cs)}
@@ -1131,6 +1143,7 @@ class Runner(object):
         ck = lambda p: p > start and (p % self.every == 0 or p == boundary or p == opening_end  # noqa: E731
                                       or self._dense(p))
         batch = getattr(self.eng, "feed_batch", None)
+        rows = self._image_rows(T, start)         # image rows (negative pseudo-ids) by slot; the rope rows set
         pos = start
         while pos < len(T):
             if cancel is not None and cancel.is_set():
@@ -1138,13 +1151,19 @@ class Runner(object):
                                 % (pos - start, len(T) - start))
             if ck(pos):
                 self._save_ckpt(pos)
-            if pos == len(T) - 1:
+            if rows is not None and T[pos] < 0:  # an image row in place of a token's embedding
+                r = self.eng.feed_row(rows[pos], pos, head=pos == len(T) - 1)
+                if pos == len(T) - 1:
+                    nxt = r
+                end = pos + 1
+            elif pos == len(T) - 1:
                 nxt = self.eng.step(T[pos], pos)
                 end = pos + 1
             elif batch is not None:
                 # prompt tokens in batches (the engine shares work between them), never across a checkpoint
                 end = pos + 1
-                while end < len(T) - 1 and not ck(end) and end - pos < getattr(self.eng, "batch_max", 16):
+                while (end < len(T) - 1 and not ck(end) and end - pos < getattr(self.eng, "batch_max", 16)
+                       and T[end] >= 0):
                     end += 1
                 batch(T[pos:end], pos)
             else:
@@ -1159,6 +1178,29 @@ class Runner(object):
             self.log("cache timing: match/restore %.3fs, read+step %.3fs (checkpoints inside %.3fs), end checkpoint %.3fs"
                      % (tp1 - tp0, tp2 - tp1, self._tsave - (time.time() - tp2), time.time() - tp2))
         return nxt, start
+
+    def _image_rows(self, T, start):
+        """A prompt with image rows (kindi/vision/seq.py pseudo-ids): set the engine's rope rows for the slots from
+        `start` (multimodal positions, then slot - delta) and return {slot: input row} for the rows to read. A
+        prompt without images: the engine's original rope rows (restored if an image prompt changed them), None."""
+        from .vision import seq as _seq
+        rope = getattr(self.eng, "rope_slots", None)
+        if not _seq.has_image_ids(T[start:]) and not _seq.has_image_ids(T[:start]):
+            if rope is not None and getattr(self.eng, "_rope", None) is not None:
+                rope().restore()
+            return None
+        if rope is None or not hasattr(self.eng, "feed_row"):
+            from .vision.parts import ImagePartError
+            raise ImagePartError("this engine has no image input")
+        _, embeds, mpos, nxt = _seq.resolve(T, 0)
+        rope().apply(start, mpos[:, start:].numpy(), len(T) - nxt)
+        out = {}
+        for s0, r in embeds:
+            r = r.detach().float().cpu().numpy()
+            for j in range(r.shape[0]):
+                if s0 + j >= start:
+                    out[s0 + j] = r[j]
+        return out
 
     def idle(self):
         """the server finished a request (KINDI_CKPT_VRAM: the newest checkpoint goes to host RAM now)"""
@@ -1181,7 +1223,7 @@ class Runner(object):
         if not (isinstance(st, tuple) and len(st) == 2 and b <= len(self.tokens)):
             b, st = len(self.tokens), None             # no host checkpoint at the boundary: the engine's own state
         toks = self.tokens[:b]
-        if b < self.turn_min or toks == self._turn_saved:
+        if b < self.turn_min or toks == self._turn_saved or min(toks, default=0) < 0:   # (image rows: not saved)
             return
         try:
             if self.turns.capture(toks, st) is not False:   # False: skipped (no room); the next turn_end tries again

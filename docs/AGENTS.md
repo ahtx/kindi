@@ -86,13 +86,18 @@ Run it on the computer where Claude Code runs. With Kindi in a container, run `p
 the Kindi source folder (`~/.kindi/src-VERSION`), or use the wrapper `bin/kindi` from a source checkout
 (`bin\kindi.cmd` on Windows, which uses `py -3` or `python`): put `bin/` on `PATH`, or copy the wrapper next to your
 other commands and set `KINDI_SRC` to the source folder. The wrappers and the module need only the Python standard
-library. On WSL installs the source folder is inside the `Kindi` WSL distro, not on Windows: see
+library. On Windows, use the native Claude Code installer (`claude.exe`): an npm install gives `claude.cmd`, and
+Windows starts a `.cmd` file through `cmd.exe`, which can interpret characters such as `&`, `%` or `>` in arguments
+after `--`.
+On WSL installs the source folder is inside the `Kindi` WSL distro, not on Windows: see
 [Running `kindi launch` beside a container or in WSL](#running-kindi-launch-beside-a-container-or-in-wsl) below.
 
 Claude Code's stored sessions are kept and resume as usual: `-- --continue` continues the most recent conversation in
 this directory, `-- --resume` (or `-- --resume SESSION_ID`) resumes a stored one, and `-- --resume --fork-session`
 starts a copy under a new id. Run the command from the same project directory the conversation was started in. The
 settings belong to the launched process only; the stored sessions and `~/.claude/settings.json` are not changed.
+While Claude Code runs, Ctrl+C goes to Claude Code (the launcher ignores SIGINT while it waits), so it interrupts the
+current reply or clears the input as usual; the launcher exits with Claude Code's exit code when it exits.
 
 What `kindi launch claude` sets for the process it starts - the same keys `kindi connect claude` writes, plus settings
 for Kindi's prompt cache:
@@ -110,13 +115,29 @@ for Kindi's prompt cache:
   definitions out of the prompt, which makes the prompt smaller (and the first read faster)
 - `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi (if
   `~/.claude/settings.json` sets one in its `env` block, the command prints a note). A server key comes from
-  `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
-- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
-  (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
+  `KINDI_API_KEY` (or `--key-env`) into `ANTHROPIC_AUTH_TOKEN` for the process; pass `--key-env
+  ANTHROPIC_AUTH_TOKEN` to use that variable instead. An inherited `ANTHROPIC_AUTH_TOKEN` is never used or passed on
+  unless it is named with `--key-env`; `--key-env` must not name `ANTHROPIC_API_KEY`
+- the provider switches `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`,
+  `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, `CLAUDE_CODE_USE_GATEWAY`,
+  `CLAUDE_CODE_USE_GATEWAY_AUTH` and `CLAUDE_CODE_USE_MANTLE` are removed from the environment of the process: any of
+  them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
+- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect` (`--ctx` at least 2 tokens, `--output` at
+  least 1); arguments after `--` go to Claude Code (`--continue`, `--resume`, `-p ...`; `--settings` and
+  `--managed-settings` are not allowed there because the launch manages settings); `--dry-run` prints the settings
+  and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
-  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys, an `env.ANTHROPIC_API_KEY` or an
-  `apiKeyHelper`, the command prints a note; it never edits the file. Only `claude` and `copilot` are supported; the
-  other agents take their settings from files, so use `kindi connect` for them (see the next section for Copilot).
+  the command prints a note. Claude Code's settings precedence is `--settings` (the launch's temporary file) over
+  the current directory's `.claude/settings.json` and `.claude/settings.local.json`, `~/.claude/settings.json` and the
+  environment (parent directories' `.claude` files are not read). For a keyless server the temporary file sets the
+  placeholder `ANTHROPIC_AUTH_TOKEN=kindi` (what `kindi connect claude` writes), so a personal token in your settings
+  is not sent to Kindi. For a server with a key the temporary file carries no key (it comes from
+  `KINDI_API_KEY`/`--key-env` in the environment); if the user settings or the current directory's project/local
+  settings set `ANTHROPIC_AUTH_TOKEN` to a different value (or to an empty or non-string value), or cannot be read,
+  the command stops with an error instead of sending it to Kindi. Other differing settings keys, an
+  `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the files are never edited.
+  Machine-wide managed settings are not inspected. Only `claude` and `copilot` are supported; the other agents take
+  their settings from files, so use `kindi connect` for them (see the next section for Copilot).
 
 ## Run GitHub Copilot CLI without changing its settings: kindi launch copilot
 

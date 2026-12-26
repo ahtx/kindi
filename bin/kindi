@@ -16,6 +16,5 @@ if [ -n "${KINDI_SRC:-}" ]; then
 else
   src=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd) || exit 1
 fi
-PYTHONPATH="$src${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONPATH
-exec "${KINDI_PYTHON:-python3}" -m kindi "$@"
+# -I isolates Python from the current directory and PYTHONPATH; sys.path[0] = src, so no local module can replace it
+exec "${KINDI_PYTHON:-python3}" -I -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("kindi", run_name="__main__", alter_sys=True)' "$src" "$@"

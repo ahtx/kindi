@@ -17,6 +17,10 @@
                                 --output, --url, --dry-run; after --: agent arguments (--continue, --resume, -p ...)
   kindi info                    show the configuration, the pack and the GPU
   kindi intel-info              read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO
+  kindi check                   first-run checks: folders, disk, NVIDIA driver, runtime libraries
+  kindi logs                    the log folder (one for every Kindi program) and the last error
+  kindi reset                   delete the caches, saved state and downloaded runtimes (--models: the models too)
+  kindi uninstall               remove the installed Kindi for Windows (--purge: the models and settings too)
 Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N.
 Tandem: verify/bench/serve/chat accept --tandem cpu-first|gpu-first --tandem-cpu-layers N|LIST|gdn:N
         and --tandem-gpu auto|plan|plain (the plan engine owner frees the offloaded layers' VRAM),
@@ -281,6 +285,30 @@ def cmd_intel_info(cfg, a):
     return 0
 
 
+def _vision_args(s):
+    s.add_argument("--mmproj", metavar="FILE", help="vision tower GGUF for image input (default: an mmproj*.gguf "
+                   "beside the model file whose width matches it)")
+    s.add_argument("--no-vision", dest="no_vision", action="store_true", help="do not load a vision tower")
+
+
+def _vision_env(a):
+    """--mmproj / --no-vision -> the environment kindi/vision/serve.py reads"""
+    if getattr(a, "mmproj", None):
+        os.environ["KINDI_MMPROJ"] = os.path.abspath(a.mmproj)
+    if getattr(a, "no_vision", False):
+        os.environ["KINDI_NO_VISION"] = "1"
+
+
+def _image_part(path):
+    """an image file -> a chat image part (a data: URL)"""
+    import base64
+    import mimetypes
+    with open(path, "rb") as f:
+        data = f.read()
+    mt = mimetypes.guess_type(path)[0] or "image/png"
+    return {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mt, base64.b64encode(data).decode())}}
+
+
 def cmd_serve(cfg, a):
     from . import turbo
     if getattr(a, "explain", False):
@@ -290,6 +318,7 @@ def cmd_serve(cfg, a):
         os.environ["KINDI_TURBO"] = "1"          # the DeepSeek server and engines read it from the environment
         turbo.apply("serve", log=log, cfg=cfg)
     _setup_gpu_env(cfg)
+    _vision_env(a)
     if getattr(a, "slots", None):
         cfg["slots"] = a.slots
     if int(cfg.get("slots") or 1) > 1:                  # decode slots: the engine reads KINDI_SLOTS (kindi/slots.py)
@@ -301,6 +330,14 @@ def cmd_serve(cfg, a):
 
 def cmd_chat(cfg, a):
     _setup_gpu_env(cfg)
+    _vision_env(a)
+    pending = []
+    for f in getattr(a, "image", None) or []:
+        try:
+            pending.append(_image_part(f))
+        except OSError as e:
+            print("kindi: %s" % e, file=sys.stderr)
+            return 2
     from .server import Kindi
     K = Kindi(cfg, log=log)
     msgs, seed_len = [], 0
@@ -324,19 +361,40 @@ def cmd_chat(cfg, a):
         if line.strip() == "/reset":
             msgs = msgs[:1] if a.system else []
             continue
+        if line.strip().startswith("/image "):
+            try:
+                pending.append(_image_part(line.strip()[7:].strip().strip('"')))
+                print("(image attached to your next message)")
+            except OSError as e:
+                print("kindi: %s" % e)
+            continue
         if not line.strip():
             continue
-        msgs.append({"role": "user", "content": line})
+        if pending:
+            msgs.append({"role": "user", "content": pending + [{"type": "text", "text": line}]})
+            pending = []
+        else:
+            msgs.append({"role": "user", "content": line})
         sys.stdout.write("kindi> ")
         reply = ""
-        for kind, val in K.generate({"messages": msgs, "temperature": a.temperature, "max_tokens": a.max_tokens}):
-            if kind == "text":
-                reply += val
-                sys.stdout.write(val)
-                sys.stdout.flush()
-            else:
-                sys.stdout.write("\n  (%.1f tokens/s)" % val["timing"]["gen_tok_s"])
+        try:
+            for kind, val in K.generate({"messages": msgs, "temperature": a.temperature, "max_tokens": a.max_tokens}):
+                if kind == "text":
+                    reply += val
+                    sys.stdout.write(val)
+                    sys.stdout.flush()
+                else:
+                    sys.stdout.write("\n  (%.1f tokens/s)" % val["timing"]["gen_tok_s"])
+        except ValueError as e:                     # an image the model cannot read (no tower, bad file): say so
+            if not isinstance(msgs[-1]["content"], list):
+                raise
+            print("\nkindi: %s" % e)
+            msgs.pop()
+            continue
         msgs.append({"role": "assistant", "content": reply})
+    # sessions keep the text of a turn; an attached image is recorded as [image], not its bytes
+    msgs = [dict(m, content="".join(p.get("text", "") if p.get("type") == "text" else "[image] " for p in m["content"]))
+            if isinstance(m.get("content"), list) else m for m in msgs]
     if not a.no_record:
         if a.resume:
             sid = _append_chat(cfg, a.resume, msgs[seed_len:])
@@ -532,6 +590,9 @@ def main(argv=None):
         except (SystemExit, Exception):  # noqa: BLE001 - launch also works without a usable config
             cfg = {}
         return launch.main(args[1:], cfg)
+    if args and args[0] in ("check", "logs", "reset", "uninstall"):   # housekeeping (kindi/upkeep.py), own options
+        from . import upkeep
+        return upkeep.main(args, lambda path: C.load(path))
     if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
         if args[0] == "plan":
             if len(args) > 1 and args[1] == "--tiers":           # kindi plan --tiers FILE: the expert tiers (4A)
@@ -596,6 +657,7 @@ def main(argv=None):
     # dest, since a subparser's default would overwrite the value given before it)
     s.add_argument("--lora", action="append", dest="serve_lora", metavar="[NAME=]FILE[:SCALE]",
                    help="LoRA adapter (as kindi --lora); repeat for more adapters")
+    _vision_args(s)
     _tandem_args(s)
     sub.add_parser("turbo", help="list the turbo settings: speed and output change for each")
     s = sub.add_parser("chat", help="chat in the terminal")
@@ -604,6 +666,9 @@ def main(argv=None):
     s.add_argument("--max-tokens", dest="max_tokens", type=int, default=1024)
     s.add_argument("--no-record", action="store_true", help="do not save this chat as a session (state_dir/sessions)")
     s.add_argument("--resume", metavar="SESSION_ID", help="continue a saved session (kindi sessions list) instead of starting a new one; new turns append back to it")
+    s.add_argument("--image", action="append", default=[], metavar="FILE",
+                   help="attach an image file to the first message (repeat for more; /image FILE attaches one later)")
+    _vision_args(s)
     _tandem_args(s)
     s = sub.add_parser("sessions", help="list, triage, tag and export chat sessions (state_dir/sessions)")
     s.add_argument("action", choices=("list", "show", "export", "triage", "tag", "status", "import", "prune", "stats", "protect"))
@@ -646,6 +711,11 @@ def main(argv=None):
     s = sub.add_parser("use", help="download a model, build its pack and select it")
     s.add_argument("model")
     s.add_argument("--gguf", help="use this GGUF file instead of downloading it")
+    for name, what in (("check", "first-run checks: folders, disk, NVIDIA driver, runtime libraries"),
+                       ("logs", "the log folder and the last error (kindi logs --help)"),
+                       ("reset", "delete the caches, saved state and downloaded runtimes (kindi reset --help)"),
+                       ("uninstall", "remove the installed Kindi for Windows (kindi uninstall --help)")):
+        sub.add_parser(name, help=what, add_help=False)      # listed in kindi --help; kindi/upkeep.py parses them
     s = sub.add_parser("runtime", help="Windows: get NVIDIA cuBLAS for Nemotron E4B (kindi use nemotron-e4b does it too)")
     s.add_argument("part", choices=["cublas"])
     s.add_argument("--from", dest="wheel", metavar="FILE",
@@ -692,4 +762,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from . import errlog                       # errors that stop a command are also kept in one log folder
+    sys.exit(errlog.run(main))

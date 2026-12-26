@@ -52,7 +52,9 @@ def piece_fn(tok):
         if v is not False:
             return v
         try:
-            if types is not None and int(types[i]) in (3, 4, 5):
+            if i < 0:                       # an image row's pseudo-id (kindi/vision/seq.py): never matched by text
+                v = None
+            elif types is not None and int(types[i]) in (3, 4, 5):
                 v = None
             elif added is not None and i in added:
                 v = None

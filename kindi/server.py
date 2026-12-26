@@ -182,6 +182,18 @@ def _text_match(owner, T, cache, tok):
     return textmatch.apply(owner, T, [c for c in cands if c], tok, log=getattr(owner, "log", None))
 
 
+def _pack_source(pack, man):
+    """the pack's source GGUF path where it exists (its "model_path", the pack folder, or the installer's models folder
+    beside the packs folder); else a path in the pack folder (so an mmproj is looked for there)"""
+    name = man.get("source_file") or "model.gguf"
+    cands = [man.get("model_path"), os.path.join(pack, name),
+             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(pack))), "models", name)]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return os.path.join(pack, name)
+
+
 class Kindi(object):
     """Engine + tokenizer + cache + sampler, shared by the HTTP layer and `kindi chat`."""
 
@@ -278,6 +290,7 @@ class Kindi(object):
                                    lora=_lora.resolve(cfg.get("lora", ""), pack, log=log), tandem=tandem,
                                    cpu_layers=cfg.get("tandem_cpu_layers"), gpu=cfg.get("tandem_gpu"))
             self.tok = Tok(self.eng.vocab, os.path.join(pack, "merges.txt"))
+            self.vision = self._load_vision(man, cfg, tandem, log)
             if tandem != "off":
                 from .tandem import TandemRunner
                 self.runner = TandemRunner(self.eng, log=log, progress=self.busy)
@@ -287,6 +300,9 @@ class Kindi(object):
         # The dense and Gemma 4 paths implement constrained sampling. Lightning and Nanbeige
         # still need a token filter in their backend adapters; until then the route refuses
         # structured output for them instead of silently returning unconstrained text.
+        if self.variant != "dense":                   # KINDI_KVQ: the dense engine only (kindi/kvq.py)
+            from . import kvq as _kvq
+            _kvq.ignored(self.variant, log=log)
         self.supports_json_grammar = self.variant in ("qwen35", "bonsai27", "gemma4")
         self.lock = threading.RLock()        # reentrant: a background request runs waiting chat requests inside its own turn
         self.stats = {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0}
@@ -298,6 +314,20 @@ class Kindi(object):
             note = slots_ignored(self.variant, False)
             if note:
                 log(note)
+
+    def _load_vision(self, man, cfg, tandem, log):
+        """(1.3) the vision tower of a Qwen3.5 / Bonsai pack (kindi/vision/serve.py): KINDI_MMPROJ, the pack's
+        "mmproj", or the one mmproj file of the model's width beside the source GGUF (else in the pack folder);
+        None: text only (as before).
+        The engine reads image rows through feed_row and multimodal rope rows (rope_slots); one without them (the
+        tandem and plan engines) stays text only."""
+        if tandem != "off" or not (hasattr(self.eng, "feed_row") and hasattr(self.eng, "rope_slots")):
+            return None
+        from .vision import serve as _vs
+        src = _pack_source(cfg["pack"], man)
+        dev = "cpu" if self.cp is None or type(self.eng).__module__.endswith(".cpu") else "cuda:0"
+        return _vs.load_for(src, man, device=dev, ctx=int(cfg["ctx"]),
+                            width=(man.get("dimensions") or {}).get("width"), log=log)
 
     # ------------------------------------------------------------------ decode slots (F7, kindi/slots.py)
     def _make_slots(self, cfg, log):
@@ -682,6 +712,13 @@ class Kindi(object):
     def generate(self, req, cancel=None):
         """Yields ("text", piece) while generating, then ("done", info). cancel: a threading.Event set when the
         client disconnects (prompt reading and generation stop at the next token)."""
+        if getattr(self.nanbeige if self.nanbeige is not None else self, "vision", None) is None and \
+                os.environ.get("KINDI_IMAGES", "") != "ignore":
+            from .vision import parts as _vp
+            if _vp.has_images(req.get("messages")):
+                # (1.3) image parts were dropped silently before: the model answered without the image
+                raise _vp.ImagePartError("model %s has no image input (no mmproj loaded)" % (
+                    req.get("model") or "this model"))
         if self.nanbeige is not None:
             return (yield from self.nanbeige.generate(self, req, cancel))
         if self.native:
@@ -727,13 +764,23 @@ class Kindi(object):
                                preserve_thinking=kw.get("preserve_thinking"))
         Tb = self.tok.encode(body)
         T = Tb + self.tok.encode(gp + forced)             # a forced call: the reply starts with the call's opening
+        images = []
+        if getattr(self, "vision", None) is not None:
+            # (1.3) each image's <|image_pad|> -> its rows' pseudo-ids (kindi/vision/seq.py; a check: pad counts)
+            from .vision import serve as _vs
+            images = _vs.request_images(self.vision, messages, req.get("model") or "this model",
+                                        check=bool(req.get("_kindi_check")))
+            n0 = len(T)
+            T = _vs.put_images(T, images)
+            Tb = T[:len(Tb) + len(T) - n0]                # (the generation prompt holds no image)
         ctx = self.eng.ctx
         if len(T) + 1 >= ctx:
             raise ContextOverflow(len(T), ctx)
         if req.get("_kindi_check"):                       # check_prompt(): the prompt is valid, nothing to run
             return T
         nT = len(T)
-        T = _text_match(self, T, self.runner, self.tok)
+        if not images:                                    # (a match by text cannot see an image's rows)
+            T = _text_match(self, T, self.runner, self.tok)
         Tb = T[:max(0, min(len(T), len(Tb) + len(T) - nT))]       # (only the matched prefix changes its split)
         fast = self.head_mode() == "fast"
         if fast and self.eng.hsl is None:
@@ -795,7 +842,8 @@ class Kindi(object):
             return out
 
         # repeat_penalty: over the last repeat_last_n tokens of the prompt and the reply (-1: all of them)
-        recent = lambda: (rp, set((T + gen)[-rlast:] if rlast > 0 else T + gen)) if pen else None  # noqa: E731
+        recent = lambda: (rp, set(t for t in ((T + gen)[-rlast:] if rlast > 0 else T + gen) if t >= 0)) \
+            if pen else None  # noqa: E731                 (image rows: negative pseudo-ids, never penalised)
         allowed = None
         if grammar is not None:
             allowed = grammar.vocab_allowed(gstate, self._grammar_texts)
@@ -803,7 +851,8 @@ class Kindi(object):
                 allowed = np.concatenate([allowed, np.array(EOS, dtype=np.int64)])
         tok = self.sample(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
         draft = None
-        if temperature <= 0 and not fast and not pen and grammar is None and hasattr(self.eng, "arm_lookup"):
+        if temperature <= 0 and not fast and not pen and grammar is None and hasattr(self.eng, "arm_lookup") \
+                and not images:                           # (the lookup replays token ids: not image rows)
             draft = self.eng.arm_lookup(self.runner.tokens)
         try:
             while True:
@@ -1255,6 +1304,11 @@ def create_app(cfg, log=print):
             _check_error(e)
             return _err(500, "kindi: the prompt could not be counted: %s: %s" % (type(e).__name__, e), "server_error")
         out = {"count": len(ids), "max_model_len": ctx, "fits": len(ids) + 1 < ctx}
+        if req.get("messages") is not None and \
+                getattr(getattr(K, "nanbeige", None) or K, "vision", None) is not None:
+            n_img = sum(1 for t in ids if t == 248056)          # image rows: <|image_pad|> in a prompt check
+            if n_img:
+                out["image_tokens"] = n_img
         if req.get("return_tokens", True) is not False:
             out["tokens"] = ids
         return out

@@ -101,7 +101,11 @@ class Kernels(object):
         # arithmetic with a digit table: the same bits, measured no faster); 0: off
         minor = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["minor"]
         g4mode = os.environ.get("KINDI_G4Q", "auto")
-        g4q = major * 10 + minor >= 61 and not cp.cuda.runtime.is_hip and g4mode in ("auto", "1", "2")
+        # auto from Volta (sm_70) on: on a GTX 1080 (sm_61) k_g4q decodes slower than k_g4v (Bonsai 9B 39-41 vs 44-49
+        # tokens/s, 4B 48 vs 57; once the 1.3 dp4a fix let it load there), on an RTX 3080 faster (9B 157 vs 121, 4B 225
+        # vs 179); KINDI_G4Q=1 still takes it on sm_61
+        g4q = (major * 10 + minor >= 61 and not cp.cuda.runtime.is_hip
+               and (g4mode in ("1", "2") or (g4mode == "auto" and major >= 7)))
         base = src
         if g4q:
             src += "\n#define G4Q_AB %d\n" % int(os.environ.get("KINDI_G4Q_AB", "32"))
@@ -326,6 +330,7 @@ class Engine(object):
         th = np.arange(self.ctx, dtype=np.float64)[:, None] * self.inv_freq[None, :]
         self.cos_t = cp.asarray(np.cos(th).astype(np.float32))
         self.sin_t = cp.asarray(np.sin(th).astype(np.float32))
+        self._rope = None                 # rows rewritten in place for image prompts (rope_slots)
         # recurrent (GDN) state for the 18 GDN layers; fp16 K/V cache for the 6 attention layers
         interval = self.dims["full_attention_interval"]
         self.M = [None] * self.NL
@@ -716,6 +721,38 @@ class Engine(object):
         """Copy the residual after the last layer to a NumPy array for the other backend."""
         self.flush()
         return cp.asnumpy(self.h).copy()
+
+    def rope_slots(self):
+        """the multimodal rope rows of this engine's slots (kindi/vision/ropeslots.py)"""
+        if self._rope is None:
+            from .vision.ropeslots import RopeSlots
+
+            def put(dst, start, rows):            # a host-to-device copy into a contiguous row range: no kernel
+                dst[start:start + len(rows)].set(np.ascontiguousarray(rows, dtype=np.float32))  # (none to compile on HIP)
+            self._rope = RopeSlots(self.cos_t, self.sin_t, self.inv_freq, self.dims.get("rope_sections", [11, 11, 10]),
+                                   put=put)
+        return self._rope
+
+    def feed_row(self, row, pos, head=False):
+        """an input row (an image row from the vision tower) in place of a token's embedding at slot pos; head: return
+        the greedy next token (the logits in self.ylog)"""
+        self._require_full_layers("feed_row")
+        if pos >= self.ctx:
+            raise OverflowError("position %d is past the context (%d)" % (pos, self.ctx))
+        self.set_hidden(row)
+        kvi = 0
+        h = self.h
+        for il in range(self.NL):
+            if (il + 1) % self.dims["full_attention_interval"] == 0:
+                h = self.attn(il, h, pos, kvi)
+                kvi += 1
+            else:
+                h = self.gdn(il, h)
+            h = self.ffn(il, h)
+        if not head:
+            return None
+        self.rmsfold(h, "output_norm.weight")
+        return self.head()
 
     def set_hidden(self, values):
         """Accept the other backend's residual into this backend's layer input."""

@@ -22,6 +22,23 @@ localhost:8093/health`.
 **Answers are slow on every turn of an agent.** Check that the agent sends the same tools and system prompt each
 time. `/health` and the server log show `prompt: N reused, M read` per request.
 
+**`image input needs PyTorch`** (HTTP 400). The server found a vision tower file, but PyTorch is not installed. The
+Windows ZIP does not include PyTorch: in 1.3, image input runs on Linux, WSL and Docker. Text requests work.
+
+**`image input needs Pillow`** (HTTP 400). The server found a vision tower file, but Pillow is not installed. Run
+`pip install "Pillow>=12.1"` in Kindi's Python environment and restart. The Docker images include it.
+
+**`model ... has no image input (no mmproj loaded)`** (HTTP 400). The server has no vision tower. Put the model's
+`*mmproj*.gguf` next to the model file or pass `--mmproj FILE`, then restart. The log line `vision: tower loaded from
+...` shows that the tower loaded. A log line saying that the tower did not load usually means that PyTorch is missing;
+the server then runs text only. See [IMAGES.md](IMAGES.md).
+
+**`this engine has no image input`** (HTTP 400). Images do not work with decode slots (`--slots`), tandem mode or the
+two-card engine yet. Run the server without them to use images.
+
+**`image ... is not encoded (evicted); send the image again`.** The server keeps the last 64 images. Send the
+conversation's images again.
+
 **`401 invalid API key`.** The server has `api_key` set; send `Authorization: Bearer <key>`.
 
 **`the prompt has N tokens; the context is M`.** The conversation outgrew `ctx`. Let the client summarise older turns,
@@ -105,6 +122,19 @@ change again. Do these checks:
 
 Another process holds the card's memory. The message lists the processes (pid, name, MiB). Stop them and start
 Kindi again. Kindi does not move to the CPU by itself; set `KINDI_DEVICE=cpu` if you want the CPU. The exit code is 3.
+
+## A long prompt check stops with "CUDA driver error: device not ready" (Qwen4-35B-A3B)
+
+This can happen on a card that does not hold every expert when Kindi streams the prompt's experts through page-locked
+host stages (the log says "the prompt's experts streamed through page-locked host stages"). Kindi uses this path when
+the RAM is too small to page-lock the experts, or when the system refuses the page lock. It was seen in long-prompt
+checks, such as `kindi verify` and benchmark runs, that read a prompt of about 32,000 tokens past the context that
+the engine planned its card memory for. A normal server plans its card memory for its own context and stays inside
+it.
+
+In 1.3.0 and earlier, set `KINDI_QXG_EXPSEG=0` for such a check. The prompt read speed stays the same. Newer versions
+of Kindi use this setting on that path by themselves. If you set `KINDI_QXG_EXPSEG=1` and the error happens, Kindi
+stops with a message that names `KINDI_QXG_EXPSEG=0`; run it again with that setting.
 
 ## `kindi bench` or `kindi verify` stops with "not enough GPU memory" while the server runs
 

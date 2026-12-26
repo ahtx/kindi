@@ -29,14 +29,14 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "0ca802826248bf26437d6a43d403a381df235c5ead116aef9c20d8c12755ddb1  install.sh" | sha256sum -c -
+echo "69051a24097dc4bc3d61c2e87372577f97d845ff9bef104633be7afc3abc516e  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 1.2.2) | `0ca802826248bf26437d6a43d403a381df235c5ead116aef9c20d8c12755ddb1` |
+| `install.sh` (Kindi 1.3.2) | `69051a24097dc4bc3d61c2e87372577f97d845ff9bef104633be7afc3abc516e` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
 and in the source archive of the release.
@@ -48,7 +48,7 @@ and in the source archive of the release.
 | 1. Check the machine | Linux x86-64, RAM, free disk, each NVIDIA GPU with its compute capability, and each AMD RDNA2, RDNA3 or RDNA 3.5 GPU. No GPU: the CPU engine. | no |
 | 2. Docker and GPU access | Finds Docker, and the NVIDIA Container Toolkit or the AMD devices `/dev/kfd` and `/dev/dri`. If something is missing, it asks before it installs it (apt). Without the toolkit, it gives the container the NVIDIA devices and the driver libraries directly. | only to install |
 | 3. Select the setup | Shows each setup for this computer, the recommended one first, and asks which one (below). | no |
-| 4. Build the image | Builds `kindi:1.2.2` (CUDA 10.2), `kindi-rocm:1.2.2` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.2.2` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
+| 4. Build the image | Builds `kindi:1.3.2` (CUDA 10.2), `kindi-rocm:1.3.2` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.3.2` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
 | 5. Download the models | Downloads each GGUF from Hugging Face. The sha256 must match the value in the script (table below). | no |
 | 6. Convert and verify | `kindi convert`, then `kindi verify` one time for each model on each kind of card. | no |
 | 7. Start the servers | One Docker container for each server, with `--restart unless-stopped`, on `127.0.0.1`. It waits until each `/health` answers. | no |
@@ -303,6 +303,8 @@ request.
   memory, so the same card gets a smaller context than on Linux.
 - The CPU engine needs gcc with OpenMP and does not build on Windows: use WSL2 for it.
 - Kindi Bridge, the installer and the Docker images are Linux only.
+- `kindi check`, `kindi logs`, `kindi reset` and `kindi uninstall` work in the native package too. The logs of every
+  Kindi program are in `%LOCALAPPDATA%\Kindi\logs` ([WINDOWS.md](WINDOWS.md#checks-logs-reset-and-uninstall-native-kindi)).
 
 ## macOS (Apple silicon, CPU engine)
 

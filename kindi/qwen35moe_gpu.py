@@ -490,7 +490,9 @@ class GraphDecoder(G.GraphDecoder):
         k = G.rms(kx.view(1, nkv, hd), g.vec[p + "attn_k_norm.weight"], m.eps)
         v = vx.view(1, nkv, hd)
         pv = pos.view(1)
-        q, k = g._rope(q, pv), g._rope(k, pv)
+        rp = getattr(self, "rpos", None)              # qwen35dense: the rope position apart from the slot (images)
+        rv = rp[x.device].view(1) if rp is not None else pv
+        q, k = g._rope(q, rv), g._rope(k, rv)
         half = self.kc[l].dtype == torch.float16
         self.kc[l].index_copy_(0, pv, k.to(self.kc[l].dtype))
         self.vc[l].index_copy_(0, pv, v.to(self.vc[l].dtype))

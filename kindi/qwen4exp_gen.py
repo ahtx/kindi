@@ -13,6 +13,7 @@ anyway. A second copy is kept at the last assistant header of each prompt (a new
 there), as the Lightning backend does. The CPU engine reuses its live state for an exact extension of the tokens
 it has processed and rereads edited prompts."""
 import os
+import threading
 import time
 
 import numpy as np
@@ -203,7 +204,9 @@ class Engine(object):
         # (AMD: off until measured; torch's capability there is the gfx number, not an sm)
         from kindi.qx_gpu import is_hip
         sm = (0, 0) if is_hip() else torch.cuda.get_device_capability(devs[0] if devs else 0)
+        # (a head the KINDI_MTP_BUILTIN=auto rule loaded drafts only beside every expert: gm.draft_ok false otherwise)
         self.can_draft = (bool(self.gm.mtp) and len(devs) == 1 and sm[0] >= 5
+                          and not (getattr(self.gm, "mtp_auto", False) and not getattr(self.gm, "draft_ok", True))
                           and os.environ.get("KINDI_QXG_PASS", "0") == "1" and not cpus.startswith("tcp:"))
         # auto (default): drafting whenever it can run (the head loaded, one card, the mailbox pass). B32-B38 (3060,
         # unseen chats): drafting k = 2 with the CUDA-core window kernels beats plain on chat (23.9 against 16-19) and
@@ -662,6 +665,15 @@ class FlashNextBackend(LightningBackend):
         lora = cfg.get("lora") or os.environ.get("KINDI_LORA", "")
         if lora and self.cpu:
             raise SystemExit("kindi: LoRA adapters need the card engine (KINDI_DEVICE=gpu)")
+        # image input (1.3): the vision tower of a Qwen3.5 dense file (kindi/vision/serve.py), loaded before the
+        # engine so the engine's memory plan sees it on the card; None: text only (no mmproj file: as before)
+        self.vision, self._images = None, {}       # _images: per thread (a prompt check runs beside a request)
+        if not self.cpu:
+            kv = GGUF(self.path).kv
+            if kv.get("general.architecture") == "qwen35":
+                from .vision import serve as _vs
+                self.vision = _vs.load_for(self.path, man, device="cuda:0", ctx=int(cfg["ctx"]),
+                                           width=kv.get("qwen35.embedding_length"), log=log)
         self.eng = engine(self.path, ctx=int(cfg["ctx"]), log=log, **({"lora": lora} if lora else {}))
         self.cached, self.snap = [], []
         # LoRA (kindi/lora_qx.py): the adapter a request names, else the server's default (the first --lora, or
@@ -670,6 +682,17 @@ class FlashNextBackend(LightningBackend):
         self.lora_default = (self.lora.active, self.lora.active_scale) if self.lora else (None, 0.0)
         if os.environ.get("KINDI_FN_SELFCHECK", "1") != "0":
             self.selfcheck()
+
+    def _encode_prompt(self, prompt):
+        ids = LightningBackend._encode_prompt(self, prompt)
+        images = (getattr(self, "_images", None) or {}).get(threading.get_ident())
+        if images:
+            from .vision import serve as _vs
+            ids = _vs.put_images(ids, images)
+            if len(ids) >= self.eng.ctx:
+                raise OverflowError("the prompt has %d tokens with its images; context is %d" % (len(ids),
+                                                                                             self.eng.ctx))
+        return ids
 
     def adapter_for(self, req):
         """the request's adapter -> (name or None, scale or None). Fields: "adapter" (a name, or "base" / "none"),
@@ -981,6 +1004,13 @@ class FlashNextBackend(LightningBackend):
 
     def generate(self, K, req, cancel=None):
         self.use_adapter(req)
+        from .vision import serve as _vs
+        # (a prompt check, /tokenize: counts only, the tower runs in the card thread's request)
+        if not isinstance(getattr(self, "_images", None), dict):
+            self._images = {}
+        self._images[threading.get_ident()] = _vs.request_images(
+            getattr(self, "vision", None), req.get("messages") or [], os.path.basename(self.path),
+            check=bool(req.get("_kindi_check")))
         if req.get("_kindi_check"):
             # a prompt check (/tokenize, the context check before a stream): the prompt's ids, as the base returns
             # them (the loop below dropped the generator's return value: every check counted 0 tokens)
