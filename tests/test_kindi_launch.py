@@ -123,6 +123,10 @@ class LaunchTest(unittest.TestCase):
                                                              "KINDI_API_KEY": "kindi-key"})
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "kindi-key")
         self.assertNotIn("personal", env.values())
+        with self.assertRaises(K.ConnectError) as cm:
+            launch.claude_env(self.server, 8192, base_env={"ANTHROPIC_API_KEY": "sk-ant-personal"},
+                              key_env="ANTHROPIC_API_KEY")
+        self.assertIn("ANTHROPIC_API_KEY", str(cm.exception))
 
     def test_child_env_without_server_key_uses_placeholder_not_inherited_token(self):
         env = launch.claude_env(self.server, 8192, base_env={"PATH": "/usr/bin", "ANTHROPIC_AUTH_TOKEN": "personal"})
@@ -327,6 +331,29 @@ class LaunchTest(unittest.TestCase):
                                has_flag=lambda f: True)
         self.assertEqual(rc, 0)
         self.assertIn("could not read", out.getvalue())
+
+    def test_launch_dry_run_keyed_missing_key_with_settings_token(self):
+        self.server.needs_key = True
+        self.write_settings({"ANTHROPIC_AUTH_TOKEN": "personal-token"})
+        old = os.environ.pop("KINDI_API_KEY", None)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", dry_run=True, runner=FakeRunner(),
+                                   base_env={})
+        finally:
+            if old is not None:
+                os.environ["KINDI_API_KEY"] = old
+        self.assertEqual(rc, 0)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN=(from the environment)", out.getvalue())
+
+    def test_launch_reports_temp_settings_error(self):
+        with mock.patch.object(launch.tempfile, "mkdtemp", side_effect=OSError("disk full")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=FakeRunner(),
+                                  has_flag=lambda f: True)
+        self.assertIn("could not create the temporary settings file", str(cm.exception))
 
     def test_launch_dry_run_starts_nothing(self):
         def boom(cmd, env=None):
@@ -547,6 +574,24 @@ class LaunchTest(unittest.TestCase):
         self.cli(["claude"], r)
         self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
 
+    def test_cli_rejects_anthropic_api_key_as_key_env_before_probe(self):
+        def boom(*a, **k):
+            raise AssertionError("probe must not run for a rejected --key-env")
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = launch.main(["claude", "--key-env", "ANTHROPIC_API_KEY"], {}, probe=boom, runner=FakeRunner(),
+                             which=lambda name: "claude")
+        self.assertEqual(rc, 2)
+        self.assertIn("ANTHROPIC_API_KEY", err.getvalue())
+
+    def test_cli_rejects_invalid_limits(self):
+        for args in (["--ctx", "0"], ["--ctx", "-1"], ["--ctx", "1"], ["--output", "0"], ["--output", "-5"]):
+            r = FakeRunner()
+            rc, out, err = self.cli(["claude"] + args, r)
+            self.assertEqual(rc, 2, (args, err))
+            self.assertTrue("must be at least" in err, err)
+            self.assertEqual(r.calls, [])
+
     def test_cli_accepts_claude_code_alias(self):
         r = FakeRunner()
         rc, out, err = self.cli(["claude-code", "--", "--version"], r)
@@ -581,29 +626,35 @@ class LaunchTest(unittest.TestCase):
         os.makedirs(os.path.join(shadow, "kindi"))
         open(os.path.join(shadow, "kindi", "__init__.py"), "w").close()
         marker = os.path.join(self.tmp, "shadow-ran")
+        stdlib_marker = os.path.join(self.tmp, "stdlib-ran")
         with open(os.path.join(shadow, "kindi", "__main__.py"), "w", encoding="utf-8") as f:
             f.write("open(%r, 'w').write('ran')\n" % marker)
-        return repo, shadow, marker
+        for name in ("runpy.py", "argparse.py"):
+            with open(os.path.join(shadow, name), "w", encoding="utf-8") as f:
+                f.write("open(%r, 'w').write('ran')\n" % stdlib_marker)
+        return repo, shadow, marker, stdlib_marker
 
     @unittest.skipIf(os.name == "nt", "POSIX wrapper test")
     def test_posix_wrapper_does_not_import_kindi_from_cwd(self):
-        repo, shadow, marker = self._shadow_cwd()
+        repo, shadow, marker, stdlib_marker = self._shadow_cwd()
         env = dict(os.environ, KINDI_SRC=repo, KINDI_PYTHON=sys.executable)
         r = subprocess.run([os.path.join(repo, "bin", "kindi"), "--version"], cwd=shadow, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertFalse(os.path.exists(marker))                # the cwd's kindi package was not imported
+        self.assertFalse(os.path.exists(stdlib_marker))         # nor the cwd's runpy/argparse modules
         self.assertIn("kindi ", r.stdout)
 
     @unittest.skipUnless(os.name == "nt", "Windows wrapper test")
     def test_cmd_wrapper_handles_parentheses_and_cwd_shadow(self):
-        repo, shadow, marker = self._shadow_cwd()
+        repo, shadow, marker, stdlib_marker = self._shadow_cwd()
         env = dict(os.environ, KINDI_SRC=repo)
         r = subprocess.run(["cmd", "/c", os.path.join(repo, "bin", "kindi.cmd"), "--version", "(x)"],
                             cwd=shadow, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             universal_newlines=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertFalse(os.path.exists(marker))                # the cwd's kindi package was not imported
+        self.assertFalse(os.path.exists(stdlib_marker))         # nor the cwd's runpy/argparse modules
         self.assertEqual(r.stdout.count("kindi "), 1)            # not run twice by %* in a parenthesized block
 
 

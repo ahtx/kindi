@@ -115,13 +115,14 @@ for Kindi's prompt cache:
   `~/.claude/settings.json` sets one in its `env` block, the command prints a note). A server key comes from
   `KINDI_API_KEY` (or `--key-env`) into `ANTHROPIC_AUTH_TOKEN` for the process; pass `--key-env
   ANTHROPIC_AUTH_TOKEN` to use that variable instead. An inherited `ANTHROPIC_AUTH_TOKEN` is never used or passed on
-  unless it is named with `--key-env`
+  unless it is named with `--key-env`; `--key-env` must not name `ANTHROPIC_API_KEY`
 - the provider switches `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`,
   `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, `CLAUDE_CODE_USE_GATEWAY`,
   `CLAUDE_CODE_USE_GATEWAY_AUTH` and `CLAUDE_CODE_USE_MANTLE` are removed from the environment of the process: any of
   them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
-- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
-  (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
+- `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect` (`--ctx` at least 2 tokens, `--output` at
+  least 1); arguments after `--` go to Claude Code (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the
+  settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
   the command prints a note. Claude Code's settings precedence is `--settings` (the launch's temporary file) over
   project/local `.claude/settings*.json`, `~/.claude/settings.json` and the environment. For a keyless server the

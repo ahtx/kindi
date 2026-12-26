@@ -96,6 +96,9 @@ def _drop_env(env, names):
 def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV, require_key=True):
     """the environment of the Claude Code child process: the session settings, the server's key when it has one (from
     key_env only), and no Anthropic API key or inherited auth token (they must not go to Kindi)"""
+    if key_env.upper() == "ANTHROPIC_API_KEY":
+        raise K.ConnectError("--key-env must not name ANTHROPIC_API_KEY: it is removed so no Anthropic API key goes to "
+                             "Kindi")
     base = os.environ if base_env is None else base_env
     token = _env_get(base, key_env) if server.needs_key else None
     env = dict(base)
@@ -266,7 +269,9 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
         raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
     env = claude_env(server, out_limit, base_env, key_env, require_key=not dry_run)
     settings = {"env": claude_settings_env(server, out_limit)}
-    conflict = settings_token_conflict(agent, server.needs_key, env.get("ANTHROPIC_AUTH_TOKEN"), key_env)
+    conflict = None
+    if not dry_run or env.get("ANTHROPIC_AUTH_TOKEN") is not None:
+        conflict = settings_token_conflict(agent, server.needs_key, env.get("ANTHROPIC_AUTH_TOKEN"), key_env)
     if conflict:
         raise K.ConnectError(conflict)
     if has_flag is None:
@@ -292,11 +297,15 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
               % (exe, "".join(" " + a for a in extra), "".join(" " + a for a in agent_args)))
         K.say("dry run: nothing started, no file changed")
         return 0
-    d = tempfile.mkdtemp(prefix="kindi-launch-")
+    d = None
     try:
-        sp = os.path.join(d, "settings.json")
-        with open(sp, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2)
+        try:
+            d = tempfile.mkdtemp(prefix="kindi-launch-")
+            sp = os.path.join(d, "settings.json")
+            with open(sp, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=2)
+        except OSError as e:
+            raise K.ConnectError("could not create the temporary settings file: %s" % e)
         cmd = [exe, "--settings", sp] + extra + list(agent_args or ())
         try:
             if runner is not None:
@@ -308,7 +317,8 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
         except OSError as e:
             raise K.ConnectError("could not start %s: %s" % (exe, e))
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def supported_message():
@@ -373,6 +383,13 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
         if agent.id not in LAUNCH_AGENTS:
             raise K.ConnectError(supported_message())
         agent_id = agent.id
+        if a.key_env.upper() == "ANTHROPIC_API_KEY":
+            raise K.ConnectError("--key-env must not name ANTHROPIC_API_KEY: it is removed so no Anthropic API key "
+                                 "goes to Kindi")
+        if a.ctx is not None and a.ctx < 2:
+            raise K.ConnectError("--ctx must be at least 2 tokens")
+        if a.output is not None and a.output < 1:
+            raise K.ConnectError("--output must be at least 1 token")
         server = resolve_server(a, cfg, probe)
         exe = (which or shutil.which)("claude")
         if not exe:
