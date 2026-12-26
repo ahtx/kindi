@@ -548,6 +548,76 @@ class LaunchTest(unittest.TestCase):
             json.dump({"env": env_dict}, f)
         return path
 
+    def write_managed_doc(self, doc):
+        path = os.path.join(self.tmp, "managed-settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        return path
+
+    def write_dropin_doc(self, name, doc):
+        d = os.path.join(self.tmp, "managed-settings.d")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, name)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        return path
+
+    def test_managed_settings_policy_helper_refused(self):
+        path = self.write_managed_doc({"policyHelper": {"path": r"C:\corp\policy.exe"}})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(path, str(cm.exception))
+        self.assertIn("policyHelper", str(cm.exception))
+        self.assertNotIn("policy.exe", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    def test_managed_settings_dropin_policy_helper_refused(self):
+        base = self.write_managed({})
+        drop = self.write_dropin_doc("20-helper.json", {"policyHelper": {"path": "/usr/local/bin/policy"}})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[base]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(drop, str(cm.exception))
+        self.assertIn("policyHelper", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    def test_managed_settings_unreadable_dropin_dir_refused(self):
+        base = self.write_managed({})
+        d = os.path.join(self.tmp, "managed-settings.d")
+        os.makedirs(d, exist_ok=True)
+
+        def deny(path):
+            if os.path.normcase(path) == os.path.normcase(d):
+                raise PermissionError("denied")
+            return []
+
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[base]), \
+                mock.patch.object(launch.os, "listdir", side_effect=deny):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(d, str(cm.exception))
+        self.assertIn("cannot read", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    def test_norm_base_url_edges(self):
+        norm = launch._norm_base_url
+        self.assertNotEqual(norm("https://user:Secret@host"), norm("https://user:secret@host"))
+        self.assertIsNone(norm("http://127.0.0.1:8093:80"))
+        self.assertEqual(norm("HTTP://Example.COM:80/"), norm("http://example.com"))
+        self.assertEqual(norm(" https://example.com:443/a/ "), norm("https://example.com/a"))
+        self.assertIsNone(norm(None))
+        self.assertIsNone(norm(123))
+
     def test_managed_settings_dropin_base_url_conflict_refused(self):
         base = self.write_managed({})
         drop = self.write_dropin("50-gateway.json", {"ANTHROPIC_BASE_URL": "https://corporate-gateway.example"})
@@ -584,9 +654,10 @@ class LaunchTest(unittest.TestCase):
         finally:
             if old is not None:
                 os.environ["CLAUDE_CODE_MANAGED_SETTINGS_PATH"] = old
-        prog = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        prog = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
         self.assertIn(os.path.join(prog, "ClaudeCode", "managed-settings.json"), paths)
-        self.assertFalse(any("ProgramData" in p for p in paths))
+        data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        self.assertIn(os.path.join(data, "ClaudeCode", "managed-settings.json"), paths)   # legacy, older Claude Code
 
     def test_managed_settings_differing_key_note_states_precedence(self):
         path = self.write_managed({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1234"})

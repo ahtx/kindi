@@ -43,6 +43,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 from . import connect as K
 
@@ -281,8 +282,13 @@ def _managed_settings_paths():
         p = os.path.abspath(os.path.expanduser(env_path))
         paths.append(os.path.join(p, "managed-settings.json") if os.path.isdir(p) else p)
     if os.name == "nt":
-        base = os.environ.get("ProgramFiles") or r"C:\Program Files"
-        paths.append(os.path.join(base, "ClaudeCode", "managed-settings.json"))
+        prog = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
+        paths.append(os.path.join(prog, "ClaudeCode", "managed-settings.json"))
+        other = os.environ.get("ProgramFiles")
+        if other and os.path.normcase(other) != os.path.normcase(prog):     # 32-bit Python on 64-bit Windows
+            paths.append(os.path.join(other, "ClaudeCode", "managed-settings.json"))
+        data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        paths.append(os.path.join(data, "ClaudeCode", "managed-settings.json"))   # legacy, older Claude Code
     elif sys.platform == "darwin":
         paths.append("/Library/Application Support/ClaudeCode/managed-settings.json")
     else:
@@ -291,14 +297,18 @@ def _managed_settings_paths():
 
 
 def _managed_settings_dropins(path):
-    """the managed-settings.d/*.json drop-in files beside a managed settings file (sorted, dot-files skipped)"""
+    """(drop-in files, error) for the managed-settings.d/*.json files beside a managed settings file (sorted,
+    dot-files skipped); a drop-in folder that exists but cannot be read is an error"""
     d = os.path.join(os.path.dirname(os.path.abspath(path)), "managed-settings.d")
     try:
         names = sorted(os.listdir(d))
-    except OSError:
-        return []
-    return [os.path.join(d, n) for n in names
-            if n.endswith(".json") and not n.startswith(".") and os.path.isfile(os.path.join(d, n))]
+    except (FileNotFoundError, NotADirectoryError):
+        return [], None
+    except OSError as e:
+        return [], (d, str(e))
+    files = [os.path.join(d, n) for n in names
+             if n.endswith(".json") and not n.startswith(".") and os.path.isfile(os.path.join(d, n))]
+    return files, None
 
 
 def _managed_settings_sources():
@@ -308,7 +318,14 @@ def _managed_settings_sources():
     candidates = []
     for p in _managed_settings_paths():
         candidates.append(p)
-        candidates.extend(_managed_settings_dropins(p))
+        files, dropin_err = _managed_settings_dropins(p)
+        candidates.extend(files)
+        if dropin_err:
+            d, msg = dropin_err
+            n = os.path.normcase(os.path.abspath(d))
+            if n not in seen:
+                seen.add(n)
+                out.append((d, {}, None, msg))
     for p in candidates:
         n = os.path.normcase(os.path.abspath(p))
         if n in seen:
@@ -364,30 +381,43 @@ def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV)
 
 def _norm_base_url(u):
     """a base URL for comparison: surrounding space, a trailing slash, scheme/host case and a default port do not
-    matter; None for a non-string value"""
+    matter; userinfo keeps its case; None for a non-string value or a URL that cannot be parsed"""
     if not isinstance(u, str):
         return None
-    s = u.strip().rstrip("/")
-    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]+)(.*)$", s)
-    if not m:
-        return s
-    scheme, netloc, rest = m.group(1).lower(), m.group(2).lower(), m.group(3)
-    if scheme == "http" and netloc.endswith(":80"):
-        netloc = netloc[:-3]
-    elif scheme == "https" and netloc.endswith(":443"):
-        netloc = netloc[:-4]
-    return "%s://%s%s" % (scheme, netloc, rest)
+    s = u.strip()
+    try:
+        parts = urllib.parse.urlsplit(s)
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme or not parts.hostname:
+        return s.rstrip("/") or None
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = "[%s]" % host
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = "%s:%d" % (host, port)
+    info = ""
+    if parts.username is not None:
+        info = parts.username + (":" + parts.password if parts.password is not None else "") + "@"
+    return "%s://%s%s%s%s%s" % (scheme, info, host, parts.path.rstrip("/"),
+                                "?" + parts.query if parts.query else "",
+                                "#" + parts.fragment if parts.fragment else "")
 
 
 def managed_settings_conflict(server_url):
-    """an error when a managed settings file sets ANTHROPIC_BASE_URL to a value other than the launch's server:
-    managed settings outrank --settings and the environment, so Claude Code would send its requests (and the
-    launch's token or placeholder) to that endpoint instead of Kindi"""
+    """an error when a managed settings file sets ANTHROPIC_BASE_URL to a value other than the launch's server,
+    or sets policyHelper (whose output cannot be inspected): managed settings outrank --settings and the
+    environment, so Claude Code would send its requests (and the launch's token or placeholder) elsewhere"""
     expected = _norm_base_url(server_url)
-    conflicts, unreadable = [], []
-    for path, ue, _, err in _managed_settings_sources():
+    conflicts, helpers, unreadable = [], [], []
+    for path, ue, cfg, err in _managed_settings_sources():
         if err:
             unreadable.append(path)
+            continue
+        if isinstance(cfg, dict) and cfg.get("policyHelper"):
+            helpers.append(path)
             continue
         values = _settings_values(ue, "ANTHROPIC_BASE_URL")
         if not values:
@@ -395,6 +425,14 @@ def managed_settings_conflict(server_url):
         if all(_norm_base_url(v) is not None and _norm_base_url(v) == expected for v in values):
             continue
         conflicts.append(path)
+    if helpers:
+        msg = ("%s sets policyHelper, whose managed settings output cannot be inspected (it could set "
+               "ANTHROPIC_BASE_URL or ANTHROPIC_AUTH_TOKEN and send Claude Code elsewhere); remove it from %s "
+               "before running kindi launch"
+               % (", ".join(helpers), "the file" if len(helpers) == 1 else "the files"))
+        if unreadable:
+            msg += " Could not read %s to check it." % ", ".join(unreadable)
+        return msg
     if conflicts:
         msg = ("%s sets env.ANTHROPIC_BASE_URL to a value other than the launch's server (%s); managed settings "
                "outrank --settings, so Claude Code would use that endpoint instead of Kindi. Remove it from %s "
@@ -405,8 +443,8 @@ def managed_settings_conflict(server_url):
             msg += " Could not read %s to check it." % ", ".join(unreadable)
         return msg
     if unreadable:
-        return ("cannot read %s to check env.ANTHROPIC_BASE_URL for the launch's server; fix or remove the file "
-                "before running kindi launch" % ", ".join(unreadable))
+        return ("cannot read %s to check the managed settings for ANTHROPIC_BASE_URL and policyHelper; fix or remove "
+                "the file before running kindi launch" % ", ".join(unreadable))
     return None
 
 
