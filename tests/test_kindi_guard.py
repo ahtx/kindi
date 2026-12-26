@@ -307,6 +307,58 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertIn("cannot take the guard lock", text)
 
+    def test_main_logs_the_first_check_error_of_each_kind(self):
+        # a bug in check() must not be silent: the first exception of each kind is logged once, not on every poll
+        class StopLoop(Exception):
+            pass
+        errors = [ValueError("boom"), ValueError("boom"), TypeError("other"), TypeError("other")]
+        def check(*a):
+            raise errors.pop(0)
+        def sleep(s):
+            if not errors:
+                raise StopLoop()
+        self.g.acquire_lock = lambda: object()
+        self.g.check = check
+        old_sleep = self.g.time.sleep
+        self.g.time.sleep = sleep
+        try:
+            with self.assertRaises(StopLoop):
+                self.g.main()
+        finally:
+            self.g.time.sleep = old_sleep
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if "check failed" in l]
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("ValueError: boom", lines[0])
+        self.assertIn("TypeError: other", lines[1])
+
+    def test_main_logs_a_check_error_again_after_a_good_pass(self):
+        # once check() works again, the next failure is a new incident and is logged again
+        class StopLoop(Exception):
+            pass
+        results = [ValueError("boom"), None, ValueError("boom")]
+        def check(*a):
+            r = results.pop(0)
+            if r is not None:
+                raise r
+        def sleep(s):
+            if not results:
+                raise StopLoop()
+        self.g.acquire_lock = lambda: object()
+        self.g.check = check
+        old_sleep = self.g.time.sleep
+        self.g.time.sleep = sleep
+        try:
+            with self.assertRaises(StopLoop):
+                self.g.main()
+        finally:
+            self.g.time.sleep = old_sleep
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if "check failed" in l]
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("ValueError: boom", lines[0])
+        self.assertIn("ValueError: boom", lines[1])
+
     def test_log_falls_back_when_the_install_folder_cannot_be_written(self):
         fallback = os.path.join(self.tmp, "fallback.log")
         self.g.FALLBACK_LOG = fallback

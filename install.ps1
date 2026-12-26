@@ -1160,11 +1160,18 @@ def main():
             return                  # another guard is already running
     last_repair = {}
     repairs = {}
+    last_check_error = None
     while True:
         try:
             check(time.time(), last_repair, repairs)
-        except Exception:
-            pass
+            last_check_error = None         # a good pass: log the next failure again
+        except Exception as e:
+            # a bug in check() must not be silent (the guard would stop watching the servers): log the first
+            # failure of each kind once, like the lock errors
+            err = "%s: %s" % (type(e).__name__, e)
+            if err != last_check_error:
+                log("check failed: %s" % err)
+                last_check_error = err
         time.sleep(POLL_SECONDS)
 
 
