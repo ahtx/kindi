@@ -13,10 +13,10 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 _F32, _I32, _I64 = struct.Struct("<f"), struct.Struct("<I"), struct.Struct("<Q")   # launch(): argument slots
 # the formats of k_fgu (gate/up) and k_fdn (down): values and bytes per weight block (qx_gpu.cu XG<TY>)
-XG_PER = {22: 256, 18: 256, 21: 256, 23: 256, 20: 32, 42: 64}
-XG_BYTES = {22: 82, 18: 98, 21: 110, 23: 136, 20: 18, 42: 18}
+XG_PER = {22: 256, 18: 256, 21: 256, 23: 256, 20: 32, 42: 64, 16: 256, 17: 256}
+XG_BYTES = {22: 82, 18: 98, 21: 110, 23: 136, 20: 18, 42: 18, 16: 66, 17: 74}
 KERNELS = ("k_quant", "k_quant256", "k_gate_up", "k_down", "k_combine", "k_dense", "k_gdn", "k_gate_up_slots", "k_down_slots",
-           "k_fgu", "k_fdn",
+           "k_fgu", "k_fdn", "k_fdn256",
            "k_combine_sel", "k_dense1", "k_dense8", "k_rms_g", "k_silu_s", "k_mix_out", "k_write", "k_dot",
            "k_swiglu", "k_router", "k_conv1", "k_gdn1", "k_gnorm", "k_dense8m", "k_combine_hot", "k_deq",
            "k_ma_seq", "k_ma_post", "k_ma_wait", "k_dense8T", "k_dense8mT", "k_dense_tc", "k_dense_tcm",
@@ -943,6 +943,9 @@ class Kernels(object):
     # KINDI_QXG_FSLOTS=1: the decode slots on k_fgu / k_fdn (a whole 32-value sub-block a thread; same integers and
     # float steps as k_gate_up_slots / k_down_slots, so the same bits); formats outside XG_PER keep the old kernels
     FSLOTS = os.environ.get("KINDI_QXG_FSLOTS", "1") == "1"
+    # KINDI_QXG_FSDN256=1 (default): the DN 256 decode down rows of the grid formats on k_fdn256 (the same bits as k_down_slots)
+    FSDN256 = os.environ.get("KINDI_QXG_FSDN256", "1") == "1"
+    FD256_TYPES = (16, 17, 18, 21, 22)
     FS_GL = int(os.environ.get("KINDI_QXG_FSGL", "16"))      # k_fgu lanes per row: 8, 16 or 32
 
     def fslots(self, ty, n, maxblk, tys):
@@ -952,7 +955,7 @@ class Kernels(object):
                       min_slot=0, end_slot=2**31 - 1):
         """nsel slots; slot s reads input row s // tok_nsel (default: one token, all slots on row 0)"""
         self.check_shape(K, F)
-        if self.fslots(ty, K, 40, (18, 21, 22, 23)):
+        if self.fslots(ty, K, 40, (16, 17, 18, 21, 22, 23)):
             nw = 256 // self.FS_GL
             self.launch(dev, st, "k_fgu", ((F + nw - 1) // nw, nsel), 256,
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
@@ -971,9 +974,16 @@ class Kernels(object):
     def down_slots(self, dev, st, tyg, ty, K, F, nsel, idx, slotmap, hot, rowbytes, hq, hd, parts, min_slot=0, end_slot=2**31 - 1):
         self.check_shape(K, F)
         if (self.DN == 64 and K % 16 == 0 and self.fslots(ty, F, 24, (20, 42))
-                and self.fslots(tyg, K, 40, (18, 21, 22, 23))):
+                and self.fslots(tyg, K, 40, (16, 17, 18, 21, 22, 23))):
             rbg = (K // XG_PER[tyg]) * XG_BYTES[tyg]
             self.launch(dev, st, "k_fdn", (K // 16, nsel), 256,
+                        [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
+                         ("l", 2 * F * rbg), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot), ("i", end_slot)])
+            return
+        if (self.FSDN256 and self.DN == 256 and not is_hip() and ty in self.FD256_TYPES and tyg in XG_PER and K % 32 == 0
+                and F % 256 == 0 and F <= 1024 and K % XG_PER[tyg] == 0):
+            rbg = (K // XG_PER[tyg]) * XG_BYTES[tyg]
+            self.launch(dev, st, "k_fdn256", ((K + 15) // 16, nsel), 256,
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
                          ("l", 2 * F * rbg), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot), ("i", end_slot)])
             return
