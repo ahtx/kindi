@@ -98,12 +98,25 @@ class LaunchTest(unittest.TestCase):
 
     def test_child_env_with_server_key(self):
         self.server.needs_key = True
-        env = launch.claude_env(self.server, 8192, base_env={"ANTHROPIC_AUTH_TOKEN": "secret"})
-        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "secret")
         env = launch.claude_env(self.server, 8192, base_env={"KINDI_API_KEY": "from-key-env"})
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "from-key-env")
+        env = launch.claude_env(self.server, 8192, base_env={"ANTHROPIC_AUTH_TOKEN": "secret"},
+                                 key_env="ANTHROPIC_AUTH_TOKEN")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "secret")
         with self.assertRaises(K.ConnectError):
             launch.claude_env(self.server, 8192, base_env={})
+        with self.assertRaises(K.ConnectError) as cm:
+            launch.claude_env(self.server, 8192, base_env={"ANTHROPIC_AUTH_TOKEN": "personal"})
+        self.assertIn("KINDI_API_KEY", str(cm.exception))          # an inherited Anthropic token is not sent to Kindi
+        env = launch.claude_env(self.server, 8192, base_env={"ANTHROPIC_AUTH_TOKEN": "personal",
+                                                             "KINDI_API_KEY": "kindi-key"})
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "kindi-key")
+        self.assertNotIn("personal", env.values())
+
+    def test_child_env_without_server_key_uses_placeholder_not_inherited_token(self):
+        env = launch.claude_env(self.server, 8192, base_env={"PATH": "/usr/bin", "ANTHROPIC_AUTH_TOKEN": "personal"})
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "kindi")
+        self.assertNotIn("personal", env.values())
 
     # ------------------------------------------------------------------ launch
 
@@ -208,6 +221,22 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(r.calls[0]["env"]["ANTHROPIC_MODEL"], "bonsai2-27b")
         self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "4096")
         self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1024")
+
+    def test_cli_passes_key_env_to_claude(self):
+        self.server.needs_key = True
+        old = os.environ.get("MY_KINDI_KEY")
+        os.environ["MY_KINDI_KEY"] = "secret"
+        try:
+            r = FakeRunner()
+            rc, out, err = self.cli(["claude", "--key-env", "MY_KINDI_KEY"], r)
+        finally:
+            if old is None:
+                os.environ.pop("MY_KINDI_KEY", None)
+            else:
+                os.environ["MY_KINDI_KEY"] = old
+        self.assertEqual(rc, 0)
+        self.assertEqual(r.calls[0]["env"]["ANTHROPIC_AUTH_TOKEN"], "secret")
+        self.assertNotIn("secret", out + err)
 
     def test_cli_output_limit_defaults_to_a_third_of_the_context_at_most_8192(self):
         r = FakeRunner()

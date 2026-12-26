@@ -69,15 +69,16 @@ def claude_settings_env(server, out_limit):
 
 
 def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
-    """the environment of the Claude Code child process: the session settings, the server's key when it has one, and
-    no Anthropic API key (it must not go to Kindi)"""
-    env = dict(os.environ if base_env is None else base_env)
+    """the environment of the Claude Code child process: the session settings, the server's key when it has one (from
+    key_env only), and no Anthropic API key or inherited auth token (they must not go to Kindi)"""
+    base = os.environ if base_env is None else base_env
+    token = base.get(key_env) if server.needs_key else None
+    env = dict(base)
     env.update(claude_settings_env(server, out_limit))
     if server.needs_key:
-        token = env.get("ANTHROPIC_AUTH_TOKEN") or env.get(key_env)
         if not token:
-            raise K.ConnectError("the server needs an API key: set %s (or ANTHROPIC_AUTH_TOKEN) to the server's "
-                                 "api_key before running kindi launch" % key_env)
+            raise K.ConnectError("the server needs an API key: set %s to the server's api_key before running kindi "
+                                 "launch" % key_env)
         env["ANTHROPIC_AUTH_TOKEN"] = token
     env.pop("ANTHROPIC_API_KEY", None)
     for k in CLAUDE_PROVIDER_SWITCHES:
@@ -209,7 +210,8 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
     p.add_argument("--output", type=int, help="the output limit for the session (default: a third of the context, at "
                    "most %d)" % K.OUTPUT_MAX)
     p.add_argument("--key-env", default=K.KEY_ENV, help="the environment variable that holds the server's key "
-                   "(default %s; Claude Code reads ANTHROPIC_AUTH_TOKEN)" % K.KEY_ENV)
+                   "(default %s; Claude Code receives it as ANTHROPIC_AUTH_TOKEN; pass --key-env ANTHROPIC_AUTH_TOKEN "
+                   "to use that variable)" % K.KEY_ENV)
     p.add_argument("--lean", action="store_true", help="smaller prompt: no MCP servers (--strict-mcp-config "
                    "--mcp-config {})")
     p.add_argument("--dry-run", action="store_true", help="show the server, the limits and the command; start nothing")

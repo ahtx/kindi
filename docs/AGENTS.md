@@ -109,7 +109,9 @@ for Kindi's prompt cache:
   definitions out of the prompt, which makes the prompt smaller (and the first read faster)
 - `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi (if
   `~/.claude/settings.json` sets one in its `env` block, the command prints a note). A server key comes from
-  `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
+  `KINDI_API_KEY` (or `--key-env`) into `ANTHROPIC_AUTH_TOKEN` for the process; pass `--key-env
+  ANTHROPIC_AUTH_TOKEN` to use that variable instead. An inherited `ANTHROPIC_AUTH_TOKEN` is never used or passed on
+  unless it is named with `--key-env`
 - `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY` are removed from the environment
   of the process: any of them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
