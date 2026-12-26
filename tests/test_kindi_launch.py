@@ -391,6 +391,39 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("not on PATH", err)
 
+    # ------------------------------------------------------------------ the wrappers
+
+    def _shadow_cwd(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        shadow = os.path.join(self.tmp, "shadow")
+        os.makedirs(os.path.join(shadow, "kindi"))
+        open(os.path.join(shadow, "kindi", "__init__.py"), "w").close()
+        marker = os.path.join(self.tmp, "shadow-ran")
+        with open(os.path.join(shadow, "kindi", "__main__.py"), "w", encoding="utf-8") as f:
+            f.write("open(%r, 'w').write('ran')\n" % marker)
+        return repo, shadow, marker
+
+    @unittest.skipIf(os.name == "nt", "POSIX wrapper test")
+    def test_posix_wrapper_does_not_import_kindi_from_cwd(self):
+        repo, shadow, marker = self._shadow_cwd()
+        env = dict(os.environ, KINDI_SRC=repo, KINDI_PYTHON=sys.executable)
+        r = subprocess.run([os.path.join(repo, "bin", "kindi"), "--version"], cwd=shadow, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertFalse(os.path.exists(marker))                # the cwd's kindi package was not imported
+        self.assertIn("kindi ", r.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows wrapper test")
+    def test_cmd_wrapper_handles_parentheses_and_cwd_shadow(self):
+        repo, shadow, marker = self._shadow_cwd()
+        env = dict(os.environ, KINDI_SRC=repo)
+        r = subprocess.run(["cmd", "/c", os.path.join(repo, "bin", "kindi.cmd"), "--version", "(x)"],
+                            cwd=shadow, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            universal_newlines=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertFalse(os.path.exists(marker))                # the cwd's kindi package was not imported
+        self.assertEqual(r.stdout.count("kindi "), 1)            # not run twice by %* in a parenthesized block
+
 
 if __name__ == "__main__":
     unittest.main()
