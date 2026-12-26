@@ -39,6 +39,9 @@ def model_id(kv):
     if arch == "qwen4exp" and int(kv.get("qwen4exp.expert_count", 512) or 512) != 512:
         if not name or low.startswith("qwen4-35b-a3b"):
             return QWEN4_A3B_ID
+        # a file without the n-gram table (gr0010's Qwen4-35B-A3B-TableFree quants are named "Qad v2 3bit Hf")
+        if "qwen4exp.ple.layers" not in kv and "qwen4exp.block_count" in kv:
+            return QWEN4_A3B_ID + "-tablefree"
         slug = re.sub(r"[^a-z0-9.]+", "-", low).strip("-.")
         return slug or QWEN4_A3B_ID
     # a fine-tune of the family (another general.name) is served under its own name, not the release's id

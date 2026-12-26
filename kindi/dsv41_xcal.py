@@ -8,7 +8,8 @@ decide() turns it into two settings, with the reasons printed:
 - KINDI_XC_MAXP, the expert card's pairs per token: as many as the card computes within 80% of the CPU's time for one
   layer of a 6-token verify forward. A wide band keeps today's 2 (1 to 5 pairs a token give 2, so a timing off by
   30% does not move it); a much faster card gets more (at 6, no cap), a much slower one 1.
-- KINDI_XC_ADAPT, the adaptive expert cache with staging copies: on only if (1) at the adaptive hit rate the card
+- KINDI_XC_ADAPT, the adaptive expert cache with staging copies: on only if a measured A/B in the cache shows a win
+  of 3% or more (adapt_ab, 1.3: the prediction below mispredicted on the DeepSeek host on 12-23) and (1) at the adaptive hit rate the card
   still finishes its pairs within 80% of the CPU's time for the rest, and (2) a swap gains more than it costs: the
   picks it moves to the card (11.9 per swap, 11-15 window 2) times what a pick saves on the CPU less what it costs on
   the card, against the host memory it takes (an expert read and written once: 2 x 18.8 MB at the 87 GB/s that the
@@ -34,10 +35,12 @@ PICKS_PER_SWAP = 11.9                   # card picks gained per swapped expert (
 EXPERT_BYTES = 3 * 2304 * (5120 // 32) * 17
 HOST_GBS = 87.0                         # the CPU experts' memory rate (window 3), which a staging copy competes with
 MARGIN = 0.8                            # the card must be done within this share of the CPU's time
+AB_WIN = 1.03                           # a measured adaptive-on decode rate must beat off by 3%
 
 
 def decide(m, env=None):
-    """m: dict(card_ms1, card_ms_pair, cpu_ms_expert) (card_* None when there is no expert card).
+    """m: dict(card_ms1, card_ms_pair, cpu_ms_expert[, adapt_ab=dict(on, off)]) (card_* None when there is no expert
+    card; adapt_ab: measured decode tok/s with the adaptive card on and off).
     Returns dict(maxp, adapt, reasons): maxp an int (0 = no cap) or None (leave the default), adapt 0/1."""
     env = os.environ if env is None else env
     reasons = []
@@ -63,11 +66,26 @@ def decide(m, env=None):
         card_ms = c1 + slope * (card_pairs - 1)
         cpu_rest = cpu_layer * CPU_SHARE_ADAPT / CPU_SHARE_STATIC
         fits = card_ms <= MARGIN * cpu_rest
-        adapt = int(gain > copy and fits)
+        predicted = gain > copy and fits
+        # 1.3: the prediction alone never turns the adaptive card on. On the DeepSeek host (12-23) it predicted a gain
+        # (1.12 vs 0.43 ms, from a CPU timing at 10 expert threads, 2.6x the 11-15 one), while the static card at
+        # 2 pairs was 22-30% faster on code and prose. Only a measured A/B in the calibration cache (adapt_ab: decode
+        # tok/s with the adaptive card on and off, same cards/model/CPUs) can turn it on: on >= AB_WIN x off.
+        ab = m.get("adapt_ab") or {}
+        won = bool(ab.get("on") and ab.get("off") and ab["on"] >= AB_WIN * ab["off"])
+        adapt = int(predicted and won)
+        if not predicted:
+            verdict = "off"
+        elif won:
+            verdict = "on (measured %.2f vs %.2f tok/s)" % (ab["on"], ab["off"])
+        elif ab.get("on") and ab.get("off"):
+            verdict = "predicted on, but measured %.2f vs %.2f tok/s: off" % (ab["on"], ab["off"])
+        else:
+            verdict = "predicted on; off until a measured A/B shows a win (KINDI_XC_ADAPT=1 forces it)"
         reasons.append("adaptive card: a swap gains %.2f ms (%.1f picks x (%.3f CPU - %.3f card ms a pick)) against "
                        "%.2f ms of copy; the card's %.1f pairs a layer take %.2f ms against %.0f%% of the CPU's %.2f ms "
                        "-> %s" % (gain, PICKS_PER_SWAP, cpu_ms_pick, slope, copy, card_pairs, card_ms, 100 * MARGIN,
-                                   cpu_rest, "on" if adapt else "off"))
+                                   cpu_rest, verdict))
     if env.get("KINDI_XC_MAXP"):
         reasons.append("KINDI_XC_MAXP=%s is set: it wins" % env["KINDI_XC_MAXP"])
         maxp = None
@@ -118,6 +136,8 @@ def calibrate(L, model_path, cpus, verbose=True):
         L.dsv_xc_measure(out)
         m = dict(card_ms1=out[0] if out[4] else None, card_ms_pair=out[1] if out[4] else None, cpu_ms_expert=out[2],
                  layer=int(out[3]), when=time.strftime("%Y-%m-%d %H:%M"))
+        if (cache.get(key) or {}).get("adapt_ab"):     # a re-measure keeps the measured A/B for these cards/CPUs
+            m["adapt_ab"] = cache[key]["adapt_ab"]
         src = "measured in %.1f s" % (time.time() - t0)
         cache[key] = m
         try:

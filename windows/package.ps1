@@ -77,6 +77,17 @@ foreach ($e in $entries | Where-Object { $_.Name -like "*.whl" }) {
         }
     } finally { $z.Dispose() }
 }
+# the Visual C++ runtime's msvcp140.dll: CuPy's core modules import it, and the embeddable Python has only
+# vcruntime140*.dll. A clean Windows PC does not have it (1.4: kindi check, depscan). It is a redistributable file of
+# Visual Studio (the VC143 CRT folder of the Build Tools that build.ps1 uses); the newest one goes next to python.exe.
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vsAll = & $vswhere -all -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$crt = $vsAll | ForEach-Object { Get-ChildItem (Join-Path $_ "VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT\msvcp140.dll") -ErrorAction SilentlyContinue } |
+    Sort-Object { $v = $_.VersionInfo; [version]("{0}.{1}.{2}" -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart) } -Descending |
+    Select-Object -First 1
+if (-not $crt) { throw "msvcp140.dll not found in the Visual Studio redistributable folders (VC\Redist\MSVC\*\x64)" }
+Copy-Item $crt.FullName (Join-Path $k "python")
+"msvcp140.dll {0} from {1}" -f $crt.VersionInfo.FileVersion, $crt.DirectoryName
 # CuPy loads nvrtc64_120_0.dll; the wheel's second copy (.alt.dll, 90 MB) is not used
 Get-ChildItem (Join-Path $site "nvidia\cuda_nvrtc\bin") -Filter "*.alt.dll" | Remove-Item
 # python312._pth: the embeddable Python ignores PYTHONPATH; this file is its whole search path
@@ -104,8 +115,13 @@ $third = @("Kindi for Windows bundles these programs; each keeps its own license
            "  Python $PyVer (PSF License)")
 foreach ($e in $entries | Where-Object { $_.Name -like "*.whl" }) { $third += "  " + (($e.Name -split "-")[0..1] -join " ") }
 $third += "", "nvidia-cuda-nvrtc-cu12: the NVIDIA CUDA runtime compiler (NVRTC), redistributed under the NVIDIA CUDA",
-          "Toolkit EULA (its redistributable files); its license is in the nvidia_cuda_nvrtc_cu12 dist-info folder."
+          "Toolkit EULA (its redistributable files); its license is in the nvidia_cuda_nvrtc_cu12 dist-info folder.",
+          "", "python\msvcp140.dll: the Microsoft Visual C++ runtime, a redistributable file of Visual Studio (its license",
+          "terms for distributable code)."
 [IO.File]::WriteAllText((Join-Path $k "THIRD-PARTY.txt"), ($third -join "`n") + "`n")
+# every import must resolve on a clean Windows PC (no Visual C++ runtime, CUDA or LLVM installed)
+& powershell -NoProfile -File (Join-Path $here "depscan.ps1") -Dir $k | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "depscan failed: a DLL that the runtime imports is not in $k" }
 $bytes = (Get-ChildItem -Recurse -File $k | Measure-Object -Sum Length).Sum
 "Kindi folder: {0:N0} bytes ({1:N0} MB) in {2}" -f $bytes, ($bytes / 1MB), $k
 if (-not $NoZip) {

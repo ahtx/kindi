@@ -14,6 +14,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <winhttp.h>
 #include <pdh.h>
 #include <ws2ipdef.h>
@@ -42,7 +43,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
 
-#define APP_VERSION L"1.2.2"
+#define APP_VERSION L"1.3.2"
 
 /* ------------------------------------------------------------------ GDI+ flat API (C has no gdiplus.h) */
 typedef struct { UINT32 version; ULONG_PTR callback; BOOL suppress_bg, suppress_codecs; } GdiStartup;
@@ -228,7 +229,8 @@ static HWND g_popup, g_dash;
 static HANDLE g_stop, g_wake;
 static int g_dpi = 96, g_dash_dpi = 96;
 static int g_poll_ms_fast = FAST_MS;
-static wchar_t g_dir[MAX_PATH];  /* the monitor's log folder: %LOCALAPPDATA%\Kindi */
+static wchar_t g_dir[MAX_PATH];  /* the monitor's own folder: %LOCALAPPDATA%\Kindi (history, test output) */
+static wchar_t g_logdir[MAX_PATH]; /* the log folder of every Kindi program: %LOCALAPPDATA%\Kindi\logs (kindi logs) */
 static wchar_t g_kdir[MAX_PATH]; /* %LOCALAPPDATA%\Kindi, where install.ps1 keeps state.json and install.log */
 static wchar_t g_exe_dir[MAX_PATH];
 static ULONG_PTR g_gdi;
@@ -281,7 +283,7 @@ static void log_file(const wchar_t *text) {
     DWORD done;
     HANDLE f;
     int n;
-    swprintf(path, MAX_PATH, L"%s\\monitor.log", g_dir);
+    swprintf(path, MAX_PATH, L"%s\\monitor.log", g_logdir);
     f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
     GetLocalTime(&st);
@@ -291,7 +293,7 @@ static void log_file(const wchar_t *text) {
     CloseHandle(f);
 }
 
-/* an action line: kept for the dashboard's log and written to %LOCALAPPDATA%\Kindi\monitor.log */
+/* an action line: kept for the dashboard's log and written to %LOCALAPPDATA%\Kindi\logs\monitor.log */
 static void remember(const wchar_t *fmt, ...) {
     wchar_t body[100], line[120];
     SYSTEMTIME st;
@@ -1063,8 +1065,8 @@ static void discover_manual(State *st) {
 
 /* the usual Kindi ports on this PC: a listener that answers /health is listed (Kindi or not). Every port the 1.0
    installers assign (tests/test_monitor_ports.py): the front door 8090, the containers from 8093, the DeepSeek server
-   8101, the native Flash-Next engine installs 8102-8105, Intel Arc 8113-8117, AMD native 8123-8126 */
-static const int PORTS[] = { 8090, 8091, 8093, 8094, 8095, 8096, 8097, 8098, 8099, 8101, 8102, 8103, 8104, 8105,
+   8101, the native Flash-Next engine installs 8102-8106, Intel Arc 8113-8117, AMD native 8123-8126 */
+static const int PORTS[] = { 8090, 8091, 8093, 8094, 8095, 8096, 8097, 8098, 8099, 8101, 8102, 8103, 8104, 8105, 8106,
                              8113, 8114, 8115, 8116, 8117, 8123, 8124, 8125, 8126 };
 
 static void discover_ports(State *st) {
@@ -1628,7 +1630,7 @@ static int native_start(Server *s) {
     HANDLE logf;
     kindi_exe(exe);
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) { remember(L"start: %s is missing", exe); return 0; }
-    swprintf(logp, MAX_PATH, L"%s\\serve-%d.log", g_dir, s->port);
+    swprintf(logp, MAX_PATH, L"%s\\serve-%d.log", g_logdir, s->port);
     logf = CreateFileW(logp, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, 0, NULL);
     swprintf(cmd, MAX_PATH * 2, L"\"%s\" serve --port %d", exe, s->port);
     ZeroMemory(&si, sizeof si);
@@ -1704,7 +1706,7 @@ static DWORD WINAPI control_thread(void *arg) {
         else if (s.kind == K_DOCKER) swprintf(cmd, 512, L"docker.exe logs --tail 80 %s", s.name);
         else if (s.kind == K_NATIVE) {
             char *text;
-            swprintf(logp, MAX_PATH, L"%s\\serve-%d.log", g_dir, s.port);
+            swprintf(logp, MAX_PATH, L"%s\\serve-%d.log", g_logdir, s.port);
             text = read_file(logp, &n);
             copy_a(out, sizeof out, text ? (n > 30000 ? text + n - 30000 : text) : "(no log: the monitor did not start this server)");
             free(text);
@@ -5925,7 +5927,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (cmd == 5) { open_dash(); add_dialog(g_dash); }
             else if (cmd == 7) scan_open();
             else if (cmd == 6) wsl_open(L"DeepSeek-V4.1-Flash");
-            else if (cmd == 3) ShellExecuteW(NULL, L"open", g_dir, NULL, NULL, SW_SHOWNORMAL);
+            else if (cmd == 3) ShellExecuteW(NULL, L"open", g_logdir, NULL, NULL, SW_SHOWNORMAL);
             else if (cmd == 4) DestroyWindow(hwnd);
             return 0;
         }
@@ -6060,6 +6062,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         CreateDirectoryW(g_dir, NULL);
         swprintf(g_ini, MAX_PATH, L"%s\\monitor.ini", g_dir);
     }
+    /* the logs: KINDI_LOG_DIR, else the logs folder under the monitor's own folder (kindi/errlog.py, setup.ps1) */
+    if (!GetEnvironmentVariableW(L"KINDI_LOG_DIR", g_logdir, MAX_PATH)) swprintf(g_logdir, MAX_PATH, L"%s\\logs", g_dir);
+    SHCreateDirectoryExW(NULL, g_logdir, NULL);
     GetModuleFileNameW(NULL, g_exe_dir, MAX_PATH);
     if (wcsrchr(g_exe_dir, L'\\')) *wcsrchr(g_exe_dir, L'\\') = 0;
     g_poll_ms_fast = ini_int(L"poll_ms", FAST_MS);

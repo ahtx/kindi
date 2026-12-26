@@ -93,12 +93,15 @@ def to_chat(body):
             continue
         if not isinstance(c, list):
             raise BadRequest("%s.content: a string or a list of blocks" % w)
-        text, calls = [], []
+        text, calls, has_img = [], [], False
         for j, b in enumerate(c):
             bw = "%s.content[%d]" % (w, j)
             t = b.get("type") if isinstance(b, dict) else None
             if t == "text" and isinstance(b.get("text"), str):
                 text.append(b["text"])
+            elif t == "image" and role == "user":
+                text.append({"type": "image", "source": b.get("source") or {}})   # checked by kindi/vision/parts.py
+                has_img = True
             elif t in ("thinking", "redacted_thinking"):
                 continue
             elif t == "tool_use" and role == "assistant":
@@ -117,7 +120,11 @@ def to_chat(body):
             else:
                 raise BadRequest("%s: a %r block is not supported in a %s turn" % (bw, t, role))
         if text or calls:
-            mm = {"role": role, "content": "".join(text)}
+            if has_img:
+                mm = {"role": role, "content": [x if isinstance(x, dict) else {"type": "text", "text": x}
+                                                for x in text]}
+            else:
+                mm = {"role": role, "content": "".join(text)}
             if calls:
                 mm["tool_calls"] = calls
             out.append(mm)

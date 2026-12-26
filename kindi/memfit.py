@@ -88,10 +88,41 @@ def plan_pin(avail, experts, swap=False, ws=0.0):
                             sneed / GB))}
 
 
+def _arg(argv, name, kind=float):
+    return kind(argv[argv.index(name) + 1]) if name in argv else None
+
+
+def main_moe(argv):
+    """qwen4 / qwen4tf: the class of setup on one card (kindi.place menu_offer, the installer menu's rule)."""
+    from . import place
+    vram, sm = _arg(argv, "--vram-mib", int), _arg(argv, "--sm", int)
+    ram, avail = _arg(argv, "--ram-mib", int), _arg(argv, "--avail-mib", int)
+    if vram is None or sm is None:
+        print("usage: python -m kindi.memfit qwen4|qwen4tf --vram-mib N --sm NN [--ram-mib N] [--avail-mib N]")
+        return 2
+    if ram is None:
+        from . import hostram
+        total, free = hostram.total(), hostram.available()
+        if total is None:
+            print("kindi.memfit: the RAM size is unknown on this system")
+            return 0
+        ram = place.menu_mib(total)
+        avail = place.menu_mib(free) if avail is None and free is not None else avail
+    title = {"qwen4": "Qwen4-35B-A3B", "qwen4tf": "Qwen4-35B-A3B-TableFree"}[argv[0]]
+    ok, cls = place.menu_offer(argv[0], vram, sm, ram, avail)
+    print("%s, %.0f GB of RAM%s, a card of %d MiB (sm_%d): %s" % (
+        title, ram / 1024.0, "" if avail is None else " (%.0f GB available)" % (avail / 1024.0), vram, sm,
+        cls if ok else "does not run here: " + cls))
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("qwen4", "qwen4tf"):
+        return main_moe(argv)
     if not argv or argv[0] != "flashnext":
-        print("usage: python -m kindi.memfit flashnext [--ram-gb N]")
+        print("usage: python -m kindi.memfit flashnext [--ram-gb N] | qwen4|qwen4tf --vram-mib N --sm NN "
+              "[--ram-mib N] [--avail-mib N]")
         return 2
     avail = None
     if "--ram-gb" in argv:
