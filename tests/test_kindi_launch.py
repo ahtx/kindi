@@ -365,6 +365,13 @@ class LaunchTest(unittest.TestCase):
         self.cli(["claude"], r)
         self.assertEqual(r.calls[0]["settings"]["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
 
+    def test_cli_accepts_claude_code_alias(self):
+        r = FakeRunner()
+        rc, out, err = self.cli(["claude-code", "--", "--version"], r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(r.calls[0]["cmd"][4:], ["--version"])
+        self.assertIn("Claude Code ->", out)
+
     def test_cli_unknown_agent(self):
         rc, out, err = self.cli(["codex"])
         self.assertEqual(rc, 2)

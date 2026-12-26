@@ -163,9 +163,13 @@ def launch_agent(cmd, env):
 def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None, dry_run=False, runner=None,
            base_env=None, lean=False, has_flag=None):
     """start the agent connected to server without changing its settings file; returns its exit code"""
-    if agent_id not in LAUNCH_AGENTS:
+    try:
+        agent = K.find_agent(agent_id)
+    except K.ConnectError:
         raise K.ConnectError(supported_message())
-    agent = K.find_agent(agent_id)
+    if agent.id not in LAUNCH_AGENTS:
+        raise K.ConnectError(supported_message())
+    agent_id = agent.id
     exe = exe or shutil.which("claude")
     if not exe:
         raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
@@ -268,8 +272,13 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
         p.error("--key-env must be an environment variable name")
     try:
         agent_id = a.agent.lower()
-        if agent_id not in LAUNCH_AGENTS:
+        try:
+            agent = K.find_agent(agent_id)
+        except K.ConnectError:
             raise K.ConnectError(supported_message())
+        if agent.id not in LAUNCH_AGENTS:
+            raise K.ConnectError(supported_message())
+        agent_id = agent.id
         server = resolve_server(a, cfg, probe)
         exe = (which or shutil.which)("claude")
         if not exe:
