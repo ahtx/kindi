@@ -191,18 +191,6 @@ class Engine(object):
         # with fewer hot experts)
         from . import vramguard
         vramguard.check_torch(DENSE_GB + RESERVE_GB, devs[0] if devs else 0, "the Flash-Next dense layers", log=log)
-        # Qwen4-35B-A3B on one Pascal card with the in-process CPU experts: the adaptive expert cache and the mailbox pass (below) are on by
-        # default. Tesla P4, Qwen4-35B-A3B GSQ-RCO IQ3_XXS, KINDI_FAST=0: 24.8 -> 27.1 tok/s after 3,078 tokens, 24.5 -> 26.9
-        # after 14,412. KINDI_QXG_ADAPT=0 / KINDI_QXG_PASS=0 turn them off. Other cards and models keep their defaults.
-        sm0 = torch.cuda.get_device_capability(devs[0] if devs else 0)
-        pascal = len(devs) == 1 and sm0[0] == 6 and not cpus.startswith("tcp:")
-        if pascal:                           # measured with Qwen4-35B-A3B (256 experts) only
-            from .gguf import GGUF
-            kv = GGUF(path).kv
-            pascal = kv.get("general.architecture") == "qwen4exp" and int(kv.get("qwen4exp.expert_count") or 0) == 256
-        if pascal and "KINDI_QXG_ADAPT" not in os.environ:
-            os.environ["KINDI_QXG_ADAPT"] = "1"
-            log("Flash-Next: sm_%d%d card: the adaptive expert cache (KINDI_QXG_ADAPT=0: the fixed plan)" % sm0)
         self.gm = Model(path, devices=devs, cpu_experts=cpus, expert_gb=eg, log=log, lora=lora)
         lmax = int(os.environ.get("KINDI_QXG_LMAX", "8192"))
         self.ctx = lmax
@@ -220,9 +208,6 @@ class Engine(object):
         # auto (default): drafting whenever it can run (the head loaded, one card, the mailbox pass). B32-B38 (3060,
         # unseen chats): drafting k = 2 with the CUDA-core window kernels beats plain on chat (23.9 against 16-19) and
         # after a 4K prompt (19.0), with the head's 12 GB-card plan (gm.draft_ok, the 6 GB rule, no longer decides)
-        if pascal and "KINDI_QXG_PASS" not in os.environ and hasattr(self.gm, "cpu"):      # (after can_draft: drafting stays as it was)
-            os.environ["KINDI_QXG_PASS"] = "1"
-            log("Flash-Next: sm_%d%d card: the decode through the mailbox pass (KINDI_QXG_PASS=0: per-layer graphs)" % sm0)
         self.draft_on = self.can_draft and mode in ("1", "auto")
         if mode == "auto":
             log("Flash-Next: KINDI_FN_DRAFT=auto: drafting %s" % ("on" if self.draft_on else "off (the engine's rule)"))
