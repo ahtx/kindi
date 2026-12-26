@@ -139,38 +139,41 @@ def copilot_settings_env(server, out_limit):
         "COPILOT_PROVIDER_TYPE": "openai",
         "COPILOT_PROVIDER_WIRE_API": "completions",
         "COPILOT_MODEL": server.model,
-        # ctx - output: Kindi refuses a prompt >= ctx and clamps max_tokens to ctx - prompt (kindi/server.py:777,789)
+        # ctx - output: Kindi.generate refuses a prompt with len(T) + 1 >= ctx and clamps max_tokens to ctx - len(T) - 1
         "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": str(max(1, server.ctx - out_limit)),
         "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": str(out_limit),
         "COPILOT_OFFLINE": "true",              # also disables auto-update and telemetry; keeps a cached newer CLI
     }
 
 
-def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
+def copilot_env(server, out_limit, base_env=None, key_env=K.KEY_ENV, require_key=True):
     """the environment of the GitHub Copilot CLI child process: the launch settings only, with no GitHub token and
     no inherited Copilot provider settings (a providers file or a foreign key/token would win over this launch), and
     the server's key when it has one (never written to a file)"""
     env = dict(os.environ if base_env is None else base_env)
-    if server.needs_key and key_env in GITHUB_TOKEN_VARS:
+    if server.needs_key and key_env.upper() in GITHUB_TOKEN_VARS:
         raise K.ConnectError("--key-env must not name %s: GitHub tokens are removed from the Copilot CLI environment; "
                              "set another variable to the server's api_key" % key_env)
-    token = env.get(key_env) if server.needs_key else None
-    for k in list(env):
-        if (k in GITHUB_TOKEN_VARS or k in (COPILOT_PROVIDERS_CONFIG, "COPILOT_AUTO_UPDATE")
-                or k.startswith(COPILOT_PROVIDER_PREFIX)):
-            env.pop(k, None)            # AUTO_UPDATE=false would make a WinGet install run its older bundled CLI
+    token = _env_get(env, key_env) if server.needs_key else None
+    # AUTO_UPDATE=false would make a WinGet install run its older bundled CLI
+    _drop_env(env, GITHUB_TOKEN_VARS + (COPILOT_PROVIDERS_CONFIG, "COPILOT_AUTO_UPDATE"))
+    for k in list(env):                     # a foreign provider key, bearer token or headers would win over this launch
+        if k.startswith(COPILOT_PROVIDER_PREFIX) or (
+                os.name == "nt" and k.upper().startswith(COPILOT_PROVIDER_PREFIX)):
+            env.pop(k, None)
     env.update(copilot_settings_env(server, out_limit))
     if server.needs_key:
-        if not token:
+        if token:
+            env["COPILOT_PROVIDER_API_KEY"] = token
+        elif require_key:
             raise K.ConnectError("the server needs an API key: set %s to the server's api_key before running kindi "
                                  "launch" % key_env)
-        env["COPILOT_PROVIDER_API_KEY"] = token
     return env
 
 
 def copilot_home(env):
     """the Copilot home directory of the child process: $COPILOT_HOME, else ~/.copilot"""
-    v = (env or {}).get("COPILOT_HOME")
+    v = _env_get(env or {}, "COPILOT_HOME")
     return os.path.abspath(os.path.expanduser(v)) if v else os.path.join(K.home(), ".copilot")
 
 
@@ -189,7 +192,7 @@ def copilot_settings_notes(env, base_env=None):
     the child environment; the files are never changed"""
     base = os.environ if base_env is None else base_env
     notes = []
-    removed = [k for k in GITHUB_TOKEN_VARS if base.get(k)]
+    removed = [k for k in GITHUB_TOKEN_VARS if _env_get(base, k)]
     if removed:
         notes.append("removed %s from Copilot CLI's environment (BYOK needs no GitHub token)" % ", ".join(removed))
     home = copilot_home(env)
@@ -349,7 +352,7 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     exe = exe or shutil.which("copilot")
     if not exe:
         raise K.ConnectError("copilot (GitHub Copilot CLI) is not on PATH: install GitHub Copilot CLI first")
-    env = copilot_env(server, out_limit, base_env, key_env)
+    env = copilot_env(server, out_limit, base_env, key_env, require_key=not dry_run)
     settings = copilot_settings_env(server, out_limit)
     saved_providers = copilot_saved_providers(env)
     cmd = copilot_cmd(exe, agent_args)
@@ -359,8 +362,9 @@ def launch_copilot(server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=None
     for n in copilot_settings_notes(env, base_env):
         K.say("note: " + n)
     if shim and cmd[0] == exe:
-        raise K.ConnectError("%s is a .cmd shim and Node with the npm loader was not found: install the WinGet "
-                             "copilot.exe or put node on PATH" % exe)
+        raise K.ConnectError("%s is a .cmd shim and Node with the npm loader was not found (node must be on PATH and "
+                             "node_modules/@github/copilot/npm-loader.js next to the shim): install the WinGet "
+                             "copilot.exe or reinstall Copilot CLI with npm" % exe)
     if dry_run:
         for k in sorted(settings):
             K.say("  %s=%s" % (k, settings[k]))
@@ -555,6 +559,9 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
     try:
         agent_id = a.agent.lower()
         if agent_id == "copilot":
+            if a.key_env.upper() in GITHUB_TOKEN_VARS:
+                raise K.ConnectError("--key-env must not name %s: GitHub tokens are removed from the Copilot CLI "
+                                     "environment; set another variable to the server's api_key" % a.key_env)
             if a.lean:
                 raise K.ConnectError(COPILOT_NO_LEAN)
         else:

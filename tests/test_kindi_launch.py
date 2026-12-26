@@ -817,6 +817,31 @@ class CopilotLaunchTest(unittest.TestCase):
         env = launch.copilot_env(self.server, 8192, base_env=self.base_env(COPILOT_PROVIDER_API_KEY="foreign"))
         self.assertNotIn("COPILOT_PROVIDER_API_KEY", env)
 
+    @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
+    def test_copilot_env_windows_case_variant_keys(self):
+        self.server.needs_key = True
+        base = {"PATH": "/usr/bin", "Kindi_Api_Key": "secret", "Github_Token": "ghp_x",
+                "Copilot_Provider_Api_Key": "foreign",
+                "Copilot_Providers_Config": os.path.join(self.tmp, "providers.json"),
+                "Copilot_Auto_Update": "false", "Copilot_Home": self.tmp}
+        before = dict(base)
+        env = launch.copilot_env(self.server, 8192, base_env=base, key_env="kindi_api_key")
+        self.assertEqual(env["COPILOT_PROVIDER_API_KEY"], "secret")
+        self.assertEqual(env["COPILOT_MODEL"], "bonsai2-27b")
+        self.assertEqual(env["COPILOT_OFFLINE"], "true")
+        self.assertNotIn("foreign", env.values())
+        self.assertNotIn("ghp_x", env.values())
+        self.assertFalse(any(k.upper() in ("COPILOT_PROVIDERS_CONFIG", "COPILOT_AUTO_UPDATE") for k in env))
+        self.assertEqual(launch.copilot_home(base), os.path.abspath(self.tmp))
+        self.assertEqual(base, before)                                     # the parent environment is not changed
+
+    @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
+    def test_copilot_notes_windows_case_variant_github_token(self):
+        base = {"PATH": "/usr/bin", "Copilot_Home": self.tmp, "Github_Token": "ghp_x"}
+        env = launch.copilot_env(self.server, 8192, base_env=base)
+        notes = launch.copilot_settings_notes(env, base)
+        self.assertTrue(any("removed GITHUB_TOKEN" in n for n in notes), notes)
+
     # ------------------------------------------------------------------ dry run
 
     def test_launch_copilot_dry_run_starts_nothing(self):
@@ -859,6 +884,26 @@ class CopilotLaunchTest(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("COPILOT_PROVIDER_API_KEY=(from the environment)", text)
         self.assertNotIn("secret-key", text)
+
+    def test_launch_copilot_dry_run_with_server_key_missing_key(self):
+        self.server.needs_key = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("copilot", self.server, 8192, exe="copilot", dry_run=True,
+                               runner=FakeRunner(), base_env=self.base_env())
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("model bonsai2-27b, context 96000, output 8192", text)
+        self.assertIn("COPILOT_PROVIDER_API_KEY=(from the environment)", text)
+        self.assertIn("dry run", text)
+
+    def test_launch_copilot_real_with_server_key_missing_key_is_rejected(self):
+        self.server.needs_key = True
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("copilot", self.server, 8192, exe="copilot", runner=FakeRunner(),
+                              base_env=self.base_env())
+        self.assertIn("KINDI_API_KEY", str(cm.exception))
 
     def test_launch_copilot_dry_run_masks_saved_provider_and_server_keys(self):
         self.server.needs_key = True
@@ -1268,6 +1313,18 @@ class CopilotLaunchTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(r.calls[0]["env"]["COPILOT_PROVIDER_API_KEY"], "secret-key")
         self.assertNotIn("secret-key", out + err)                           # the key is never printed
+
+    def test_cli_copilot_rejects_github_token_as_key_env_before_probe(self):
+        def boom(*a, **k):
+            raise AssertionError("probe must not run for a rejected --key-env")
+
+        for var in launch.GITHUB_TOKEN_VARS + ("github_token",):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = launch.main(["copilot", "--key-env", var], {}, probe=boom, runner=FakeRunner(),
+                                 which=lambda name: "copilot")
+            self.assertEqual(rc, 2, var)
+            self.assertIn(var, err.getvalue())
 
     def test_cli_copilot_not_installed(self):
         rc, out, err = self.cli(["copilot"], which=lambda name: None)
