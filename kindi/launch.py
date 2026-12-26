@@ -139,6 +139,7 @@ def copilot_settings_env(server, out_limit):
         "COPILOT_PROVIDER_TYPE": "openai",
         "COPILOT_PROVIDER_WIRE_API": "completions",
         "COPILOT_MODEL": server.model,
+        # ctx - output: Kindi refuses a prompt >= ctx and clamps max_tokens to ctx - prompt (kindi/server.py:777,789)
         "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": str(max(1, server.ctx - out_limit)),
         "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": str(out_limit),
         "COPILOT_OFFLINE": "true",              # also disables auto-update and telemetry; keeps a cached newer CLI
