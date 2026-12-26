@@ -263,6 +263,14 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(len(popen_mock.call_args_list), 1)
         self.assertEqual(events, ["popen", (signal.SIGINT, signal.SIG_IGN), (signal.SIGINT, old)])
 
+    def test_launch_agent_converts_a_signal_exit_code(self):
+        child = types.SimpleNamespace(wait=lambda: -9)
+        with mock.patch.object(launch.subprocess, "Popen", return_value=child), \
+                mock.patch.object(launch.signal, "signal", return_value=None):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
+        self.assertEqual(rc, 137)                                 # 128 + SIGKILL, not a negative sys.exit status
+
     def _wait_for_file(self, path, timeout=20):
         end = time.time() + timeout
         while time.time() < end:

@@ -154,7 +154,8 @@ def launch_agent(cmd, env):
         raise K.ConnectError("could not start %s: %s" % (cmd[0], e))
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)   # set after the child starts: an ignored signal is inherited
     try:
-        return child.wait()
+        rc = child.wait()
+        return 128 - rc if rc < 0 else rc                # POSIX: killed by signal N -> exit status 128 + N
     finally:
         signal.signal(signal.SIGINT, old)
 
