@@ -86,7 +86,9 @@ Run it on the computer where Claude Code runs. With Kindi in a container, run `p
 the Kindi source folder (`~/.kindi/src-VERSION`), or use the wrapper `bin/kindi` from a source checkout
 (`bin\kindi.cmd` on Windows, which uses `py -3` or `python`): put `bin/` on `PATH`, or copy the wrapper next to your
 other commands and set `KINDI_SRC` to the source folder. The wrappers and the module need only the Python standard
-library.
+library. On Windows, use the native Claude Code installer (`claude.exe`): an npm install gives `claude.cmd`, and
+Windows starts a `.cmd` file through `cmd.exe`, which can interpret characters such as `&`, `%` or `>` in arguments
+after `--`.
 
 Claude Code's stored sessions are kept and resume as usual: `-- --continue` continues the most recent conversation in
 this directory, `-- --resume` (or `-- --resume SESSION_ID`) resumes a stored one, and `-- --resume --fork-session`
