@@ -1,0 +1,20 @@
+#!/bin/sh
+# kindi: run the Kindi command line from this source tree without installing it.
+# Put this folder (bin) on PATH, or symlink this file into ~/.local/bin. Or copy this file next to your other
+# commands and set KINDI_SRC to the source folder.
+# Example: kindi launch claude --model bonsai2-27b
+self=$0
+while [ -L "$self" ]; do
+  link=$(ls -ld -- "$self" | sed 's/.* -> //')
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname -- "$self")/$link ;;
+  esac
+done
+if [ -n "${KINDI_SRC:-}" ]; then
+  src=$KINDI_SRC
+else
+  src=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd) || exit 1
+fi
+# -I isolates Python from the current directory and PYTHONPATH; sys.path[0] = src, so no local module can replace it
+exec "${KINDI_PYTHON:-python3}" -I -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("kindi", run_name="__main__", alter_sys=True)' "$src" "$@"
