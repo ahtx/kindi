@@ -1167,11 +1167,12 @@ def main():
             seen_errors.clear()             # a good pass: log the next failure of each kind again
         except Exception as e:
             # a bug in check() must not be silent (the guard would stop watching the servers): log the first
-            # failure of each kind once, like the lock errors, even when kinds alternate
-            err = "%s: %s" % (type(e).__name__, e)
-            if err not in seen_errors:
-                log("check failed: %s" % err)
-                seen_errors.add(err)
+            # failure of each kind (exception type) once, like the lock errors, even when kinds alternate or a
+            # message changes; the set stays small (one entry per type)
+            kind = type(e).__name__
+            if kind not in seen_errors:
+                log("check failed: %s: %s" % (kind, e))
+                seen_errors.add(kind)
         time.sleep(POLL_SECONDS)
 
 

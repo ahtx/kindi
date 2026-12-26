@@ -321,11 +321,11 @@ class GuardTest(unittest.TestCase):
         self.assertIn("cannot take the guard lock", text)
 
     def test_main_logs_the_first_check_error_of_each_kind(self):
-        # a bug in check() must not be silent: the first exception of each kind is logged once, not on every poll,
-        # even when two kinds of error alternate (the kind is remembered until a good pass)
+        # a bug in check() must not be silent: the first exception of each kind (its type) is logged once, not on
+        # every poll, even when kinds alternate or a message changes (remembered until a good pass)
         class StopLoop(Exception):
             pass
-        errors = [ValueError("boom"), ValueError("boom"), TypeError("other"), ValueError("boom"),
+        errors = [ValueError("boom"), ValueError("boom at t=1"), TypeError("other"), ValueError("boom at t=2"),
                   TypeError("other")]
         def check(*a):
             raise errors.pop(0)
