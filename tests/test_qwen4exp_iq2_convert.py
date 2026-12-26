@@ -5,7 +5,7 @@ import unittest
 
 from kindi import fingerprint as F
 
-GGUF = "/mnt/nvme-inking/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+GGUF = os.environ.get("KINDI_TEST_IQ_GGUF", "")      # the first shard of Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS
 
 
 class Iq2Convert(unittest.TestCase):
@@ -18,7 +18,7 @@ class Iq2Convert(unittest.TestCase):
         k = F.kernel_check(fp, "qwen")
         self.assertEqual([m[0] for m in k["card"]], ["IQ1_S"])
 
-    @unittest.skipUnless(os.path.exists(GGUF), "GSQ-RCO GGUF not on this host")
+    @unittest.skipUnless(os.path.exists(GGUF), "set KINDI_TEST_IQ_GGUF")
     def test_convert_check_passes_the_real_file(self):
         fam = F.check_convert(GGUF, log=lambda *a: None)
         self.assertIsNotNone(fam)
