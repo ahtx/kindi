@@ -1160,18 +1160,18 @@ def main():
             return                  # another guard is already running
     last_repair = {}
     repairs = {}
-    last_check_error = None
+    seen_errors = set()
     while True:
         try:
             check(time.time(), last_repair, repairs)
-            last_check_error = None         # a good pass: log the next failure again
+            seen_errors.clear()             # a good pass: log the next failure of each kind again
         except Exception as e:
             # a bug in check() must not be silent (the guard would stop watching the servers): log the first
-            # failure of each kind once, like the lock errors
+            # failure of each kind once, like the lock errors, even when kinds alternate
             err = "%s: %s" % (type(e).__name__, e)
-            if err != last_check_error:
+            if err not in seen_errors:
                 log("check failed: %s" % err)
-                last_check_error = err
+                seen_errors.add(err)
         time.sleep(POLL_SECONDS)
 
 
