@@ -113,13 +113,13 @@ def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV, require_key=
     return env
 
 
-def supports_flag(exe, flag):
+def supports_flag(exe, flag, env=None):
     """True when this Claude Code accepts the option `flag`: an older Claude Code has no
     --exclude-dynamic-system-prompt-sections and stops on an unknown option. Reads `claude --help`; when the help
-    cannot be read, the option is left out."""
+    cannot be read, the option is left out. `env` is the sanitized child environment, not the caller's."""
     try:
         r = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           universal_newlines=True, timeout=30)
+                           universal_newlines=True, timeout=30, env=env)
     except Exception:
         return False
     return flag in (r.stdout or "")
@@ -172,15 +172,55 @@ def _settings_sources(agent):
     return out
 
 
+def _managed_settings_paths():
+    """the machine-wide (managed) settings files Claude Code reads: CLAUDE_CODE_MANAGED_SETTINGS_PATH when set (a
+    file, or a directory holding managed-settings.json), then the platform's default path"""
+    paths = []
+    env_path = os.environ.get("CLAUDE_CODE_MANAGED_SETTINGS_PATH")
+    if env_path:
+        p = os.path.abspath(os.path.expanduser(env_path))
+        paths.append(os.path.join(p, "managed-settings.json") if os.path.isdir(p) else p)
+    if os.name == "nt":
+        base = os.environ.get("ProgramData") or r"C:\ProgramData"
+        paths.append(os.path.join(base, "ClaudeCode", "managed-settings.json"))
+    elif sys.platform == "darwin":
+        paths.append("/Library/Application Support/ClaudeCode/managed-settings.json")
+    else:
+        paths.append("/etc/claude-code/managed-settings.json")
+    return paths
+
+
+def _managed_settings_sources():
+    """(path, env block, document, error) for the managed settings files that exist; they outrank --settings"""
+    seen, out = set(), []
+    for p in _managed_settings_paths():
+        n = os.path.normcase(os.path.abspath(p))
+        if n in seen:
+            continue
+        seen.add(n)
+        if not os.path.exists(p):
+            continue
+        try:
+            cfg, _ = K.load_json(K.read_text(p)[0], p)
+        except Exception as e:
+            out.append((p, {}, None, str(e)))
+            continue
+        ue = cfg.get("env") if isinstance(cfg, dict) else None
+        out.append((p, ue if isinstance(ue, dict) else {}, cfg, None))
+    return out
+
+
 def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV):
-    """an error when a server with a key is launched but a user, project or local settings file sets
-    ANTHROPIC_AUTH_TOKEN to a different value: the temporary --settings file carries no token then, so Claude Code
-    sends the settings token to Kindi instead of the environment key. A keyless launch puts the placeholder `kindi`
-    in --settings, which outranks the settings files."""
-    if not needs_key:
-        return None
+    """an error when a settings file sets ANTHROPIC_AUTH_TOKEN to a different value than the launch: for a server
+    with a key the temporary --settings file carries no token, so Claude Code sends the settings token to Kindi
+    instead of the environment key; a keyless launch puts the placeholder `kindi` in --settings, which outranks
+    the user and project settings files, but not managed settings. With a key, the user and project settings files
+    are checked too; managed settings are always checked."""
     conflicts, unreadable = [], []
-    for path, ue, _, err in _settings_sources(agent):
+    sources = list(_managed_settings_sources())
+    if needs_key:
+        sources = list(_settings_sources(agent)) + sources
+    for path, ue, _, err in sources:
         if err:
             unreadable.append(path)
             continue
@@ -192,23 +232,25 @@ def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV)
             continue
         conflicts.append(path)
     if conflicts:
-        msg = ("%s sets env.ANTHROPIC_AUTH_TOKEN to a value other than the launch's server key (%s); Claude Code "
-               "would send it to Kindi instead. Remove it from the file before running kindi launch"
-               % (", ".join(conflicts), key_env))
+        msg = ("%s sets env.ANTHROPIC_AUTH_TOKEN to a value other than the launch's %s; Claude Code would send it "
+               "to Kindi instead. Remove it from %s before running kindi launch"
+               % (", ".join(conflicts),
+                  "server key (%s)" % key_env if needs_key else "placeholder (kindi)",
+                  "the file" if len(conflicts) == 1 else "the files"))
         if unreadable:
             msg += " Could not read %s to check it." % ", ".join(unreadable)
         return msg
     if unreadable:
-        return ("cannot read %s to check env.ANTHROPIC_AUTH_TOKEN for the server key; fix or remove the file before "
-                "running kindi launch" % ", ".join(unreadable))
+        return ("cannot read %s to check env.ANTHROPIC_AUTH_TOKEN for the launch's token; fix or remove the file "
+                "before running kindi launch" % ", ".join(unreadable))
     return None
 
 
 def user_settings_notes(agent, env):
-    """notes when the agent's own settings files set keys of this launch too, send a key to Kindi, switch to another
-    provider, or cannot be read"""
+    """notes when the agent's own settings files or the managed settings set keys of this launch too, send a key to
+    Kindi, switch to another provider, or cannot be read"""
     notes = []
-    for path, ue, cfg, err in _settings_sources(agent):
+    for path, ue, cfg, err in _settings_sources(agent) + _managed_settings_sources():
         if err:
             notes.append("could not read %s to check its settings: %s" % (path, err))
             continue
@@ -261,7 +303,14 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
     agent_id = agent.id
     exe = exe or shutil.which("claude")
     if not exe:
-        raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+        if not dry_run:
+            raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+        exe = "claude"
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        if not dry_run:
+            raise K.ConnectError("%s is a Windows .cmd shim: its arguments pass through cmd.exe, which interprets &, "
+                                 "%% and >, and it may be a different Claude Code. Install the native Claude Code "
+                                 "(claude.exe) or use WinGet/install script, then run kindi launch again" % exe)
     for arg in agent_args or ():
         if arg in ("--settings", "--managed-settings") or arg.startswith(("--settings=", "--managed-settings=")):
             raise K.ConnectError("kindi launch manages --settings for Claude Code: do not pass %s after --"
@@ -275,7 +324,7 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
         raise K.ConnectError(conflict)
     if has_flag is None:
         # a dry run starts nothing, not even `claude --help`: the flag is shown as if this Claude Code has it
-        has_flag = (lambda flag: True) if dry_run else (lambda flag: supports_flag(exe, flag))   # noqa: E731
+        has_flag = (lambda flag: True) if dry_run else (lambda flag: supports_flag(exe, flag, env))   # noqa: E731
     extra = [f for f in CLAUDE_ARGS if has_flag(f)]
     dropped = [f for f in CLAUDE_ARGS if f not in extra]
     if lean:
@@ -392,7 +441,9 @@ def main(argv=None, cfg=None, runner=None, probe=None, which=None, has_flag=None
         server = resolve_server(a, cfg, probe)
         exe = (which or shutil.which)("claude")
         if not exe:
-            raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+            if not a.dry_run:
+                raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+            exe = "claude"
         return launch(agent_id, server, K.output_limit(server.ctx, a.output), a.key_env, agent_args, exe=exe,
                       dry_run=a.dry_run, runner=runner, lean=a.lean, has_flag=has_flag)
     except K.ConnectError as e:
