@@ -121,18 +121,21 @@ for Kindi's prompt cache:
   `CLAUDE_CODE_USE_GATEWAY_AUTH` and `CLAUDE_CODE_USE_MANTLE` are removed from the environment of the process: any of
   them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect` (`--ctx` at least 2 tokens, `--output` at
-  least 1); arguments after `--` go to Claude Code (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the
-  settings and the command without starting Claude Code
+  least 1); arguments after `--` go to Claude Code (`--continue`, `--resume`, `-p ...`; `--settings` and
+  `--managed-settings` are not allowed there because the launch manages settings); `--dry-run` prints the settings
+  and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
   the command prints a note. Claude Code's settings precedence is `--settings` (the launch's temporary file) over
-  project/local `.claude/settings*.json`, `~/.claude/settings.json` and the environment. For a keyless server the
-  temporary file sets the placeholder `ANTHROPIC_AUTH_TOKEN=kindi` (what `kindi connect claude` writes), so a personal
-  token in your settings is not sent to Kindi. For a server with a key the temporary file carries no key (it comes
-  from `KINDI_API_KEY`/`--key-env` in the environment); if a user, project or local settings file sets
-  `ANTHROPIC_AUTH_TOKEN` to a different value (or to an empty or non-string value), or cannot be read, the command
-  stops with an error instead of sending it to Kindi. Other differing settings keys, an `env.ANTHROPIC_API_KEY`, a
-  provider switch or an `apiKeyHelper` produce a note; the files are never edited. Only `claude` is supported; the
-  other agents take their settings from files, so use `kindi connect` for them.
+  the current directory's `.claude/settings.json` and `.claude/settings.local.json`, `~/.claude/settings.json` and the
+  environment (parent directories' `.claude` files are not read). For a keyless server the temporary file sets the
+  placeholder `ANTHROPIC_AUTH_TOKEN=kindi` (what `kindi connect claude` writes), so a personal token in your settings
+  is not sent to Kindi. For a server with a key the temporary file carries no key (it comes from
+  `KINDI_API_KEY`/`--key-env` in the environment); if the user settings or the current directory's project/local
+  settings set `ANTHROPIC_AUTH_TOKEN` to a different value (or to an empty or non-string value), or cannot be read,
+  the command stops with an error instead of sending it to Kindi. Other differing settings keys, an
+  `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the files are never edited.
+  Machine-wide managed settings are not inspected. Only `claude` is supported; the other agents take their settings
+  from files, so use `kindi connect` for them.
 
 ## What to set in any client
 

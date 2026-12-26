@@ -275,6 +275,42 @@ class LaunchTest(unittest.TestCase):
         finally:
             os.chdir(oldcwd)
 
+    def test_launch_keyed_ignores_parent_directory_settings(self):
+        self.server.needs_key = True
+        parent = os.path.join(self.tmp, "parent")
+        child = os.path.join(parent, "child")
+        os.makedirs(os.path.join(parent, ".claude"))
+        os.makedirs(child)
+        with open(os.path.join(parent, ".claude", "settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"env": {"ANTHROPIC_AUTH_TOKEN": "parent-token"}}, f)
+        oldcwd = os.getcwd()
+        os.chdir(child)
+        try:
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                                   base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+        finally:
+            os.chdir(oldcwd)
+        self.assertEqual(rc, 0)                                 # Claude Code reads only the cwd's .claude settings
+
+    def test_launch_rejects_settings_overrides_after_double_dash(self):
+        for args in (["--settings", "x.json"], ["--settings=x.json"],
+                     ["--managed-settings", "x.json"], ["--managed-settings=x.json"]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError):
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, agent_args=args,
+                                  has_flag=lambda f: True)
+            self.assertEqual(r.calls, [])
+
+    def test_launch_handles_unavailable_cwd(self):
+        with mock.patch.object(launch.os, "getcwd", side_effect=OSError("cwd gone")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", runner=FakeRunner(),
+                                   has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+
     def test_launch_keyed_refuses_empty_or_null_settings_token(self):
         self.server.needs_key = True
         for value in (None, "", 123):
@@ -285,6 +321,20 @@ class LaunchTest(unittest.TestCase):
                     launch.launch("claude", self.server, 8192, exe="claude", runner=r,
                                   base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
             self.assertIn("ANTHROPIC_AUTH_TOKEN", str(cm.exception))
+            self.assertEqual(r.calls, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
+    def test_windows_duplicate_case_variant_settings_tokens_refused(self):
+        self.server.needs_key = True
+        for env in ({"ANTHROPIC_AUTH_TOKEN": "kindi-key", "anthropic_auth_token": "personal-token"},
+                    {"anthropic_auth_token": "personal-token", "ANTHROPIC_AUTH_TOKEN": "kindi-key"}):
+            self.write_settings(env)
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                                  base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+            self.assertNotIn("personal-token", str(cm.exception))
             self.assertEqual(r.calls, [])
 
     @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")

@@ -125,47 +125,41 @@ def supports_flag(exe, flag):
     return flag in (r.stdout or "")
 
 
-def _settings_get(ue, key):
-    """the value of KEY in a settings env block; on Windows env names are not case-sensitive"""
-    if key in ue:
-        return ue[key]
+def _settings_values(ue, key):
+    """every value of KEY in a settings env block (case-insensitive on Windows)"""
     if os.name == "nt":
         u = key.upper()
-        for k, v in ue.items():
-            if k.upper() == u:
-                return v
-    return None
+        return [v for k, v in ue.items() if k.upper() == u]
+    return [ue[key]] if key in ue else []
+
+
+def _settings_get(ue, key):
+    """the value of KEY in a settings env block (the last case-insensitive match on Windows, as Claude Code applies it)"""
+    vals = _settings_values(ue, key)
+    return vals[-1] if vals else None
 
 
 def _settings_has(ue, key):
-    if key in ue:
-        return True
-    return os.name == "nt" and any(k.upper() == key.upper() for k in ue)
+    return bool(_settings_values(ue, key))
 
 
 def _settings_sources(agent):
-    """(path, env block, document, error) for the user settings and every project/local .claude settings file from
-    the current directory upward; files that exist but cannot be parsed have error set"""
-    paths, seen = [], set()
-
-    def add(p):
-        n = os.path.normcase(os.path.abspath(p))
-        if n not in seen:
-            seen.add(n)
-            paths.append(p)
-
-    for p in agent.paths()[:1]:
-        add(p)
-    d = os.getcwd()
-    while True:
-        add(os.path.join(d, ".claude", "settings.json"))
-        add(os.path.join(d, ".claude", "settings.local.json"))
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
-    out = []
+    """(path, env block, document, error) for the user settings and the .claude/settings.json and settings.local.json
+    of the current directory (the files Claude Code reads; parent directories are not read); files that exist but
+    cannot be parsed have error set"""
+    paths = list(agent.paths()[:1])
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
+    if cwd:
+        paths += [os.path.join(cwd, ".claude", "settings.json"), os.path.join(cwd, ".claude", "settings.local.json")]
+    seen, out = set(), []
     for p in paths:
+        n = os.path.normcase(os.path.abspath(p))
+        if n in seen:
+            continue
+        seen.add(n)
         if not os.path.exists(p):
             continue
         try:
@@ -190,10 +184,11 @@ def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV)
         if err:
             unreadable.append(path)
             continue
-        if not _settings_has(ue, "ANTHROPIC_AUTH_TOKEN"):
+        values = _settings_values(ue, "ANTHROPIC_AUTH_TOKEN")
+        if not values:
             continue
-        token = _settings_get(ue, "ANTHROPIC_AUTH_TOKEN")
-        if expected_token is not None and isinstance(token, str) and token == expected_token:
+        if (expected_token is not None
+                and all(isinstance(v, str) and v == expected_token for v in values)):
             continue
         conflicts.append(path)
     if conflicts:
@@ -220,11 +215,11 @@ def user_settings_notes(agent, env):
         for k in sorted(ue, key=lambda s: s.lower() if os.name == "nt" else s):
             if _settings_has(env, k) and str(ue[k]) != str(_settings_get(env, k)):
                 notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
-        if _settings_get(ue, "ANTHROPIC_API_KEY"):
+        if any(_settings_values(ue, "ANTHROPIC_API_KEY")):
             notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
                          "want that)" % path)
         for k in CLAUDE_PROVIDER_SWITCHES:
-            if _settings_get(ue, k):
+            if any(_settings_values(ue, k)):
                 notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
                              "Kindi)" % (path, k))
         if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
@@ -267,6 +262,10 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
     exe = exe or shutil.which("claude")
     if not exe:
         raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
+    for arg in agent_args or ():
+        if arg in ("--settings", "--managed-settings") or arg.startswith(("--settings=", "--managed-settings=")):
+            raise K.ConnectError("kindi launch manages --settings for Claude Code: do not pass %s after --"
+                                 % arg.split("=", 1)[0])
     env = claude_env(server, out_limit, base_env, key_env, require_key=not dry_run)
     settings = {"env": claude_settings_env(server, out_limit)}
     conflict = None
