@@ -43,7 +43,7 @@ param(
   [switch]$ElevatedEnableWsl  # internal: the administrator step that turns on WSL
 )
 
-$KindiWinVersion = '1.2.2'
+$KindiWinVersion = '1.3.1'
 $RootfsBase = 'https://cloud-images.ubuntu.com/wsl/releases/24.04/current'
 $RootfsFile = 'ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz'
 $MinBuild = 19041      # Windows 10 2004: WSL2
@@ -103,6 +103,27 @@ function Get-State {
 }
 function Set-Prop($o, [string]$n, $v) {
   if ($o.PSObject.Properties[$n]) { $o.$n = $v } else { $o | Add-Member -NotePropertyName $n -NotePropertyValue $v }
+}
+
+# The hidden helpers (conhost.exe --headless wsl.exe ARGS) are found by their arguments, not only by the PID in
+# state.json: the copy that the Startup item starts at sign-in has a PID that the installer did not record.
+function Get-HiddenHelper([string]$Tail) {
+  @(Get-CimInstance Win32_Process -Filter "Name='conhost.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Tail) })
+}
+function Stop-HiddenHelper([string]$Tail) {
+  # Stop each conhost's child processes first: stopping conhost alone leaves its wsl.exe child and the Linux process
+  # running. Then a wsl.exe whose conhost is already gone (an older installer stopped only conhost).
+  $n = 0
+  foreach ($c in (Get-HiddenHelper $Tail)) {
+    foreach ($k in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($c.ProcessId)" -ErrorAction SilentlyContinue)) {
+      Stop-Process -Id $k.ProcessId -Force -ErrorAction SilentlyContinue }
+    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue; $n++
+  }
+  foreach ($w in @(Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Tail) })) {
+    Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue; $n++ }
+  return $n
 }
 
 function Join-WinArgs([string[]]$A) {   # a Windows command line from separate arguments
@@ -1195,12 +1216,22 @@ function Add-WindowsItems($st) {
     Act "keep '$Distro' running: a hidden process at sign-in ($startup), started now" {
       $sh = New-Object -ComObject WScript.Shell
       $l = $sh.CreateShortcut($startup); $l.TargetPath = $conhost; $l.Arguments = $ka; $l.WindowStyle = 7; $l.Description = "Keeps the $AppName WSL2 distribution running"; $l.Save()
-      $old = [int]$st.keepAlivePid
-      $alive = $false
-      if ($old -gt 0) { $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue; $alive = ($pr -and $pr.CommandLine -match [regex]::Escape("-d $Distro --exec /bin/sleep infinity")) }
-      if (-not $alive) { $p = Start-Process -FilePath $conhost -ArgumentList $ka -WindowStyle Hidden -PassThru; Set-Prop $st 'keepAlivePid' $p.Id }
+      $run = @(Get-HiddenHelper "-d $Distro --exec /bin/sleep infinity")    # also the copy started at sign-in
+      if ($run.Count) { Set-Prop $st 'keepAlivePid' $run[0].ProcessId }
+      else { $p = Start-Process -FilePath $conhost -ArgumentList $ka -WindowStyle Hidden -PassThru; Set-Prop $st 'keepAlivePid' $p.Id }
     } | Out-Null
-  } elseif ($script:Mode -eq 'desktop') {
+  } else {
+    # an earlier install used Docker Engine and this one does not: remove its keep-alive
+    $kstartup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName WSL keep-alive.lnk"
+    if ((Test-Path $kstartup) -or @(Get-HiddenHelper "-d $Distro --exec /bin/sleep infinity").Count) {
+      Act "remove the WSL keep-alive (Docker Engine is not used)" {
+        Stop-HiddenHelper "-d $Distro --exec /bin/sleep infinity" | Out-Null
+        Remove-Item -Force -ErrorAction SilentlyContinue $kstartup
+        Set-Prop $st 'keepAlivePid' 0
+      } | Out-Null
+    }
+  }
+  if ($script:Mode -eq 'desktop') {
     # Docker Desktop starts the Kindi containers again when it restarts, but it mounts the data folder of this WSL
     # distribution only on demand: when a docker command run inside the distribution creates a container with that
     # mount. Without the mount /data is empty, the server cannot write its state there and exits, and Docker restarts
@@ -1302,11 +1333,7 @@ function Remove-Kindi {
   }
   $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName WSL keep-alive.lnk"
   Act 'stop and remove the keep-alive process' {
-    $old = [int]$st.keepAlivePid
-    if ($old -gt 0) {
-      $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
-      if ($pr -and $pr.CommandLine -match [regex]::Escape("-d $d --exec /bin/sleep infinity")) { Stop-Process -Id $old -Force -ErrorAction SilentlyContinue }
-    }
+    Stop-HiddenHelper "-d $d --exec /bin/sleep infinity" | Out-Null       # conhost, its wsl.exe child and the sleep
     Remove-Item -Force -ErrorAction SilentlyContinue $startup
   } | Out-Null
   $startup = Join-Path ([Environment]::GetFolderPath('Startup')) "$AppName Docker Desktop guard.lnk"

@@ -20,9 +20,23 @@ VARIANT = "qwen4exp"
 WIDTH = {"qwen4exp": 2560, "qwen4moe": 2048}
 
 
+def _require_avx(flags=None, isa=None):
+    """The CPU-alone engine (fncpu.c, fnmodel.c) needs AVX: avx2_compat.h builds AVX2 / FMA / F16C from AVX, and
+    sse_compat.h covers only the CPU expert kernels (qx_cpu.c, moe_cpu.c). On an SSE4.2-only CPU (Nehalem, Westmere)
+    say so here instead of failing in gcc; a card with the CPU experts on such a CPU works."""
+    from . import cpu_isa
+    isa = os.environ.get("KINDI_CPU_ISA", "auto") if isa is None else isa
+    flags = cpu_isa.cpu_flags() if flags is None else flags
+    if isa == "sse2" or (isa == "auto" and flags is not None and "sse4_2" in flags and "avx" not in flags):
+        raise RuntimeError("the CPU-alone engine of this model needs a CPU with AVX (%s: %s). "
+                           "Run it with an NVIDIA card; the experts on the CPU work with SSE4.2."
+                           % ("KINDI_CPU_ISA=sse2" if isa == "sse2" else "SSE4.2 only", cpu_isa.cpu_model() or "unknown CPU"))
+
+
 def lib():
     global _lib
     if _lib is None:
+        _require_avx()
         names = SOURCES + (("xstore.c",) if VARIANT == "qwen35moe" else ())   # (the A3B expert tier)
         srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in names]
         if PROMPT_CHUNK > 256:
@@ -372,6 +386,24 @@ class Model(object):
             L.fm_set_t(self.m, -1, S_SLOTS.index(slot), T.h)
         L.fm_set_v(self.m, -1, V_SLOTS.index("out_norm"), vec("output_hc_norm.weight"))
         ety, ene, emm, eoff = t["token_embd.weight"]
+        if "per_layer_token_embd.weight" not in t:
+            # no n-gram table (TableFree): no layer has the ple tensors, so fnmodel.c never reads the table
+            self._ple = [np.zeros(3, np.int64), np.zeros(16, np.int64), np.zeros(16, np.int64)]
+            L.fm_set_embd(self.m, emm.ctypes.data + eoff, ety, Q.nbytes(ety, ene[0]), None, 0, 0,
+                          self._ple[0].ctypes.data, self._ple[1].ctypes.data, self._ple[2].ctypes.data,
+                          int(kv.get("tokenizer.ggml.padding_token_id", 0)))
+        else:
+            self._set_ple(t, kv, a, L, Q, emm, eoff, ety, ene, log)
+        self.has_mtp = False
+        mtp = _mtp_path(path)
+        if mtp:
+            nbytes += self._load_mtp(mtp, t, Q, raw, log)
+        L.fm_reset(self.m)
+        self.bytes = nbytes
+        log("Flash-Next CPU: %d layers repacked, %.1f GB, %d threads (%.0f s)" % (
+            self.nl, nbytes / 1e9, sum(_pool), time.time() - t0))
+
+    def _set_ple(self, t, kv, a, L, Q, emm, eoff, ety, ene, log):
         pty, pne, pmm, poff = t["per_layer_token_embd.weight"]
         # the per-layer embedding table (28.8 GB) is read at random by the first prompts; warm it into the page cache
         # (when RAM allows): "bg" (default) in a background thread while the engine serves, "1" before serving, "0" off
@@ -387,14 +419,6 @@ class Model(object):
         L.fm_set_embd(self.m, emm.ctypes.data + eoff, ety, Q.nbytes(ety, ene[0]), pmm.ctypes.data + poff, pty,
                       Q.nbytes(pty, pne[0]), self._ple[0].ctypes.data, self._ple[1].ctypes.data,
                       self._ple[2].ctypes.data, int(kv[a + ".ple.eos_token_id"]))
-        self.has_mtp = False
-        mtp = _mtp_path(path)
-        if mtp:
-            nbytes += self._load_mtp(mtp, t, Q, raw, log)
-        L.fm_reset(self.m)
-        self.bytes = nbytes
-        log("Flash-Next CPU: %d layers repacked, %.1f GB, %d threads (%.0f s)" % (
-            self.nl, nbytes / 1e9, sum(_pool), time.time() - t0))
 
     def _load_mtp(self, mtp, t, Q, raw_main, log):
         """the MTP head (its decoder layer as layer L, its own projections) and the draft head: the rows of

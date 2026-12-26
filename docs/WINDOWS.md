@@ -7,7 +7,7 @@ Docker, checks the GPU, and runs the normal Kindi installer inside. Then Windows
 
 On Windows with an NVIDIA card, you can also use the native Kindi package without WSL. Download
 `kindi-VERSION-windows-x64.zip` from the [latest release](https://github.com/ahtx/kindi/releases/latest) (for Kindi
-1.2.2: `kindi-1.2.2-windows-x64.zip`). Extract it and run `Install Kindi.cmd` inside the extracted folder.
+1.3.1: `kindi-1.3.1-windows-x64.zip`). Extract it and run `Install Kindi.cmd` inside the extracted folder.
 See [the native Windows requirements](INSTALL.md#native-windows-without-wsl) for model support.
 
 ## Install

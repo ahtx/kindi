@@ -159,7 +159,8 @@ class GuardTest(unittest.TestCase):
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
         self.assertIn('Stop-Guard $Distro $oldGuardDistros "$($st.user)"', text)   # upgrade and switch away
         self.assertIn('Stop-Guard $d $oldGuardDistros "$($st.user)"', text)        # uninstall
-        self.assertIn("Stop-Process -Id $old -Force -ErrorAction SilentlyContinue", text)
+        # the Docker Engine keep-alive is stopped with Stop-HiddenHelper (upstream 1.3.x), which also stops its child
+        self.assertIn('Stop-HiddenHelper "-d $d --exec /bin/sleep infinity" | Out-Null', text)
         # -Purge stops the guard before install.sh deletes the lock file; the shortcut is removed after install.sh
         self.assertLess(text.index("Act 'stop the Docker Desktop guard before purging ~/.kindi'"),
                         text.index('Act "install.sh $($ua -join'))

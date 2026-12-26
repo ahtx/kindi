@@ -1,8 +1,8 @@
 #!/bin/bash
 # Kindi: Qwen3.8-Flash-Next and Qwen3.6-35B-A3B (native install; docs/FLASHNEXT.md). install.sh calls this for
-# --model flashnext, a3b, ornith or qwen4, or a plan with a server of either model; it also runs on its own.
+# --model flashnext, a3b, ornith, qwen4 or qwen4tf, or a plan with a server of either model; it also runs on its own.
 #
-#   bash tools/install_flashnext.sh [--model flashnext|a3b|ornith|qwen4] [--dir DIR] [--plan PLAN.json] [--port 8102]
+#   bash tools/install_flashnext.sh [--model flashnext|a3b|ornith|qwen4|qwen4tf] [--dir DIR] [--plan PLAN.json] [--port 8102]
 #                                   [--no-mtp] [--no-service] [--skip-download] [--skip-verify] [--dry-run] [--yes]
 #                                   [--force]
 #
@@ -15,10 +15,12 @@
 # with its MTP block inside the file (blk.40, no separate head), the same engine and RAM advice; dir ~/.kindi/ornith,
 # port 8104, kindi-ornith.service, kindi plan --model ornith. --model qwen4 installs Qwen4-35B-A3B (Qwen, Apache-2.0;
 # text only): ggml-org's Q4_K_M GGUF (3 shards, 32.8 GB), the same engine; 48 GB of RAM or more is recommended; dir
-# ~/.kindi/qwen4, port 8105, kindi-qwen4.service, kindi plan --model qwen4.
+# ~/.kindi/qwen4, port 8105, kindi-qwen4.service, kindi plan --model qwen4. --model qwen4tf installs
+# Qwen4-35B-A3B-TableFree (wolledotai, Apache-2.0; Qwen4-35B-A3B without the n-gram table): one Q3_K_XL GGUF (15.5 GB),
+# the same engine; 24 GB of RAM or more is recommended; dir ~/.kindi/qwen4tf, port 8106, kindi-qwen4tf.service.
 #
 # What it does:
-#   1. checks the host: Linux x86-64 with AVX2, gcc, python3 (3.10 or newer) with venv, the NVIDIA driver, the RAM
+#   1. checks the host: Linux x86-64 with AVX2 (or AVX1 / SSE4.2: slower CPU experts), gcc, python3 (3.10 or newer) with venv, the NVIDIA driver, the RAM
 #      (the experts, 50 GB, stay in host RAM: 64 GB or more; with less the kernel reads them from disk) and the disk;
 #   2. the cards: the plan's Flash-Next server (--plan), else kindi plan --model flashnext (the fastest card that holds
 #      the dense layers, sm_61 or later, 8 GB free); the engine puts the most used experts in the VRAM left on each
@@ -100,7 +102,18 @@ case "$MODEL_KEY" in
         NEED_GB=36
         MTP=0                           # (the MTP head of this release is not used in 0.9.5)
         ;;
-    *) echo "unknown model: $MODEL_KEY (flashnext, a3b, ornith or qwen4)" >&2; exit 2;;
+    qwen4tf)
+        # Qwen4-35B-A3B-TableFree (wolledotai, Apache-2.0): qwen4exp at 256 experts with no n-gram table and the MTP
+        # head built into the file (blk.40)
+        TITLE="Qwen4-35B-A3B-TableFree"; SVC_NAME=kindi-qwen4tf; MODEL_NAME=qwen4-35b-a3b-tablefree
+        PORT_DEFAULT=8106; DIR_DEFAULT=$HOME/.kindi/qwen4tf; MODEL_GB=16
+        REPO=https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree-GGUF/resolve/eb9b58ebcd470dff29609f9ceb03e8318c58e40d
+        SHARDS=("wolle-one-checkpoint-Q3_K_XL.gguf")
+        SHAS=(840186e806863f2d87a79c09ab6dba44976e35d8f3bc1677cb15e3a72d4b3be6)
+        SIZES=(15521959520)
+        NEED_GB=18
+        ;;
+    *) echo "unknown model: $MODEL_KEY (flashnext, a3b, ornith, qwen4 or qwen4tf)" >&2; exit 2;;
 esac
 [ -n "$DIR" ] || DIR=$DIR_DEFAULT
 [ -n "$PORT" ] || PORT=$PORT_DEFAULT
@@ -110,7 +123,9 @@ die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 # ---- 1. host checks
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "Linux x86-64 only"
-grep -qw avx2 /proc/cpuinfo || die "the CPU has no AVX2 (the CPU expert kernels need it)"
+# the CPU expert kernels: AVX2, or the AVX1 / SSE4.2 builds (kindi/cpu_isa.py; the same tokens, slower)
+grep -qw sse4_2 /proc/cpuinfo || die "the CPU has no SSE4.2 (the CPU expert kernels need SSE4.2, AVX or AVX2)"
+grep -qw avx2 /proc/cpuinfo || echo "note: no AVX2 on this CPU; the CPU experts use the AVX1 / SSE4.2 build (same tokens, slower)"
 command -v gcc >/dev/null || die "gcc is missing (apt install build-essential): the CPU expert kernels are built with it"
 command -v python3 >/dev/null || die "python3 is missing"
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "Python 3.10 or newer is needed (found $(python3 -V 2>&1))"
@@ -121,7 +136,12 @@ CORES=$(nproc)
 mkdir -p "$DIR" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
 say "RAM ${RAM_GB} GB, ${CORES} CPU threads; ${DIR}: ${FREE_GB:-?} GB free"
-if [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ] || [ "$MODEL_KEY" = qwen4 ]; then
+if [ "$MODEL_KEY" = qwen4tf ]; then
+    if [ "$RAM_GB" -lt 24 ]; then
+        say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the card are then read from the disk at each"
+        say "         token, which is much slower than from RAM (24 GB or more is recommended)"
+    fi
+elif [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ] || [ "$MODEL_KEY" = qwen4 ]; then
     if [ "$RAM_GB" -lt 32 ]; then
         say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the card (most of the 18 GB) are then read from the"
         say "         disk at each token, which is much slower than from RAM (32 GB or more is recommended)"
@@ -130,8 +150,9 @@ elif [ "$RAM_GB" -lt 64 ]; then
     say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the cards (most of the 50 GB) are then read from the"
     say "         disk at each token, which is much slower than from RAM (64 GB or more is recommended)"
 fi
-# what fits, before the download (kindi.memfit: the same rule the engine uses to lock the embedding tables)
-PYTHONPATH="$HERE" python3 -m kindi.memfit flashnext --ram-gb "$((RAM_GB > 4 ? RAM_GB - 4 : 1))" | sed 's/^/kindi-flashnext: what fits: /' || true
+# what fits, before the download (kindi.memfit: the same rule the engine uses to lock the embedding tables); Qwen4 and
+# Qwen4 TableFree: after the plan, for its card (the menu's rule)
+[ "$MODEL_KEY" != flashnext ] || PYTHONPATH="$HERE" python3 -m kindi.memfit flashnext --ram-gb "$((RAM_GB > 4 ? RAM_GB - 4 : 1))" | sed "s/^/$SVC_NAME: what fits: /" || true
 [ $DOWNLOAD = 0 ] || [ "${FREE_GB:-0}" -ge $NEED_GB ] || die "need about ${NEED_GB} GB free in ${DIR}, have ${FREE_GB:-?} GB"
 # ---- 2. the cards (the plan)
 if [ -z "$PLAN" ]; then
@@ -162,6 +183,18 @@ if s:
     [ $PORT_SET = 1 ] || PORT=$PLAN_PORT
 fi
 say "cards: $PLAN_ENV; port $PORT; MTP head $([ $MTP = 1 ] && echo on || echo off)"
+# Qwen4 and Qwen4 TableFree: what fits, for the plan's first card and this RAM (kindi.place menu_offer: the class the
+# installer's menu names, from the engine's own rule, kindi.memfit plan_pin)
+if [ "$MODEL_KEY" = qwen4 ] || [ "$MODEL_KEY" = qwen4tf ]; then
+    first=$(printf '%s\n' "$PLAN_ENV" | sed -n 's/.*CUDA_VISIBLE_DEVICES=\([^ ,]*\).*/\1/p')
+    row=$(nvidia-smi ${first:+-i "$first"} --query-gpu=memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null | sed -n 1p || true)
+    vram=$(printf '%s' "$row" | cut -d, -f1 | tr -dc 0-9); cc=$(printf '%s' "$row" | cut -d, -f2 | tr -dc 0-9)
+    if [ -n "$vram" ] && [ -n "$cc" ]; then
+        PYTHONPATH="$HERE" python3 -m kindi.memfit "$MODEL_KEY" --vram-mib "$vram" --sm "$cc" \
+            --ram-mib "$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)" \
+            --avail-mib "$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)" | sed "s/^/$SVC_NAME: what fits: /" || true
+    fi
+fi
 # ---- 3. the Python environment
 VENV=$DIR/venv
 if [ ! -x "$VENV/bin/python" ] || [ $FORCE = 1 ]; then
@@ -242,7 +275,7 @@ ENG_ENV="KINDI_QXG_PASS=1 KINDI_QXG_ADAPT=1 KINDI_QXG_LMAX=$LMAX KINDI_FN_CPUS=$
 if [ "$MODEL_KEY" = flashnext ] && [ "$RAM_GB" -ge 96 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
 # a3b, ornith: the 18 GB of experts page-locked with 64 GB of RAM or more (the streamed, tensor-core prompt path needs it:
 # 3060, 4K prompt 1,174 tok/s against 240 without)
-if { [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ] || [ "$MODEL_KEY" = qwen4 ]; } && [ "$RAM_GB" -ge 64 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
+if { [ "$MODEL_KEY" = a3b ] || [ "$MODEL_KEY" = ornith ] || [ "$MODEL_KEY" = qwen4 ] || [ "$MODEL_KEY" = qwen4tf ]; } && [ "$RAM_GB" -ge 64 ]; then ENG_ENV="$ENG_ENV KINDI_QXG_PIN=1"; fi
 if [ "$MODEL_KEY" = flashnext ] && [ -f "$HOME/.config/systemd/user/kindi-dsv41.service" ]; then
     # a host that also serves DeepSeek: no nibble copies and no locked pages (they take the page cache DeepSeek uses)
     ENG_ENV="$ENG_ENV KINDI_QX_NIB=0"; ENG_ENV=${ENG_ENV/ KINDI_QXG_PIN=1/}
@@ -255,7 +288,7 @@ SVC_ENV="$PLAN_ENV $ENG_ENV KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KIND
 # reasoning reply before its answer; the container profiles of install.sh set 65,536 (the server keeps it within the context)
 SVC_ENV="$SVC_ENV KINDI_MAX_TOKENS=${KINDI_MAX_TOKENS:-65536}"
 if [ $VERIFY = 1 ]; then
-    case "$MODEL_KEY" in a3b) GATE="9 prompts, 194 tokens" ;; ornith) GATE="9 prompts, 206 tokens" ;; qwen4) GATE="the qwen4 reference prompts" ;; *) GATE="8 prompts, 174 tokens" ;; esac
+    case "$MODEL_KEY" in a3b) GATE="9 prompts, 194 tokens" ;; ornith) GATE="9 prompts, 206 tokens" ;; qwen4) GATE="the qwen4 reference prompts" ;; qwen4tf) GATE="the TableFree reference prompts" ;; *) GATE="8 prompts, 174 tokens" ;; esac
     say "the gate: kindi verify ($GATE, teacher-forced; minutes)"
     run env $SVC_ENV PYTHONPATH="$HERE" "$PY" -m kindi verify || die "kindi verify did not pass: no service is installed"
 fi

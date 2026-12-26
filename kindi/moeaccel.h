@@ -54,8 +54,45 @@ void ma_cache_cancel(ma_cache* c, int slot);
 int ma_cache_tick(ma_cache* c, ma_swap* out, int max);
 /* the copy into this slot has landed: its expert is used from now on */
 void ma_cache_admit(ma_cache* c, int slot);
+/* 1.3: the swaps a round may start (an auto budget sets it between rounds) */
+void ma_cache_set_swap(ma_cache* c, int swap);
+int ma_cache_get_swap(const ma_cache* c);
 /* counters: [0] picks noted, [1] picks on admitted slots, [2] swaps started, [3] swaps admitted, [4] windows */
 void ma_cache_stats(const ma_cache* c, long long* out);
+
+/* ---------------------------------------------------------------- ma_xc: the card cache's swap engine (1.3)
+   One per card cache (all its size classes). The decode thread calls ma_xc_step() between two passes: the copies
+   that have landed are admitted (ma_cache_admit, the owner table, the host slot table, the mailbox card set), the
+   policy's round runs (ma_cache_tick), the victims are evicted from the tables at once, their copies are queued, and
+   the changed layers' slot tables go to the card on the decode stream. A helper thread issues the queued copies on
+   its own stream after the decode stream's work that may read the victims (a recorded event), from page-locked
+   expert pages, or through nstage page-locked staging rows (ma_xc_set_stage). Only the decode thread touches the
+   policy and the tables. The driver functions are passed in (cuMemcpyHtoDAsync_v2, cuEventRecord, cuEventQuery,
+   cuStreamWaitEvent, cuEventSynchronize, cuCtxSetCurrent), with cap job events and 64 "after" events. Which slots
+   hold which experts never changes a value (see the top), so this cannot change the output either. */
+typedef struct ma_xc ma_xc;
+ma_xc* ma_xc_new(int nl, int ne, int ncls, int cap);
+void ma_xc_free(ma_xc* x);
+void ma_xc_set_driver(ma_xc* x, void* cpy, void* rec, void* query, void* wait, void* sync, void* setctx, void* cuctx,
+                      void* copy_stream, void* const* job_events, void* const* after_events);
+/* class ci: its policy, card address of row 0, bytes a row, owner table int32 [rows][2], the plan's rows (base_rows,
+   where the elastic tail starts) and the policy's slot count before the tail (spare0) */
+void ma_xc_set_class(ma_xc* x, int ci, ma_cache* c, unsigned long long buf, long rowbytes, int* owner, int base_rows,
+                     int spare0);
+void ma_xc_set_live_rows(ma_xc* x, int ci, int rows);
+/* layer l: its class, host slot table (int32 [ne]) and the host addresses / bytes per expert of gate, up, down */
+void ma_xc_set_layer(ma_xc* x, int l, int ci, int* slot, const void* g, long gn, const void* u, long un, const void* d,
+                     long dn);
+void ma_xc_set_stage(ma_xc* x, void* stage, long rb, int n);
+void ma_xc_bind(ma_xc* x, const unsigned long long* slotmap, unsigned char* oncard);
+void ma_xc_set_cpus(ma_xc* x, const int* cpus, int n);
+int ma_xc_start(ma_xc* x);
+void ma_xc_stop(ma_xc* x);
+int ma_xc_step(ma_xc* x, void* stream);
+int ma_xc_drain(ma_xc* x, void* stream);
+void ma_xc_wait_issued(ma_xc* x);
+int ma_xc_queued(const ma_xc* x);
+void ma_xc_stats(const ma_xc* x, long long* out);
 
 typedef struct ma_off ma_off;
 /* share0: the starting share of the misses to copy (0..1); maxshare caps it. Env: KINDI_MA_OFF_SHARE */

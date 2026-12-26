@@ -801,6 +801,29 @@ def _f(v):
     return np.float32(v)
 
 
+def chunk_fa(m, dev=None):
+    """a prompt chunk's attention runs k_fa_chunk (sm_80+, these head sizes / groupings, not Gemma): it builds no mask and
+    reads the cache in place, so its memory does not grow with the context"""
+    hd, rep = m.hd, m.nh // m.nkv
+    return (not m.gemma and (hd in (64, 128) and 1 <= rep <= 8 or hd == 96 and rep in (1, 2, 4, 8))
+            and torch.cuda.is_available() and torch.cuda.get_device_capability(dev or m.dev)[0] >= 8
+            and os.environ.get("KINDI_DENSE_FA", "1") != "0")
+
+
+def chunk_scratch(m, cap, n, fa=None):
+    """bytes a prompt chunk of n tokens allocates while it runs at the end of a context of cap positions, in the parts that
+    grow with the position (DenseRef.kv_fit adds them to its reserve). The larger of the two prompt routes:
+    the card's chunk graph without k_fa_chunk (Decoder.run / _chunk_attn: the fp16 mask (n, cap) built while the previous
+    one is alive, its two bool masks, and copies of the K and V rows of a K/V head for its query heads in the
+    memory-efficient attention), and DenseRef.attn (fp32 K and V rows of a K/V head, the bool mask, and three fp32 score
+    blocks of 4M values). With k_fa_chunk the graph adds nothing."""
+    fa = chunk_fa(m) if fa is None else fa
+    rep, hd = m.nh // m.nkv, m.hd
+    graph = 0 if fa else 2 * n * cap * 2 + 2 * n * cap + 8 * cap + 2 * rep * cap * hd * 2
+    ref = 2 * cap * hd * 4 + n * cap + 3 * (4 << 20) * 4
+    return max(graph, ref)
+
+
 MAXN = 8                      # tokens of one pass (the layout of the device array: tokens 0-7, position 8, arg-max 9-16)
 
 
@@ -815,6 +838,15 @@ class Decoder(object):
         dev = m.dev
         H, nh, nkv, hd = m.H, m.nh, m.nkv, m.hd
         self.cap = int(st["cap"])
+        # the quantized cache (kindi/kvq.py, KINDI_KVQ): k_rope_store writes a pass's rows into its fp16 ring, k_kvq_store
+        # rotates the V rows there and writes their codes, k_kvq_kgrp codes the key groups the pass completes; the
+        # attention reads the ring and the codes (_kvq_attn)
+        self.kvq = st.get("kvq")
+        if self.kvq is not None:
+            if n > self.kvq.rr - self.kvq.win:
+                raise ValueError("the quantized K/V ring serves passes of at most %d tokens" % (self.kvq.rr - self.kvq.win))
+            for l in range(m.L):
+                st["k"][l], st["v"][l] = self.kvq.kr[l], self.kvq.vr[l]
         for l in range(m.L):                                   # (the K/V rows of every layer exist before the graph;
             for kv in ("k", "v"):                              #  a sliding-window layer keeps a ring: DenseRef.kv_rows)
                 if l not in st[kv]:
@@ -872,6 +904,8 @@ class Decoder(object):
                 self.head.tc_keep = True        # (read at every check pass: its own copy)
         rep = nh // nkv
         self.split = n <= MAXN and (rep in (1, 2, 4, 8) and hd in (64, 96, 128, 256) or 1 <= rep <= 8 and hd in (64, 128)) and os.environ.get("KINDI_DENSE_SPLIT_ATTN", "1") != "0"
+        if self.kvq is not None:
+            self.split = n <= MAXN
         if self.split:                          # split attention: chunks of ch keys, at most 128 chunks
             # keys a block of the split attention takes: chunks fixed by absolute position (one formula for a decode step and a
             # check pass), at most 128 of them a token
@@ -896,8 +930,7 @@ class Decoder(object):
             self.apart_c = _cu(self.apart)
         # a prompt chunk's attention on fp16 tensor cores (k_fa_chunk: graph-safe, the position is read on the card); other
         # head sizes / groupings and cards before sm_80 keep PyTorch's memory-efficient attention with a mask (no graph)
-        self.fa = (tc and n > MAXN and not m.gemma and (hd in (64, 128) and 1 <= rep <= 8 or hd == 96 and rep in (1, 2, 4, 8)) and torch.cuda.get_device_capability(dev)[0] >= 8
-                   and os.environ.get("KINDI_DENSE_FA", "1") != "0")
+        self.fa = tc and n > MAXN and chunk_fa(m, dev)
         self.graph = None
         self.use_graph = graph
         self._built = False
@@ -979,6 +1012,47 @@ class Decoder(object):
                 o = torch.nn.functional.scaled_dot_product_attention(q[None, g * rep:(g + 1) * rep], kk, vv,
                                                                      attn_mask=self._mask, scale=scale)
                 ao[:, g * rep:(g + 1) * rep].copy_(o[0].transpose(0, 1))
+
+    def _kvq_attn(self, l, scale):
+        """the attention of the pass over the quantized cache (kindi/kvq.py): its new rows stored (V codes and rotated ring
+        rows, the completed key groups' codes), the split decode kernel over ring and codes (n <= 8) or a prompt chunk's
+        attention over the layer's rows expanded to fp16 in the shared scratch; the output (in V's rotated space) rotated
+        back"""
+        from . import kvq
+        m, n, c = self.m, self.n, self.kvq
+        nh, nkv, hd = m.nh, m.nkv, m.hd
+        P = kvq._p
+        i32 = np.int32
+        c.store_dev(l, self.in_c, n)
+        if n <= MAXN:
+            kvq._run("k_kvq_attn_%d_%d_%d" % (hd, nh // nkv, c.bits), (nkv, n, self.nch), 128, (
+                self.qo_c, P(c.kr[l]), P(c.vr[l]), P(c.kq[l]), P(c.vq[l]), P(c.kz[l]), P(c.vs[l]), self.apart_c, self.in_c,
+                i32(nh), i32(c.rr), i32(c.cap), _f(scale), i32(max(1, c.win)), i32(self.ch), i32(self.nch), i32(self.nw),
+                P(c.lut)))
+            _run("k_attn_merge", (nh, n), 128, (self.apart_c, self.ao_c, self.in_c, _i(nh), _i(hd), _i(self.ch), _i(self.nch),
+                                               _i(0), _i(self.nw)))
+        else:
+            ko, vo = c.scratch()
+            rpb = 256 // (hd // 8)
+            kvq._run("k_kvq_deq_%d_%d" % (hd, c.bits), ((c.cap + rpb - 1) // rpb, nkv, 2), 256, (
+                P(c.kq[l]), P(c.vq[l]), P(c.kz[l]), P(c.vs[l]), P(c.kr[l]), P(c.vr[l]), P(ko), P(vo), self.in_c, i32(n),
+                i32(c.rr), i32(c.cap), i32(c.win), P(c.lut)))
+            if self.fa:
+                _run("k_fa_chunk_%d_%d" % (hd, nh // nkv), ((nh // nkv * n + 63) // 64, nkv), 128,
+                     (self.qo_c, _cu(ko), _cu(vo), self.ao_c, self.in_c, _i(nh), _i(n), _i(c.cap), _f(scale)),
+                     smem=4 * 64 * (hd + 8))
+            else:
+                S, rep = self._pos0 + n, nh // nkv
+                q = self.qo.view(n, nh, hd).transpose(0, 1).half()
+                ao = self.ao.view(n, nh, hd)
+                with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION):
+                    for g in range(nkv):
+                        kk = ko[g, :S][None, None].expand(1, rep, S, hd)
+                        vv = vo[g, :S][None, None].expand(1, rep, S, hd)
+                        o = torch.nn.functional.scaled_dot_product_attention(q[None, g * rep:(g + 1) * rep], kk, vv,
+                                                                             attn_mask=self._mask, scale=scale)
+                        ao[:, g * rep:(g + 1) * rep].copy_(o[0].transpose(0, 1))
+        kvq._run("k_kvq_rot_%d" % hd, n * nh, hd, (self.ao_c, i32(1), P(c.lut)))
 
     def _attn(self, kc, vc, scale, window, softcap, rows=None):
         """attention of the pass's n tokens over the cache (their own K/V rows written): split over chunks of keys and
@@ -1084,7 +1158,9 @@ class Decoder(object):
                 self.qo_c, kc, vc, self.in_c, cc, sc,
                 d["q_norm"] if d["q_norm"] is not None else zero, d["k_norm"] if d["k_norm"] is not None else zero,
                 _i(nh), _i(nkv), _i(hd), _i(m.rope_dim), _i(1 if m.rope_style == "neox" else 0), _i(self.rows[l]), _f(m.eps)))
-            if n <= 8:                          # a check pass: the graph's own attention over the cache
+            if self.kvq is not None:
+                self._kvq_attn(l, scale)
+            elif n <= 8:                        # a check pass: the graph's own attention over the cache
                 self._attn(kc, vc, scale, m.window if d["local"] else 0, m.attn_cap, self.rows[l])
             else:
                 self._chunk_attn(l, scale)
@@ -1147,7 +1223,9 @@ class Decoder(object):
                 self.qo_c, kc, vc, self.in_c, cc, sc,
                 d["q_norm"] if d["q_norm"] is not None else zero, d["k_norm"] if d["k_norm"] is not None else zero,
                 _i(nh), _i(nkv), _i(hd), _i(m.rope_dim), _i(1 if m.rope_style == "neox" else 0), _i(self.rows[l]), _f(m.eps)))
-            if self.tc:                  # a prompt chunk: memory-efficient fp16 attention over the cache (no graph: S changes)
+            if self.kvq is not None:
+                self._kvq_attn(l, scale)
+            elif self.tc:                # a prompt chunk: memory-efficient fp16 attention over the cache (no graph: S changes)
                 self._chunk_attn(l, scale)
             else:
                 self._attn(kc, vc, scale, m.window if d["local"] else 0, m.attn_cap, self.rows[l])

@@ -27,7 +27,7 @@ def _check_pass():
 class DenseEngine(object):
     """the interface of lightning.Engine over DenseRef"""
 
-    def __init__(self, path, ctx, log=print, quant=None):
+    def __init__(self, path, ctx, log=print, quant=None, auto_kvq=True):
         dev = os.environ.get("KINDI_DENSE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
         self.m = DenseRef(path, device=dev, quant=quant)
         self.log = log
@@ -35,7 +35,22 @@ class DenseEngine(object):
         self.ctx = train_ctx(ctx, self.m.ctx_train, log)
         self.cp = None
         self.pos = 0
-        self.st = self.m.new_state(self.ctx)
+        self.kvq_auto = False                     # the 4-bit K/V cache chosen by itself (_kvq_bits)
+        self.st = self.m.kvq_state(self.ctx, bits=self._kvq_bits(log, auto_kvq)) if dev.startswith("cuda") \
+            else self.m.new_state(self.ctx)
+        if self.st.get("kvq") is None:
+            from . import kvq
+            from .qx_gpu import is_hip
+            m = self.m
+            why = (kvq.HIP_WHY if is_hip() else "this model has sliding-window layers" if m.window else "this model caps its attention scores"
+                   if m.attn_cap else "head size %d / %d query heads a K/V head is not supported" % (m.hd, m.nh // m.nkv)
+                   if not kvq.supported(m.hd, m.nh // m.nkv) else "it needs a CUDA card")
+            kvq.ignored("dense", log=log, why=why)
+        if self.st.get("kvq") is not None and not self.kvq_auto:
+            c = self.st["kvq"]
+            log("dense: K/V cache in %d bits a value (KINDI_KVQ), the last %d positions in fp16: %.2f GB for %d positions "
+                "(fp16: %.2f GB)" % (c.bits, c.win, c.nbytes() / 1e9, self.ctx,
+                                     2 * self.m.L * self.m.nkv * self.ctx * self.m.hd * 2 / 1e9))
         self.z = None
         self.last = None
         self.dec = None
@@ -60,6 +75,35 @@ class DenseEngine(object):
         self._replaying = False
         self.ring_stats = [0, 0]                  # checkpoint restores, reads from 0
         log("dense engine: %s, %d layers on %s (%s)" % (self.m.arch, self.m.L, dev, str(self.m.wdt).replace("torch.", "")))
+
+    def _kvq_bits(self, log, auto_kvq=True):
+        """the K/V cache's bits a value: KINDI_KVQ=4 / 3 when set; else, in the fast mode, 4 when the fp16 cache of the
+        context does not fit on the card's free memory (DenseRef.kv_fit) and the model allows it, and a stop naming the largest
+        context that fits when the 4-bit cache does not fit either; else 0 (fp16: the same state and code path as without
+        the quantized cache). KINDI_KVQ=0 and the exact mode (KINDI_FAST=0) keep fp16."""
+        from . import kvq
+        from .qx_gpu import is_hip
+        self.kvq_auto = False
+        bits = kvq.mode()
+        if is_hip():                    # (not validated on AMD in 1.3: explicit settings log in __init__, auto keeps fp16)
+            return 0
+        if bits or not auto_kvq or not kvq.auto() or not self.m.kvq_ok():
+            return bits
+        from .dense_ref import FIT_RESERVE
+        n16, n4, free = self.m.kv_fit(self.ctx)
+        if n16 <= free:
+            return 0
+        if n4 > free:
+            best = self.m.kvq_max_ctx(free)
+            raise SystemExit("kindi: a context of %d positions does not fit on this card: it needs %.2f GB with the fp16 K/V "
+                             "cache and %.2f GB with the 4-bit cache, and %.2f GB are free (%.2f GB kept in reserve). The "
+                             "largest context that fits with the 4-bit cache is %d; set KINDI_CTX=%d or less"
+                             % (self.ctx, n16 / 1e9, n4 / 1e9, free / 1e9, FIT_RESERVE / 1e9, best, best))
+        log("dense: context %d needs %.2f GB with an fp16 K/V cache, %.2f GB are free (%.2f GB kept in reserve): the 4-bit "
+            "K/V cache is chosen (%.2f GB; KINDI_KVQ=0 keeps fp16)" % (self.ctx, n16 / 1e9, free / 1e9, FIT_RESERVE / 1e9,
+                                                                     n4 / 1e9))
+        self.kvq_auto = True
+        return 4
 
     @property
     def logits(self):
@@ -99,12 +143,19 @@ class DenseEngine(object):
 
     def _wrote(self, p, e):
         """the ring rows of positions [p, e) were written (from a state that held what they needed)"""
+        c = self.st.get("kvq")
+        if c is not None and e > p:
+            c.top = e
         if self._ring and e > p:
             self._ra, self._rb = max(self._ra, e - self._rrows), e
 
     def _ring_prepare(self, p, e):
         """before the passes that write positions [p, e): make the ring hold the rows they need (restore a checkpoint and
         read on, or read again from 0), and copy a checkpoint still in the ring to the host when these writes reach it"""
+        c = self.st.get("kvq")
+        if c is not None and p < c.top:         # a rewind: the window's rows the ring no longer holds, from their codes
+            c.refill(p - c.win, min(p, c.top - c.rr))
+            c.top = p
         if not self._ring:
             return
         if not self._replaying and not self._ring_ok(p):
@@ -437,6 +488,9 @@ class DenseBackend(LightningBackend):
         path = os.path.expanduser(str(cfg.get("draft_model") or ""))
         if not path:
             return
+        if self.eng.st.get("kvq") is not None:
+            log("dense: draft_model ignored (speculative decoding does not run with the quantized K/V cache, KINDI_KVQ)")
+            return
         if self.eng.m.arch != "llama" or self.eng._tc_decoder() is None or not _check_pass():
             log("dense: draft_model ignored (speculative decoding is for Llama-family Q4_K / Q6_K files on sm_80+ cards)")
             return
@@ -447,7 +501,7 @@ class DenseBackend(LightningBackend):
             return
         # the draft keeps the file's blocks only (no fp16 copy for its prompt path: the int8 chunks and the block kernels read
         # the blocks); an fp16 copy of a 1B draft is 2.5 GB, enough to push a 10 GB card into paging
-        draft = DenseEngine(path, self.eng.ctx, log, quant=True)
+        draft = DenseEngine(path, self.eng.ctx, log, quant=True, auto_kvq=False)
         self.eng.attach_draft(draft, int(cfg.get("draft_k", 4)))
         log("dense: speculative decoding with %s, %s drafted tokens a round (greedy requests; output equals plain decoding)"
             % (os.path.basename(path), cfg.get("draft_k", 4)))

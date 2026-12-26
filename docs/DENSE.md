@@ -42,6 +42,36 @@ Kindi chooses the engine when it builds the pack:
 A request cannot be longer than the context that the model was trained for. For example, Gemma 2 9B was trained
 for 8,192 tokens. llama.cpp has the same limit. `KINDI_ALLOW_OVER_TRAIN_CTX=1` keeps the context that you set.
 
+## Longer contexts on small cards (KINDI_KVQ)
+
+`KINDI_KVQ=4` stores the attention cache in about 4.2 bits a value instead of 16. `KINDI_KVQ=3` uses about 3.2 bits.
+A card then holds about 3.8 or 4.9 times as many positions.
+
+When the context you set does not fit on the card with the normal fp16 cache, the dense engine uses the 4-bit cache
+by itself and logs one line with the context, the memory the fp16 cache needs, the free memory, and the choice.
+`KINDI_KVQ=0` keeps the fp16 cache, and the engine stops with an out-of-memory error as before. `KINDI_KVQ=4` or `3`
+selects the quantized cache at every context. When the fp16 cache fits, nothing changes. When the 4-bit cache does not
+fit either, the engine stops at start and names the largest context that fits with it. The 3-bit cache is never
+chosen by itself; set `KINDI_KVQ=3` for it.
+
+The quantized cache works only in the fast mode (the default), and in 1.3 only on the dense engine and on NVIDIA cards. On AMD cards it is off: the engine keeps the fp16 cache, and logs one line when `KINDI_KVQ` is set. `KINDI_FAST=0` never
+changes the cache, so the exact path gives the same tokens as before. Other engines and models with sliding-window
+layers (Gemma 2) keep the normal cache and log one line when `KINDI_KVQ` is set. Speculative decoding (`draft_model`) is
+off while the quantized cache is in use.
+
+Qwen3 8B Q4_K_M, the same file on each card:
+
+| Card | Normal cache | `KINDI_KVQ=4` | `KINDI_KVQ=3` |
+|---|---|---|---|
+| GTX 1080 8 GB: largest context that fits | 16,384 | 49,152 | 65,536 |
+| RTX 3080 10 GB: read / write tok/s at 16,384 tokens | 3,289 / 90.0 | 3,176 / 94.7 | 3,169 / 92.5 |
+| RTX 3080 10 GB: read / write tok/s at 32,768 tokens | does not fit | 2,456 / 76.9 | 2,446 / 72.4 |
+
+With `KINDI_KVQ=4`, the 1080 holds the full 40,960-token training context of Qwen3 8B. On a passkey test at 16,384 and
+32,768 tokens, both settings found 3 of 3 keys. The next-token choice matched the normal cache on 96-98% of steps with
+`KINDI_KVQ=4`, and on 94-95% with `KINDI_KVQ=3` (Qwen3 8B and Llama 3.1 8B, contexts of 1,024 to 16,000 tokens). On
+the kbench agent tasks (Qwen3 8B, seed 1), `KINDI_KVQ=4` passed 40 of 65 and the normal cache 41 of 65.
+
 ## Speed and accuracy
 
 [docs/SPEED-1.2.md](SPEED-1.2.md) gives the read and write speeds against llama.cpp on the same card, file and

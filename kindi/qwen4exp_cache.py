@@ -236,6 +236,10 @@ class CardCache(object):
                 n_in += 1
         self._ext_seeded = True
         torch.cuda.synchronize(self.dv)                     # the copies have landed before any step reads them
+        self.ext_live = True
+        if getattr(self, "xc", None) is not None:
+            for ci in self.vbuf:
+                self.C.ma_xc_set_live_rows(self.xc, ci, self._live_rows(ci))
         if dec is not None:
             for l in dirty:
                 dec.slotmap[l].copy_(self.slot_pin[l], non_blocking=True)
@@ -268,9 +272,20 @@ class CardCache(object):
                 self.C.ma_cache_set_live(self.adapt[ci], self.spare0[ci])
         self.ext_rows = {}
         self.ext_live = False
+        if getattr(self, "xc", None) is not None:
+            for ci in self.vbuf:
+                self.C.ma_xc_set_live_rows(self.xc, ci, self._live_rows(ci))
 
     def _drain(self, dec):
         """wait for the helper's copies, then admit them (as after_step does)"""
+        if getattr(self, "xc", None) is not None:
+            if dec is not None:
+                self._xc_bind(dec)
+            r = self.C.ma_xc_drain(self.xc, self._cur_stream())
+            if r < 0:
+                self._xc_failed(-r)
+            torch.cuda.synchronize(self.dv)
+            return
         if getattr(self, "helper", None) is None:
             return
         import threading
@@ -329,6 +344,9 @@ class CardCache(object):
         C.ma_cache_admit.argtypes = [V, I]
         C.ma_cache_set_live.argtypes = [V, I]
         C.ma_cache_stats.argtypes = [V, V]
+        C.ma_cache_set_swap.argtypes = [V, I]
+        C.ma_cache_get_swap.argtypes = [V]
+        C.ma_cache_get_swap.restype = I
         self.C = C
         window = window or int(os.environ.get("KINDI_QXG_ADAPT_WINDOW", "4"))
         swap = swap or int(os.environ.get("KINDI_QXG_ADAPT_SWAP", "64"))
@@ -355,7 +373,88 @@ class CardCache(object):
         # DMA itself); it locks the experts' RAM, so it is opt-in. Otherwise each swap is copied through pinned
         # staging (one CPU copy of the expert); the number of swaps per round (KINDI_QXG_ADAPT_SWAP) is the budget.
         self.pinned = os.environ.get("KINDI_QXG_PIN", "0") == "1" and self._pin()
+        self._budget_setup(window)
         return True
+
+    # ------------------------------------------------------------ 1.3 xcache: the link budget (KINDI_QXG_ADAPT_BUDGET)
+    def _budget_setup(self, window):
+        """KINDI_QXG_ADAPT_BUDGET = auto (the default since 1.3: 0.8) | f > 0 | 0 (off, the 1.2 behaviour): a round
+        starts no more swaps, over all the classes, than the link moves in f of the round's time (the step time
+        measured, the link timed once here), shared over the classes by their slots; and none while the copies already
+        queued would take longer than a round. Without it each class starts up to KINDI_QXG_ADAPT_SWAP (64) a round:
+        on a slow link (a x1 riser, about 0.8 GB/s) 7 classes x 64 swaps of 1.5-2.7 MB is about 1 GB, more than a
+        second of copies queued behind each round, so experts are evicted long before their replacements land.
+        1.3 measurements: on an RTX 3060 (PCIe 3 x16, 11.6 GB/s) the budget never binds (the
+        same swaps, hits and tokens as without it); replayed at 0.8 GB/s the unbudgeted cache falls to a 0.22-0.54 hit
+        rate, 3-16% slower than the static plan, while the budget keeps 0.71-0.82 (-0.4..+7% against static)."""
+        v = os.environ.get("KINDI_QXG_ADAPT_BUDGET", "auto").strip().lower()
+        try:
+            self.budget = 0.8 if v in ("auto", "") else float(v)
+        except ValueError:
+            self.g.log("KINDI_QXG_ADAPT_BUDGET=%s: not a number or auto; auto (0.8)" % v)
+            self.budget = 0.8
+        self.window = window
+        self.swap_max = {ci: self.C.ma_cache_get_swap(c) for ci, c in self.adapt.items()}
+        self.step_s, self.t_last, self.link_gbs = None, None, None
+        self.budget_log = []
+        if self.budget <= 0:
+            return
+        try:
+            self.link_gbs = self._time_link()
+        except Exception as ex:                          # noqa: BLE001 (no timing: the budget stays off)
+            self.g.log("KINDI_QXG_ADAPT_BUDGET: link timing failed (%s); off" % ex)
+            self.budget = 0
+            return
+        slots = {ci: len(o) for ci, o in self.owner.items()}
+        tot = float(sum(slots.values())) or 1.0
+        self.share = {ci: n / tot for ci, n in slots.items()}
+        self.rb_mean = float(np.mean(list(self.rowbytes.values())))
+        self.g.log("adaptive cache: link budget %.2f of the round's time (link %.1f GB/s, %d classes)" % (
+            self.budget, self.link_gbs, len(self.adapt)))
+
+    def _time_link(self):
+        """host -> card GB/s of a 32 MB page-locked copy (best of 3)"""
+        import time
+        nb = 32 << 20
+        src = torch.empty(nb, dtype=torch.uint8).pin_memory()
+        dst = torch.empty(nb, dtype=torch.uint8, device=self.dv)
+        best = None
+        for _ in range(3):
+            torch.cuda.synchronize(self.dv)
+            t0 = time.perf_counter()
+            dst.copy_(src, non_blocking=True)
+            torch.cuda.synchronize(self.dv)
+            dt = time.perf_counter() - t0
+            best = dt if best is None else min(best, dt)
+        del src, dst
+        return nb / best / 1e9
+
+    def _budget_round(self):
+        """before the ticks of a step: each class's swap limit for this round (only on a round's last step)"""
+        import time
+        now = time.perf_counter()
+        if self.t_last is not None:
+            dt = now - self.t_last
+            # a gap between turns (a prompt read, an idle server) is not a step: it would let the next rounds start
+            # far more copies than the link moves in a step's time
+            if dt < 1.0 or self.step_s is None:
+                dt = min(dt, 1.0)
+                self.step_s = dt if self.step_s is None else 0.8 * self.step_s + 0.2 * dt
+        self.t_last = now
+        if self.budget <= 0 or self.step_s is None:
+            return
+        if getattr(self, "xc", None) is not None:
+            queued = self.C.ma_xc_queued(self.xc)
+        else:
+            queued = self.jobs.qsize() + len(self.pend) if getattr(self, "helper", None) is not None else 0
+        rb_mean = self.rb_mean
+        round_bytes = self.budget * self.link_gbs * 1e9 * self.step_s * self.window
+        left = max(0.0, round_bytes - queued * rb_mean)
+        for ci, c in self.adapt.items():
+            n = int(left * self.share[ci] / self.rowbytes[ci])
+            self.C.ma_cache_set_swap(c, min(self.swap_max[ci], n))
+        if len(self.budget_log) < 4096:
+            self.budget_log.append((round(self.step_s * 1e3, 2), queued, int(left / rb_mean)))
 
     def _pin(self):
         global _PIN_FAILED
@@ -515,6 +614,13 @@ class CardCache(object):
     def stop_helper(self, timeout=10.0):
         """the copy thread ends after the copies it has (a None job), and is joined: at process exit a daemon thread
         still inside a CUDA call aborted the process ("terminate called without an active exception", B62)"""
+        if getattr(self, "xc", None) is not None:
+            self.C.ma_xc_stop(self.xc)
+            try:
+                self.stream.synchronize()
+            except Exception:
+                pass
+            return
         h = getattr(self, "helper", None)
         if h is None or not h.is_alive():
             return
@@ -525,19 +631,166 @@ class CardCache(object):
         except Exception:
             pass
 
+    # ------------------------------------------------------------ 1.3 xcache: the swap engine in C (moeaccel.c ma_xc)
+    def _start_xc(self):
+        """KINDI_QXG_ADAPT_C=1 (default): a step's bookkeeping in one C call (kindi/moeaccel.c ma_xc_step) and the
+        copies issued by a C helper thread; 0: the 1.2 Python path (after_step below, the Python helper thread).
+        The 1.2 path cost the decode thread about 1.25 ms a token on an RTX 3060 (64 swaps a round in Python, one
+        slot-table copy per changed layer, the helper's Python taking the GIL). Returns False when not available."""
+        self.xc = None
+        self.hotset_every = int(os.environ.get("KINDI_QXG_HOTSET_EVERY", "512"))
+        if os.environ.get("KINDI_QXG_ADAPT_C", "1") == "0" or not hasattr(self.C, "ma_xc_new"):
+            return False
+        try:
+            self._xc_setup()
+        except Exception as ex:                          # noqa: BLE001 (the 1.2 Python path)
+            self.g.log("adaptive cache: the C swap engine is not available (%s); the Python path" % ex)
+            self.xc = None
+            return False
+        return True
+
+    def _xc_setup(self):
+        from kindi.qwen4exp_gpu import lib
+        C, cu = self.C, lib().cu
+        V, I, Lo, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_uint64
+        C.ma_xc_new.argtypes = [I, I, I, I]
+        C.ma_xc_new.restype = V
+        C.ma_xc_set_driver.argtypes = [V] * 11
+        C.ma_xc_set_class.argtypes = [V, I, V, U64, Lo, V, I, I]
+        C.ma_xc_set_live_rows.argtypes = [V, I, I]
+        C.ma_xc_set_layer.argtypes = [V, I, I, V, V, Lo, V, Lo, V, Lo]
+        C.ma_xc_set_stage.argtypes = [V, V, Lo, I]
+        C.ma_xc_bind.argtypes = [V, V, V]
+        C.ma_xc_set_cpus.argtypes = [V, V, I]
+        C.ma_xc_start.argtypes = [V]
+        C.ma_xc_start.restype = I
+        C.ma_xc_stop.argtypes = [V]
+        C.ma_xc_step.argtypes = [V, V]
+        C.ma_xc_step.restype = I
+        C.ma_xc_drain.argtypes = [V, V]
+        C.ma_xc_drain.restype = I
+        C.ma_xc_queued.argtypes = [V]
+        C.ma_xc_queued.restype = I
+        C.ma_xc_stats.argtypes = [V, V]
+        cap = int(os.environ.get("KINDI_QXG_ADAPT_JOBS", "2048"))
+        order = sorted(self.adapt)                        # class ids
+        x = C.ma_xc_new(self.g.L, self.ne, max(order) + 1, cap)
+        if not x:
+            raise RuntimeError("ma_xc_new failed")
+        torch.cuda.synchronize(self.dv)
+        ctx = ctypes.c_void_p()
+        if cu.cuCtxGetCurrent(ctypes.byref(ctx)) or not ctx.value:
+            raise RuntimeError("no current CUDA context")
+        evs = (ctypes.c_void_p * cap)()
+        aft = (ctypes.c_void_p * 64)()
+        for arr in (evs, aft):
+            for i in range(len(arr)):
+                e = ctypes.c_void_p()
+                r = cu.cuEventCreate(ctypes.byref(e), 2)  # CU_EVENT_DISABLE_TIMING
+                if r:
+                    raise RuntimeError("cuEventCreate: CUDA error %d" % r)
+                arr[i] = e.value
+        self._xc_events = (evs, aft)
+        fp = lambda name: ctypes.cast(getattr(cu, name), ctypes.c_void_p).value   # noqa: E731
+        C.ma_xc_set_driver(x, fp("cuMemcpyHtoDAsync_v2"), fp("cuEventRecord"), fp("cuEventQuery"),
+                           fp("cuStreamWaitEvent"), fp("cuEventSynchronize"), fp("cuCtxSetCurrent"), ctx.value,
+                           self.stream.cuda_stream, evs, aft)
+        for ci in order:
+            C.ma_xc_set_class(x, ci, self.adapt[ci], self.buf[ci].data_ptr(), self.rowbytes[ci],
+                              self.owner[ci].ctypes.data, self.base_rows[ci], self.spare0[ci])
+            C.ma_xc_set_live_rows(x, ci, self._live_rows(ci))
+        for l, ci in self.cls_of.items():
+            parts = [(np.frombuffer(mm, np.uint8).ctypes.data + base, n) for mm, base, n in self.src[l]]
+            C.ma_xc_set_layer(x, l, ci, self.slot_pin[l].data_ptr(), parts[0][0], parts[0][1], parts[1][0],
+                              parts[1][1], parts[2][0], parts[2][1])
+        if not self.pinned:
+            nring = int(os.environ.get("KINDI_QXG_ADAPT_RING", "32"))
+            rb = max(self.rowbytes.values())
+            self.ring = torch.empty((nring, rb), dtype=torch.uint8).pin_memory()
+            C.ma_xc_set_stage(x, self.ring.data_ptr(), rb, nring)
+        cpus = self._helper_cpus()
+        if cpus:
+            arr = np.ascontiguousarray(sorted(cpus), np.int32)
+            C.ma_xc_set_cpus(x, arr.ctypes.data, len(arr))
+        if C.ma_xc_start(x):
+            raise RuntimeError("ma_xc_start failed")
+        self.xc = x
+        import atexit
+        atexit.register(self.stop_helper)                 # the thread ends before the driver is torn down
+        self._xc_dec = None
+        self._xc_stat = (ctypes.c_longlong * 4)()
+        self.g.log("adaptive cache: C swap engine (%d job slots, %s copies)" % (
+            cap, "DMA" if self.pinned else "staged"))
+
+    def _live_rows(self, ci):
+        return self.base_rows[ci] + (getattr(self, "ext_rows", {}).get(ci, 0) if self.ext_live else 0)
+
+    def _helper_cpus(self):
+        """the copy thread's cores: KINDI_QXG_HELPER_CPUS, else every core but the decode thread's (it is pinned to
+        the pool's first core, KINDI_QX_HOSTPIN, and a new thread inherits that)"""
+        if not hasattr(os, "sched_getaffinity"):
+            return set()
+        try:
+            want = os.environ.get("KINDI_QXG_HELPER_CPUS")
+            if want:
+                from kindi.qx_cpu import cpus as _cpus
+                return set(_cpus(want))
+            return set(range(os.cpu_count() or 1)) - set(os.sched_getaffinity(0))
+        except (OSError, ValueError):
+            return set()
+
+    def _xc_bind(self, dec):
+        if dec is self._xc_dec:
+            return
+        sm = getattr(dec, "slotmap", None) or {}
+        ptrs = np.zeros(self.g.L, np.uint64)
+        for l in self.cls_of:
+            t = sm.get(l) if isinstance(sm, dict) else (sm[l] if l < len(sm) else None)
+            if t is not None:
+                ptrs[l] = t.data_ptr()
+        oc = getattr(dec, "ma_oncard", None)
+        self._xc_bound = (ptrs, oc)                      # kept alive while bound
+        self.C.ma_xc_bind(self.xc, ptrs.ctypes.data, oc.ctypes.data if oc is not None else None)
+        self._xc_dec = dec
+
+    def _xc_step(self, dec):
+        self._xc_bind(dec)
+        r = self.C.ma_xc_step(self.xc, self._cur_stream())
+        if r < 0:
+            self._xc_failed(-r)
+
+    def _cur_stream(self):
+        return torch.cuda.current_stream(self.dv).cuda_stream
+
+    def _xc_failed(self, err):
+        """a driver error in a copy: no more swaps (the tables stay consistent: a copy that failed is never
+        admitted, its expert stays the CPU's)"""
+        if getattr(self, "_xc_dead", False):
+            return
+        self._xc_dead = True
+        self.g.log("adaptive cache: a swap copy failed (CUDA error %d); the card set is frozen from here" % err)
+        for c in self.adapt.values():
+            self.C.ma_cache_set_swap(c, 0)
+        self.budget = 0
+
     def after_step(self, dec):
         """the end of a step (on the decode thread, cheap): admit the copies that have landed, start this round's
         swaps (evictions at once; the copies go to the helper thread), and write the changed layers' slot tables to
         the card with one copy each"""
         if self.adapt is None:
             return
-        if getattr(self, "helper", None) is None:
-            self._start_helper()
+        if getattr(self, "helper", None) is None and getattr(self, "xc", None) is None:
+            if not self._start_xc():
+                self._start_helper()
             import atexit
             atexit.register(self.save_hot)
         self.steps += 1
-        if self.steps % int(os.environ.get("KINDI_QXG_HOTSET_EVERY", "512")) == 0:
+        self._budget_round()
+        if self.steps % self.hotset_every == 0:
             self.save_hot()
+        if self.xc is not None:
+            self._xc_step(dec)
+            return
         dirty = set()
         left = []
         while not self.done.empty():
@@ -613,5 +866,13 @@ class CardCache(object):
             a = (ctypes.c_longlong * 5)()
             self.C.ma_cache_stats(c, a)
             tot += np.array(a[:], np.int64)
-        return {"picks": int(tot[0]), "hits": int(tot[1]), "swaps": int(tot[2]), "admits": int(tot[3]),
-                "windows": int(tot[4])}
+        copies = self.copies
+        if getattr(self, "xc", None) is not None:
+            self.C.ma_xc_stats(self.xc, self._xc_stat)
+            copies = int(self._xc_stat[0])
+        out = {"picks": int(tot[0]), "hits": int(tot[1]), "swaps": int(tot[2]), "admits": int(tot[3]),
+               "windows": int(tot[4]), "copies": int(copies), "engine": "c" if getattr(self, "xc", None) else "python"}
+        if getattr(self, "budget", 0) > 0:
+            out.update(link_gbs=round(self.link_gbs, 2), step_ms=None if self.step_s is None else
+                       round(self.step_s * 1e3, 2), swap_now=sum(self.C.ma_cache_get_swap(c) for c in self.adapt.values()))
+        return out

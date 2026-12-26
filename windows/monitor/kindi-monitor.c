@@ -42,7 +42,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
 
-#define APP_VERSION L"1.2.2"
+#define APP_VERSION L"1.3.1"
 
 /* ------------------------------------------------------------------ GDI+ flat API (C has no gdiplus.h) */
 typedef struct { UINT32 version; ULONG_PTR callback; BOOL suppress_bg, suppress_codecs; } GdiStartup;
@@ -1063,8 +1063,8 @@ static void discover_manual(State *st) {
 
 /* the usual Kindi ports on this PC: a listener that answers /health is listed (Kindi or not). Every port the 1.0
    installers assign (tests/test_monitor_ports.py): the front door 8090, the containers from 8093, the DeepSeek server
-   8101, the native Flash-Next engine installs 8102-8105, Intel Arc 8113-8117, AMD native 8123-8126 */
-static const int PORTS[] = { 8090, 8091, 8093, 8094, 8095, 8096, 8097, 8098, 8099, 8101, 8102, 8103, 8104, 8105,
+   8101, the native Flash-Next engine installs 8102-8106, Intel Arc 8113-8117, AMD native 8123-8126 */
+static const int PORTS[] = { 8090, 8091, 8093, 8094, 8095, 8096, 8097, 8098, 8099, 8101, 8102, 8103, 8104, 8105, 8106,
                              8113, 8114, 8115, 8116, 8117, 8123, 8124, 8125, 8126 };
 
 static void discover_ports(State *st) {

@@ -41,6 +41,8 @@ class RefModel(QR.Model):
             raise ValueError("not a qwen35 (dense) file: %s" % a)
         g = lambda k: kv["%s.%s" % (a, k)]     # noqa: E731
         self.arch = a
+        if "output.weight" not in W.t and "token_embd.weight" in W.t:
+            W.t["output.weight"] = W.t["token_embd.weight"]     # tied embeddings (Qwen3.5-0.8B / 2B)
         self.H = g("embedding_length")
         self.L = g("block_count") - int(kv.get("%s.nextn_predict_layers" % a, 0) or 0)
         self.interval = g("full_attention_interval")
@@ -59,6 +61,40 @@ class RefModel(QR.Model):
         self.q_layout = "head"
         self.inv_freq = 1.0 / (self.rope_base ** (torch.arange(0, self.rope_dim, 2, dtype=torch.float64)
                                                   / self.rope_dim))
+
+    mrope_assign = "interleaved"     # how the rotary frequencies are shared out among t, h, w (kindi/vision/mrope.py)
+
+    def logits(self, ids, last_n=None, log=None, state=None, streams=None, embeds=None, mpos=None):
+        """the reference logits, with image input: embeds is a list of (start, rows [n, H]) that replace the token
+        embeddings at those positions (the vision tower's output over the <|image_pad|> run), mpos the int64 [3, T]
+        multimodal rope positions of these ids (kindi.vision.mrope.positions). With a state, the shift between cache
+        slots and rope positions carries over, so text after an image continues from the image's next position."""
+        T = len(ids)
+        p0 = state["pos"] if state else 0
+        d = state.get("mdelta", 0) if state else 0
+        r_end = None
+        if embeds is None and mpos is None and any(int(t) < 0 for t in ids):
+            from kindi.vision import seq                 # image rows as pseudo-ids (kindi/vision/seq.py)
+            ids, embeds, mpos, r_end = seq.resolve(ids, p0 - d)
+        if mpos is None and d:
+            r = torch.arange(p0 - d, p0 - d + T, dtype=torch.int64)
+            mpos = torch.stack([r, r, r])
+        if mpos is not None:
+            mpos = torch.as_tensor(mpos, dtype=torch.int64)
+            if tuple(mpos.shape) != (3, T):
+                raise ValueError("mpos is %s, expected (3, %d)" % (tuple(mpos.shape), T))
+            if self._mpos_axis is None:
+                from kindi.vision import mrope
+                sec = self.w.kv.get("%s.rope.dimension_sections" % self.arch) or [11, 11, 10, 0]
+                self._mpos_axis = mrope.axis_of_freq(sec, self.rope_dim // 2, self.mrope_assign)
+        self._mpos, self._embeds = mpos, embeds
+        try:
+            out = super(RefModel, self).logits(ids, last_n=last_n, log=log, state=state, streams=streams)
+        finally:
+            self._mpos, self._embeds = None, None
+        if state is not None and mpos is not None and T:
+            state["mdelta"] = p0 + T - (r_end if r_end is not None else int(mpos.max()) + 1)
+        return out
 
     def moe(self, l, x):
         """the dense SwiGLU FFN (the name keeps the reference's layer loop)"""
@@ -196,8 +232,89 @@ def _classes():
                     len(set(self.devices)), self.ctx_limit))
 
         new_state = staticmethod(R.Model.new_state)
+        _img = None          # image rows [n, H] of the current logits call; their ids are V + row (see logits)
+        _mp = None           # (mpos int64 [3, n] on the card, first slot) of the current call's multimodal positions
+        _rshift = 0          # rope position = slot - _rshift (text after an image, from the state's mdelta)
 
-        def logits(self, ids, last_n=None, state=None, tap=None, draft_prefill_retry=False, **kw):
+        def logits(self, ids, last_n=None, state=None, tap=None, draft_prefill_retry=False, embeds=None, mpos=None,
+                   **kw):
+            """image input (1.3): embeds [(start, rows [n, H])] replace the token rows at those positions, mpos (int64
+            [3, len(ids)]) are the multimodal rope positions (kindi.vision.mrope). With a state, the rope shift after
+            the images is kept in state["mdelta"], so later calls (and the decoder) continue at the image's next
+            position (mpos of a continuation must then start at state["pos"] - state["mdelta"]). Without embeds /
+            mpos / a shift the text path runs unchanged."""
+            d = state.get("mdelta", 0) if state is not None else 0
+            busy = self._img is not None or self._mp is not None or self._rshift   # a chunk of an outer call
+            if busy or (embeds is None and mpos is None and not d and not any(int(t) < 0 for t in ids)):
+                return self._logits_text(ids, last_n, state, tap, draft_prefill_retry, **kw)
+            ids = list(ids)
+            V = self.ref.w.t["token_embd.weight"][2][1]
+            p0 = state["pos"] if state is not None else 0
+            r_end = None
+            if embeds is None and mpos is None and any(int(t) < 0 for t in ids):
+                from kindi.vision import seq             # image rows as pseudo-ids (kindi/vision/seq.py)
+                ids, embeds, mpos, r_end = seq.resolve(ids, p0 - d)
+            img = None
+            if embeds:
+                rows, k = [], 0
+                for s0, e in embeds:
+                    n = e.shape[0]
+                    ids[s0:s0 + n] = range(V + k, V + k + n)
+                    rows.append(e.float().to(self.devices[0]))
+                    k += n
+                img = torch.cat(rows).to(self.devices[0])
+            mp = None
+            if mpos is not None:
+                mpos = torch.as_tensor(mpos, dtype=torch.int64)
+                if tuple(mpos.shape) != (3, len(ids)):
+                    raise ValueError("mpos is %s, expected (3, %d)" % (tuple(mpos.shape), len(ids)))
+                mp = (mpos.to(self.devices[-1]), p0)
+            self._img, self._mp, self._rshift = img, mp, d
+            try:
+                out = self._logits_text(ids, last_n, state, tap, draft_prefill_retry, **kw)
+            finally:
+                self._img, self._mp, self._rshift = None, None, 0
+            if state is not None and mpos is not None and len(ids):
+                state["mdelta"] = p0 + len(ids) - (r_end if r_end is not None else int(mpos.max()) + 1)
+            return out
+
+        def emb_rows(self, ids, dv, name="token_embd.weight", min_rows=32):
+            if self._img is None or name != "token_embd.weight":
+                return super().emb_rows(ids, dv, name, min_rows)
+            V = self.ref.w.t["token_embd.weight"][2][1]
+            a = np.asarray(ids, np.int64)
+            im = a >= V
+            if not im.any():
+                return super().emb_rows(ids, dv, name, min_rows)
+            out = torch.empty((len(a), self.ref.H), dtype=torch.float32, device=dv)
+            if (~im).any():
+                out[torch.from_numpy(~im).to(dv)] = super().emb_rows(a[~im].tolist(), dv, name, min_rows)
+            out[torch.from_numpy(im).to(dv)] = self._img[torch.from_numpy(a[im] - V).to(self._img.device)].to(dv)
+            return out
+
+        def _rope(self, x, pos):
+            if self._mp is None:
+                if self._rshift:
+                    return super()._rope(x, pos - self._rshift)
+                return super()._rope(x, pos)
+            mp, base = self._mp
+            m = self.ref
+            if m._mpos_axis is None:
+                from kindi.vision import mrope
+                sec = m.w.kv.get("%s.rope.dimension_sections" % m.arch) or [11, 11, 10, 0]
+                m._mpos_axis = mrope.axis_of_freq(sec, m.rope_dim // 2, m.mrope_assign)
+            cache = self.__dict__.setdefault("_mp_axis_dev", {})
+            if x.device not in cache:
+                cache[x.device] = (m._mpos_axis.to(x.device), m.inv_freq.to(x.device))
+            axis, inv = cache[x.device]
+            p3 = mp.to(x.device)[:, (pos - base).long()]                   # [3, T]
+            ang = (p3[axis].double() * inv[:, None]).T.float()            # [T, half]
+            half = m.rope_dim // 2
+            c, s_ = ang.cos()[:, None, :], ang.sin()[:, None, :]
+            x1, x2, rest = x[..., :half], x[..., half:m.rope_dim], x[..., m.rope_dim:]
+            return torch.cat([x1 * c - x2 * s_, x2 * c + x1 * s_, rest], dim=-1)
+
+        def _logits_text(self, ids, last_n=None, state=None, tap=None, draft_prefill_retry=False, **kw):
             """a prompt longer than one chunk, read through a state: layer by layer (every chunk through layer l,
             then layer l + 1) when the card has room to keep the layer's matrices dequantized for all its chunks
             (KINDI_QD_LAYER_MAJOR, auto; 0 off). Each chunk's arithmetic is the chunked path's (the same values,
@@ -377,6 +494,9 @@ def _classes():
             self.K, self.nsel = G.H, 0
             self._ones_c, self._ar = {}, {}
             self.pos = {dv: torch.zeros((), dtype=torch.long, device=dv) for dv in gm.devices}
+            # the rope position of the step: the slot minus the prompt's image shift (state["mdelta"], 0 for text)
+            self.rpos = {dv: torch.zeros((), dtype=torch.long, device=dv) for dv in gm.devices}
+            self.rdelta = 0
             self.hin, self.hout = {}, {}
             self.S, self.conv, self.kc, self.vc, self.plec, self.rk, self.bk = {}, {}, {}, {}, {}, {}, {}
             self.ev, self.ple_emb, self.graphs, self.fetch = {}, None, None, None
@@ -451,6 +571,7 @@ def _classes():
                 raise ValueError("the decode caches hold %d positions (KINDI_QXG_LMAX)" % self.lmax)
             for dv in g.devices:
                 self.pos[dv].fill_(self.T)
+                self.rpos[dv].fill_(self.T - self.rdelta)
             emb = g.emb_rows([tok], g.devices[0], min_rows=1)
             self.hin[0].copy_(emb)
             for l, (dv, gl) in enumerate(self.graphs):
@@ -469,6 +590,11 @@ def _classes():
 
         def step_summary(self):
             return {}
+
+        def load(self, st, **kw):
+            r = super().load(st, **kw)
+            self.rdelta = int(st.get("mdelta", 0) or 0)
+            return r
 
     return Model, GraphDecoder
 

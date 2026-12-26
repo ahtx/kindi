@@ -1,5 +1,78 @@
 # Changelog
 
+## 1.3.1 (2026-12-26)
+
+- The installer's list now shows Qwen4-35B-A3B-TableFree on NVIDIA cards with 4 GB or more (compute capability 5.0
+  or later) and 24 GB of RAM, and Qwen4-35B-A3B on cards with 6 GB or more and 48 GB of RAM. Before, the list never
+  showed them on an NVIDIA card, so a Quadro M4000 8 GB with 32 GB of RAM did not find Qwen4. Each line names the
+  setup that Kindi will use, such as "hot experts on the card, the others on the CPU". The lines come after the card's
+  own models, so the recommended setup does not change. See [docs/A3B.md](docs/A3B.md#qwen4-35b-a3b-tablefree).
+- Fixed: installing Qwen4-35B-A3B or Qwen4-35B-A3B-TableFree showed the step as "Qwen3.8-Flash-Next (native
+  install)" and printed Flash-Next's RAM check ("what fits: Flash-Next, ... less than the 66 GB ..."). This text did
+  not apply to those models. The step now names the model, and the check states that model's own setup for the
+  chosen card and this RAM, the same text as the list. Qwen3.6-35B-A3B and Ornith-1.5 no longer print the Flash-Next
+  check.
+- Fixed: long-prompt checks of Qwen4-35B-A3B and Qwen4-35B-A3B-TableFree, such as `kindi verify` and benchmark runs that
+  read about 32,000 tokens past the engine's planned context, could stop with "CUDA driver error: device not ready" when
+  Kindi streamed the prompt's experts through page-locked host stages (a card that does not hold every expert, with too
+  little RAM to page-lock them, or where the page lock is refused). A normal server stays inside its planned context.
+  This happened in 1.2 and 1.3.0 too. That path now uses the plain card memory allocator (`KINDI_QXG_EXPSEG=1` keeps the
+  old one), with the same prompt read speed. With the old allocator (`KINDI_QXG_EXPSEG=1`), the error now says to
+  restart Kindi with `KINDI_QXG_EXPSEG=0`. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+- Fixed: the 1.3.0 notes said TableFree's built-in drafting is on by default. It is off by default
+  (`KINDI_MTP_BUILTIN=1` turns it on).
+- Fixed in 1.3.0 (not in the 1.3.0 notes): with the CUDA 10.2 image and some CuPy installs, the int8 decode
+  kernel of the Bonsai 4B and 9B models did not load, and Kindi used a slower kernel. On NVIDIA cards with compute
+  capability 7.0 and later (RTX 20, 30 and 40 series), Kindi now uses the int8 kernel (#123, #124). On an RTX 3080
+  with the CUDA 10.2 image, Bonsai 9B writes about 157 tokens/s (before: 121) and Bonsai 4B about 225 tokens/s
+  (before: 179), with the same card, pack and context. On GTX 10 series cards, Kindi keeps the previous kernel, and
+  the output does not change.
+
+## 1.3.0 (2026-12-26)
+
+- New: image input on Linux, WSL and Docker, for Qwen3.5-0.8B, Qwen3.5-2B and Ternary Bonsai 2B with a vision tower
+  file (mmproj GGUF). Chat Completions (`image_url`), Responses (`input_image`) and Anthropic Messages (`image`
+  blocks) accept images. `kindi serve` and `kindi chat` take `--mmproj FILE` and `--no-vision`. `kindi chat` takes
+  `--image FILE`, or `/image FILE` during a chat. Image input needs PyTorch and Pillow 12.1 or later. The Docker
+  images have both. The Windows ZIP is text-only in 1.3. On a 60-question image test with the same files and card,
+  Kindi answers 54 (Qwen3.5-0.8B) and 51 (Qwen3.5-2B) correctly. See [docs/IMAGES.md](docs/IMAGES.md).
+- Changed: a request with images to a model without a vision tower now gets an HTTP 400 error. The error says
+  that the model has no image input. Before, the server dropped the images and the model answered without them.
+  `KINDI_IMAGES=ignore` keeps the old behaviour. A server without PyTorch or Pillow answers image requests with an
+  HTTP 400 error that names the package to install. Text requests work as before.
+- New: the dense engine can store its attention cache in about 4.2 or 3.2 bits a value (`KINDI_KVQ=4` or `3`).
+  Long contexts then fit on small cards. Qwen3 8B Q4_K_M on a GTX 1080 8 GB fits 49,152 positions with `KINDI_KVQ=4` and 16,384
+  without it. Read and write speed stay within 5%.
+- When the context you set does not fit on the card with the normal cache, the dense engine now uses the 4-bit cache
+  by itself and logs one line. Before, it stopped with an out-of-memory error. When the 4-bit cache does not fit
+  either, it stops at start and names the largest context that fits. `KINDI_KVQ=0` turns this off. `KINDI_FAST=0`
+  never changes the cache. This applies to NVIDIA cards only in 1.3. On AMD cards the cache stays as before. Other
+  engines log one line for `KINDI_KVQ` and ignore it. See [docs/DENSE.md](docs/DENSE.md).
+- New model: Qwen4-35B-A3B-TableFree (wolledotai, Apache-2.0), Qwen4-35B-A3B without the n-gram table, one file of
+  15.5 GB. It needs one NVIDIA card with 4 GB or more and 24 GB of RAM, about half the RAM of Qwen4-35B-A3B. Install it
+  with `install.sh --model qwen4tf`; `kindi plan --model qwen4tf` shows the setup. The server runs on
+  `127.0.0.1:8106` as `kindi-qwen4tf.service`, model id `qwen4-35b-a3b-tablefree`. `kindi verify` passes on an RTX
+  3090 (236 of 242 exact, 237 of 242 fast; the misses are near-ties). On an RTX 3090 at a 180 W power limit with a
+  20,480-token context, Kindi reads a 2,048-token prompt at 2,729 tokens/s (llama.cpp 1,637) and an 8,192-token prompt
+  at 2,633 (llama.cpp 1,770), with the same file. See [docs/A3B.md](docs/A3B.md#qwen4-35b-a3b-tablefree).
+- New: Qwen4-35B-A3B-TableFree can draft with its built-in MTP head. `KINDI_MTP_BUILTIN=1` turns the head on; by
+  default it is off. With built-in drafting on, an RTX 3090 at a 180 W power limit with a 20,480-token context writes
+  93.3 tokens/s (llama.cpp 77.4 with the same file). The drafted replies were the same tokens as plain decoding.
+- Qwen4-35B-A3B on a card that cannot hold every expert: the adaptive card cache now starts only as many expert
+  swaps as the link between the computer and the card can move in the time of a few tokens. On a fast link this
+  changes nothing. On a slow link, such as a card on a x1 riser, the cache no longer removes experts from the card
+  long before their replacements arrive. `KINDI_QXG_ADAPT_BUDGET=0` restores the 1.2 behaviour, in which each round
+  starts up to 64 swaps for each expert size.
+- The adaptive card cache spends less time between tokens. On an RTX 3060 12 GB, Qwen4-35B-A3B Q4_K_M writes 10%
+  faster with the adaptive cache than with a fixed set of experts on the card. `KINDI_QXG_ADAPT_C=0` selects the 1.2
+  behaviour. The tokens are the same either way.
+- DeepSeek-V4.1-Flash: the adaptive card expert cache now turns on only after a measurement shows that it is faster.
+  `KINDI_XC_ADAPT` still sets it directly.
+- The Flash-Next installer (`tools/install_flashnext.sh`) accepts CPUs without AVX2. The CPU experts then use the AVX
+  or SSE4.2 build. The tokens are the same.
+- On a CPU without AVX, the CPU-alone Qwen3.6-35B-A3B engine now stops with a clear message. Bonsai's CPU engine and
+  the CPU experts beside a card still run on these CPUs.
+
 ## 1.2.2 (2026-12-25)
 
 - Fixed: on the CUDA 10.2 image, Kindi stopped at start on NVIDIA cards with compute capability 8.0 or later, such
