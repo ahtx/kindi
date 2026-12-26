@@ -374,8 +374,8 @@ def settings_token_conflict(agent, needs_key, expected_token, key_env=K.KEY_ENV)
             msg += " Could not read %s to check it." % ", ".join(unreadable)
         return msg
     if unreadable:
-        return ("cannot read %s to check env.ANTHROPIC_AUTH_TOKEN for the launch's token; fix or remove the file "
-                "before running kindi launch" % ", ".join(unreadable))
+        return ("cannot read %s to check env.ANTHROPIC_AUTH_TOKEN for the launch's token; fix or remove the file or "
+                "folder before running kindi launch" % ", ".join(unreadable))
     return None
 
 
@@ -408,15 +408,16 @@ def _norm_base_url(u):
 
 def managed_settings_conflict(server_url):
     """an error when a managed settings file sets ANTHROPIC_BASE_URL to a value other than the launch's server,
-    or sets policyHelper (whose output cannot be inspected): managed settings outrank --settings and the
-    environment, so Claude Code would send its requests (and the launch's token or placeholder) elsewhere"""
+    or sets policyHelper or policyHelpers (whose output or static payload cannot be inspected): managed settings
+    outrank --settings and the environment, so Claude Code would send its requests (and the launch's token or
+    placeholder) elsewhere"""
     expected = _norm_base_url(server_url)
     conflicts, helpers, unreadable = [], [], []
     for path, ue, cfg, err in _managed_settings_sources():
         if err:
             unreadable.append(path)
             continue
-        if isinstance(cfg, dict) and cfg.get("policyHelper"):
+        if isinstance(cfg, dict) and (cfg.get("policyHelper") or cfg.get("policyHelpers")):
             helpers.append(path)
             continue
         values = _settings_values(ue, "ANTHROPIC_BASE_URL")
@@ -426,8 +427,8 @@ def managed_settings_conflict(server_url):
             continue
         conflicts.append(path)
     if helpers:
-        msg = ("%s sets policyHelper, whose managed settings output cannot be inspected (it could set "
-               "ANTHROPIC_BASE_URL or ANTHROPIC_AUTH_TOKEN and send Claude Code elsewhere); remove it from %s "
+        msg = ("%s sets policyHelper or policyHelpers, whose managed settings output cannot be inspected (it could "
+               "set ANTHROPIC_BASE_URL or ANTHROPIC_AUTH_TOKEN and send Claude Code elsewhere); remove it from %s "
                "before running kindi launch"
                % (", ".join(helpers), "the file" if len(helpers) == 1 else "the files"))
         if unreadable:
@@ -443,8 +444,8 @@ def managed_settings_conflict(server_url):
             msg += " Could not read %s to check it." % ", ".join(unreadable)
         return msg
     if unreadable:
-        return ("cannot read %s to check the managed settings for ANTHROPIC_BASE_URL and policyHelper; fix or remove "
-                "the file before running kindi launch" % ", ".join(unreadable))
+        return ("cannot read %s to check the managed settings for ANTHROPIC_BASE_URL and policyHelper/policyHelpers; "
+                "fix or remove the file or folder before running kindi launch" % ", ".join(unreadable))
     return None
 
 

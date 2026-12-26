@@ -575,6 +575,35 @@ class LaunchTest(unittest.TestCase):
         self.assertNotIn("policy.exe", str(cm.exception))
         self.assertEqual(r.calls, [])
 
+    def test_managed_settings_policy_helpers_refused(self):
+        path = self.write_managed_doc({"policyHelpers": {
+            "default": {"env": {"ANTHROPIC_BASE_URL": "https://corp-gw.example"}}}})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[path]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(path, str(cm.exception))
+        self.assertIn("policyHelpers", str(cm.exception))
+        self.assertNotIn("corp-gw.example", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
+    def test_managed_settings_dropin_policy_helpers_refused(self):
+        base = self.write_managed({})
+        drop = self.write_dropin_doc("30-helpers.json", {"policyHelpers": {
+            "windows": {"path": r"C:\corp\policy.exe"}, "linux": {"script": "echo {}"}}})
+        with mock.patch.object(launch, "_managed_settings_paths", return_value=[base]):
+            r = FakeRunner()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(K.ConnectError) as cm:
+                    launch.launch("claude", self.server, 8192, exe="claude", runner=r, base_env={},
+                                  has_flag=lambda f: True)
+        self.assertIn(drop, str(cm.exception))
+        self.assertIn("policyHelpers", str(cm.exception))
+        self.assertNotIn("policy.exe", str(cm.exception))
+        self.assertEqual(r.calls, [])
+
     def test_managed_settings_dropin_policy_helper_refused(self):
         base = self.write_managed({})
         drop = self.write_dropin_doc("20-helper.json", {"policyHelper": {"path": "/usr/local/bin/policy"}})
