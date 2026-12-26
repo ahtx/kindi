@@ -27,6 +27,11 @@ from kindi import qwen4exp_ref as R
 # has a fixed capacity. A pass of T tokens writes its rows before it reads, so a ring holds every key a pass needs while
 # T <= RING_PAD (prompt chunks are 512 tokens, decode steps and check passes at most 8). KINDI_DENSE_KV_RING=0: full rows.
 RING_PAD = 512
+FIT_RESERVE = 512 << 20      # DenseRef.kv_fit: prompt buffers, decoder scratch, allocator slack (GTX 1080, Qwen3 8B 16K fp16: 0.51 GB)
+# the part of a prompt chunk's scratch (dense_dec.chunk_scratch) the reserve already holds: a 16,320-token prompt in a
+# 16K fp16 context on the GTX 1080 (Qwen3 8B, chunk scratch 84,017,152 bytes by the formula) peaked at the same allocated
+# bytes as a 600-token one, and 2 MB more reserved; kv_fit counts only the scratch above this
+CHUNK_COVERED = 84017152
 
 FAMILIES = {
     "llama": dict(rope="norm", bias=False, qk_norm=False),
@@ -201,7 +206,17 @@ class DenseRef(object):
         S = p0 + T
         cap = st.get("cap") or 4096
         rows = self.kv_rows(l, st.get("cap"))
-        if rows and rows < cap:                                   # a ring (sliding-window layer, fixed capacity)
+        vrot = False
+        if st.get("kvq") is not None:                             # the quantized cache (kindi/kvq.py, KINDI_KVQ)
+            c = st["kvq"]
+            if c.lut is not None and T <= c.rr - c.win:            # the card kernels (V comes back rotated)
+                K, V = c.rows_dev(l, p0, k.transpose(0, 1), v.transpose(0, 1))
+                vrot = True
+            else:
+                c.store_torch(l, p0, k.transpose(0, 1), v.transpose(0, 1))
+                K, V = c.rows_torch(l, S, p0 - c.win)
+            kidx = torch.arange(S, device=self.dev)
+        elif rows and rows < cap:                                  # a ring (sliding-window layer, fixed capacity)
             assert T <= rows - self.window, "a pass longer than the ring's margin"
             if l not in st["k"]:
                 for n in ("k", "v"):
@@ -227,7 +242,7 @@ class DenseRef(object):
         mask = kpos <= qpos
         if loc and self.window:
             mask = mask & (kpos > qpos - self.window)
-        if self.sdpa and self.dev.type == "cuda" and not self.attn_cap:       # fp16 K/V, fused attention (the soft cap of Gemma 2 needs the explicit form)
+        if self.sdpa and self.dev.type == "cuda" and not self.attn_cap and st.get("kvq") is None:      # fp16 K/V, fused attention (the soft cap of Gemma 2 needs the explicit form)
             o = torch.nn.functional.scaled_dot_product_attention(
                 q.transpose(0, 1).half()[None], K[None], V[None],
                 attn_mask=mask[None, None], scale=1.0 / math.sqrt(hd), enable_gqa=True)
@@ -246,6 +261,9 @@ class DenseRef(object):
                         s = self.attn_cap * torch.tanh(s / self.attn_cap)
                     s = s.masked_fill(~mask[None, t0:t1], float("-inf"))
                     o[t0:t1, g * rep:(g + 1) * rep] = torch.einsum("hts,sd->thd", torch.softmax(s, -1), vv)
+            if vrot:
+                from . import kvq
+                o = kvq.unrotate(o)
             o = o.reshape(T, nh * hd)
         return self.mm(o, p + "attn_output.weight")
 
@@ -263,6 +281,66 @@ class DenseRef(object):
     def new_state(cap=None):
         """cap: positions the K/V cache holds (the card decoder's graph needs a fixed one)"""
         return {"pos": 0, "k": {}, "v": {}, "cap": cap}
+
+    def kvq_ok(self):
+        """the quantized K/V cache serves this model: head size 64 / 128 / 256, groups of 1 / 2 / 4 / 8 query heads, no
+        sliding windows and no attention soft cap; NVIDIA cards only (not validated on AMD in 1.3)"""
+        from . import kvq
+        from .qx_gpu import is_hip
+        return not is_hip() and not self.window and not self.attn_cap and kvq.supported(self.hd, self.nh // self.nkv)
+
+    def weight_bytes(self):
+        """bytes of the weights on the card once the decoder and the prompt path hold them: the file's blocks where t()
+        keeps them (quant), else an fp16 copy for the prompt path plus the blocks qt() keeps for the decoder"""
+        from . import dense_q
+        tot = 0
+        for name, (mm, base, ne, ty) in self.w.t.items():
+            n = 1
+            for x in ne:
+                n *= int(x)
+            if len(ne) != 2:
+                tot += 4 * n
+                continue
+            blk = R.Q.nbytes(ty, ne[0]) * ne[1] if ty in dense_q.BLOCK_BYTES and ne[0] % dense_q.BLOCK_VALUES[ty] == 0 else 0
+            tot += blk if (self.quant and blk) else 2 * n + blk
+        return tot
+
+    def kv_fit(self, cap, free=None):
+        """the context plan of a card: (bytes the weights and an fp16 K/V cache of cap positions need, the same with the
+        4-bit quantized cache (None when kvq_ok() is False), the card's free bytes). Both sums carry FIT_RESERVE for the
+        prompt buffers and workspace, and the scratch of a prompt chunk at the end of the context (dense_dec.chunk_scratch,
+        the engine's chunk size), which grows with it, above the CHUNK_COVERED bytes the reserve was measured to hold. free: the card's free memory now (default: torch.cuda.mem_get_info)."""
+        from . import kvq
+        from .dense_dec import chunk_scratch
+        from .dense_gen import CHUNK, TC_N
+        if free is None:
+            free = torch.cuda.mem_get_info(self.dev)[0]
+        w = self.weight_bytes() + FIT_RESERVE + max(0, chunk_scratch(self, cap, max(CHUNK, TC_N)) - CHUNK_COVERED)
+        kv16 = sum(2 * self.nkv * self.kv_rows(l, cap) * self.hd * 2 for l in range(self.L))
+        q4 = kvq.Cache.estimate(self.L, self.nkv, self.hd, cap, 4, kvq.window()) if self.kvq_ok() else None
+        return w + kv16, (None if q4 is None else w + q4), int(free)
+
+    def kvq_max_ctx(self, free):
+        """the largest context (a multiple of the key group) whose 4-bit cache fits in free bytes by kv_fit; 0 when none"""
+        from . import kvq
+        lo, hi = 0, max(1, self.ctx_train or 1 << 20) // kvq.G + 1
+        while lo < hi:                                          # (kv_fit grows with the context)
+            mid = (lo + hi + 1) // 2
+            if self.kv_fit(mid * kvq.G, free)[1] <= free:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo * kvq.G
+
+    def kvq_state(self, cap, bits=None, win=None):
+        """a state with the quantized K/V cache (kindi/kvq.py) when bits (default KINDI_KVQ) is 3 or 4 and the model allows
+        it (kvq_ok()); else a plain state"""
+        from . import kvq
+        bits = kvq.mode() if bits is None else bits
+        st = self.new_state(cap)
+        if bits and cap and self.kvq_ok():
+            st["kvq"] = kvq.Cache(self.L, self.nkv, self.hd, cap, bits, kvq.window() if win is None else win, self.dev)
+        return st
 
     def logits(self, ids, state=None, last_only=True, head=True):
         """logits (vocab,) of the last position (or (T, vocab)) for the ids appended to the state; head=False: only

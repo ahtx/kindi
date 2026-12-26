@@ -31,6 +31,11 @@ def content_of(m):
     if c is None:
         return ""
     if isinstance(c, list):
+        from .vision.parts import is_image_part
+        if any(isinstance(p, dict) and is_image_part(p) for p in c):
+            # (1.3) an image part: its placeholder in place (the Qwen3.5 template; kindi/vision/seq.py expands it)
+            return "".join("<|vision_start|><|image_pad|><|vision_end|>" if is_image_part(p) else p.get("text", "")
+                           for p in c if isinstance(p, dict) and (is_image_part(p) or "text" in p))
         return "".join(p.get("text", "") for p in c if isinstance(p, dict) and "text" in p)
     return str(c)
 

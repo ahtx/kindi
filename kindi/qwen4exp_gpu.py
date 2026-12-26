@@ -73,6 +73,37 @@ def _resident_window_planned(devices):
             and os.environ.get("KINDI_QXG_PASS", "0") != "1")
 
 
+# KINDI_MTP_BUILTIN=auto (opt-in): the reserve (KINDI_MTP_AUTO_RESERVE_GB) the auto rule adds to the card's share of the file and the
+# context: the drafting buffers (0.87 GB, k 2), the layer-major prompt (1.74 GB at 2,048-token chunks), the plan's fit
+# margin (1.0) and the CUDA context, graphs and work buffers. RTX 3090 (12-25, 20,480 context): the plan beside the
+# head still had 6.2 GB above every expert; a 16-20 GB card does not hold the file with the head.
+MTP_AUTO_RESERVE_GB = float(os.environ.get("KINDI_MTP_AUTO_RESERVE_GB", "4.0"))
+
+
+def builtin_mtp_choice(setting, fast, n_cards, hip, free_bytes, need_bytes, tablefree=True):
+    """draft with a model file's built-in MTP head? (on, reason). setting: KINDI_MTP_BUILTIN, "0" (the 1.3 default) or
+    "1", or "auto" (opt-in): on in fast mode on one CUDA card that holds the whole file with the head (every expert
+    resident: RTX 3090, TableFree k 2 writes 93.3 against 78.0 without the head, the same tokens in 8 of 8 chats).
+    Exact mode (KINDI_FAST=0) stays plain; on smaller cards the head's memory goes to experts instead. free_bytes and
+    need_bytes: the card's free memory and what the file, the head and the context need on it (None: unknown).
+    tablefree: the file is Qwen4-35B-A3B-TableFree (auto is measured there only; other files with a head: 1 turns it on)"""
+    if setting == "1":
+        return True, "KINDI_MTP_BUILTIN=1"
+    if setting == "0":
+        return False, "KINDI_MTP_BUILTIN=0"
+    if not tablefree:
+        return False, "auto: measured on Qwen4-35B-A3B-TableFree only"
+    if not fast:
+        return False, "auto: exact mode (KINDI_FAST=0) decodes plain"
+    if hip or n_cards != 1:
+        return False, "auto: one CUDA card only"
+    if free_bytes is None or need_bytes is None:
+        return False, "auto: the card's fit is unknown"
+    if free_bytes < need_bytes:
+        return False, "auto: the file with the head needs %.1f GB, %.1f GB free" % (need_bytes / 1e9, free_bytes / 1e9)
+    return True, "auto: the file with the head fits (%.1f of %.1f GB free)" % (need_bytes / 1e9, free_bytes / 1e9)
+
+
 def _window_tokens():
     """the most tokens a resident window holds: suffix drafting's KINDI_SUFFIX_K + 1 (8) unless it is off
     (KINDI_SUFFIX_DRAFT=0), else the decoder's default of 4"""
@@ -880,12 +911,41 @@ class Model(object):
         from kindi.qwen35moe_ref import open_model
         self.ref = open_model(path, mtp=mtp)     # the config, the file's tensors, and the host-side helpers
         self.ref.gdn_heads = "tile"
-        # an MTP head built into the model file (unsloth's Qwen4-35B-A3B UD files: blk.L and its nextn tensors, aliased
-        # to the MTP file's names by qwen4exp_ref.alias_builtin_mtp): drafted with when KINDI_MTP_BUILTIN=1 (off by
-        # default until its acceptance is measured); otherwise its tensors are left out (no card or host copies)
+        # an MTP head built into the model file (unsloth's Qwen4-35B-A3B UD files, TableFree: blk.L and its nextn
+        # tensors, aliased to the MTP file's names by qwen4exp_ref.alias_builtin_mtp): drafted with by
+        # builtin_mtp_choice: off by default in 1.3 (KINDI_MTP_BUILTIN=0; kbench on the RTX 3090: drafting dropped the
+        # prompt reuse of agent turns and saved no time). 1 turns it on; auto opts into the fit rule (fast mode, one card
+        # holding the file with the head). Otherwise its tensors are left out (no card or host copies)
+        self.mtp_auto = False
         if getattr(self.ref, "nextn", 0) and not mtp:
-            if os.environ.get("KINDI_MTP", "1") != "0" and os.environ.get("KINDI_MTP_BUILTIN", "0") == "1":
+            setting = os.environ.get("KINDI_MTP_BUILTIN", "0")
+            free_b = need_b = None
+            tablefree = getattr(self.ref, "n_exp", 0) == 256 and not getattr(self.ref, "ple_layers", [0])
+            if setting not in ("0", "1") and tablefree and len(devices) == 1 and not _qxg.is_hip():
+                # (_context_bytes records the window and prompt reserves as it goes: put back, the plan counts them)
+                kept = {k: self.__dict__[k] for k in ("_draft_bytes", "_draft_window", "_prompt_bytes")
+                        if k in self.__dict__}
+                try:
+                    self.devices = [torch.device("cuda", d) for d in devices]       # (_context_bytes reads it)
+                    free_b = torch.cuda.mem_get_info(self.devices[0])[0]
+                    need_b = (sum(Q.nbytes(t[3], int(np.prod(t[2]))) for n, t in self.ref.w.t.items()
+                                  if n not in ("token_embd.weight", "per_layer_token_embd.weight"))
+                              + self._context_bytes(range(self.ref.L))
+                              + MTP_AUTO_RESERVE_GB * 1e9)
+                except Exception as e:  # noqa: BLE001 (no estimate: the head stays out)
+                    log("built-in MTP head: no fit estimate (%s)" % e)
+                    free_b = need_b = None
+                for k in ("_draft_bytes", "_draft_window", "_prompt_bytes"):
+                    self.__dict__.pop(k, None)
+                self.__dict__.update(kept)
+            on, why = builtin_mtp_choice(setting, os.environ.get("KINDI_FAST", "1") == "1", len(devices),
+                                         _qxg.is_hip(), free_b, need_b, tablefree)
+            if os.environ.get("KINDI_MTP", "1") == "0":
+                on, why = False, "KINDI_MTP=0"
+            log("built-in MTP head: %s (%s)" % ("drafting" if on else "left out", why))
+            if on:
                 mtp = path
+                self.mtp_auto = setting not in ("0", "1")
             else:
                 from kindi.qwen4exp_ref import drop_builtin_mtp
                 drop_builtin_mtp(self.ref.w, self.ref.L)
@@ -1259,6 +1319,12 @@ class Model(object):
         # is at least KINDI_MTP_MIN_HOT_GB (0 since B38: drafting pays with the head's small cache); logged
         hot_gb = sum(self.hot_count[l] * eb[l] for l in range(self.L)) / 1e9
         self.draft_ok = bool(self.mtp) and hot_gb >= float(os.environ.get("KINDI_MTP_MIN_HOT_GB", "0"))
+        if self.mtp_auto and not self.all_on_cards:
+            # the auto rule's estimate missed (the plan left experts on the CPU beside the head): no drafting
+            # (qwen4exp_gen can_draft); KINDI_MTP_BUILTIN=0 gives those experts the head's memory
+            self.draft_ok = False
+            self.log("built-in MTP head (auto): the plan left experts off the card beside it: drafting off; "
+                     "KINDI_MTP_BUILTIN=0 gives the card's memory to the experts")
         if self.mtp:
             self.log("drafting %s: %.2f GB of experts on the cards beside the head (KINDI_MTP_MIN_HOT_GB %s)" % (
                 "pays (draft_ok)" if self.draft_ok else "would not pay (draft_ok false)", hot_gb,
@@ -4740,6 +4806,13 @@ class Model(object):
                        card_hit=round(t["card_picks"] / max(1, t["picks"]), 4))
         if dec is not None and getattr(dec, "fetch", None) is not None:
             out["fetch_on"] = True
+        caches = {id(c): c for c in getattr(self, "cache_of", {}).values() if getattr(c, "adapt", None) is not None}
+        if caches:                                    # the adaptive card cache's counters (cumulative)
+            agg = {}
+            for c in caches.values():
+                for k, v in (c.stats() or {}).items():
+                    agg[k] = agg.get(k, 0) + v if isinstance(v, int) else v
+            out["adaptive_cache"] = agg
         return out
 
     def decoder(self, lmax=None):

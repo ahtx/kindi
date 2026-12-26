@@ -81,6 +81,20 @@ Qwen4-35B-A3B (model weights, GGUF)                  Apache License 2.0
   https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF
   Kindi reads the weights as they are.
 
+Qwen4-35B-A3B-TableFree (model weights, GGUF)        Apache License 2.0
+  wolledotai, derived from Qwen4-35B-A3B (Qwen team, Alibaba Cloud). The Q3_K_XL GGUF by wolledotai.
+  https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree-GGUF
+  install.sh --model qwen4tf downloads the file. Kindi reads the weights as they are.
+
+Qwen3.5-0.8B and Qwen3.5-2B (model weights and       Apache License 2.0
+vision towers, GGUF and mmproj GGUF)
+  Qwen team (Alibaba Cloud). GGUF and mmproj conversions by unsloth. The Ternary Bonsai 2 2B vision tower file
+  (mmproj) is by Prism ML.
+  https://huggingface.co/Qwen/Qwen3.5-2B
+  https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF
+  https://huggingface.co/unsloth/Qwen3.5-2B-GGUF
+  Kindi reads the weights as they are.
+
 Ornith-1.5-35B-A3B (model weights, GGUF)             MIT License
   ornith-ai. https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF
   Kindi reads the weights as they are.

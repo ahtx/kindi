@@ -1,38 +1,81 @@
-<p align="center"><img src="assets/kindi-banner.svg?v=1.2.2" alt="Kindi 1.2.2: language models on low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini." width="100%"></p>
+<p align="center"><img src="assets/kindi-banner.svg?v=1.3.0" alt="Kindi 1.3.0: the world's fastest software inference engine for low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.5 with image input and Inkling 2 Mini." width="100%"></p>
 
-# Kindi 1.2.2
+# Kindi 1.3.0: the world's fastest software inference engine for low-cost GPUs
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Commercial licenses available](https://img.shields.io/badge/commercial%20licenses-available-green.svg)](COMMERCIAL-LICENSE.md)
-[![Release v1.2.2](https://img.shields.io/badge/release-v1.2.2-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.2.2)
+[![Release v1.3.0](https://img.shields.io/badge/release-v1.3.0-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.3.0)
 
-**Kindi 1.2** makes Qwen4-35B-A3B faster on RTX 30 cards and on 12 GB cards, runs it on the Quadro M4000 with contexts
-up to 256K tokens, and keeps its experts in RAM and on the disk when the RAM is small. Dense models (Qwen3, Qwen2.5,
-Llama 3.1, Mistral, Gemma 2, Gemma 3, Phi-3, DeepSeek-R1-Distill-Qwen-14B) read and write faster than llama.cpp on RTX
-3080 cards. The Vulkan engine is faster and runs Ternary Bonsai 2 9B and Intel integrated graphics. Fast mode is the
-default for every model file. See the [1.2 measurements](docs/SPEED-1.2.md) and the [changelog](CHANGELOG.md).
-Kindi 1.2.2 fixes the start on RTX 30 and RTX 40 cards with the CUDA 10.2 image, long prompts that share their start
-with an earlier prompt on that image (Python 3.6), and six other faults. Kindi 1.2.1 fixed the AMD (HIP) kernels and Qwen3.8-27B prompts longer than 256 tokens. See the
-[changelog](CHANGELOG.md).
+Kindi runs language models on the GPU you already have, from a 1 GB Quadro K420 to the RTX 50 series,
+Radeon integrated graphics and plain x86-64 CPUs.
+It serves an OpenAI-compatible API with tool calls, a thinking mode, a prompt cache and, new in 1.3, image input.
+Every comparison in this README uses the same card, model file and context for both engines.
 
-Kindi is a custom inference engine for language models on low-cost GPUs. It runs Prism ML's ternary
-Bonsai models (2B, 4B, 9B and 27B), Ternary Bonsai 2.5 27B, AH-Nanbeige4.3-33B,
-Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B.
-Kindi supports NVIDIA cards from the 1 GB Quadro K420 (Kepler) to the RTX 50 series and the CMP 170HX. It also
-supports AMD Radeon 780M, 840M and 8060S graphics, and x86-64 CPUs. The OpenAI-compatible server has a prompt
-cache, tool calls, a thinking mode and speculative decoding. With the exact head, the greedy output is the same as
-the output of llama.cpp for the same model file, token for token. Version 0.7.0 adds Qwen3.8-Flash-Next, a 125B mixture-of-experts
-model for one 8 GB card, AMD RDNA2 support, native Windows with a tray monitor, several requests at once and card placement. Kindi 0.8 adds Bonsai 2.5 27B and a CPU path for Flash-Next. It speeds up prompt reads for Flash-Next, DeepSeek and
-Nemotron 3.5 Lightning on tested configurations. [Kindi 0.8 benchmarks](docs/SPEED.md) lists the settings and results.
+## Quick start
 
-**Kindi 0.9** adds Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (ornith-ai, MIT) on one card with the CPU for the experts, and on the CPU alone, both with an MTP head
-([docs/A3B.md](docs/A3B.md)). Bonsai 4B and 9B use the tensor cores by default and write 2.0 to 2.2 times faster on an
-RTX 3080. Experimental: Qwen3.8-27B dense ([docs/QWEN27B-DENSE.md](docs/QWEN27B-DENSE.md)), LoRA adapters
-([docs/LORA.md](docs/LORA.md)), MiniCPM5-2B and LFM3-1.7B ([docs/NEW-MODELS-0.9.md](docs/NEW-MODELS-0.9.md)). The server
-adds the OpenAI Responses API, structured output and chat sessions (`kindi chat` saves sessions in `~/.kindi/state/sessions/` by default; `--no-record` turns this off). The CPU
-engine runs on CPUs without AVX. See the [CHANGELOG](CHANGELOG.md) and the [0.9 speed tests](docs/SPEED.md).
+Linux:
+
+```bash
+curl -fsSL https://amirhusain.com/kindi/install.sh | bash
+```
+
+Windows 10 or 11 (PowerShell; the installer sets up WSL2):
+
+```powershell
+irm https://amirhusain.com/kindi/install.ps1 | iex
+```
+
+The installer finds your card, picks a model that fits, checks the download, runs `kindi verify` and starts the
+server on `http://localhost:8093/v1`. Then:
+
+```bash
+curl -s localhost:8093/health       # the model, context and state
+```
+
+Point Open WebUI, Jan or a coding agent at `http://localhost:8093/v1` (any API key). See
+[First steps after the install](#first-steps-after-the-install).
+
+## New in Kindi 1.3
+
+| Result | What you need |
+|---|---|
+| **Qwen4-35B-A3B TableFree on an RTX 3090:** reads 2,048- and 8,192-token prompts at **2,729 and 2,633 tokens/s**, and writes at **93.3 tokens/s** with the default settings (same file, 20,480-token context, 180 W cap) | RTX 3090 24 GB · 64 GB RAM · Core i9-10900 · Qwen4-35B-A3B TableFree Q3_K_XL |
+| **Adaptive expert cache:** Qwen4-35B-A3B writes **10% faster** on an RTX 3060 12 GB when its experts do not all fit on the card. It is on by default | RTX 3060 12 GB · RAM for the experts that do not fit (test system: 768 GB) · two Xeon E5-2673 v4 · Qwen4-35B-A3B Q4_K_M |
+| **Image input** for Qwen3.5-0.8B, Qwen3.5-2B and Ternary Bonsai 2B (Linux, WSL, Docker): on a 60-question image test, Qwen3.5-0.8B and 2B answer **54 and 51** correctly, on par with or above the comparison on the same files and card | RTX 3080 10 GB · 64 GB RAM · Core i9-13900K · Qwen3.5 Q8_0 + F16 mmproj |
+| **4-bit KV cache:** longer context on the same card. Qwen3 8B on a GTX 1080 8 GB fits **49,152** positions instead of 16,384. Fast mode turns it on by itself when the fp16 cache does not fit | NVIDIA cards · dense models (Qwen3, Llama 3.x and the others in [docs/DENSE.md](docs/DENSE.md)) · fast mode (the default) |
+
+The same-card comparison tables are in [docs/SPEED-1.3.md](docs/SPEED-1.3.md). The changes are in [CHANGELOG.md](CHANGELOG.md).
+Earlier releases: [History](#history).
+
+## What runs where
+
+| Your hardware | What you need | Start with |
+|---|---|---|
+| Quadro K420 1 GB (Kepler) | NVIDIA 470 driver · 4 GB RAM · any x86-64 CPU | Ternary Bonsai 2B: 33.3 read / 20.8 write tokens/s |
+| GeForce GTX 1080 8 GB | 48 GB RAM in the test system · 2-core Xeon W3503 | Nemotron 3.5 Lightning 30B-A3B: 687 read / 89.5 write at 8K |
+| Quadro M4000 8 GB | system RAM for the experts (test: 768 GB) · two Xeon E5-2673 v4 | Qwen4-35B-A3B: 62.6 tokens/s reading a 256,044-token prompt |
+| RTX 3060 12 GB | RAM for the experts (test: 102 GB available) · Xeon E5-2673 v4 | Qwen4-35B-A3B: 1,559 tokens/s reading a 16,384-token prompt |
+| RTX 3080 10 GB | 32 GB RAM · 4-core desktop CPU | Qwen3 8B: 2,702 read / 101.4 write at 4K |
+| Radeon 780M (integrated) | shared memory · the same Ryzen APU | Ternary Bonsai 2 2B (Vulkan): 1,581 read / 128.4 write |
+| No GPU | x86-64 with AVX2 (Bonsai also runs on CPUs without AVX) | Bonsai 2B, 4B, 9B, Qwen3.6-35B-A3B |
+
+Full card list and settings: [docs/CARDS.md](docs/CARDS.md). The manual:
+[How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.3.0/How-To-Get-Work-Done-with-Kindi-1.3.0.pdf).
 
 ### Measured speed
+
+**Kindi 1.3.** Kindi and llama.cpp on the same card, with the same model file and the same context. Tokens per
+second, one request at a time, Kindi 1.3 defaults (fast mode). Read = prompt reading; write = generation.
+
+| Hardware | Model (file) | Measure | Kindi 1.3 | llama.cpp |
+|---|---|---|---:|---:|
+| RTX 3090 24 GB, 180 W [L] | Qwen4-35B-A3B-TableFree (Q3_K_XL) | Read, 2,048 / 8,192-token prompt (20,480 context) | **2,729 / 2,633** | 1,637 / 1,770 |
+| | | Write (built-in drafting, the default) | **93.3** | 77.4 |
+
+On an RTX 3060 12 GB [A], the adaptive expert cache makes Qwen4-35B-A3B (Q4_K_M) write 10% faster than a fixed set
+of experts on the card. On a GTX 1080 8 GB [D], the 4-bit attention cache holds 49,152 positions of Qwen3 8B
+(Q4_K_M), against 16,384 with the fp16 cache. [docs/SPEED-1.3.md](docs/SPEED-1.3.md) lists the conditions and the
+image-input results.
 
 **Kindi 1.2.** Kindi and llama.cpp on the same card, with the same model file and the same context. Tokens per
 second, one request at a time, Kindi 1.2 defaults (fast mode). Read = prompt reading; write = generation.
@@ -159,6 +202,7 @@ Test systems (the letter after each card). Models that do not fit on the card ke
 | I | RTX 3090 24 GB at 350 W, PCIe 4.0 x16 | Ryzen 9 5950X | | |
 | J | RTX 3060 12 GB at 170 W, PCIe 3.0 x16 | Xeon E5-2673 v4 | 102 GB available | |
 | K | Radeon 780M (integrated, Vulkan) | the same Ryzen APU | shared with the GPU | |
+| L | RTX 3090 24 GB at 180 W | Core i9-10900, 10 cores | 64 GB | |
 
 ### Supported cards and models
 
@@ -183,9 +227,11 @@ kindi serve
 | NVIDIA GeForce RTX 20, 30, 40 and 50 series | Bonsai 2B to 27B (DSpine for the 27B on tensor-core cards), Lightning, AH-Nanbeige4.3-33B (RTX 30 and later) |
 | NVIDIA CMP 170HX, 40 GB | Bonsai 27B, AH-Nanbeige4.3-33B |
 | AMD Radeon 780M, 840M, 8060S | Bonsai 2B to 27B (the 27B needs 32 GB of system memory or more) |
-| x86-64 CPU | Bonsai 2B, 4B and 9B, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (the CPU engine; AVX2 for the fast path, and CPUs without AVX also work) |
+| x86-64 CPU | Bonsai 2B, 4B and 9B (CPUs without AVX also work), Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (the CPU engine; it needs AVX, and AVX2 for the fast path) |
 | Apple silicon CPU (macOS) | Bonsai 2B, 4B and 9B (the CPU engine; [docs/INSTALL.md](docs/INSTALL.md#macos-apple-silicon-cpu-engine)) |
 | One NVIDIA card (4 GB or more) and 32 GB of RAM or more | Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B ([docs/A3B.md](docs/A3B.md)) |
+| One NVIDIA card (4 GB or more) and 24 GB of RAM or more | Qwen4-35B-A3B-TableFree (`install.sh --model qwen4tf`, [docs/A3B.md](docs/A3B.md#qwen4-35b-a3b-tablefree)) |
+| NVIDIA cards; x86-64 CPUs for Bonsai 2B (Linux, WSL and Docker; not the Windows ZIP) | Image input: Qwen3.5-0.8B, Qwen3.5-2B and Ternary Bonsai 2B with their vision tower files ([docs/IMAGES.md](docs/IMAGES.md)) |
 | NVIDIA cards (measured: RTX 3080, two RTX 3080 cards for the 14B, GTX 1080) | Qwen3, Qwen2.5, Llama 3.x, Mistral, Gemma 2 and 3, Phi-3, DeepSeek-R1-Distill-Qwen ([docs/DENSE.md](docs/DENSE.md)) |
 | Experimental, NVIDIA cards | Qwen3.8-27B dense, MiniCPM5-2B, LFM3-1.7B, LoRA adapters |
 | One NVIDIA card with 12 GB or more and 512 GB of RAM (or less RAM and an NVMe drive) | DeepSeek-V4.1-Flash |
@@ -226,7 +272,7 @@ its own installer ([docs/DEEPSEEK.md](docs/DEEPSEEK.md)).
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/CARDS.md](docs/CARDS.md): the measurements and the settings
 - [WHY.md](WHY.md): the one-page summary
-- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.2.2/How-To-Get-Work-Done-with-Kindi-1.2.2.pdf)
+- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.3.0/How-To-Get-Work-Done-with-Kindi-1.3.0.pdf)
 - Project page: [amirhusain.com/kindi](https://amirhusain.com/kindi/)
 
 By [Amir Husain](https://www.amirhusain.com).
@@ -254,7 +300,9 @@ By [Amir Husain](https://www.amirhusain.com).
 - [Qwen3.8-27B dense (experimental)](docs/QWEN27B-DENSE.md)
 - [Dense models: Qwen3, Qwen2.5, Llama 3.x, Mistral, Gemma 2 and 3, Phi-3, DeepSeek-R1-Distill-Qwen](docs/DENSE.md)
 - [Vulkan engine (experimental)](docs/VULKAN.md)
+- [Image input: Bonsai 2B, Qwen3.5 0.8B and 2B](docs/IMAGES.md)
 - [MiniCPM5 and LFM3 (experimental)](docs/NEW-MODELS-0.9.md)
+- [History](#history)
 - [Acknowledgements](#acknowledgements)
 
 ## First steps after the install
@@ -320,22 +368,22 @@ exactly that.
 
 ```sh
 git clone https://github.com/ahtx/kindi.git && cd kindi
-docker build -t kindi:1.2.2 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
+docker build -t kindi:1.3.0 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
 ```
 
-For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.2.2`, about 6 GB to download). For
-RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.2.2`, about 9 GB to download). See
+For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.3.0`, about 6 GB to download). For
+RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.3.0`, about 9 GB to download). See
 [docs/AMD.md](docs/AMD.md).
 
-You can also use the release archive. Download `kindi-1.2.2.tar.gz` from the
-[v1.2.2 release](https://github.com/ahtx/kindi/releases/tag/v1.2.2), then run
-`tar xzf kindi-1.2.2.tar.gz && cd kindi-1.2.2` and build the image with the same `docker build` command.
+You can also use the release archive. Download `kindi-1.3.0.tar.gz` from the
+[v1.3.0 release](https://github.com/ahtx/kindi/releases/tag/v1.3.0), then run
+`tar xzf kindi-1.3.0.tar.gz && cd kindi-1.3.0` and build the image with the same `docker build` command.
 
 Check that Docker sees the GPU (create `~/.kindi` first, so it belongs to you and not to root):
 
 ```sh
 mkdir -p ~/.kindi
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.2.2 info
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 info
 ```
 
 More in [docs/DOCKER.md](docs/DOCKER.md).
@@ -366,7 +414,7 @@ Convert it once into Kindi's weight pack (about a minute; exact - the same weigh
 
 ```sh
 # Docker
-docker run --rm -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.2.2 convert /data/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+docker run --rm -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 convert /data/Ternary-Bonsai-2-2B-PTQ1_0.gguf
 # native
 python3 -m kindi convert ~/.kindi/Ternary-Bonsai-2-2B-PTQ1_0.gguf          # writes ~/.kindi/pack
 ```
@@ -374,7 +422,7 @@ python3 -m kindi convert ~/.kindi/Ternary-Bonsai-2-2B-PTQ1_0.gguf          # wri
 Check the engine against llama.cpp's reference output:
 
 ```sh
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.2.2 verify
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 verify
 ```
 
 ```
@@ -393,14 +441,14 @@ measures the generation speed (see [Performance](#performance)).
 Optional - build the cluster file for the fast output head (about 2 minutes):
 
 ```sh
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.2.2 fast-head
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 fast-head
 ```
 
 ## Run the server
 
 ```sh
 docker run -d --name kindi --restart unless-stopped --gpus all -u $(id -u):$(id -g) \
-    -p 127.0.0.1:8093:8093 -v ~/.kindi:/data kindi:1.2.2
+    -p 127.0.0.1:8093:8093 -v ~/.kindi:/data kindi:1.3.0
 # native:  python3 -m kindi serve
 ```
 
@@ -444,6 +492,11 @@ supports `chat_template_kwargs.enable_thinking` (off by default). When thinking 
 `reasoning_content` (also streamed as `delta.reasoning_content`). `thinking_budget_tokens` caps the thinking. At the
 budget, the server closes the thinking and the model then gives its answer.
 Responses carry OpenAI `usage` (with `prompt_tokens_details.cached_tokens`) and a `timing` block.
+
+**Images.** Bonsai 2B and Qwen3.5 0.8B and 2B read images when their vision tower file (`*mmproj*.gguf`) is next
+to the model file. Images come as `image_url` parts (Chat Completions), `input_image` (Responses) or `image` blocks
+(Messages API, `/v1/messages`). In the terminal chat, use `kindi chat --image FILE`. Setup, sizes and limits:
+[docs/IMAGES.md](docs/IMAGES.md).
 
 **Tool calls** come back as OpenAI `tool_calls` with `finish_reason: "tool_calls"`; send the results back as
 `role: "tool"` messages.
@@ -600,6 +653,9 @@ use the 27B for fast steps and the 33B for harder coding steps.
   memory together with the model, Kindi keeps the attention cache in RAM if the RAM allows it (a Quadro M4000 8 GB
   served a 262,144-token context this way). Otherwise Kindi starts with the largest context that fits and logs the
   setting to use.
+- **Images** (1.3) on Bonsai 2B and Qwen3.5 0.8B and 2B only, on NVIDIA cards and, for Bonsai 2B, the CPU.
+  1.3: Linux, WSL and Docker; the Windows ZIP is text-only. Not with decode slots or tandem mode. The installer does not download the vision tower file (see
+  [docs/IMAGES.md](docs/IMAGES.md)).
 - **RK3588 boards.** With a context above 8K, set `KINDI_NPU=0` or `KINDI_NPU_MB=2600`.
 - **Native tokenizers on Windows.** Kindi builds them with a C compiler on first use. Without a compiler, Kindi uses
   the Python tokenizers: the tokens are the same and the long-prompt tokenizing is slower.
@@ -658,6 +714,36 @@ Kindi 0.9 decodes Inkling 2 Mini with CUDA graphs on one card. It also drafts wi
 
 Through `kindi serve`, an agent tool call wrote at 82.5 tokens/s with drafting and at 39.9 without it (same card).
 
+## History
+
+The introduction of the 1.2.2 README, kept for reference. The changes of every release are in [CHANGELOG.md](CHANGELOG.md).
+
+**Kindi 1.2** makes Qwen4-35B-A3B faster on RTX 30 cards and on 12 GB cards, runs it on the Quadro M4000 with contexts
+up to 256K tokens, and keeps its experts in RAM and on the disk when the RAM is small. Dense models (Qwen3, Qwen2.5,
+Llama 3.1, Mistral, Gemma 2, Gemma 3, Phi-3, DeepSeek-R1-Distill-Qwen-14B) read and write faster than llama.cpp on RTX
+3080 cards. The Vulkan engine is faster and runs Ternary Bonsai 2 9B and Intel integrated graphics. Fast mode is the
+default for every model file. See the [1.2 measurements](docs/SPEED-1.2.md) and the [changelog](CHANGELOG.md).
+Kindi 1.2.2 fixes the start on RTX 30 and RTX 40 cards with the CUDA 10.2 image, long prompts that share their start
+with an earlier prompt on that image (Python 3.6), and six other faults. Kindi 1.2.1 fixed the AMD (HIP) kernels and Qwen3.8-27B prompts longer than 256 tokens. See the
+[changelog](CHANGELOG.md).
+
+Kindi is a custom inference engine for language models on low-cost GPUs. It runs Prism ML's ternary
+Bonsai models (2B, 4B, 9B and 27B), Ternary Bonsai 2.5 27B, AH-Nanbeige4.3-33B,
+Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B.
+Kindi supports NVIDIA cards from the 1 GB Quadro K420 (Kepler) to the RTX 50 series and the CMP 170HX. It also
+supports AMD Radeon 780M, 840M and 8060S graphics, and x86-64 CPUs. The OpenAI-compatible server has a prompt
+cache, tool calls, a thinking mode and speculative decoding. With the exact head, the greedy output is the same as
+the output of llama.cpp for the same model file, token for token. Version 0.7.0 adds Qwen3.8-Flash-Next, a 125B mixture-of-experts
+model for one 8 GB card, AMD RDNA2 support, native Windows with a tray monitor, several requests at once and card placement. Kindi 0.8 adds Bonsai 2.5 27B and a CPU path for Flash-Next. It speeds up prompt reads for Flash-Next, DeepSeek and
+Nemotron 3.5 Lightning on tested configurations. [Kindi 0.8 benchmarks](docs/SPEED.md) lists the settings and results.
+
+**Kindi 0.9** adds Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (ornith-ai, MIT) on one card with the CPU for the experts, and on the CPU alone, both with an MTP head
+([docs/A3B.md](docs/A3B.md)). Bonsai 4B and 9B use the tensor cores by default and write 2.0 to 2.2 times faster on an
+RTX 3080. Experimental: Qwen3.8-27B dense ([docs/QWEN27B-DENSE.md](docs/QWEN27B-DENSE.md)), LoRA adapters
+([docs/LORA.md](docs/LORA.md)), MiniCPM5-2B and LFM3-1.7B ([docs/NEW-MODELS-0.9.md](docs/NEW-MODELS-0.9.md)). The server
+adds the OpenAI Responses API, structured output and chat sessions (`kindi chat` saves sessions in `~/.kindi/state/sessions/` by default; `--no-record` turns this off). Bonsai's CPU
+engine runs on CPUs without AVX. See the [CHANGELOG](CHANGELOG.md) and the [0.9 speed tests](docs/SPEED.md).
+
 ## Acknowledgements
 
 Kindi exists because of the models it runs. Thank you to the teams that release their models openly:
@@ -688,6 +774,8 @@ Kindi exists because of the models it runs. Thank you to the teams that release 
   Qwen3.6-35B-A3B. Thank you to [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) and
   [lmstudio-community](https://huggingface.co/lmstudio-community) for the GGUF conversions of these models.
 - [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) for Ornith-1.5-35B-A3B (MIT).
+- [wolledotai](https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree-GGUF) for Qwen4-35B-A3B-TableFree and its
+  Q3_K_XL GGUF (Apache-2.0).
 - Meta for Llama 3.1 and Llama 3.2, Mistral AI for Mistral 7B, Google for Gemma 2 and Gemma 3, Microsoft for Phi-3,
   and the Qwen team at Alibaba Cloud for Qwen2.5 and Qwen3, the dense model families that Kindi runs from their GGUF
   files, and [DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B) for
@@ -696,6 +784,10 @@ Kindi exists because of the models it runs. Thank you to the teams that release 
   GGUF conversions of these models.
 - [OpenBMB](https://huggingface.co/openbmb/MiniCPM5-2B) for MiniCPM5-2B and
   [Liquid AI](https://huggingface.co/LiquidAI/LFM3-1.7B) for LFM3-1.7B.
+- The [Qwen](https://huggingface.co/Qwen/Qwen3.5-2B) team at Alibaba Cloud for the Qwen3.5 vision towers that Kindi's
+  image input runs (Qwen3.5-0.8B and Qwen3.5-2B, Apache-2.0), [Prism ML](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)
+  for the Ternary Bonsai 2 2B vision tower file, and [Unsloth](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) for the
+  Qwen3.5 GGUF and mmproj conversions.
 - [harness-hub](https://huggingface.co/harness-hub) for the OpenCode LoRA adapter that we test LoRA support with.
 
 Thank you to slavalevski-tech, who first ran Nemotron 3.5 Lightning on Kindi, on a Quadro K6000. Thank you to

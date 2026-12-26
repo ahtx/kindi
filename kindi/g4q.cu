@@ -10,7 +10,12 @@
    phase (4 rows x 4 column quads, columns 16 L .. 16 L + 15, all in 128-column block L / 8). Up to three matrices
    with the same input in one launch (blockIdx.y). */
 #if __CUDA_ARCH__ >= 610
-__device__ __forceinline__ int g4q_dp4a(unsigned int a, unsigned int b, int c){ return __dp4a((int)a, (int)b, c); }
+/* the dp4a instruction itself (as kindi.cu's kdp4a): NVRTC 10.2, the CUDA container image, declares the __dp4a
+   intrinsic but does not define it, so k_g4q's PTX had an unresolved extern and the driver refused the module on every
+   card (GitHub #124, #123: the decode fell back to k_g4v) */
+__device__ __forceinline__ int g4q_dp4a(unsigned int a, unsigned int b, int c){
+  int d; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"((int)a), "r"((int)b), "r"(c)); return d;
+}
 #else
 __device__ __forceinline__ int g4q_dp4a(unsigned int a, unsigned int b, int c){
   for(int i = 0; i < 4; ++i) c += (int)(signed char)(a >> (8 * i)) * (int)(signed char)(b >> (8 * i));

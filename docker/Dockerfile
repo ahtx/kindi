@@ -3,8 +3,8 @@
 # driver. CUDA 10.2 is the last toolkit with Kepler sm_30 support, and CuPy 9.6 the last CuPy built for it; the host
 # needs the NVIDIA driver (470 for Kepler) and the NVIDIA Container Toolkit. See docs/DOCKER.md.
 #
-#   docker build -t kindi:1.2.2 -f docker/Dockerfile --build-arg KINDI_VERSION=1.2.2 --build-arg KINDI_REVISION=$(git rev-parse HEAD) .
-#   docker run -d --name kindi --gpus all -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi:1.2.2
+#   docker build -t kindi:1.3.0 -f docker/Dockerfile --build-arg KINDI_VERSION=1.3.0 --build-arg KINDI_REVISION=$(git rev-parse HEAD) .
+#   docker run -d --name kindi --gpus all -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi:1.3.0
 #
 # The base image is pinned by digest, and the CUDA installer by sha256, so a rebuild gives the same toolchain.
 FROM ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98
@@ -61,8 +61,8 @@ RUN wget -q --tries=5 --timeout=30 -O /tmp/uv.tar.gz \
     && /tmp/uv venv --python ${PY_NEW} /opt/kindi-cu12 \
     && for i in 1 2 3; do /tmp/uv pip install --python /opt/kindi-cu12/bin/python "torch==2.6.0" --index-url https://download.pytorch.org/whl/${TORCH_CUDA} \
          && break; [ "$i" = 3 ] && exit 1; echo "torch download failed (try $i of 3), retrying in 20 s"; sleep 20; done \
-    && /tmp/uv pip install --python /opt/kindi-cu12/bin/python "numpy<3" "Jinja2>=3.1" "fastapi>=0.100" "uvicorn>=0.23" "fastrlock>=0.8.3" "${CUPY_PKG}" \
-    && /opt/kindi-cu12/bin/python -c "import torch, numpy, fastapi, uvicorn, jinja2, cupy; print('torch', torch.__version__, torch.version.cuda, 'cupy', cupy.__version__)" \
+    && /tmp/uv pip install --python /opt/kindi-cu12/bin/python "numpy<3" "Jinja2>=3.1" "fastapi>=0.100" "uvicorn>=0.23" "fastrlock>=0.8.3" "${CUPY_PKG}" "Pillow==12.2.0" \
+    && /opt/kindi-cu12/bin/python -c "import torch, numpy, fastapi, uvicorn, jinja2, cupy, PIL; print('torch', torch.__version__, torch.version.cuda, 'cupy', cupy.__version__, 'Pillow', PIL.__version__)" \
     && rm -rf /tmp/uv /tmp/uv.tar.gz /tmp/uv-x86_64-unknown-linux-gnu /root/.cache
 
 # a fixed non-root user (1000:1000) owns /data; the installer passes its own -u, rootless Docker/Podman use -u 0:0

@@ -73,7 +73,8 @@ class Store(object):
         d, tmp = self._dir(key), self._dir(key) + ".tmp%d" % os.getpid()
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
-        np.save(os.path.join(tmp, "tokens.npy"), np.asarray(blob["tokens"], np.int32))
+        toks = blob["tokens"]                     # (image rows: 61-bit negative pseudo-ids, kindi/vision/seq.py)
+        np.save(os.path.join(tmp, "tokens.npy"), np.asarray(toks, np.int64 if min(toks, default=0) < 0 else np.int32))
         for name, a in blob["arrays"].items():
             np.save(os.path.join(tmp, "a_%s.npy" % name), np.ascontiguousarray(a))
         meta = dict(blob["meta"], arrays=sorted(blob["arrays"]), saved=time.time(), used=time.time(),

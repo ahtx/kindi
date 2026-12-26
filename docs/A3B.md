@@ -19,7 +19,7 @@ Ampere, Ada and Blackwell cards and on AVX2 CPUs.
 |---|---|
 | Graphics card | NVIDIA, compute capability 5.0 or later. 4 GB free on the card; 8 GB or more is better (more experts on the card). The fast prompt path (int8 tensor cores) needs compute capability 8.0 or later (RTX 30 series and later) |
 | RAM | The file is read from host RAM. 32 GB or more is recommended; with 64 GB or more the installer page-locks the experts, which the fast prompt path needs |
-| CPU | x86-64 with AVX2. The CPU runs the experts that are not on the card: more cores give more speed |
+| CPU | x86-64. The CPU runs the experts that are not on the card: more cores give more speed. AVX2 is fastest; with a card, CPUs with AVX alone or SSE4.2 also work and give the same tokens |
 | Disk | about 24 GB free |
 | Software | Linux, the NVIDIA driver, Python 3.10 or newer with `venv`, gcc |
 
@@ -88,7 +88,8 @@ Fast mode is on by default (see [FLASHNEXT.md](FLASHNEXT.md)). `KINDI_FAST=0` gi
 ## CPU only (no graphics card)
 
 Kindi 0.9 runs the model on the CPU alone. The CPU engine reads the experts in place from the GGUF file. It drafts with
-the MTP head on the CPU. The CPU must support AVX2, or AVX alone. Use 32 GB of RAM or more. `kindi verify` passes with
+the MTP head on the CPU. The CPU must support AVX2, or AVX alone; CPUs without AVX run these models only with an
+NVIDIA card. Use 32 GB of RAM or more. `kindi verify` passes with
 191 of 194 reference tokens, the same as on a card.
 
 On a CPU with AVX but not AVX2, FMA or F16C (Sandy Bridge and Ivy Bridge, such as the Xeon E5-4640), the same kernels
@@ -173,9 +174,60 @@ model's chat template; Kindi returns them as OpenAI `tool_calls`.
 
 Not in 1.0: image input and the MTP head.
 
+## Qwen4-35B-A3B-TableFree
+
+Qwen4-35B-A3B-TableFree (wolledotai, Apache-2.0) is Qwen4-35B-A3B without the n-gram embedding table. It is one
+GGUF file of 15.5 GB (Q3_K_XL: the routed experts in IQ3_XXS, IQ4_XS and Q3_K; the dense layers in Q6_K, Q8_0 and
+BF16). The MTP head is built into the file. Kindi runs it with the same engine as Qwen4-35B-A3B.
+
+```bash
+bash install.sh --model qwen4tf
+```
+
+The file: `wolledotai/Qwen4-35B-A3B-TableFree-GGUF`, `wolle-one-checkpoint-Q3_K_XL.gguf` at revision `eb9b58eb`. The
+installer checks its sha256, runs `kindi verify`, and installs the service `kindi-qwen4tf.service` on
+`127.0.0.1:8106`. The model id is `qwen4-35b-a3b-tablefree`. `kindi plan --model qwen4tf` shows the setup for your
+cards. The installer does not offer this model by default; give `--model qwen4tf`.
+
+Requirements: one NVIDIA card with 4 GB or more, and 24 GB of RAM or more. There is no 12 GB table to keep in RAM, so
+it needs about half the RAM of Qwen4-35B-A3B. The dense layers take 1.7 GB of card memory; the experts that do not fit
+on the card run on the CPU. The CPU expert kernels have AVX2, AVX and SSE4.2 builds. All three give the same tokens.
+Without a card, the model runs on the CPU engine, which needs AVX.
+
+`kindi verify` reads 9 prompts and 242 generated tokens teacher-forced against a reference run of llama.cpp on the
+same file. On an RTX 3090, Kindi gives 236 of 242 on the exact path and 237 of 242 in fast mode; every miss is a
+near-tie.
+
+Speeds are in tokens per second. Both engines use the same file and a context of 20,480 tokens, with every expert on
+the card. The RTX 3090 ran at a 180 W power limit. Write speeds come from eight chats of 200 tokens, greedy.
+
+| RTX 3090 24 GB, 180 W | Kindi | llama.cpp |
+|---|---|---|
+| Read, 2,048-token prompt | **2,729** | 1,637 |
+| Read, 8,192-token prompt | **2,633** | 1,770 |
+| Write, with built-in drafting | **93.3** | 77.4 |
+| Write, without drafting | **78.0** | 77.4 |
+
+On smaller cards, the hot experts go on the card and the others run on the CPU. A Quadro M4000 8 GB writes at 12.3
+(context of 16,384 tokens) and 11.3 (32,768). A Quadro K1200 4 GB runs it with every expert on the CPU.
+
+In the agent benchmark (kbench, 65 tasks, two runs, context of 32,768 tokens, RTX 3090), TableFree solved 121 of 130
+tasks and Qwen4-35B-A3B solved 122. TableFree used more turns, more output tokens and more tool calls with errors to
+get there; llama.cpp showed the same on the same file. For agent work on a computer with 48 GB of RAM or more,
+Qwen4-35B-A3B remains the better choice. TableFree suits computers with less RAM.
+
+Qwen4-35B-A3B-TableFree's built-in MTP head is off by default. With built-in drafting on (`KINDI_MTP_BUILTIN=1`),
+Kindi drafts two tokens a step and writes at 93.3 tokens a second on an RTX 3090, against 78.0 without the head and
+77.4 for llama.cpp on the same file, card and context of 20,480 tokens. The drafted replies were the same tokens as
+plain decoding in 8 of 8 chats. Drafting does not reuse the prompt cache between turns, so in the agent benchmark it
+took as long as plain decoding. `KINDI_MTP_BUILTIN=auto` turns it on only in fast mode on a single CUDA card that
+holds the whole file with the head, such as a 24 GB RTX 3090. On smaller cards the head takes card memory from the
+experts and prompt reading is slower.
+
 ## Licenses
 
 - Qwen4-35B-A3B and its GGUF file: Apache-2.0 (Qwen's release; ggml-org's conversion).
+- Qwen4-35B-A3B-TableFree and its GGUF file: Apache-2.0 (wolledotai).
 - Qwen3.6-35B-A3B and its GGUF file: Apache-2.0 (Qwen's release; ggml-org's conversion).
 - Ornith-1.5-35B-A3B and its GGUF file: MIT (ornith-ai).
 - Kindi: AGPL-3.0 (LICENSE).

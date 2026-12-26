@@ -4,11 +4,11 @@
 # For the Radeon 780M (gfx1103), also set HSA_OVERRIDE_GFX_VERSION=11.0.2 and boot with amdgpu.cwsr_enable=0
 # (see docs/AMD.md).
 #
-#   docker build -t kindi-rocm:1.2.2 -f docker/Dockerfile.rocm --build-arg KINDI_VERSION=1.2.2 .
+#   docker build -t kindi-rocm:1.3.0 -f docker/Dockerfile.rocm --build-arg KINDI_VERSION=1.3.0 .
 #   docker run -d --name kindi --device /dev/kfd --device /dev/dri \
 #       --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
 #       --security-opt seccomp=unconfined -e HSA_OVERRIDE_GFX_VERSION=11.0.2 \
-#       -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi-rocm:1.2.2
+#       -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi-rocm:1.3.0
 #
 # The base image is pinned by digest (rocm/dev-ubuntu-24.04:6.3.3).
 FROM rocm/dev-ubuntu-24.04:6.3.3@sha256:17811ff26c4c9067e774aeb0829742633dff5927caaead1e78434a975e15af64
@@ -26,7 +26,8 @@ ENV ROCM_HOME=/opt/rocm CUPY_INSTALL_USE_HIP=1 HCC_AMDGPU_TARGET="gfx1100,gfx110
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir "setuptools==84.2.1" "wheel==0.48.0" "Cython==3.3.0" "fastrlock==0.8.4" "numpy==2.5.4" \
     && /opt/venv/bin/pip install --no-cache-dir --no-build-isolation "cupy==14.2.0" \
-    && /opt/venv/bin/pip install --no-cache-dir "fastapi==0.115.6" "uvicorn==0.32.1" "Jinja2==3.1.4" "MarkupSafe==3.0.2"
+    && /opt/venv/bin/pip install --no-cache-dir "fastapi==0.115.6" "uvicorn==0.32.1" "Jinja2==3.1.4" "MarkupSafe==3.0.2" \
+        "Pillow==12.2.0"
 # PyTorch for ROCm 6.4 (its own HIP runtime and hipRTC, about 3.5 GB) for the 1.0 engines on AMD: Qwen3.6-35B-A3B,
 # Ornith-1.5, Qwen3.8-27B (qwen4exp / qx_gpu, kernels compiled at run time by hipRTC for the card's gfx: RDNA2, RDNA3,
 # RDNA 3.5 and RDNA4) and Inkling 2 Mini (its HIP path pins to PyTorch's runtime). The CuPy engines above keep ROCm

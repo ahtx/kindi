@@ -843,7 +843,10 @@ class Engine(object):
         rh = d["rope_dim"] // 2
         inv = np.float64(d["rope_base"]) ** (-2.0 * np.arange(rh) / d["rope_dim"])
         th = np.arange(self.ctx, dtype=np.float64)[:, None] * inv[None, :]
-        m.cos_t, m.sin_t = _p(keep(np.cos(th).astype(F32))), _p(keep(np.sin(th).astype(F32)))
+        self.cos_t, self.sin_t = keep(np.cos(th).astype(F32)), keep(np.sin(th).astype(F32))
+        m.cos_t, m.sin_t = _p(self.cos_t), _p(self.sin_t)    # (rows rewritten in place for image prompts: rope_slots)
+        self.inv_freq, self.rope_sections = inv, d.get("rope_sections", [11, 11, 10])
+        self._rope = None
         W = max(D, NFF, NV * HK, NH * HD)
         sizes = {"h": D, "xn": D, "xp": W, "y": D, "qkv": CC, "zv": NV * HK, "cs": CC, "qk": 2 * NK * HK,
                  "gout": NV * HK, "outn": NV * HK, "m": W, "qn": NH * 2 * HD, "kr": NHKV * HD, "vv": NHKV * HD,
@@ -1062,6 +1065,23 @@ class Engine(object):
         """The per-layer equivalent of step(): embed, every block, then the exact head."""
         self.feed_layers(tok, pos)
         return self.head()
+
+    def rope_slots(self):
+        """the multimodal rope rows of this engine's slots (kindi/vision/ropeslots.py)"""
+        if self._rope is None:
+            from .vision.ropeslots import RopeSlots
+            self._rope = RopeSlots(self.cos_t, self.sin_t, self.inv_freq, self.rope_sections)
+        return self._rope
+
+    def feed_row(self, row, pos, head=False):
+        """an input row (an image row from the vision tower) in place of a token's embedding at slot pos; head: return
+        the greedy next token (the logits in self.ylog)"""
+        if pos >= self.ctx:
+            raise OverflowError("position %d is past the context (%d)" % (pos, self.ctx))
+        self.set_hidden(row)
+        for il in range(self.NL):
+            self.layer(il, pos)
+        return self.head() if head else None
 
     def set_hidden(self, values):
         """Copy a residual from another backend into the CPU layer input."""

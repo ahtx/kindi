@@ -22,7 +22,7 @@
 {
 set -euo pipefail
 
-KINDI_VERSION="1.2.2"
+KINDI_VERSION="1.3.0"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -68,6 +68,9 @@ URL[qwen4]="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24d
 SHARDS[qwen4]="Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c 10948032
 Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634 27989660224
 Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7 4897230240"
+# Qwen4-35B-A3B-TableFree (wolledotai, Apache-2.0; no n-gram table): one Q3_K_XL file, pinned revision
+GGUF[qwen4tf]="wolle-one-checkpoint-Q3_K_XL.gguf"; SHA[qwen4tf]="840186e806863f2d87a79c09ab6dba44976e35d8f3bc1677cb15e3a72d4b3be6"; SIZE[qwen4tf]=15521959520
+URL[qwen4tf]="https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree-GGUF/resolve/eb9b58ebcd470dff29609f9ceb03e8318c58e40d/${GGUF[qwen4tf]}"
 # MTP head for the 2B (docs/MTP.md, tensor-core cards only).
 # The files are on Hugging Face (https://huggingface.co/ahtx/kindi-mtp-heads); KINDI_MTP_URL overrides the location.
 MTP_URL="${KINDI_MTP_URL:-https://huggingface.co/ahtx/kindi-mtp-heads/resolve/main}"
@@ -146,7 +149,7 @@ Options:
   --config N       take setup N of the list that the installer prints (see --dry-run); N,M runs several setups
                    side by side, one server each (for example a 27B on each of two cards); NxK runs setup N on
                    K cards of that kind. Each server gets its own container (kindi, kindi-2, ...) and port.
-  --model M        2b | 4b | 9b | 27b | bonsai25-27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith | qwen4 (default: the recommended
+  --model M        2b | 4b | 9b | 27b | bonsai25-27b | lightning | nemotron | nanbeige | flashnext | a3b | ornith | qwen4 | qwen4tf (default: the recommended
                    model for the card; lightning = Nemotron 3.5 Lightning 30B-A3B, a mixture of experts, on NVIDIA cards with 6 GB
                    or more)
   --ctx N          context length in tokens (default: the profile's; the engine fits it to the free memory)
@@ -973,6 +976,7 @@ model_label() {
     a3b) echo "Qwen3.6-35B-A3B" ;;
     ornith) echo "Ornith-1.5-35B-A3B" ;;
     qwen4) echo "Qwen4-35B-A3B" ;;
+    qwen4tf) echo "Qwen4-35B-A3B-TableFree" ;;
     qwen38-27b) echo "Qwen3.8-27B" ;;
     inkling) echo "Inkling-2-Mini" ;;
     *) echo "Ternary-Bonsai-2 ${1^^}" ;;
@@ -980,7 +984,7 @@ model_label() {
 }
 # A setup is one or more servers. Each server is "backend|model|cards", where cards is a card list ("0,1": one model
 # split over both), "kind:0 3 5" (any free card of this kind: each pick takes the next one) or "" (the CPU).
-short() { case "$1" in bonsai25-27b) echo "Bonsai 2.5 27B" ;; nemotron) echo Nemotron ;; lightning) echo Lightning ;; nanbeige) echo Nanbeige ;; a3b) echo A3B ;; ornith) echo Ornith ;; qwen4) echo Qwen4 ;; qwen38-27b) echo Qwen3.8-27B ;; inkling) echo Inkling ;; *) echo "${1^^}" ;; esac; }
+short() { case "$1" in bonsai25-27b) echo "Bonsai 2.5 27B" ;; nemotron) echo Nemotron ;; lightning) echo Lightning ;; nanbeige) echo Nanbeige ;; a3b) echo A3B ;; ornith) echo Ornith ;; qwen4) echo Qwen4 ;; qwen4tf) echo "Qwen4 TableFree" ;; qwen38-27b) echo Qwen3.8-27B ;; inkling) echo Inkling ;; *) echo "${1^^}" ;; esac; }
 CFG=()            # the servers of each setup, separated by ";"
 CFG_N=()          # the label of each setup
 add_cfg() { CFG+=("$1"); CFG_N+=("$2"); }
@@ -1075,7 +1079,7 @@ for m in 2b 4b 9b; do
   fi
   add_cfg "cpu|$m|" "$(model_label "$m") on the CPU ($CORES threads; slow, no GPU needed)"
 done
-[ "${#CFG[@]}" -gt 0 ] || [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$MODEL" = qwen4 ] || [ "$PLAN_MODE" = 1 ] || die "model '${MODEL}' does not run on the selected hardware$([ "$GPU" = cpu ] && echo " (the CPU engine runs the 2B, 4B and 9B)") (run without --model to see what does)"
+[ "${#CFG[@]}" -gt 0 ] || [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$MODEL" = qwen4 ] || [ "$MODEL" = qwen4tf ] || [ "$PLAN_MODE" = 1 ] || die "model '${MODEL}' does not run on the selected hardware$([ "$GPU" = cpu ] && echo " (the CPU engine runs the 2B, 4B and 9B)") (run without --model to see what does)"
 # the all-cards setup: the best model on every card (a pair that runs one model together counts as one); first
 # when the machine has more than one GPU that is not in such a pair
 if [ "$GPU" = auto ] || [ "$GPU" = all ]; then
@@ -1127,7 +1131,7 @@ fi
 # the Kindi source, early: kindi plan runs from it (in step 4 the image is built from the same folder)
 kplan() { PYTHONPATH="$SRC" python3 -m kindi.place "$@"; }
 AMD_PICK=0; [[ "$GPU" == amd* ]] || { [ "$NG" = 0 ] && [ "$NA" -gt 0 ]; } && AMD_PICK=1
-if { [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$MODEL" = qwen4 ]; } && [ "$PLAN_MODE" = 0 ] && [ "$AMD_PICK" = 0 ]; then
+if { [ "$MODEL" = flashnext ] || [ "$MODEL" = a3b ] || [ "$MODEL" = ornith ] || [ "$MODEL" = qwen4 ] || [ "$MODEL" = qwen4tf ]; } && [ "$PLAN_MODE" = 0 ] && [ "$AMD_PICK" = 0 ]; then
   PLAN_MODE=1; FN_AUTO=1           # Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5: kindi plan picks its cards (docs/FLASHNEXT.md)
 fi
 if [ "$PLAN_MODE" = 1 ]; then
@@ -1151,7 +1155,7 @@ if [ "$PLAN_MODE" = 1 ]; then
   while IFS='|' read -r m c nm pt; do
     [ -n "$m" ] || continue
     if [ "$m" = dsv41 ]; then DSV_PLAN=1; continue; fi
-    if [ "$m" = flashnext ] || [ "$m" = a3b ] || [ "$m" = ornith ] || [ "$m" = qwen4 ]; then FN_PLAN=1; FN_MODEL=$m; continue; fi
+    if [ "$m" = flashnext ] || [ "$m" = a3b ] || [ "$m" = ornith ] || [ "$m" = qwen4 ] || [ "$m" = qwen4tf ]; then FN_PLAN=1; FN_MODEL=$m; continue; fi
     SV_B+=("cuda"); SV_M+=("$m"); SV_C+=("$c"); SV_NAME+=("$nm"); SV_PORT+=("$pt")
     for x in ${c//,/ }; do USED="$USED$x|"; done
   done < <(python3 -c '
@@ -1299,12 +1303,12 @@ profile_of() {
 # the 1.0 models (on AMD GPUs: the HIP engines in their own image, ROCM_1X_IMAGE)
 is_1x() { case "$1" in a3b|ornith|qwen4|qwen38-27b|inkling) return 0 ;; *) return 1 ;; esac; }
 model_name() { case "$1" in nemotron) echo "nemotron-bolt-e4b" ;; lightning) echo "nemotron-lightning-30b" ;; nanbeige) echo "nanbeige-33b-iq3" ;;
-  a3b) echo "qwen36-35b-a3b" ;; ornith) echo "ornith-1.5-35b-a3b" ;; qwen4) echo "qwen4-35b-a3b" ;; qwen38-27b) echo "qwen3.8-27b" ;; inkling) echo "inkling-2-mini" ;; bonsai25-27b) echo "bonsai25-27b" ;; *) echo "bonsai2-$1" ;; esac; }
+  a3b) echo "qwen36-35b-a3b" ;; ornith) echo "ornith-1.5-35b-a3b" ;; qwen4) echo "qwen4-35b-a3b" ;; qwen4tf) echo "qwen4-35b-a3b-tablefree" ;; qwen38-27b) echo "qwen3.8-27b" ;; inkling) echo "inkling-2-mini" ;; bonsai25-27b) echo "bonsai25-27b" ;; *) echo "bonsai2-$1" ;; esac; }
 
 PACKS=(); BACKENDS=" "; ram_need=0; cwsr=0
 for i in $(seq 0 $((NS - 1))); do
   profile_of "$i"; M=${SV_M[$i]}
-  [ -n "${GGUF[$M]:-}" ] || die "unknown model '${M}' (2b, 4b, 9b, 27b, lightning, nemotron, nanbeige, a3b, ornith, qwen4, qwen38-27b or inkling)"
+  [ -n "${GGUF[$M]:-}" ] || die "unknown model '${M}' (2b, 4b, 9b, 27b, lightning, nemotron, nanbeige, a3b, ornith, qwen4, qwen4tf, qwen38-27b or inkling)"
   for p in "$M" ${XPACKS[@]+"${XPACKS[@]}"}; do case " ${PACKS[*]+${PACKS[*]}} " in *" $p "*) ;; *) PACKS+=("$p") ;; esac; done
   case "$BACKENDS" in *" ${SV_B[$i]} "*) ;; *) BACKENDS="$BACKENDS${SV_B[$i]} " ;; esac
   [[ "$MEM" =~ ^[0-9]+g$ ]] && ram_need=$((ram_need + ${MEM%g} * 1024))

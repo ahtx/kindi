@@ -289,6 +289,10 @@ def rms(x, w, eps=1e-6, group=None):
 
 
 class Model(object):
+    _mpos = None           # multimodal rope positions of the current logits call (None: the plain rotation)
+    _mpos_axis = None      # each rotary frequency's axis (t, h, w) for _mpos
+    _embeds = None         # (start, rows [n, H]) pairs that replace token-embedding rows in the current call
+
     def __init__(self, path, mtp=None):
         """mtp: the MTP head file (kindi/qwen4exp_mtp_import.py), or None"""
         self.w = W = Weights(path, [mtp] if mtp else ())
@@ -323,14 +327,23 @@ class Model(object):
         self.hc = g("hyper_connection.count")
         self.ssm_groups, self.ssm_state = g("ssm.group_count"), g("ssm.state_size")
         self.ssm_heads = g("ssm.time_step_rank")
-        self.ple_layers = list(g("ple.layers"))
-        self.ple_n = g("ple.ngram_size")
-        self.ple_heads = g("ple.heads_per_ngram")
-        self.ple_eos = g("ple.eos_token_id")
-        self.ple_mult = np.array(g("ple.layer_multipliers"), dtype=np.int64)
-        self.ple_off = np.array(g("ple.head_offsets"), dtype=np.int64)
-        self.ple_size = np.array(g("ple.head_vocab_sizes"), dtype=np.int64)
-        self.ple_kernel = g("ple.conv_kernel")
+        if "%s.ple.layers" % a in kv:
+            self.ple_layers = list(g("ple.layers"))
+            self.ple_n = g("ple.ngram_size")
+            self.ple_heads = g("ple.heads_per_ngram")
+            self.ple_eos = g("ple.eos_token_id")
+            self.ple_mult = np.array(g("ple.layer_multipliers"), dtype=np.int64)
+            self.ple_off = np.array(g("ple.head_offsets"), dtype=np.int64)
+            self.ple_size = np.array(g("ple.head_vocab_sizes"), dtype=np.int64)
+            self.ple_kernel = g("ple.conv_kernel")
+        else:
+            # no n-gram table (Qwen4-35B-A3B-TableFree has none): no layer adds it.
+            # The token context (ple_n - 1 ids, the sessions keep it) stays as with the table, so the states keep
+            # one shape; nothing reads it.
+            self.ple_layers = []
+            self.ple_n, self.ple_heads, self.ple_kernel = 3, 0, 4
+            self.ple_eos = int(kv.get("tokenizer.ggml.padding_token_id", kv.get("tokenizer.ggml.eos_token_id", 0)))
+            self.ple_mult = self.ple_off = self.ple_size = np.zeros(0, dtype=np.int64)
         # layout switches (fixed by the token gate on 11-14): how a V head of Gated DeltaNet finds its QK head, and how
         # attn_q holds Q and its gate. The GGUF file stores the 48 V heads (and the matching rows/columns of attn_qkv,
         # ssm_conv1d, attn_gate, ssm_alpha, ssm_beta, ssm_a, ssm_dt and ssm_out) in "tile" order: V head h uses
@@ -475,7 +488,11 @@ class Model(object):
         return o.reshape(T, -1) @ W.get(p + "ssm_out.weight").T
 
     def rope(self, x, pos):
-        """NeoX-style rotation of the first rope_dim dims of each head; x (T, heads, d)"""
+        """NeoX-style rotation of the first rope_dim dims of each head; x (T, heads, d). During a logits call with
+        multimodal positions (self._mpos, int64 [3, T], kindi/vision/mrope.py) the rotation takes those instead"""
+        if self._mpos is not None:
+            from kindi.vision import mrope
+            return mrope.rope_mpos(x, self._mpos, self.inv_freq, self._mpos_axis, self.rope_dim)
         half = self.rope_dim // 2
         ang = (pos[:, None].double() * self.inv_freq[None, :]).float()       # (T, half)
         c, s = ang.cos()[:, None, :], ang.sin()[:, None, :]
@@ -590,6 +607,8 @@ class Model(object):
         st = state
         with torch.no_grad():
             h = W.rows("token_embd.weight", ids).repeat(1, self.hc)
+            for s0, e in self._embeds or ():
+                h[s0:s0 + e.shape[0]] = e.to(h.dtype).repeat(1, self.hc)
             for l in range(self.L):
                 if self.tap is not None:
                     self.tap(l, h)
