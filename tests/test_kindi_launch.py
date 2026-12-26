@@ -212,6 +212,22 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("claude --settings <temporary settings file> --exclude-dynamic-system-prompt-sections", text)
         self.assertIn("dry run", text)
 
+    def test_launch_dry_run_with_server_key_missing_key(self):
+        self.server.needs_key = True
+        old = os.environ.pop("KINDI_API_KEY", None)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", dry_run=True, runner=FakeRunner(),
+                                   base_env={})
+        finally:
+            if old is not None:
+                os.environ["KINDI_API_KEY"] = old
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("model bonsai2-27b, context 96000, output 8192", text)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN=(from the environment)", text)
+
     def test_launch_reports_a_runner_that_cannot_start(self):
         def broken(cmd, env=None):
             raise OSError("No such file or directory")

@@ -89,7 +89,7 @@ def _drop_env(env, names):
             env.pop(k, None)
 
 
-def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
+def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV, require_key=True):
     """the environment of the Claude Code child process: the session settings, the server's key when it has one (from
     key_env only), and no Anthropic API key or inherited auth token (they must not go to Kindi)"""
     base = os.environ if base_env is None else base_env
@@ -98,10 +98,11 @@ def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
     _drop_env(env, ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLAUDE_PROVIDER_SWITCHES)
     env.update(claude_settings_env(server, out_limit))
     if server.needs_key:
-        if not token:
+        if token:
+            env["ANTHROPIC_AUTH_TOKEN"] = token
+        elif require_key:
             raise K.ConnectError("the server needs an API key: set %s to the server's api_key before running kindi "
                                  "launch" % key_env)
-        env["ANTHROPIC_AUTH_TOKEN"] = token
     return env
 
 
@@ -167,7 +168,7 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
     exe = exe or shutil.which("claude")
     if not exe:
         raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
-    env = claude_env(server, out_limit, base_env, key_env)
+    env = claude_env(server, out_limit, base_env, key_env, require_key=not dry_run)
     settings = {"env": claude_settings_env(server, out_limit)}
     if has_flag is None:
         # a dry run starts nothing, not even `claude --help`: the flag is shown as if this Claude Code has it
