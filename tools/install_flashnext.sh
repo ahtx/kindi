@@ -150,8 +150,9 @@ elif [ "$RAM_GB" -lt 64 ]; then
     say "warning: ${RAM_GB} GB of RAM: the experts that do not fit the cards (most of the 50 GB) are then read from the"
     say "         disk at each token, which is much slower than from RAM (64 GB or more is recommended)"
 fi
-# what fits, before the download (kindi.memfit: the same rule the engine uses to lock the embedding tables)
-PYTHONPATH="$HERE" python3 -m kindi.memfit flashnext --ram-gb "$((RAM_GB > 4 ? RAM_GB - 4 : 1))" | sed 's/^/kindi-flashnext: what fits: /' || true
+# what fits, before the download (kindi.memfit: the same rule the engine uses to lock the embedding tables); Qwen4 and
+# Qwen4 TableFree: after the plan, for its card (the menu's rule)
+[ "$MODEL_KEY" != flashnext ] || PYTHONPATH="$HERE" python3 -m kindi.memfit flashnext --ram-gb "$((RAM_GB > 4 ? RAM_GB - 4 : 1))" | sed "s/^/$SVC_NAME: what fits: /" || true
 [ $DOWNLOAD = 0 ] || [ "${FREE_GB:-0}" -ge $NEED_GB ] || die "need about ${NEED_GB} GB free in ${DIR}, have ${FREE_GB:-?} GB"
 # ---- 2. the cards (the plan)
 if [ -z "$PLAN" ]; then
@@ -182,6 +183,18 @@ if s:
     [ $PORT_SET = 1 ] || PORT=$PLAN_PORT
 fi
 say "cards: $PLAN_ENV; port $PORT; MTP head $([ $MTP = 1 ] && echo on || echo off)"
+# Qwen4 and Qwen4 TableFree: what fits, for the plan's first card and this RAM (kindi.place menu_offer: the class the
+# installer's menu names, from the engine's own rule, kindi.memfit plan_pin)
+if [ "$MODEL_KEY" = qwen4 ] || [ "$MODEL_KEY" = qwen4tf ]; then
+    first=$(printf '%s\n' "$PLAN_ENV" | sed -n 's/.*CUDA_VISIBLE_DEVICES=\([^ ,]*\).*/\1/p')
+    row=$(nvidia-smi ${first:+-i "$first"} --query-gpu=memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null | sed -n 1p || true)
+    vram=$(printf '%s' "$row" | cut -d, -f1 | tr -dc 0-9); cc=$(printf '%s' "$row" | cut -d, -f2 | tr -dc 0-9)
+    if [ -n "$vram" ] && [ -n "$cc" ]; then
+        PYTHONPATH="$HERE" python3 -m kindi.memfit "$MODEL_KEY" --vram-mib "$vram" --sm "$cc" \
+            --ram-mib "$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)" \
+            --avail-mib "$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)" | sed "s/^/$SVC_NAME: what fits: /" || true
+    fi
+fi
 # ---- 3. the Python environment
 VENV=$DIR/venv
 if [ ! -x "$VENV/bin/python" ] || [ $FORCE = 1 ]; then

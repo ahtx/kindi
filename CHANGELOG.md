@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.1 (2026-12-26)
+
+- The installer's list now shows Qwen4-35B-A3B-TableFree on NVIDIA cards with 4 GB or more (compute capability 5.0
+  or later) and 24 GB of RAM, and Qwen4-35B-A3B on cards with 6 GB or more and 48 GB of RAM. Before, the list never
+  showed them on an NVIDIA card, so a Quadro M4000 8 GB with 32 GB of RAM did not find Qwen4. Each line names the
+  setup that Kindi will use, such as "hot experts on the card, the others on the CPU". The lines come after the card's
+  own models, so the recommended setup does not change. See [docs/A3B.md](docs/A3B.md#qwen4-35b-a3b-tablefree).
+- Fixed: installing Qwen4-35B-A3B or Qwen4-35B-A3B-TableFree showed the step as "Qwen3.8-Flash-Next (native
+  install)" and printed Flash-Next's RAM check ("what fits: Flash-Next, ... less than the 66 GB ..."). This text did
+  not apply to those models. The step now names the model, and the check states that model's own setup for the
+  chosen card and this RAM, the same text as the list. Qwen3.6-35B-A3B and Ornith-1.5 no longer print the Flash-Next
+  check.
+- Fixed: long-prompt checks of Qwen4-35B-A3B and Qwen4-35B-A3B-TableFree, such as `kindi verify` and benchmark runs that
+  read about 32,000 tokens past the engine's planned context, could stop with "CUDA driver error: device not ready" when
+  Kindi streamed the prompt's experts through page-locked host stages (a card that does not hold every expert, with too
+  little RAM to page-lock them, or where the page lock is refused). A normal server stays inside its planned context.
+  This happened in 1.2 and 1.3.0 too. That path now uses the plain card memory allocator (`KINDI_QXG_EXPSEG=1` keeps the
+  old one), with the same prompt read speed. With the old allocator (`KINDI_QXG_EXPSEG=1`), the error now says to
+  restart Kindi with `KINDI_QXG_EXPSEG=0`. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+- Fixed: the 1.3.0 notes said TableFree's built-in drafting is on by default. It is off by default
+  (`KINDI_MTP_BUILTIN=1` turns it on).
+- Fixed in 1.3.0 (not in the 1.3.0 notes): with the CUDA 10.2 image and some CuPy installs, the int8 decode
+  kernel of the Bonsai 4B and 9B models did not load, and Kindi used a slower kernel. On NVIDIA cards with compute
+  capability 7.0 and later (RTX 20, 30 and 40 series), Kindi now uses the int8 kernel (#123, #124). On an RTX 3080
+  with the CUDA 10.2 image, Bonsai 9B writes about 157 tokens/s (before: 121) and Bonsai 4B about 225 tokens/s
+  (before: 179), with the same card, pack and context. On GTX 10 series cards, Kindi keeps the previous kernel, and
+  the output does not change.
+
 ## 1.3.0 (2026-12-26)
 
 - New: image input on Linux, WSL and Docker, for Qwen3.5-0.8B, Qwen3.5-2B and Ternary Bonsai 2B with a vision tower
@@ -27,9 +55,9 @@
   3090 (236 of 242 exact, 237 of 242 fast; the misses are near-ties). On an RTX 3090 at a 180 W power limit with a
   20,480-token context, Kindi reads a 2,048-token prompt at 2,729 tokens/s (llama.cpp 1,637) and an 8,192-token prompt
   at 2,633 (llama.cpp 1,770), with the same file. See [docs/A3B.md](docs/A3B.md#qwen4-35b-a3b-tablefree).
-- New: in fast mode, Qwen4-35B-A3B-TableFree drafts with its built-in MTP head by default. This applies when the
-  file, the head and the context fit on one NVIDIA card (24 GB cards). On an RTX 3090 at a 180 W power limit with a 20,480-token
-  context, it writes 93.3 tokens/s. `KINDI_MTP_BUILTIN=0` turns the head off. `KINDI_MTP_BUILTIN=1` turns it on.
+- New: Qwen4-35B-A3B-TableFree can draft with its built-in MTP head. `KINDI_MTP_BUILTIN=1` turns the head on; by
+  default it is off. With built-in drafting on, an RTX 3090 at a 180 W power limit with a 20,480-token context writes
+  93.3 tokens/s (llama.cpp 77.4 with the same file). The drafted replies were the same tokens as plain decoding.
 - Qwen4-35B-A3B on a card that cannot hold every expert: the adaptive card cache now starts only as many expert
   swaps as the link between the computer and the card can move in the time of a few tokens. On a fast link this
   changes nothing. On a slow link, such as a card on a x1 riser, the cache no longer removes experts from the card

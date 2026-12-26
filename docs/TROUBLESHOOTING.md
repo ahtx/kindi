@@ -123,6 +123,19 @@ change again. Do these checks:
 Another process holds the card's memory. The message lists the processes (pid, name, MiB). Stop them and start
 Kindi again. Kindi does not move to the CPU by itself; set `KINDI_DEVICE=cpu` if you want the CPU. The exit code is 3.
 
+## A long prompt check stops with "CUDA driver error: device not ready" (Qwen4-35B-A3B)
+
+This can happen on a card that does not hold every expert when Kindi streams the prompt's experts through page-locked
+host stages (the log says "the prompt's experts streamed through page-locked host stages"). Kindi uses this path when
+the RAM is too small to page-lock the experts, or when the system refuses the page lock. It was seen in long-prompt
+checks, such as `kindi verify` and benchmark runs, that read a prompt of about 32,000 tokens past the context that
+the engine planned its card memory for. A normal server plans its card memory for its own context and stays inside
+it.
+
+In 1.3.0 and earlier, set `KINDI_QXG_EXPSEG=0` for such a check. The prompt read speed stays the same. Newer versions
+of Kindi use this setting on that path by themselves. If you set `KINDI_QXG_EXPSEG=1` and the error happens, Kindi
+stops with a message that names `KINDI_QXG_EXPSEG=0`; run it again with that setting.
+
 ## `kindi bench` or `kindi verify` stops with "not enough GPU memory" while the server runs
 
 `kindi bench` and `kindi verify` load their own engine. A running Kindi server holds most of its card's memory, so

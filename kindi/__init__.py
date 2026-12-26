@@ -6,7 +6,7 @@ language modelling.
 import os
 import subprocess
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 if os.name == "nt":       # the CUDA 12 wheels' DLL folders and Kindi's downloaded cuBLAS, before CuPy loads them
     from .cudainc import win_dll_dirs as _win_dll_dirs

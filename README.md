@@ -1,10 +1,10 @@
-<p align="center"><img src="assets/kindi-banner.svg?v=1.3.0" alt="Kindi 1.3.0: the world's fastest software inference engine for low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.5 with image input and Inkling 2 Mini." width="100%"></p>
+<p align="center"><img src="assets/kindi-banner.svg?v=1.3.1" alt="Kindi 1.3.1: the world's fastest software inference engine for low-cost GPUs, from a 1 GB Quadro K420 to the RTX 50 series, the CMP 170HX and Radeon graphics. Ternary Bonsai 2B to 27B, AH-Nanbeige4.3-33B, Nemotron 3.5 Lightning 30B-A3B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.5 with image input and Inkling 2 Mini." width="100%"></p>
 
-# Kindi 1.3.0: the world's fastest software inference engine for low-cost GPUs
+# Kindi 1.3.1: the world's fastest software inference engine for low-cost GPUs
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Commercial licenses available](https://img.shields.io/badge/commercial%20licenses-available-green.svg)](COMMERCIAL-LICENSE.md)
-[![Release v1.3.0](https://img.shields.io/badge/release-v1.3.0-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.3.0)
+[![Release v1.3.1](https://img.shields.io/badge/release-v1.3.1-lightgrey.svg)](https://github.com/ahtx/kindi/releases/tag/v1.3.1)
 
 Kindi runs language models on the GPU you already have, from a 1 GB Quadro K420 to the RTX 50 series,
 Radeon integrated graphics and plain x86-64 CPUs.
@@ -39,7 +39,7 @@ Point Open WebUI, Jan or a coding agent at `http://localhost:8093/v1` (any API k
 
 | Result | What you need |
 |---|---|
-| **Qwen4-35B-A3B TableFree on an RTX 3090:** reads 2,048- and 8,192-token prompts at **2,729 and 2,633 tokens/s**, and writes at **93.3 tokens/s** with the default settings (same file, 20,480-token context, 180 W cap) | RTX 3090 24 GB · 64 GB RAM · Core i9-10900 · Qwen4-35B-A3B TableFree Q3_K_XL |
+| **Qwen4-35B-A3B TableFree on an RTX 3090:** reads 2,048- and 8,192-token prompts at **2,729 and 2,633 tokens/s**, and writes at **93.3 tokens/s** with built-in drafting on (`KINDI_MTP_BUILTIN=1`; same file, 20,480-token context, 180 W cap) | RTX 3090 24 GB · 64 GB RAM · Core i9-10900 · Qwen4-35B-A3B TableFree Q3_K_XL |
 | **Adaptive expert cache:** Qwen4-35B-A3B writes **10% faster** on an RTX 3060 12 GB when its experts do not all fit on the card. It is on by default | RTX 3060 12 GB · RAM for the experts that do not fit (test system: 768 GB) · two Xeon E5-2673 v4 · Qwen4-35B-A3B Q4_K_M |
 | **Image input** for Qwen3.5-0.8B, Qwen3.5-2B and Ternary Bonsai 2B (Linux, WSL, Docker): on a 60-question image test, Qwen3.5-0.8B and 2B answer **54 and 51** correctly, on par with or above the comparison on the same files and card | RTX 3080 10 GB · 64 GB RAM · Core i9-13900K · Qwen3.5 Q8_0 + F16 mmproj |
 | **4-bit KV cache:** longer context on the same card. Qwen3 8B on a GTX 1080 8 GB fits **49,152** positions instead of 16,384. Fast mode turns it on by itself when the fp16 cache does not fit | NVIDIA cards · dense models (Qwen3, Llama 3.x and the others in [docs/DENSE.md](docs/DENSE.md)) · fast mode (the default) |
@@ -60,7 +60,7 @@ Earlier releases: [History](#history).
 | No GPU | x86-64 with AVX2 (Bonsai also runs on CPUs without AVX) | Bonsai 2B, 4B, 9B, Qwen3.6-35B-A3B |
 
 Full card list and settings: [docs/CARDS.md](docs/CARDS.md). The manual:
-[How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.3.0/How-To-Get-Work-Done-with-Kindi-1.3.0.pdf).
+[How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.3.1/How-To-Get-Work-Done-with-Kindi-1.3.1.pdf).
 
 ### Measured speed
 
@@ -70,7 +70,7 @@ second, one request at a time, Kindi 1.3 defaults (fast mode). Read = prompt rea
 | Hardware | Model (file) | Measure | Kindi 1.3 | llama.cpp |
 |---|---|---|---:|---:|
 | RTX 3090 24 GB, 180 W [L] | Qwen4-35B-A3B-TableFree (Q3_K_XL) | Read, 2,048 / 8,192-token prompt (20,480 context) | **2,729 / 2,633** | 1,637 / 1,770 |
-| | | Write (built-in drafting, the default) | **93.3** | 77.4 |
+| | | Write (built-in drafting on, `KINDI_MTP_BUILTIN=1`) | **93.3** | 77.4 |
 
 On an RTX 3060 12 GB [A], the adaptive expert cache makes Qwen4-35B-A3B (Q4_K_M) write 10% faster than a fixed set
 of experts on the card. On a GTX 1080 8 GB [D], the 4-bit attention cache holds 49,152 positions of Qwen3 8B
@@ -272,7 +272,7 @@ its own installer ([docs/DEEPSEEK.md](docs/DEEPSEEK.md)).
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/CARDS.md](docs/CARDS.md): the measurements and the settings
 - [WHY.md](WHY.md): the one-page summary
-- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.3.0/How-To-Get-Work-Done-with-Kindi-1.3.0.pdf)
+- The manual: [How to get work done with Kindi](https://github.com/ahtx/kindi/releases/download/v1.3.1/How-To-Get-Work-Done-with-Kindi-1.3.1.pdf)
 - Project page: [amirhusain.com/kindi](https://amirhusain.com/kindi/)
 
 By [Amir Husain](https://www.amirhusain.com).
@@ -368,22 +368,22 @@ exactly that.
 
 ```sh
 git clone https://github.com/ahtx/kindi.git && cd kindi
-docker build -t kindi:1.3.0 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
+docker build -t kindi:1.3.1 -f docker/Dockerfile .   # downloads the CUDA 10.2 toolkit (~2.5 GB), ~15 minutes
 ```
 
-For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.3.0`, about 6 GB to download). For
-RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.3.0`, about 9 GB to download). See
+For AMD RDNA3 graphics, build `docker/Dockerfile.rocm` instead (`kindi-rocm:1.3.1`, about 6 GB to download). For
+RDNA 3.5 graphics, build `docker/Dockerfile.rocm7` (`kindi-rocm7:1.3.1`, about 9 GB to download). See
 [docs/AMD.md](docs/AMD.md).
 
-You can also use the release archive. Download `kindi-1.3.0.tar.gz` from the
-[v1.3.0 release](https://github.com/ahtx/kindi/releases/tag/v1.3.0), then run
-`tar xzf kindi-1.3.0.tar.gz && cd kindi-1.3.0` and build the image with the same `docker build` command.
+You can also use the release archive. Download `kindi-1.3.1.tar.gz` from the
+[v1.3.1 release](https://github.com/ahtx/kindi/releases/tag/v1.3.1), then run
+`tar xzf kindi-1.3.1.tar.gz && cd kindi-1.3.1` and build the image with the same `docker build` command.
 
 Check that Docker sees the GPU (create `~/.kindi` first, so it belongs to you and not to root):
 
 ```sh
 mkdir -p ~/.kindi
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 info
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.1 info
 ```
 
 More in [docs/DOCKER.md](docs/DOCKER.md).
@@ -414,7 +414,7 @@ Convert it once into Kindi's weight pack (about a minute; exact - the same weigh
 
 ```sh
 # Docker
-docker run --rm -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 convert /data/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+docker run --rm -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.1 convert /data/Ternary-Bonsai-2-2B-PTQ1_0.gguf
 # native
 python3 -m kindi convert ~/.kindi/Ternary-Bonsai-2-2B-PTQ1_0.gguf          # writes ~/.kindi/pack
 ```
@@ -422,7 +422,7 @@ python3 -m kindi convert ~/.kindi/Ternary-Bonsai-2-2B-PTQ1_0.gguf          # wri
 Check the engine against llama.cpp's reference output:
 
 ```sh
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 verify
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.1 verify
 ```
 
 ```
@@ -441,14 +441,14 @@ measures the generation speed (see [Performance](#performance)).
 Optional - build the cluster file for the fast output head (about 2 minutes):
 
 ```sh
-docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.0 fast-head
+docker run --rm --gpus all -u $(id -u):$(id -g) -v ~/.kindi:/data kindi:1.3.1 fast-head
 ```
 
 ## Run the server
 
 ```sh
 docker run -d --name kindi --restart unless-stopped --gpus all -u $(id -u):$(id -g) \
-    -p 127.0.0.1:8093:8093 -v ~/.kindi:/data kindi:1.3.0
+    -p 127.0.0.1:8093:8093 -v ~/.kindi:/data kindi:1.3.1
 # native:  python3 -m kindi serve
 ```
 

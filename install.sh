@@ -22,7 +22,7 @@
 {
 set -euo pipefail
 
-KINDI_VERSION="1.3.0"
+KINDI_VERSION="1.3.1"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -908,6 +908,36 @@ nb_cards() {      # NVIDIA card positions (candidates) -> the fewest of them, la
   return 1
 }
 is27b() { [ "$1" = 27b ] || [ "$1" = bonsai25-27b ]; }   # the two Bonsai 27B checkpoints share every engine and profile
+# Qwen4-35B-A3B and its TableFree file on one NVIDIA card: the menu lists them after the card's own models, with the
+# class of setup the engine will run; kindi plan places the one chosen (as --model qwen4 / qwen4tf does). The same
+# rule as kindi/place.py menu_offer (tests/test_install_menu_qwen4.py compares the two): the card rules of kindi plan
+# (sm_50+, 6000 / 4000 MiB), MemTotal of 47,000 / 23,000 MiB, and memfit's page-lock (experts + 15,258 MiB) and
+# staged-stream (experts + 1,049 MiB, at least 32,424 MiB) RAM on an sm_80+ card that does not hold every expert.
+declare -A MOE_ONE MOE_RAM MOE_ALL MOE_EXP MOE_TAB
+MOE_ONE=([qwen4]=6000 [qwen4tf]=4000); MOE_RAM=([qwen4]=47000 [qwen4tf]=23000); MOE_ALL=([qwen4]=23000 [qwen4tf]=18000)
+MOE_EXP=([qwen4]=17261 [qwen4tf]=12016); MOE_TAB=([qwen4]=11444 [qwen4tf]=0)
+MOE_HEADROOM=15258; MOE_STAGE_KEEP=1049; MOE_STAGE_FLOOR=32424
+moe_class() {     # model VRAM_MiB sm RAM_MiB AVAIL_MiB -> "yes|class" or "no|why"
+  local m=$1 V=$2 c=$3 ram=$4 av=$5 e floor
+  [ "$c" -lt 50 ] && { echo "no|needs a card with compute capability 5.0 or later"; return; }
+  [ "$V" -lt "${MOE_ONE[$m]}" ] && { echo "no|needs ${MOE_ONE[$m]} MiB of card memory"; return; }
+  [ "$ram" -lt "${MOE_RAM[$m]}" ] && { echo "no|needs $([ "$m" = qwen4 ] && echo 48 || echo 24) GB of RAM"; return; }
+  [ "$V" -ge "${MOE_ALL[$m]}" ] && { echo "yes|every expert on the card"; return; }
+  [ "$c" -lt 80 ] && { echo "yes|hot experts on the card, the others on the CPU"; return; }
+  av=$((av - ${MOE_TAB[$m]})); e=${MOE_EXP[$m]}
+  [ "$av" -ge $((e + MOE_HEADROOM)) ] && { echo "yes|hot experts on the card, prompt experts streamed from page-locked RAM"; return; }
+  floor=$((e + MOE_STAGE_KEEP)); [ "$floor" -lt "$MOE_STAGE_FLOOR" ] && floor=$MOE_STAGE_FLOOR
+  [ "$av" -ge "$floor" ] && { echo "yes|hot experts on the card, prompt experts streamed through RAM stages"; return; }
+  echo "yes|hot experts on the card, prompt experts on the CPU (slower prompt reads)"
+}
+moe_offers() {    # NVIDIA card position -> "model|class" lines for the Qwen4 models the menu lists on it
+  local m r
+  for m in qwen4 qwen4tf; do
+    r=$(moe_class "$m" "${GMEM[$1]}" "${GCC[$1]/./}" "$RAM_MB" "${AVAIL_MB:-$RAM_MB}")
+    [ "${r%%|*}" = yes ] && echo "$m|${r#*|}"
+  done
+  return 0
+}
 card_models() {   # NVIDIA card position -> the models that run on it, the best first; Bonsai 2.5 follows each 27B (#91)
   card_models_base "$1" | sed 's/\(^\| \)27b\( \|$\)/\127b bonsai25-27b\2/'
 }
@@ -973,6 +1003,7 @@ model_label() {
     nemotron) echo "NVIDIA Nemotron 3.5 Bolt E4B" ;;
     lightning) echo "Nemotron 3.5 Lightning 30B-A3B (ternary)" ;;
     nanbeige) echo "AH-Nanbeige4.3-33B IQ3_XXS" ;;
+    flashnext) echo "Qwen3.8-Flash-Next" ;;
     a3b) echo "Qwen3.6-35B-A3B" ;;
     ornith) echo "Ornith-1.5-35B-A3B" ;;
     qwen4) echo "Qwen4-35B-A3B" ;;
@@ -1046,6 +1077,13 @@ if [ "$GPU" != cpu ]; then
           add_cfg "cuda|$m|kind:$same" "$(model_label "$m") on ${where}"
           [ "$first" = 1 ] && SINGLE+=("cuda|$m|kind:$same|$n") && first=0
         done
+        # the Qwen4 models (moe_offers), after the card's own: kindi plan places the one chosen (--model does that
+        # directly, so only the automatic list shows them)
+        if [ "$MODEL" = auto ]; then
+          while IFS='|' read -r m cls; do
+            [ -n "$m" ] && add_cfg "fn|$m|kind:$same" "$(model_label "$m") on ${where}: ${cls}"
+          done < <(moe_offers "$k")
+        fi
       done
     fi
   fi
@@ -1113,6 +1151,17 @@ else
   [ "${#CFG[@]}" -gt 1 ] && info "taking setup 1$([ "$AUTO" = 1 ] && echo " (--auto)")$([ "$YES" = 1 ] && echo " (--yes)"); --config N (or N,M or NxK) chooses others"
 fi
 
+# a Qwen4 setup from the menu (moe_offers): it runs alone, placed by kindi plan on the chosen card (as --model)
+FN_USE=""
+for part in ${SEL//,/ }; do
+  num=${part%%x*}
+  [[ "$num" =~ ^[0-9]+$ ]] && [ "$num" -ge 1 ] && [ "$num" -le "${#CFG[@]}" ] || continue
+  IFS='|' read -r b m c <<< "${CFG[$((num - 1))]}"
+  [ "$b" = fn ] || continue
+  [ "$part" = "$SEL" ] && [[ "$part" != *x* ]] || die "$(model_label "$m") runs as the only server: choose ${num} by itself"
+  MODEL=$m; FN_USE=${c#kind:}; FN_USE=${FN_USE%% *}
+  info "$(model_label "$m"): kindi plan places it on GPU ${FN_USE}"
+done
 # the servers: give each its cards, a container name and a port
 SV_B=(); SV_M=(); SV_C=(); SV_NAME=(); SV_PORT=(); USED="|"
 port_free() { ! { ss -ltnH 2>/dev/null | awk '{print $4}' | grep -E "[:.]$1\$" >/dev/null; }; }
@@ -1146,7 +1195,7 @@ if [ "$PLAN_MODE" = 1 ]; then
     kplan --check "$PLAN" || die "the plan ${PLAN_IN} does not fit the cards in this machine (see above; kindi plan makes a new one)"
     kplan --show "$PLAN" | sed 's/^/    /'
   else
-    if [ "${FN_AUTO:-0}" = 1 ]; then where=(--model "$MODEL"); else where=(--place "${PLACE[@]}"); fi
+    if [ "${FN_AUTO:-0}" = 1 ]; then where=(--model "$MODEL" ${FN_USE:+--use "$FN_USE"}); else where=(--place "${PLACE[@]}"); fi
     kplan "${where[@]}" --name "$NAME" --port-base "$PORT" --front-port "$ROUTE_PORT" --out "$PLAN.new" > "$PLAN.log" 2>&1 || { sed 's/^/    /' "$PLAN.log"; rm -f "$PLAN.log"; die "--place: see above"; }
     sed 's/^/    /' "$PLAN.log"; rm -f "$PLAN.log"
     mv "$PLAN.new" "$PLAN"
@@ -1177,7 +1226,7 @@ for s in p["servers"]:
 ' "$PLAN")
   [ "${#SV_B[@]}" -gt 0 ] || [ "$DSV_PLAN" = 1 ] || [ "${FN_PLAN:-0}" = 1 ] || die "the plan has no server"
   if [ "${#SV_B[@]}" = 0 ] && [ "${FN_PLAN:-0}" = 1 ] && [ "$DSV_PLAN" = 0 ]; then
-    step "Qwen3.8-Flash-Next (native install)" "The plan has only the Flash-Next server: tools/install_flashnext.sh installs it with the plan's cards."
+    step "$(model_label "${FN_MODEL:-flashnext}") (native install)" "The plan has only the $(model_label "${FN_MODEL:-flashnext}") server: tools/install_flashnext.sh installs it with the plan's cards."
     bash "$SRC/tools/install_flashnext.sh" --model "${FN_MODEL:-flashnext}" --plan "$PLAN" --dir "$DIR/${FN_MODEL:-flashnext}" $([ "$YES" = 1 ] && echo --yes) \
       $([ "$DRY" = 1 ] && echo --dry-run) $([ "${NO_MTP:-0}" = 1 ] && echo --no-mtp)
     exit $?
@@ -1738,10 +1787,10 @@ ${JSON}
 EOF
 
 if [ "$PLAN_MODE" = 1 ] && [ "${FN_PLAN:-0}" = 1 ]; then
-  step "Qwen3.8-Flash-Next (native install)" "The plan's Flash-Next server: tools/install_flashnext.sh with the plan's cards and port."
+  step "$(model_label "${FN_MODEL:-flashnext}") (native install)" "The plan's $(model_label "${FN_MODEL:-flashnext}") server: tools/install_flashnext.sh with the plan's cards and port."
   run bash "$SRC/tools/install_flashnext.sh" --model "${FN_MODEL:-flashnext}" --plan "$PLAN" --dir "$DIR/${FN_MODEL:-flashnext}" $([ "$YES" = 1 ] && echo --yes) \
     $([ "$DRY" = 1 ] && echo --dry-run) $([ "${NO_MTP:-0}" = 1 ] && echo --no-mtp) \
-    || warn "the Flash-Next install stopped (see above); the other servers run"
+    || warn "the $(model_label "${FN_MODEL:-flashnext}") install stopped (see above); the other servers run"
 fi
 if [ "$PLAN_MODE" = 1 ] && [ "$DSV_PLAN" = 1 ]; then
   step "DeepSeek V4.1 Flash (native install)" "The plan's DeepSeek server: tools/install_dsv41.sh with the plan's main card, expert cards and port."

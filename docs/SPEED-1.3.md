@@ -13,7 +13,7 @@ thinking off.
 
 | Engine | Read 2,048 | Read 8,192 | Write |
 |---|---:|---:|---:|
-| Kindi 1.3 (built-in drafting, the default) | **2,729** | **2,633** | **93.3** |
+| Kindi 1.3 (built-in drafting on, `KINDI_MTP_BUILTIN=1`) | **2,729** | **2,633** | **93.3** |
 | llama.cpp | 1,637 | 1,770 | 77.4 |
 
 With built-in drafting, the text was the same as without drafting in 8 of 8 chats. The highest card temperature was

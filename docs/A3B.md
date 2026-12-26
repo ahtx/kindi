@@ -152,7 +152,9 @@ bash install.sh --model qwen4
 
 The file: `ggml-org/Qwen4-35B-A3B-GGUF`, the Q4_K_M GGUF in 3 shards (32.9 GB in all). The installer checks each
 shard's sha256, runs `kindi verify`, and installs the service `kindi-qwen4.service` on `127.0.0.1:8105`. The model id
-is `qwen4-35b-a3b`. Use 48 GB of RAM or more: the n-gram table (12 GB) stays in host memory.
+is `qwen4-35b-a3b`. Use 48 GB of RAM or more: the n-gram table (12 GB) stays in host memory. On a machine with an
+NVIDIA card of 6 GB or more and 48 GB of RAM, the installer's list shows this model after the card's own models,
+with the setup that Kindi will use (see below).
 
 Kindi 1.0 uses higher-precision math for the experts. This applies to NVIDIA RTX 30-series and newer cards, AMD RDNA3
 and RDNA4 cards, Intel Arc and the CPU. We ran an agent test with 62 tasks on one RTX 3090. Tool-call errors fell from
@@ -187,7 +189,18 @@ bash install.sh --model qwen4tf
 The file: `wolledotai/Qwen4-35B-A3B-TableFree-GGUF`, `wolle-one-checkpoint-Q3_K_XL.gguf` at revision `eb9b58eb`. The
 installer checks its sha256, runs `kindi verify`, and installs the service `kindi-qwen4tf.service` on
 `127.0.0.1:8106`. The model id is `qwen4-35b-a3b-tablefree`. `kindi plan --model qwen4tf` shows the setup for your
-cards. The installer does not offer this model by default; give `--model qwen4tf`.
+cards. On a machine with an NVIDIA card of 4 GB or more (compute capability 5.0 or later) and 24 GB of RAM, the
+installer's list also shows this model after the card's own models. Each line names the setup that Kindi will use:
+
+- every expert on the card: the card holds the whole model (18 GB or more for this file, 23 GB for Qwen4-35B-A3B);
+- hot experts on the card, the others on the CPU: a Maxwell or Pascal card, such as a Quadro M4000 8 GB;
+- hot experts on the card, prompt experts streamed from page-locked RAM: an RTX 30-series or newer card, with RAM
+  for every expert plus about 16 GB;
+- hot experts on the card, prompt experts streamed through RAM stages: as above, with RAM for every expert in the
+  page cache but not for the page lock;
+- hot experts on the card, prompt experts on the CPU: less RAM than that. Prompt reads are slower.
+
+`--model qwen4tf` installs this model without the list.
 
 Requirements: one NVIDIA card with 4 GB or more, and 24 GB of RAM or more. There is no 12 GB table to keep in RAM, so
 it needs about half the RAM of Qwen4-35B-A3B. The dense layers take 1.7 GB of card memory; the experts that do not fit

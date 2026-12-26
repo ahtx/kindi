@@ -59,6 +59,57 @@ MODELS = {
 }
 # the recommended model of a card, the best first (install.sh's card_models order)
 AUTO_ORDER = ("27b", "lightning", "nemotron", "9b", "4b", "2b")
+
+# ---------------------------------------------------------------- the installer's menu: Qwen4 on one NVIDIA card
+# install.sh (moe_offers) lists Qwen4-35B-A3B and its TableFree file after a card's own models, with the class of
+# setup Kindi will run, before anything is downloaded; kindi plan (--model) places the one chosen. Until 1.3.0 the
+# menu never offered them on an NVIDIA card (a Quadro M4000 8 GB with 32 GB of RAM: no Qwen4 in the list).
+# experts_gb: the routed experts' bytes (the engine's log: TableFree 12.6 GB, Qwen4 Q4_K_M 18.1 GB); table_gb: what
+# else stays in RAM (Qwen4's n-gram table); all_mib: a card this large holds every expert (dense layers, experts and
+# a 16K context); ram_mb: MemTotal (MiB) below which the menu leaves the model out (MODELS ram_gb: a "24 GB" machine
+# shows about 23,400-23,900 MiB, a "48 GB" one about 47,000).
+MENU_MOE = {
+    "qwen4": dict(experts_gb=18.1, table_gb=12.0, all_mib=23000, ram_mb=47000),
+    "qwen4tf": dict(experts_gb=12.6, table_gb=0.0, all_mib=18000, ram_mb=23000),
+}
+MENU_ORDER = ("qwen4", "qwen4tf")
+MIB = 1048576
+
+
+def menu_mib(nbytes):
+    """bytes -> whole MiB, as install.sh's moe_offers holds memfit's figures"""
+    return int(nbytes // MIB)
+
+
+def menu_offer(model, vram_mib, sm, ram_mb, avail_mb=None):
+    """(offer, class): does install.sh list MODEL (qwen4 / qwen4tf) for one NVIDIA card of vram_mib MiB and compute
+    capability sm (52 = 5.2) on a machine of ram_mb MiB (MemTotal), avail_mb available (MemAvailable; default ram_mb),
+    and what class of setup will it run. The card rules are fits()'s (MODELS: one, kinds sm_50+); the class follows
+    the engine (qwen4exp_gpu.Model._auto_pin with memfit.plan_pin, swap not counted):
+      every expert on the card          the card holds them all (all_mib)
+      page-locked prompt stream         sm_80+, RAM for every expert page-locked (memfit.HEADROOM kept)
+      staged prompt stream              sm_80+, RAM for every expert in the page cache (memfit.STAGE_*)
+      prompt experts on the CPU         sm_80+ with less RAM, or a Maxwell/Pascal card (hot experts on the card)
+    install.sh's moe_offers is the same rule in bash (tests/test_install_menu_qwen4.py compares them)."""
+    from . import memfit
+    m, mm = MODELS[model], MENU_MOE[model]
+    if sm < 50:
+        return False, "needs a card with compute capability 5.0 or later"
+    if vram_mib < m["one"]:
+        return False, "needs %d MiB of card memory" % m["one"]
+    if ram_mb < mm["ram_mb"]:
+        return False, "needs %d GB of RAM" % m["ram_gb"]
+    if vram_mib >= mm["all_mib"]:
+        return True, "every expert on the card"
+    if sm < 80:
+        return True, "hot experts on the card, the others on the CPU"
+    avail = (ram_mb if avail_mb is None else avail_mb) - menu_mib(mm["table_gb"] * memfit.GB)
+    experts = menu_mib(mm["experts_gb"] * memfit.GB)
+    if avail >= experts + menu_mib(memfit.HEADROOM):
+        return True, "hot experts on the card, prompt experts streamed from page-locked RAM"
+    if avail >= max(experts + menu_mib(memfit.STAGE_KEEP), menu_mib(memfit.STAGE_FLOOR)):
+        return True, "hot experts on the card, prompt experts streamed through RAM stages"
+    return True, "hot experts on the card, prompt experts on the CPU (slower prompt reads)"
 MAIN_NEED_DSV = 11700          # MiB the DeepSeek main card keeps for itself (dense + DSpark + 64K context)
 HOT_RESERVE = 400              # MiB kept free on the main card next to its hot experts (KINDI_HOT_RESERVE_MB)
 HOT_RESERVE2 = 300             # on each expert card (KINDI_HOT_RESERVE2_MB)
