@@ -192,7 +192,8 @@ container toolkit on the NAS) or the AMD devices. What Kindi needs:
 - a folder for `/data` on a fast disk: the model file and its pack take from about 2 GB (2B) to about 24 GB (27B),
   and the first start writes the pack;
 - enough RAM, and a container memory limit that leaves room for long prompts (a user's server was restarted by its
-  container limit at 60K-token prompts);
+  container limit at 60K-token prompts; see
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-server-restarts-during-a-long-prompt-the-connection-closes));
 - the port published to your network, with an API key (above).
 
 Container managers on NAS systems usually offer the same settings as fields: the image (`kindi:1.3.2`, built on
