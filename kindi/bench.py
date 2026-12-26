@@ -55,6 +55,13 @@ def run(cfg, log=print):
     if man.get("backend") == "kindi_qwen4exp":
         from .qwen4exp_cli import bench
         return bench(cfg, man, log=log)
+    if man.get("backend") == "kindi_gemma4":            # Gemma 4 / Nemotron (#135: it fell into make_engine)
+        if cp is None:
+            log("kindi bench: the Gemma 4 backend runs only on an NVIDIA GPU (KINDI_DEVICE=cpu is set or CuPy is "
+                "missing)")
+            return 2
+        from .gemma4_run import bench
+        return bench(cfg, man, log=log, server_url=cfg.get("server_url"))
     mon = None
     if cfg.get("sample_vram") and cp is not None:      # PR #51: the peak of the whole run, every card this process sees
         from .vram import Monitor, visible_buses

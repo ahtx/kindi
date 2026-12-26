@@ -227,7 +227,12 @@ def cmd_fast_head(cfg, a):
 
 
 def cmd_verify(cfg, a):
+    up = _server_up(cfg)
+    if up:                               # #135: the same note as kindi bench
+        from .gemma4_run import SERVER_NOTE
+        log("note: " + SERVER_NOTE % up)
     _setup_gpu_env(cfg)
+    cfg = type(cfg)(cfg, server_url=up)
     from .verify import run
     rc = run(cfg, log=log)
     if rc in (0, 1):                     # PASS or FAIL (2: no reference): kept for kindi plan (the verify-once cache)
@@ -250,11 +255,11 @@ def _server_up(cfg):
 def cmd_bench(cfg, a):
     up = _server_up(cfg)
     if up:
-        log("note: a Kindi server answers at %s. It holds GPU memory, and kindi bench loads its own engine: on a card "
-            "that the server uses, stop the server first (docker stop NAME, or stop kindi serve), then start it after "
-            "the bench" % up)
+        from .gemma4_run import SERVER_NOTE
+        log("note: " + SERVER_NOTE % up)
     _setup_gpu_env(cfg)
-    cfg = type(cfg)(cfg, sample_vram=bool(getattr(a, "sample_vram", False)), vram_sample_s=getattr(a, "vram_sample_s", None))
+    cfg = type(cfg)(cfg, sample_vram=bool(getattr(a, "sample_vram", False)),
+                    vram_sample_s=getattr(a, "vram_sample_s", None), server_url=up)
     from .bench import run
     return run(cfg, log=log)
 

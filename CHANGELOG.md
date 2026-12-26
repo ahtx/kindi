@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.3 (2026-12-26)
+
+- Fixed: exact mode (`KINDI_FAST=0`) on the CPU engine now gives the same output as reading the prompt one token at a
+  time, bit for bit. Before, it read prompts with the faster approximate method, which can change the reply. Exact mode
+  now reads prompts one token at a time, so it reads long prompts more slowly on the CPU.
+- Fixed: on Windows, `kindi verify` of Bonsai 2B on the CPU engine failed. On Windows and macOS the CPU engine now
+  reads prompts with the more precise 16-bit method by default; `KINDI_CPU_PREFILL_I8=1` selects the 8-bit method.
+- Fixed: `kindi bench` stopped with an error on Gemma 4 and Nemotron models (issue #135). It now measures their prompt
+  reading and generation speed.
+- Fixed: `kindi verify` on Gemma 4 and Nemotron stopped with a bare memory error when the card was busy, for example
+  while your own Kindi server was running (issue #135). It now says how much memory is free on the card, and
+  `kindi verify` and `kindi bench` tell you to stop a running Kindi server first.
+
 ## 1.3.2 (2026-12-26)
 
 - New: `kindi check`, `kindi logs`, `kindi reset` and `kindi uninstall`; one log folder for every Kindi program.

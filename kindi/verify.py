@@ -44,23 +44,24 @@ def reference_for(pack):
 GEMMA4_MIN_PREFIX = 12      # Gemma 4: every prompt must agree with llama.cpp on at least this many first tokens
 
 
+def gemma4_reference(man):
+    """the path of the llama.cpp reference shipped for this Gemma 4 / Nemotron model"""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference-%s.json" % man.get("model_id", ""))
+
+
 def run_gemma4(cfg, man, log=print):
     """Nemotron / Gemma 4: Kindi quantizes activations to int8 and sums in its own order, so it is not token-exact
     with llama.cpp. Each prompt must agree with llama.cpp's greedy output on its first GEMMA4_MIN_PREFIX tokens."""
     import cupy as cp
-    here = os.path.dirname(os.path.abspath(__file__))
-    rp = os.path.join(here, "reference-%s.json" % man.get("model_id", ""))
+    rp = gemma4_reference(man)
     if not os.path.exists(rp):
         log("no llama.cpp reference for this model in this version of Kindi")
         return 2
     ref = json.load(open(rp))
-    man = dict(man, pack_path=cfg["pack"])
-    from .server import _two_cards
-    if _two_cards():
-        from .gemma4_tp import TPEngine as E
-    else:
-        from .gemma4 import Engine as E
-    eng = E(man, ctx=2048, log=log)
+    from .gemma4_run import open_engine
+    eng = open_engine(man, cfg["pack"], 2048, "verify", log=log, server_url=cfg.get("server_url"))
+    if eng is None:                      # #135: a plain message (free/total MiB, the server hint), not a MemoryError
+        return 2
     ok_all, tok, dt = True, 0, 0.0
     for i, r in enumerate(ref["prompts"]):
         ids, want = r["ids"], r["expected"]

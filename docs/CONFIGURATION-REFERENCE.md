@@ -191,7 +191,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_ARC_SPL` | `256` | `kindi/arc/qwen35.py:35` |
 | `KINDI_ARC_TGEMV` | `2` | `kindi/arc/bonsai.py:22` |
 | `KINDI_ARC_TP` | `256` | `kindi/arc/qwen35.py:47` (+1 more) |
-| `KINDI_ARM_LOOKUP` | (unset) | `kindi/cpu.py:957` |
+| `KINDI_ARM_LOOKUP` | (unset) | `kindi/cpu.py:975` |
 | `KINDI_ATT_TC` | `0` | `kindi/chunk.py:498` (+1 more) |
 | `KINDI_ATT_WIDE` | (unset) | `kindi/dsv41_gpu_fwd.cuh:1372` |
 | `KINDI_ATT_X_MIN` | (unset) | `kindi/dsv41_gpu_fwd.cuh:851` |
@@ -225,15 +225,15 @@ variables, and are therefore not listed twice here.
 | `KINDI_CONTAINER_PATH` | (unset) | `kindi/container.py:337` (+1 more) |
 | `KINDI_CPUX_FASTFMA` | `0` | `kindi/moe_cpu.py:43` (+1 more) |
 | `KINDI_CPUX_ISA` | (empty) | `kindi/cpu_isa.py:59` |
-| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:240` (+12 more) |
-| `KINDI_CPU_COMPACT` | `auto` | `kindi/cpu.py:663` |
-| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:425` (+2 more) |
+| `KINDI_CPU_CACHE` | (unset) | `kindi/cpu.py:242` (+12 more) |
+| `KINDI_CPU_COMPACT` | `auto` | `kindi/cpu.py:681` |
+| `KINDI_CPU_ISA` | `auto` | `kindi/cpu.py:443` (+2 more) |
 | `KINDI_CPU_KERNEL` | (unset) | `kindi/kcpu.c:1016` |
 | `KINDI_CPU_LUT8` | (unset) | `kindi/kcpu.c:1056` |
 | `KINDI_CPU_LUT8_G` | (unset) | `kindi/kcpu.c:1067` |
-| `KINDI_CPU_PREFILL` | `1` | `kindi/cpu.py:1014` |
+| `KINDI_CPU_PREFILL` | `1` | `kindi/cpu.py:1032` |
 | `KINDI_CPU_PREFILL_ATTN` | (unset) | `kindi/kcpu.c:2272` |
-| `KINDI_CPU_PREFILL_BATCH` | `256` | `kindi/cpu.py:1008` |
+| `KINDI_CPU_PREFILL_BATCH` | `256` | `kindi/cpu.py:1026` |
 | `KINDI_CPU_PREFILL_I8` | (unset) | `kindi/kcpu.c:2271` |
 | `KINDI_CPU_PREFILL_KERNEL` | (unset) | `kindi/kcpu.c:2273` |
 | `KINDI_CPU_QUOTA` | `1` | `kindi/cores.py:309` |
@@ -341,7 +341,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_EXPERT_LEARN` | (empty) | `kindi/qwen4exp_gpu.py:1412` (+1 more) |
 | `KINDI_EXPERT_LEARN_S` | `120` | `kindi/expert_tier.py:139` |
 | `KINDI_EXPERT_RAM_GB` | (unset) | `kindi/qwen4exp_gpu.py:1434` (+1 more) |
-| `KINDI_FAST` | `1` or `0` | `kindi/kvq.py:57` (+21 more) |
+| `KINDI_FAST` | `1` or `0` | `kindi/cpu.py:1039` (+22 more) |
 | `KINDI_FASTTOK` | `1` | `kindi/fasttok.py:55` |
 | `KINDI_FASTTOK_CFLAGS` | (empty) | `kindi/fasttok.py:105` |
 | `KINDI_FASTTOK_DEBUG` | (unset) | `kindi/fasttok.py:46` |
@@ -437,7 +437,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_HOT_MAX` | (unset) | `kindi/dsv41_cpu.c:1445` |
 | `KINDI_HOT_RESERVE2_MB` | (unset) | `kindi/dsv41_cpu.c:1465` (+1 more) |
 | `KINDI_HOT_RESERVE_MB` | (unset) | `kindi/dsv41_cpu.c:1444` (+1 more) |
-| `KINDI_HUGEPAGES` | (empty) | `kindi/cpu.py:589` |
+| `KINDI_HUGEPAGES` | (empty) | `kindi/cpu.py:607` |
 | `KINDI_IMAGES` | (empty) | `kindi/server.py:716` (+2 more) |
 | `KINDI_IMAGE_CACHE_MB` | `256` | `kindi/vision/cache.py:33` |
 | `KINDI_IMAGE_MAX_COUNT` | `8` | `kindi/vision/parts.py:30` |
@@ -580,8 +580,8 @@ variables, and are therefore not listed twice here.
 | `KINDI_LT_TC` | `1` | `kindi/lightning.py:128` |
 | `KINDI_MA_POLICY` | (unset) | `kindi/moeaccel.c:43` |
 | `KINDI_MEM_RESERVE_MB` | `96` or `256` or `32` | `kindi/engine.py:319` (+4 more) |
-| `KINDI_MLOCK` | (unset) | `kindi/cpu.py:631` |
-| `KINDI_MMPROJ` | (unset) | `kindi/__main__.py:294` (+2 more) |
+| `KINDI_MLOCK` | (unset) | `kindi/cpu.py:649` |
+| `KINDI_MMPROJ` | (unset) | `kindi/__main__.py:299` (+2 more) |
 | `KINDI_MODEL` | (empty) | `kindi/container.py:360` |
 | `KINDI_MOE_COPY` | `0` | `kindi/dsv41.py:460` |
 | `KINDI_MOE_CPUS0` | (unset) | `kindi/dsv41.py:131` (+3 more) |
@@ -657,7 +657,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_NEW_PYTHON` | `/opt/kindi-cu12/bin/python` | `kindi/container.py:246` |
 | `KINDI_NO_I8MM` | (unset) | `kindi/inkling2.py:138` |
 | `KINDI_NO_PAIR` | `0` | `kindi/place.py:293` |
-| `KINDI_NO_VISION` | `0` | `kindi/__main__.py:296` (+1 more) |
+| `KINDI_NO_VISION` | `0` | `kindi/__main__.py:301` (+1 more) |
 | `KINDI_NPU` | `auto` | `kindi/npu.py:26` |
 | `KINDI_NPU_ATTN` | `1` | `kindi/npu.py:112` |
 | `KINDI_NPU_LIB` | (empty) | `kindi/npu.py:83` |
@@ -670,7 +670,7 @@ variables, and are therefore not listed twice here.
 | `KINDI_PARK_SHARE` | `1` | `kindi/cache.py:1015` |
 | `KINDI_PF_ATTN` | `auto` | `kindi/qwen35moe_gpu.py:364` |
 | `KINDI_PF_BIAS_TC` | `1` | `kindi/pf_core.py:22` |
-| `KINDI_PF_CHUNK` | `512` | `kindi/cpu.py:934` |
+| `KINDI_PF_CHUNK` | `512` | `kindi/cpu.py:952` |
 | `KINDI_PF_DB` | `1` | `kindi/pf_core.py:19` |
 | `KINDI_PF_GDN` | (unset) | `kindi/kcpu.c:2587` |
 | `KINDI_PF_HIP_BK` | `64,32,16` | `kindi/pf_core.py:31` |

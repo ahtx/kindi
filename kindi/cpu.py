@@ -168,7 +168,9 @@ def _build_cmd(src, so, win=None, native_fma=None, isa=None):
                                   "-shared", "-o", so, src]
     root = _llvm_root(cc)
     if root:
-        cmd += ["-L", os.path.join(root, "lib"), "-llibomp"]
+        # this LLVM's libomp.lib by its path: -llibomp found MSVC's older libomp.lib first on the LIB path (no
+        # __kmpc_dispatch_deinit, which LLVM 19+ emits)
+        cmd += ["-L", os.path.join(root, "lib"), os.path.join(root, "lib", "libomp.lib")]
     # The static libcmt expf contains FMA instructions even with -mno-fma; use the dynamic
     # UCRT when the selected tier does not use FMA, so a no-FMA AVX2 build and an AVX-only
     # (Sandy Bridge) build cannot fault in the math runtime while FMA builds keep the
@@ -243,7 +245,23 @@ def _so_path(cache=None, isa=None):
     return os.path.join(cache, "libkcpu-%s.%s" % (_cache_key(isa), ext))
 
 
+def prefill_i8_mode(env=None, gcc_build=None):
+    """KINDI_CPU_PREFILL_I8 for kcpu.c's batched prompt read (fast mode), set before the library loads (a DLL with its
+    own static C runtime reads its copy of the environment at load time). The int8 path is approximate (logits within
+    0.084 of the token path; int16 within 0.0015). A build that is not gcc (Windows and macOS: clang) defaults to int16:
+    Bonsai 2B's verify passed with int8 only by where gcc's FMA contraction rounds (clang, and gcc with
+    -ffp-contract=off, fail its prompt 1). KINDI_CPU_PREFILL_I8=1 still asks for int8 there. Exact mode does not use
+    the batched read at all (Engine.feed_batch). Returns the value now in env (None: unset, kcpu.c's default int8)."""
+    env = os.environ if env is None else env
+    if gcc_build is None:
+        gcc_build = os.name != "nt" and sys.platform != "darwin"
+    if not gcc_build:
+        env.setdefault("KINDI_CPU_PREFILL_I8", "0")
+    return env.get("KINDI_CPU_PREFILL_I8")
+
+
 def _lib():
+    prefill_i8_mode()
     src = os.path.join(HERE, "kcpu.c")
     cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
     os.makedirs(cache, exist_ok=True)
@@ -1017,6 +1035,13 @@ class Engine(object):
             return
         if hasattr(self.lib, "kc_gemm"):               # AArch64 builds: the layer loop with the NPU / NEON GEMM
             self.prefill(toks, pos, head=False)
+            return
+        if os.environ.get("KINDI_FAST", "1") == "0":
+            # exact mode: token by token. kc_prefill_b quantizes its inputs its own way (int8, or int16 with
+            # KINDI_CPU_PREFILL_I8=0), so its logits differ from the token path's in the low bits; exact mode promises
+            # the same output as the token path, bit for bit
+            for i, t in enumerate(toks):
+                self.feed(t, pos + i)
             return
         for i in range(0, len(toks), 256):             # elsewhere: kc_prefill_b (the batched AVX2 / scalar path)
             c = toks[i:i + 256]
