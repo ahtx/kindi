@@ -80,14 +80,21 @@ class LaunchTest(unittest.TestCase):
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)               # Claude Code takes it from the environment
 
     def test_child_env_sets_the_session_and_drops_the_anthropic_key(self):
+        switches = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
         base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x"}
+        base.update((k, "1") for k in switches)
         env = launch.claude_env(self.server, 8192, base_env=base)
         self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8093")
         self.assertEqual(env["ANTHROPIC_MODEL"], "bonsai2-27b")
         self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "8192")
         self.assertNotIn("ANTHROPIC_API_KEY", env)                  # must not go to Kindi
+        for k in switches:
+            self.assertNotIn(k, env)                                # would make Claude Code ignore ANTHROPIC_BASE_URL
+        self.assertEqual(set(env), set(MODEL_VARS) | {
+            "PATH", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"})
         self.assertEqual(base["ANTHROPIC_API_KEY"], "sk-ant-x")     # the parent environment is not changed
-        self.assertEqual(base, {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x"})
+        self.assertEqual(base, dict({"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x"}, **dict.fromkeys(switches, "1")))
 
     def test_child_env_with_server_key(self):
         self.server.needs_key = True

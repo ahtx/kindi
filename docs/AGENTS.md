@@ -110,6 +110,8 @@ for Kindi's prompt cache:
 - `ANTHROPIC_API_KEY` is removed from the environment of the process, so no Anthropic key goes to Kindi (if
   `~/.claude/settings.json` sets one in its `env` block, the command prints a note). A server key comes from
   `ANTHROPIC_AUTH_TOKEN` (or `--key-env`), as with `kindi connect`
+- `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY` are removed from the environment
+  of the process: any of them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
   (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and

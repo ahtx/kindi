@@ -50,6 +50,8 @@ LAUNCH_AGENTS = ("claude",)
 CLAUDE_ARGS = ("--exclude-dynamic-system-prompt-sections",)
 LEAN_ARGS = ("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
 SESSION_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+# Provider switches that make Claude Code ignore ANTHROPIC_BASE_URL (and so bypass Kindi): not passed to the child.
+CLAUDE_PROVIDER_SWITCHES = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 
 
 def claude_settings_env(server, out_limit):
@@ -78,6 +80,8 @@ def claude_env(server, out_limit, base_env=None, key_env=K.KEY_ENV):
                                  "api_key before running kindi launch" % key_env)
         env["ANTHROPIC_AUTH_TOKEN"] = token
     env.pop("ANTHROPIC_API_KEY", None)
+    for k in CLAUDE_PROVIDER_SWITCHES:
+        env.pop(k, None)
     return env
 
 
