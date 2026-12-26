@@ -232,11 +232,11 @@ a server elsewhere; the default is `127.0.0.1:8093`).
   symlinking `bin/kindi` into `~/.local/bin/kindi`, or setting `KINDI_SRC` to the source folder. For a Windows-side
   agent, copy or clone the source to Windows and run `bin\kindi.cmd` from there; for an agent in another WSL distro,
   copy or extract the source into that distro (for example `/home/<user>/kindi-src`) and link `bin/kindi` into
-  `~/.local/bin` (make sure `~/.local/bin` comes before `/mnt/c/...` on `PATH`).
-- **WSL line endings and wrapper paths.** A Windows checkout opened through `/mnt/c` has CRLF line endings, so
+  `~/.local/bin` (make sure `~/.local/bin` comes before the Windows drive paths in WSL on `PATH`).
+- **WSL line endings and wrapper paths.** A Windows checkout opened from WSL has CRLF line endings, so
   `bin/kindi` cannot run from there; use a Linux checkout/clone (or `git archive`), or run `python3 -m kindi` from
-  `/mnt/c` (Python accepts CRLF). Do not run the Windows Git Bash wrapper (`~/.local/bin/kindi` calling `/c/...`) in
-  WSL: `/c` is a Git Bash path, not a WSL path.
+  the Windows drive in WSL (Python accepts CRLF). Do not run the Windows Git Bash wrapper (`~/.local/bin/kindi`
+  calling `/c/...`) in WSL: `/c` is a Git Bash path, not a WSL path.
 - **Node for npm Copilot installs.** On every OS the npm `copilot` entry is a Node script, so `node` must be on
   `PATH`; the install-script and Homebrew builds are native binaries.
 
