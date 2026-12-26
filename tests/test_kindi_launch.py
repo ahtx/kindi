@@ -84,7 +84,14 @@ class LaunchTest(unittest.TestCase):
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)               # Claude Code takes it from the environment
 
     def test_child_env_sets_the_session_and_drops_the_anthropic_key(self):
-        switches = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+        switches = launch.CLAUDE_PROVIDER_SWITCHES
+        self.assertIn("CLAUDE_CODE_USE_BEDROCK", switches)
+        self.assertIn("CLAUDE_CODE_USE_VERTEX", switches)
+        self.assertIn("CLAUDE_CODE_USE_FOUNDRY", switches)
+        self.assertIn("CLAUDE_CODE_USE_ANTHROPIC_AWS", switches)
+        self.assertIn("CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", switches)
+        self.assertIn("CLAUDE_CODE_USE_GATEWAY", switches)
+        self.assertIn("CLAUDE_CODE_USE_MANTLE", switches)
         base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-x"}
         base.update((k, "1") for k in switches)
         env = launch.claude_env(self.server, 8192, base_env=base)
@@ -125,12 +132,13 @@ class LaunchTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows environment names are case-insensitive")
     def test_child_env_drops_windows_case_variant_keys(self):
         base = {"PATH": "/usr/bin", "Anthropic_Api_Key": "sk-ant-x", "Anthropic_Auth_Token": "personal",
-                "Claude_Code_Use_Bedrock": "1", "claude_code_use_vertex": "1"}
+                "Claude_Code_Use_Bedrock": "1", "claude_code_use_vertex": "1",
+                "Claude_Code_Use_Anthropic_Aws": "1", "claude_code_use_gateway": "1"}
         env = launch.claude_env(self.server, 8192, base_env=base)
         self.assertEqual(env.get("ANTHROPIC_AUTH_TOKEN"), "kindi")      # placeholder only
         self.assertNotIn("personal", env.values())
         self.assertNotIn("sk-ant-x", env.values())
-        self.assertFalse(any(k.upper() in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX") for k in env))
+        self.assertFalse(any(k.upper() in launch.CLAUDE_PROVIDER_SWITCHES for k in env))
         self.assertEqual(base["Anthropic_Api_Key"], "sk-ant-x")         # parent not changed
 
     # ------------------------------------------------------------------ launch
@@ -179,9 +187,10 @@ class LaunchTest(unittest.TestCase):
 
     def test_launch_does_not_touch_the_agents_settings_file(self):
         path = os.path.join(self.tmp, "settings.json")
-        original = json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://elsewhere:1", "ANTHROPIC_API_KEY": "sk-ant-x",
-                                       "ANTHROPIC_AUTH_TOKEN": "personal-token",
-                                       "CLAUDE_CODE_USE_BEDROCK": "1"},
+        switches = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+                    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_MANTLE")
+        original = json.dumps({"env": dict({"ANTHROPIC_BASE_URL": "http://elsewhere:1", "ANTHROPIC_API_KEY": "sk-ant-x"},
+                                           **dict.fromkeys(switches, "1")),
                                "apiKeyHelper": "echo k"})
         with open(path, "w", encoding="utf-8") as f:
             f.write(original)
@@ -193,10 +202,53 @@ class LaunchTest(unittest.TestCase):
             self.assertEqual(f.read(), original)                    # unchanged
         self.assertIn("also sets env.ANTHROPIC_BASE_URL", out.getvalue())
         self.assertIn("sets env.ANTHROPIC_API_KEY", out.getvalue())
-        self.assertIn("sets env.ANTHROPIC_AUTH_TOKEN", out.getvalue())
-        self.assertIn("sets env.CLAUDE_CODE_USE_BEDROCK", out.getvalue())
-        self.assertNotIn("personal-token", out.getvalue())         # names, never values
+        for k in switches:
+            self.assertIn("sets env.%s" % k, out.getvalue())
         self.assertIn("apiKeyHelper", out.getvalue())
+
+    def write_settings(self, env):
+        path = os.path.join(self.tmp, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"env": env}, f)
+        return path
+
+    def test_launch_allows_settings_placeholder_token(self):
+        self.write_settings({"ANTHROPIC_AUTH_TOKEN": "kindi"})
+        r = FakeRunner()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", out.getvalue())   # the placeholder is the intended value: no note
+
+    def test_launch_refuses_settings_auth_token(self):
+        path = self.write_settings({"ANTHROPIC_AUTH_TOKEN": "personal-token"})
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("claude", self.server, 8192, exe="claude", runner=r, has_flag=lambda f: True)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN", str(cm.exception))
+        self.assertIn(path, str(cm.exception))
+        self.assertNotIn("personal-token", str(cm.exception))      # never print the token
+        self.assertEqual(r.calls, [])                              # nothing started
+
+    def test_launch_keyed_settings_token_must_match(self):
+        self.server.needs_key = True
+        self.write_settings({"ANTHROPIC_AUTH_TOKEN": "personal-token"})
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(K.ConnectError) as cm:
+                launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                              base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+        self.assertIn("KINDI_API_KEY", str(cm.exception))
+        self.assertNotIn("personal-token", str(cm.exception))
+        self.assertEqual(r.calls, [])
+        self.write_settings({"ANTHROPIC_AUTH_TOKEN": "kindi-key"})
+        r = FakeRunner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = launch.launch("claude", self.server, 8192, exe="claude", runner=r,
+                               base_env={"KINDI_API_KEY": "kindi-key"}, has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
 
     def test_launch_dry_run_starts_nothing(self):
         def boom(cmd, env=None):
@@ -256,17 +308,69 @@ class LaunchTest(unittest.TestCase):
             return old
 
         with mock.patch.object(launch.subprocess, "Popen", side_effect=popen) as popen_mock, \
+                mock.patch.object(launch.signal, "getsignal", return_value=old), \
                 mock.patch.object(launch.signal, "signal", side_effect=fake_signal):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
         self.assertEqual(rc, 7)
         self.assertEqual(len(popen_mock.call_args_list), 1)
-        self.assertEqual(events, ["popen", (signal.SIGINT, signal.SIG_IGN), (signal.SIGINT, old)])
+        self.assertEqual(events[1], "popen")
+        self.assertEqual(events[0][0], signal.SIGINT)
+        self.assertTrue(callable(events[0][1]))                   # caught handler during spawn: child resets to default
+        self.assertEqual(events[2], (signal.SIGINT, signal.SIG_IGN))
+        self.assertEqual(events[3], (signal.SIGINT, old))
+
+    def test_launch_agent_restores_sigint_when_wait_raises(self):
+        old = object()
+        events = []
+
+        def fail_wait():
+            raise RuntimeError("wait failed")
+
+        def popen(*a, **k):
+            events.append("popen")
+            return types.SimpleNamespace(wait=fail_wait)
+
+        def fake_signal(sig, handler):
+            events.append((sig, handler))
+            return old
+
+        with mock.patch.object(launch.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(launch.signal, "getsignal", return_value=old), \
+                mock.patch.object(launch.signal, "signal", side_effect=fake_signal):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
+        self.assertEqual(events[-1], (signal.SIGINT, old))       # restored even when wait() raises
+
+    def test_launch_agent_does_not_pass_an_ignored_sigint_to_the_child(self):
+        events = []
+        child = types.SimpleNamespace(wait=lambda: 0)
+
+        def popen(*a, **k):
+            events.append("popen")
+            return child
+
+        def fake_signal(sig, handler):
+            events.append((sig, handler))
+            return signal.SIG_IGN
+
+        with mock.patch.object(launch.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(launch.signal, "getsignal", return_value=signal.SIG_IGN), \
+                mock.patch.object(launch.signal, "signal", side_effect=fake_signal):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[1], "popen")
+        self.assertTrue(callable(events[0][1]))                  # not SIG_IGN: a caught handler resets on exec
+        self.assertEqual(events[-1], (signal.SIGINT, signal.SIG_IGN))
 
     def test_launch_agent_converts_a_signal_exit_code(self):
+        old = object()
         child = types.SimpleNamespace(wait=lambda: -9)
         with mock.patch.object(launch.subprocess, "Popen", return_value=child), \
-                mock.patch.object(launch.signal, "signal", return_value=None):
+                mock.patch.object(launch.signal, "getsignal", return_value=old), \
+                mock.patch.object(launch.signal, "signal", return_value=old):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = launch.launch("claude", self.server, 8192, exe="claude", has_flag=lambda f: True)
         self.assertEqual(rc, 137)                                 # 128 + SIGKILL, not a negative sys.exit status

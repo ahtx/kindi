@@ -52,7 +52,11 @@ CLAUDE_ARGS = ("--exclude-dynamic-system-prompt-sections",)
 LEAN_ARGS = ("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
 SESSION_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
 # Provider switches that make Claude Code ignore ANTHROPIC_BASE_URL (and so bypass Kindi): not passed to the child.
-CLAUDE_PROVIDER_SWITCHES = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+CLAUDE_PROVIDER_SWITCHES = (
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_GATEWAY_AUTH", "CLAUDE_CODE_USE_MANTLE",
+)
 
 
 def claude_settings_env(server, out_limit):
@@ -118,29 +122,46 @@ def supports_flag(exe, flag):
     return flag in (r.stdout or "")
 
 
-def user_settings_notes(agent, env):
-    """notes when the agent's own settings file sets keys of this launch too, or sends a key to Kindi"""
+def _agent_settings(agent):
+    """(env block, path, document) of the agent's user settings file; the document is None when missing or invalid"""
     path = agent.paths()[0]
     try:
         cfg, _ = K.load_json(K.read_text(path)[0], path)
     except Exception:
-        return []
-    notes = []
+        return {}, path, None
     ue = cfg.get("env") if isinstance(cfg, dict) else None
-    if isinstance(ue, dict):
-        for k in sorted(set(ue) & set(env)):
-            if str(ue[k]) != str(env[k]):
-                notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
-        if ue.get("ANTHROPIC_API_KEY"):
-            notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not "
-                         "want that)" % path)
-        if ue.get("ANTHROPIC_AUTH_TOKEN"):
-            notes.append("%s sets env.ANTHROPIC_AUTH_TOKEN; Claude Code sends it to Kindi too (remove it if you do not "
-                         "want that)" % path)
-        for k in CLAUDE_PROVIDER_SWITCHES:
-            if ue.get(k):
-                notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
-                             "Kindi)" % (path, k))
+    return (ue if isinstance(ue, dict) else {}), path, cfg
+
+
+def settings_token_conflict(agent, expected_token, key_env=K.KEY_ENV):
+    """an error when the user settings file sets ANTHROPIC_AUTH_TOKEN to a value Claude Code would send to Kindi
+    instead of the launch's placeholder or server key (Claude Code prefers the user settings over --settings/env)"""
+    ue, path, _ = _agent_settings(agent)
+    token = ue.get("ANTHROPIC_AUTH_TOKEN")
+    if not token or (expected_token is not None and str(token) == str(expected_token)):
+        return None
+    if expected_token == "kindi":
+        return ("%s sets env.ANTHROPIC_AUTH_TOKEN, which Claude Code prefers over the launch's placeholder and would "
+                "send it to Kindi; remove it (or set it to \"kindi\") before running kindi launch" % path)
+    return ("%s sets env.ANTHROPIC_AUTH_TOKEN, which Claude Code prefers over %s and would send it to Kindi instead; "
+            "remove it (or set it to the server's api_key) before running kindi launch" % (path, key_env))
+
+
+def user_settings_notes(agent, env):
+    """notes when the agent's own settings file sets keys of this launch too, sends a key to Kindi, or switches to
+    another provider"""
+    ue, path, cfg = _agent_settings(agent)
+    notes = []
+    for k in sorted(set(ue) & set(env)):
+        if str(ue[k]) != str(env[k]):
+            notes.append("%s also sets env.%s (the launch passes its own value with --settings)" % (path, k))
+    if ue.get("ANTHROPIC_API_KEY"):
+        notes.append("%s sets env.ANTHROPIC_API_KEY; Claude Code sends it to Kindi too (remove it if you do not want "
+                     "that)" % path)
+    for k in CLAUDE_PROVIDER_SWITCHES:
+        if ue.get(k):
+            notes.append("%s sets env.%s; Claude Code uses that provider instead of Kindi (remove it if you want "
+                         "Kindi)" % (path, k))
     if isinstance(cfg, dict) and cfg.get("apiKeyHelper"):
         notes.append("%s sets apiKeyHelper; Claude Code sends its value to Kindi too" % path)
     return notes
@@ -148,14 +169,22 @@ def user_settings_notes(agent, env):
 
 def launch_agent(cmd, env):
     """start the agent and wait for it; while it runs Ctrl+C (SIGINT) belongs to the agent, not to this launcher"""
+    old = signal.getsignal(signal.SIGINT)
+    # A caught handler during startup absorbs Ctrl+C in the parent; the child resets a caught handler to the default
+    # on exec (SIG_IGN would be inherited), and after spawn SIGINT is ignored while the parent waits.
+    signal.signal(signal.SIGINT, lambda sig, frame: None)
     try:
         child = subprocess.Popen(cmd, env=env)
     except OSError as e:
+        signal.signal(signal.SIGINT, old)
         raise K.ConnectError("could not start %s: %s" % (cmd[0], e))
-    old = signal.signal(signal.SIGINT, signal.SIG_IGN)   # set after the child starts: an ignored signal is inherited
+    except BaseException:
+        signal.signal(signal.SIGINT, old)
+        raise
+    signal.signal(signal.SIGINT, signal.SIG_IGN)   # set after the child starts: an ignored signal is inherited
     try:
         rc = child.wait()
-        return 128 - rc if rc < 0 else rc                # POSIX: killed by signal N -> exit status 128 + N
+        return 128 - rc if rc < 0 else rc          # POSIX: killed by signal N -> exit status 128 + N
     finally:
         signal.signal(signal.SIGINT, old)
 
@@ -175,6 +204,9 @@ def launch(agent_id, server, out_limit, key_env=K.KEY_ENV, agent_args=(), exe=No
         raise K.ConnectError("claude (Claude Code) is not on PATH: install Claude Code first")
     env = claude_env(server, out_limit, base_env, key_env, require_key=not dry_run)
     settings = {"env": claude_settings_env(server, out_limit)}
+    conflict = settings_token_conflict(agent, env.get("ANTHROPIC_AUTH_TOKEN"), key_env)
+    if conflict:
+        raise K.ConnectError(conflict)
     if has_flag is None:
         # a dry run starts nothing, not even `claude --help`: the flag is shown as if this Claude Code has it
         has_flag = (lambda flag: True) if dry_run else (lambda flag: supports_flag(exe, flag))   # noqa: E731

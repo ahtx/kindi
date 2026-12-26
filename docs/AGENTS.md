@@ -116,15 +116,20 @@ for Kindi's prompt cache:
   `KINDI_API_KEY` (or `--key-env`) into `ANTHROPIC_AUTH_TOKEN` for the process; pass `--key-env
   ANTHROPIC_AUTH_TOKEN` to use that variable instead. An inherited `ANTHROPIC_AUTH_TOKEN` is never used or passed on
   unless it is named with `--key-env`
-- `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY` are removed from the environment
-  of the process: any of them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
+- the provider switches `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`,
+  `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, `CLAUDE_CODE_USE_GATEWAY`,
+  `CLAUDE_CODE_USE_GATEWAY_AUTH` and `CLAUDE_CODE_USE_MANTLE` are removed from the environment of the process: any of
+  them makes Claude Code use that provider and ignore `ANTHROPIC_BASE_URL` (Kindi)
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect`; arguments after `--` go to Claude Code
   (`--continue`, `--resume`, `-p ...`); `--dry-run` prints the settings and the command without starting Claude Code
 - an older Claude Code without `--exclude-dynamic-system-prompt-sections` still starts: the option is left out and
-  the command prints a note. If `~/.claude/settings.json` sets the same `env` keys, an `env.ANTHROPIC_API_KEY` or
-  `env.ANTHROPIC_AUTH_TOKEN`, a `CLAUDE_CODE_USE_*` provider switch, or an `apiKeyHelper`, the command prints a note;
-  it never edits the file. Only `claude` is supported; the other agents take their settings from files, so use
-  `kindi connect` for them.
+  the command prints a note. Claude Code prefers values in `~/.claude/settings.json` over `--settings` and the
+  environment: if its `env` block sets `ANTHROPIC_AUTH_TOKEN` to a different value than this launch uses (the
+  placeholder `kindi` for a keyless server, which `kindi connect claude` writes, or `KINDI_API_KEY`/`--key-env` for a
+  server with a key), the command stops with an error instead of sending that token to Kindi. Other differing
+  settings keys, an `env.ANTHROPIC_API_KEY`, a provider switch or an `apiKeyHelper` produce a note; the file is never
+  edited. Only `claude` is supported; the other agents take their settings from files, so use `kindi connect` for
+  them.
 
 ## What to set in any client
 
