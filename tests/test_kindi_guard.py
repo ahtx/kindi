@@ -154,6 +154,7 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertIn("function Stop-Guard", text)
         self.assertIn("'^python3[[:space:]]+' + [regex]::Escape($lp) + '$'", text)
+        self.assertNotIn("The bracket keeps pkill -f", text)   # the anchored pattern does not need a bracket
         self.assertIn("if ($one -ne $d -and @(Get-GuardProcs $one).Count -eq 0) { continue }", text)  # no boot of a guardless old distro
         self.assertIn("function Wait-GuardGone", text)
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
