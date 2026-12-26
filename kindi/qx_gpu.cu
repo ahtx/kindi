@@ -1264,7 +1264,7 @@ extern "C" __global__ void k_dense_tcm(const long long* desc, int nm, const floa
 /* dense8_body for T <= 8 tokens at once (X [T][cols], Y [T][ldy]): each token's row result goes through exactly
    the operations of dense8_body, in the same order, so it has the same bits as a one-token launch; the weights are
    read once for the T tokens (the multi-token verify window of the drafter) */
-#define DT_MAX 5
+#define DT_MAX 5                                    /* k_dense8T / k_dense8mT: T <= 5 (the host sends 6-8 to the T2 kernels) */
 static __device__ __forceinline__ void dense8_bodyT_any(int ty, const uint8_t* W, int rows, int cols, long long rb,
                                                     const float* X, float* Y, int ldy, int T, int split, int bid) {
     __shared__ float part_[DT_MAX][8];
@@ -1660,8 +1660,8 @@ static __device__ __forceinline__ void dense8_bodyT2(int ty, const uint8_t* W, i
         case T_Q8_0: dense8_bodyT2_any<TT, XG_RW>(T_Q8_0, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
         case T_IQ4_NL: dense8_bodyT2_any<TT, XG_RW>(T_IQ4_NL, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
         default: dense8_bodyT2_any<TT, XG_RW>(ty, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; }
-    T2_C(1) T2_C(2) T2_C(3) T2_C(4)
-    default: T2_C(5)
+    T2_C(1) T2_C(2) T2_C(3) T2_C(4) T2_C(5) T2_C(6) T2_C(7)
+    default: T2_C(8)
 #undef T2_C
     }
 }

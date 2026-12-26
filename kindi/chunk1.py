@@ -11,6 +11,7 @@ import numpy as np
 import cupy as cp
 
 from . import chunk as _c
+from . import ptx80 as _ptx80
 
 i32 = np.int32
 WRAP1 = ("k_rmsfold", "k_smfold", "k_fwht_hi", "k_rmsw", "k_rmsw_s", "k_rope", "k_l2w", "k_gdn_gates", "k_fold_fwht")
@@ -18,7 +19,7 @@ OWN1 = ("k_mm_g4", "k_mm_g4s", "k_mm_g4k", "k_gdn_conv_T", "k_gdn_delta_T", "k_a
 
 
 class Chunk1Kernels(object):
-    def __init__(self, mma_default="1", q32_default="0"):
+    def __init__(self, mma_default="1", q32_default="0", log=print):
         base = open(os.path.join(_c.HERE, "kindi.cu"), encoding="utf-8").read()
         wr, self.nptr = _c._wrappers(base, WRAP1)
         own = open(os.path.join(_c.HERE, "chunk.cu"), encoding="utf-8").read()
@@ -38,8 +39,18 @@ class Chunk1Kernels(object):
         if "int row, int C, int HB" in prm:
             emb = ('extern "C" __global__ void k_deq_emb3_T(' + prm.replace("int row,", "const int* __restrict__ rows, int ldh,") +
                    "){\n  const int row = rows[blockIdx.y]; h += (long long)blockIdx.y * ldh;\n" + body[1:])
-        mma = mma + "\n" + emb
-        mod = cp.RawModule(code=base + "\n" + wr + "\n" + own + "\n" + own1 + "\n" + mma)
+        code = base + "\n" + wr + "\n" + own + "\n" + own1 + "\n"
+        try:
+            mod = self._load(code + mma + "\n" + emb)
+        except Exception as e:  # noqa: BLE001
+            # the int8 tensor-core kernels do not load (GitHub #113 before 1.2.2: the driver rejected the whole
+            # module): the fp32 chunk GEMM, as with KINDI_CHUNK_MMA=0
+            if not self.mma:
+                raise
+            log("KINDI_CHUNK_MMA: the int8 tensor-core prompt kernels do not load on this card and driver (%s: %s); "
+                "using the fp32 prompt kernels" % (type(e).__name__, str(e).splitlines()[0][:120] if str(e) else ""))
+            self.mma, mma = False, ""
+            mod = self._load(code + emb)
         self.k_deq_emb3_T = mod.get_function("k_deq_emb3_T") if "k_deq_emb3_T(" in emb else None
         if self.mma:
             self.k_mm_g4_mma = mod.get_function("k_mm_g4_mma")
@@ -58,6 +69,21 @@ class Chunk1Kernels(object):
             setattr(self, k + "_T", mod.get_function(k + "_T"))
         for k in OWN1:
             setattr(self, k, mod.get_function(k))
+
+    def _load(self, code):
+        """the module with every kernel this class takes loaded now (CuPy loads a RawModule at its first
+        get_function, so a load error shows here). With the mma kernels under an NVRTC that has no sm_80 target
+        (CUDA 10.2, GitHub #113): the retargeted PTX of kindi.ptx80."""
+        if self.mma and _ptx80.needed():
+            mod = _ptx80.module(code, "chunk1.cu")
+        else:
+            mod = cp.RawModule(code=code)
+        names = [k + "_T" for k in WRAP1] + list(OWN1)
+        if self.mma:
+            names += ["k_mm_g4_mma", "k_q8x_T2"]
+        for k in names:
+            mod.get_function(k)
+        return mod
 
 
 def reserve(eng):
@@ -89,7 +115,7 @@ def reserve(eng):
     # scales its int8 prompt path missed the 3,014-token verify row on an RTX 3090 (token 10: llama.cpp gap 0.026,
     # Kindi 0.0224) and passed on a 3080, where only the SM count (the GEMM split order) differs. KINDI_CHUNK_Q32=0:
     # 128-column scales; KINDI_CHUNK_MMA=0: the fp32 chunk GEMM. The 4B and 9B keep 128-column scales.
-    eng.ck = Chunk1Kernels(q32_default="1" if D <= 2048 else "0")
+    eng.ck = Chunk1Kernels(q32_default="1" if D <= 2048 else "0", log=getattr(eng, "log", print))
     if eng.ck.mma:                            # int8 activations of one GEMM input: 4 int8 a word, a scale a group
         c["XQ"] = cp.zeros(T * work // 4, dtype=cp.uint32)
         c["XS"] = z(T * work // 32)                    # per 32 columns with Q32 (the 2B's default), else per 128

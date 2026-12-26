@@ -1120,6 +1120,15 @@ class Kernels(object):
     D8T2 = os.environ.get("KINDI_QXG_D8T2", "1") == "1"
     D8RW = int(os.environ.get("KINDI_QXG_D8RW", "2"))       # rows a warp (2 or 4)
     T2FIX = os.environ.get("KINDI_QXG_T2FIX", "1") == "1"   # a kernel per window size (1-3), own register budget
+    # k_dense8T / k_dense8mT hold at most DT_MAX = 5 tokens (acc[5], part_[5][8]); windows of 6-8 tokens (suffix
+    # drafting, KINDI_FN_DRAFT_K 5-7) always take the T2 kernels, which are instantiated for every T up to 8 (1.3:
+    # before, 6-8 went to k_dense8T and read past its arrays: wrong rows for tokens 5-7)
+    DT_MAX = 5
+
+    @classmethod
+    def t2(cls, T):
+        """the T-token dense products on the two-rows-a-warp kernels (k_dense8T2 / k_dense8mT2)?"""
+        return (cls.D8T2 and T <= 8) or T > cls.DT_MAX
 
     # KINDI_QXG_IDENSE=1: the decode's dense products (one token, every window size, the head) take their inputs as
     # 8-bit integers per 32 values (k_qx8) against the K-quant / IQ4_XS weights with dp4a; every path does the same
@@ -1143,7 +1152,7 @@ class Kernels(object):
     def dense8T(self, dev, st, ty, W, rows, cols, rb, X, T, Y):
         """T <= 8 tokens through one matrix, each row with the bits of a one-token k_dense8 launch"""
         split, rpb = self.dense8_plan(rows, cols)
-        if self.D8T2 and T <= 5:
+        if self.t2(T):
             keep, xq = self.qx8(dev, st, X, T, cols)
             self.launch(dev, st, ("k_dense8T2_%d" % T) if (self.T2FIX and T <= 3) else "k_dense8T2", ((rows + self.D8RW * rpb - 1) // (self.D8RW * rpb),), 256,
                         [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", X), ("p", Y), ("i", split),
@@ -1156,7 +1165,7 @@ class Kernels(object):
     def dense8mT(self, dev, st, desc, nm, nblocks, X, T, cols=0):
         """desc made with rpb2() rows per block when D8T2 (the caller plans with Kernels.rpbT); cols: the input's
         (every matrix's) columns, needed with IDENSE"""
-        name = "k_dense8mT2" if (self.D8T2 and T <= 5) else "k_dense8mT"
+        name = "k_dense8mT2" if self.t2(T) else "k_dense8mT"
         if name == "k_dense8mT2" and self.T2FIX and T <= 3:
             name = "k_dense8mT2_%d" % T
         args = [("p", desc), ("i", nm), ("p", X), ("i", T)]
@@ -1172,7 +1181,7 @@ class Kernels(object):
     def planT(cls, rows, cols, T):
         """(split, rows per block) of the T-token kernels"""
         split, rpb = cls.dense8_plan(rows, cols)
-        return split, (cls.D8RW * rpb if (cls.D8T2 and T <= 5) else rpb)
+        return split, (cls.D8RW * rpb if cls.t2(T) else rpb)
 
     # KINDI_QXG_DV8 (q4perf): one token through the Q8_0, BF16 and F32 matrices on k_dv8 / k_dv8m (whole blocks a
     # lane, two in flight; k_dense8 reads a Q8_0 block as four 8-byte pieces at 2-byte aligned addresses). Their sums

@@ -996,6 +996,10 @@ class FlashNextBackend(LightningBackend):
 
     def generate(self, K, req, cancel=None):
         self.use_adapter(req)
+        if req.get("_kindi_check"):
+            # a prompt check (/tokenize, the context check before a stream): the prompt's ids, as the base returns
+            # them (the loop below dropped the generator's return value: every check counted 0 tokens)
+            return (yield from LightningBackend.generate(self, K, req, cancel))
         # Qwen's sampling defaults for the request's thinking mode (MODEL_SAMPLING of the Lightning backend)
         kw = req.get("chat_template_kwargs") or {}
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
