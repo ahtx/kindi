@@ -323,10 +323,10 @@ class GuardTest(unittest.TestCase):
 
     def test_main_logs_the_first_check_error_of_each_kind(self):
         # a bug in check() must not be silent: the first exception of each kind (its type) is logged once, not on
-        # every poll, even when kinds alternate or a message changes (remembered until a good pass)
+        # every poll, even when kinds alternate (remembered until a good pass)
         class StopLoop(Exception):
             pass
-        errors = [ValueError("boom"), ValueError("boom at t=1"), TypeError("other"), ValueError("boom at t=2"),
+        errors = [ValueError("boom"), ValueError("boom"), TypeError("other"), ValueError("boom"),
                   TypeError("other")]
         def check(*a):
             raise errors.pop(0)
@@ -347,6 +347,32 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(len(lines), 2, lines)
         self.assertIn("ValueError: boom", lines[0])
         self.assertIn("TypeError: other", lines[1])
+
+    def test_main_logs_a_check_error_again_when_its_message_changes(self):
+        # a different message of the same exception type is a new failure to diagnose: log it, still one entry per
+        # type, and do not repeat an identical message
+        class StopLoop(Exception):
+            pass
+        errors = [ValueError("boom"), ValueError("boom"), ValueError("boom 2"), ValueError("boom 2")]
+        def check(*a):
+            raise errors.pop(0)
+        def sleep(s):
+            if not errors:
+                raise StopLoop()
+        self.g.acquire_lock = lambda: object()
+        self.g.check = check
+        old_sleep = self.g.time.sleep
+        self.g.time.sleep = sleep
+        try:
+            with self.assertRaises(StopLoop):
+                self.g.main()
+        finally:
+            self.g.time.sleep = old_sleep
+        with open(os.path.join(self.tmp, "kindi-guard.log"), encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if "check failed" in l]
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("ValueError: boom", lines[0])
+        self.assertIn("ValueError: boom 2", lines[1])
 
     def test_main_logs_a_check_error_again_after_a_good_pass(self):
         # once check() works again, the next failure is a new incident and is logged again
