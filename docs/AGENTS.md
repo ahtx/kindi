@@ -223,9 +223,12 @@ GitHub and built-in MCP servers. Verified on Windows with GitHub Copilot CLI 1.0
 Ubuntu 24.04, Copilot CLI 1.0.129: `-p`, repeat with cache reuse, `--continue`, `--version`, `--lean` and literal
 arguments). With 1.0.129, a `-p` request in an empty working directory sends about 15.5k prompt tokens of system
 prompt and 19 tool definitions on Windows (about 14k prompt tokens on Linux), no MCP tools offline, so the server's
-context must be larger than that (24,576 tokens or more). A repeated request shared 14,954 of its 15,556 prompt
-tokens with the previous one and resumed from a Kindi checkpoint at 2,048 tokens (see
-[PROMPT-CACHE.md](PROMPT-CACHE.md)). `kindi connect` does not cover GitHub Copilot CLI.
+context must be larger than that (24,576 tokens or more). Keep the prompt within the server's host memory: a prompt
+of roughly 40,000 tokens or more can get the server killed by its container memory limit and restarted; start a new
+session or cap it with `--ctx` and `--output` (see
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-server-restarts-during-a-long-prompt-the-connection-closes)). A repeated
+request shared 14,954 of its 15,556 prompt tokens with the previous one and resumed from a Kindi checkpoint at 2,048
+tokens (see [PROMPT-CACHE.md](PROMPT-CACHE.md)). `kindi connect` does not cover GitHub Copilot CLI.
 
 ## Running `kindi launch` beside a container or in WSL
 
@@ -265,6 +268,10 @@ installer's servers).
 4. **A short system prompt and few tools.** Every tool schema is prompt text. Keep the tool list fixed between calls.
    A different set of tools per call changes the start of the prompt, and then the cache cannot help.
 5. **Temperature 0.1-0.7.** Greedy (`0`) is reproducible; the model publisher recommends 0.7 / top_p 0.8 / top_k 20.
+6. **Keep the prompt within the server's host memory.** A prompt of about 40,000 tokens or more can take the server
+   past its container memory limit and get it killed; the client then sees a closed connection. Start a fresh
+   session, or lower the context limit so the agent compacts earlier (see
+   [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-server-restarts-during-a-long-prompt-the-connection-closes)).
 
 Watch a long first read with `curl -s localhost:8093/health` - the `busy` field shows `prompt_read` progress.
 
