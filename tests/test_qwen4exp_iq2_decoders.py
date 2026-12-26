@@ -1,9 +1,9 @@
 """Public-interface tests of the IQ2_XXS / IQ2_XS / IQ1_M decoders of kindi.qwen4exp_quant (decode, nbytes).
 
 Hand-built blocks have values computable from the format by hand; random blocks and real GGUF tensors are compared
-bit-exactly with the independent Inkling-2 decoders (kindi.inkling2p.ggml, own rewrite) when those are present."""
+bit-exactly with the gguf Python package (pip install gguf, the llama.cpp project's own decoders) when it is installed.
+KINDI_TEST_IQ_GGUF: a GGUF with experts of all three types (Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, first shard)."""
 import os
-import sys
 
 import unittest
 
@@ -11,18 +11,19 @@ import numpy as np
 
 from kindi import qwen4exp_quant as q
 
-GGUF = "/mnt/nvme-inking/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
-REF = "/mnt/nvme-inking/pr-prep/wt/kindi"
+GGUF = os.environ.get("KINDI_TEST_IQ_GGUF", "")
 F16_ONE = np.array([1.0], dtype=np.float16).view(np.uint8)
 
 
-def _ref():
-    sys.path.insert(0, REF)
-    try:
-        from inkling2p import ggml
-    finally:
-        sys.path.remove(REF)
-    return ggml
+try:
+    from gguf import GGMLQuantizationType, quants
+except ImportError:
+    quants = None
+
+
+def ref_decode(ty, raw):
+    b = np.frombuffer(raw, np.uint8).reshape(-1, q.BLOCK[ty][1])
+    return quants.dequantize(b, GGMLQuantizationType(ty)).astype(np.float32).reshape(-1)
 
 
 class Iq2Decoders(unittest.TestCase):
@@ -65,28 +66,30 @@ class Iq2Decoders(unittest.TestCase):
         assert q.decode(29, b, 256)[0] == -1.125 * 5
 
     def _random(self, ty):
-        ref = _ref()
         rng = np.random.default_rng(ty)
         n = 256 * 96
         raw = rng.integers(0, 256, q.nbytes(ty, n), dtype=np.uint8)
-        a, r = q.decode(ty, raw, n), ref.ref_dequant(ty, raw, n)
+        a, r = q.decode(ty, raw, n), ref_decode(ty, raw)
         assert np.array_equal(np.isnan(a), np.isnan(r))
         ok = ~np.isnan(a)
         assert np.array_equal(a[ok], r[ok])
 
+    @unittest.skipUnless(quants, "needs the gguf package")
     def test_random_iq2xxs(self):
         self._random(16)
 
+    @unittest.skipUnless(quants, "needs the gguf package")
     def test_random_iq2xs(self):
         self._random(17)
 
+    @unittest.skipUnless(quants, "needs the gguf package")
     def test_random_iq1m(self):
         self._random(29)
 
-    @unittest.skipUnless(os.path.exists(GGUF), "GSQ-RCO GGUF not on this host")
+    @unittest.skipUnless(os.path.exists(GGUF), "set KINDI_TEST_IQ_GGUF")
+    @unittest.skipUnless(quants, "needs the gguf package")
     def test_real_tensors_match_reference_and_are_plausible(self):
         from kindi.gguf import GGUF as G
-        ref = _ref()
         g = G(GGUF)
         seen = set()
         with open(GGUF, "rb") as f:
@@ -98,7 +101,7 @@ class Iq2Decoders(unittest.TestCase):
                 f.seek(g.data_start + off + q.nbytes(ty, 256 * 4096))
                 raw = f.read(q.nbytes(ty, n))
                 a = q.decode(ty, raw, n)
-                assert np.array_equal(a, ref.ref_dequant(ty, raw, n))
+                assert np.array_equal(a, ref_decode(ty, raw))
                 assert np.isfinite(a).all() and 0.001 < a.std() < 0.2 and np.abs(a).max() < 2.0
         assert seen == {16, 17, 29}
 
