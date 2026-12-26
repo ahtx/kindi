@@ -172,7 +172,9 @@ Copilot CLI's stored sessions are kept in `$COPILOT_HOME` (default `~/.copilot`)
 `-- --continue` continues the most recent conversation, `-- --resume` (or `-- --resume SESSION_ID`) picks a stored
 one. The settings belong to the launched process only; the stored sessions, settings and providers files are not
 changed. If `settings.json` sets a different `model`, or `providers.json` has providers or models, the command
-prints a note; it never edits the files.
+prints a note; it never edits the files. While Copilot CLI runs, Ctrl+C goes to Copilot CLI (the launcher ignores
+SIGINT while it waits), so it interrupts the current reply or clears the input as usual; the launcher exits with
+Copilot CLI's exit code when it exits.
 
 What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's BYOK environment):
 
@@ -197,9 +199,10 @@ What `kindi launch copilot` sets for the process it starts (GitHub Copilot CLI's
   1.0.129, and the server key is still sent as `COPILOT_PROVIDER_API_KEY` from the environment. The temporary file
   never holds a key, and the user's file is not changed
 - a server key comes from `KINDI_API_KEY` (or `--key-env`) into `COPILOT_PROVIDER_API_KEY` in the child environment
-  only, never written to a file and shown as `(from the environment)` on `--dry-run`; when the key is missing the
-  command stops with a message naming the variable. For a server with an API key, `--key-env` must not name
-  `GITHUB_TOKEN`, `GH_TOKEN` or `COPILOT_GITHUB_TOKEN` (those are removed from the child environment)
+  only, never written to a file and shown as `(from the environment)` on `--dry-run`; when the key is missing a real
+  launch stops with a message naming the variable (`--dry-run` still prints the settings). `--key-env` must not name
+  `GITHUB_TOKEN`, `GH_TOKEN` or `COPILOT_GITHUB_TOKEN` (those are removed from the child environment), and such a name
+  is rejected before the server is probed
 - `--model`, `--ctx`, `--output` and `--url` work as in `kindi connect` (`--ctx` must be at least 2 tokens and
   `--output` at least 1); arguments after `--` go to Copilot CLI (`-p ...`, `--continue`, `--resume ...`);
   `--dry-run` prints the settings and command without starting it.
@@ -217,19 +220,22 @@ tokens with the previous one and resumed from a Kindi checkpoint at 2,048 tokens
 
 Run `kindi launch` where the agent runs: Claude Code and Copilot CLI keep their settings and sessions in that
 system's home folder (`~/.claude`, `~/.copilot`). The launcher only talks HTTP to the server (`--url` chooses a
-server elsewhere; the default is `127.0.0.1:8093`).
+server; without it, as in `kindi connect`, it tries the configured `host` and `port`, then the ports of the
+installer's servers).
 
 - **Source folder.** `install.sh` (and `install.ps1` in its `Kindi` WSL distro) unpacks the release into
-  `~/.kindi/src-<version>` in the Linux system where Kindi is installed; on Windows that is the `Kindi` WSL distro
-  (the container mounts it as `/data`).
+  `~/.kindi/src-<version>` in the Linux system where Kindi is installed; on Windows that is the `Kindi` WSL distro,
+  and the container mounts that `~/.kindi` folder as `/data` (so the source is `/data/src-<version>` there).
 - **The `kindi` command.** The installers do not put a wrapper on `PATH` yet. From the source folder run
-  `python3 -m kindi launch ...`, or put `bin/` on `PATH`, symlink `bin/kindi` into `~/.local/bin`, or set `KINDI_SRC`
-  to the source folder. In another WSL distro, use a Linux copy of the source and link `bin/kindi` into
-  `~/.local/bin` (before any Windows drive paths on `PATH`). On Windows, copy the source to Windows and run
-  `bin\kindi.cmd`.
-- **Line endings and wrapper paths.** A Windows checkout opened from WSL has CRLF line endings, so `bin/kindi`
-  cannot run from there: use a Linux clone, or run `python3 -m kindi` from the Windows drive (Python accepts CRLF).
-  Do not run the Windows Git Bash wrapper in WSL (`/c/...` is a Git Bash path, not a WSL path).
+  `python3 -m kindi launch ...`, or use its `bin/kindi` wrapper (`bin\kindi.cmd` on Windows): put `bin/` on `PATH` or
+  symlink `bin/kindi` into `~/.local/bin`; a wrapper copied elsewhere finds the source with `KINDI_SRC`. In another
+  WSL distro, use a Linux copy of the source and link `bin/kindi` into `~/.local/bin` (before any Windows drive paths
+  on `PATH`). On Windows, copy the source to Windows and run `bin\kindi.cmd` (it needs Python 3: `py -3` or `python`;
+  without it, use the installed `kindi.exe`).
+- **Line endings and wrapper paths.** Git keeps `bin/kindi` LF in a Windows checkout (`.gitattributes`), so it can be
+  run through WSL from the Windows drive; a copy with CRLF line endings (for example from a zip) cannot: use
+  `python3 -m kindi` there (Python accepts CRLF) or a Linux clone. Do not run the Windows Git Bash wrapper in WSL
+  (`/c/...` is a Git Bash path, not a WSL path).
 - **Node for npm Copilot installs.** `node` must be on `PATH`; the install-script and Homebrew builds are native.
 
 ## What to set in any client
