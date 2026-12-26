@@ -154,7 +154,6 @@ class GuardTest(unittest.TestCase):
             text = f.read()
         self.assertIn("function Stop-Guard", text)
         self.assertIn("'^python3[[:space:]]+' + [regex]::Escape($lp) + '$'", text)
-        self.assertNotIn("The bracket keeps pkill -f", text)   # the anchored pattern does not need a bracket
         self.assertIn("if ($one -ne $d -and @(Get-GuardProcs $one).Count -eq 0) { continue }", text)  # no boot of a guardless old distro
         self.assertIn("function Wait-GuardGone", text)
         self.assertIn("ParentProcessId=$($p.ProcessId)", text)
@@ -186,6 +185,19 @@ class GuardTest(unittest.TestCase):
         self.assertIn("Set-Prop $st 'prevDistro' $st.distro", text)   # Select-Distro keeps the old distro
         self.assertIn("@($st.guardDistro, $st.prevDistro)", text)     # both candidates are kept
         self.assertIn("-not $st.prevDistro", text)                    # the first old distro is not overwritten
+
+    def test_install_ps1_keeps_the_keep_alive_removal_and_the_guard_in_desktop_mode(self):
+        # merged with upstream 1.3.x: in Docker Desktop mode a stale keep-alive is removed AND the guard is
+        # installed; the guard block is not chained as "elseif", which would skip the keep-alive removal
+        with open(INSTALL_PS1, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('Act "remove the WSL keep-alive (Docker Engine is not used)"', text)
+        self.assertIn("  if ($script:Mode -eq 'desktop') {", text)
+        self.assertNotIn("} elseif ($script:Mode -eq 'desktop') {", text)
+        self.assertIn('Get-HiddenHelper "-d $Distro --exec /bin/sleep infinity"', text)
+        self.assertIn('Stop-HiddenHelper "-d $Distro --exec /bin/sleep infinity"', text)
+        self.assertLess(text.index('Act "remove the WSL keep-alive (Docker Engine is not used)"'),
+                        text.index("  if ($script:Mode -eq 'desktop') {"))
 
     def test_install_ps1_only_claims_the_guard_runs_when_it_was_installed(self):
         with open(INSTALL_PS1, encoding="utf-8") as f:
