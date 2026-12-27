@@ -53,6 +53,32 @@ MODELS = {
                       sha="3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", size=1099627808,
                       one=1500, two=0, what="Liquid AI LFM3-1.7B, Q4_K_M (LFM Open License v1.0)",
                       card="https://huggingface.co/LiquidAI/LFM3-1.7B"),
+    # Ai2 OLMo 3 / OLMo 3.1 (Apache-2.0), GGUFs by Unsloth; arch olmo2, the dense engine (kindi_dense).
+    # 7B: ~4.3 GB weights + the sliding-window ring (~1.7 GB) + the context on the full layers; 32B: ~18.5 GB + ring.
+    "olmo-3-7b-instruct": dict(engine="dense", file="Olmo-3-7B-Instruct-Q4_K_M.gguf",
+                               repo="unsloth/Olmo-3-7B-Instruct-GGUF",
+                               sha="0de0bc63fae8a73a48e167be48f149c9544bd4af61d223cd3f331c6ea664c5c4",
+                               size=4471602048, one=7000, two=0,
+                               what="Ai2 OLMo 3 7B Instruct, Q4_K_M (Apache-2.0)",
+                               card="https://huggingface.co/allenai/Olmo-3-7B-Instruct"),
+    "olmo-3-7b-think": dict(engine="dense", file="Olmo-3-7B-Think-Q4_K_M.gguf",
+                            repo="unsloth/Olmo-3-7B-Think-GGUF",
+                            sha="fff99a0185f28daff91a6871169be9cf5db9b1e3e70aea1394a93ea09fca5a64",
+                            size=4471600960, one=7000, two=0,
+                            what="Ai2 OLMo 3 7B Think, Q4_K_M (Apache-2.0)",
+                            card="https://huggingface.co/allenai/Olmo-3-7B-Think"),
+    "olmo-3.1-32b-instruct": dict(engine="dense", file="Olmo-3.1-32B-Instruct-Q4_K_M.gguf",
+                                  repo="unsloth/Olmo-3.1-32B-Instruct-GGUF",
+                                  sha="4e671b2402c30c5fc1fea99d97af96332933a33db0d2c27c581537a815044795",
+                                  size=19482036256, one=22000, two=0,
+                                  what="Ai2 OLMo 3.1 32B Instruct, Q4_K_M (Apache-2.0; 24 GB card or larger)",
+                                  card="https://huggingface.co/allenai/Olmo-3.1-32B-Instruct"),
+    "olmo-3.1-32b-think": dict(engine="dense", file="Olmo-3.1-32B-Think-Q4_K_M.gguf",
+                               repo="unsloth/Olmo-3.1-32B-Think-GGUF",
+                               sha="87f847108b38bfdbbae541240df5445f306e67f47d01ea12c4104bf28907c896",
+                               size=19482034816, one=22000, two=0,
+                               what="Ai2 OLMo 3.1 32B Think, Q4_K_M (Apache-2.0; 24 GB card or larger)",
+                               card="https://huggingface.co/allenai/Olmo-3.1-32B-Think"),
 }
 
 

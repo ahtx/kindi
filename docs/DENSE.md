@@ -1,4 +1,4 @@
-# Dense models: Qwen3, Qwen2.5, Llama 3.x, Mistral, Gemma 2 and 3, Phi-3, DeepSeek-R1-Distill-Qwen
+# Dense models: Qwen3, Qwen2.5, Llama 3.x, Mistral, Gemma 2 and 3, Phi-3, DeepSeek-R1-Distill-Qwen, OLMo 3
 
 Kindi 1.2 runs the common dense model families from their GGUF files. The weights stay in the GGUF file.
 
@@ -11,8 +11,19 @@ Kindi 1.2 runs the common dense model families from their GGUF files. The weight
 | Mistral | llama | Mistral 7B Instruct v0.3 |
 | Gemma 2 and Gemma 3 | gemma2, gemma3 | Gemma 2 9B, Gemma 3 4B |
 | Phi-3 | phi3 | Phi-3 mini 4K Instruct |
+| OLMo 3 and OLMo 3.1 (Instruct, Think) | olmo2 | Olmo-3-7B-Instruct, Olmo-3-7B-Think |
 
 Tensor types: Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 and F32.
+
+**OLMo 3 / OLMo 3.1** (Ai2, Apache-2.0): GGUF architecture `olmo2`, pre-tokenizer `dbrx`; the Unsloth Q4_K_M
+builds are in the catalog (`kindi models`: `olmo-3-7b-instruct`, `olmo-3-7b-think`, `olmo-3.1-32b-instruct`,
+`olmo-3.1-32b-think`). The layer has no learnable pre-norm (the attention and FFN read the residual stream),
+RMSNorm after each sublayer, full-width q/k RMSNorm, 3 sliding layers (window 4,096, ring K/V) + 1 full layer,
+YaRN on the full layers only; context 65,536. `kindi verify` compares against a llama.cpp reference
+(`tools/olmo3_reference.py` generates it with `llama-server --no-jinja`: the Unsloth chat template fails
+llama.cpp's parser generation). Tool calls `<function_calls>name(key=value)</function_calls>` and the Think
+variants' `reasoning_content` are parsed for the dense engine. On a 12 GB card the 7B Q4_K_M fits with a
+context of about 32K (65,536 needs ~15 GB); the 32B needs a 24 GB card or larger.
 
 ## Run a model
 
