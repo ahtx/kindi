@@ -469,3 +469,29 @@ extern "C" __global__ void nbq_rope_store_rows(float* qkv, const int* pos, int n
         vc[o + 2 * i + 1] = __float2half(v[2 * i + 1]);
     }
 }
+/* OLMo 3: the same rows from cos/sin tables [ctx][64] (YaRN scaled on the full layers, plain on the sliding ones) */
+extern "C" __global__ void nbq_rope_store_rows_tab(float* qkv, const int* pos, int nh, int nkv, const float* cosv,
+        const float* sinv, __half* kc, __half* vc, int ctx) {
+    int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const int p = pos[t];
+    float* row = qkv + (size_t)t * (nh + 2 * nkv) * 128;
+    const float c = cosv[(size_t)p * 64 + i], s = sinv[(size_t)p * 64 + i];
+    if (h < nh) {
+        float* x = row + h * 128;
+        float x0 = x[2 * i], x1 = x[2 * i + 1];
+        nbq_rot(x0, x1, c, s, x[2 * i], x[2 * i + 1]);
+    } else {
+        int hk = h - nh;
+        const float* x = row + nh * 128 + hk * 128;
+        const float* v = row + (nh + nkv) * 128 + hk * 128;
+        float x0 = x[2 * i], x1 = x[2 * i + 1];
+        size_t ko = nbq_kofs(hk, ctx, p, i >> 2) + 2 * (i & 3);
+        float y0, y1;
+        nbq_rot(x0, x1, c, s, y0, y1);
+        kc[ko] = __float2half(y0);
+        kc[ko + 1] = __float2half(y1);
+        size_t o = ((size_t)hk * ctx + p) * 128;
+        vc[o + 2 * i] = __float2half(v[2 * i]);
+        vc[o + 2 * i + 1] = __float2half(v[2 * i + 1]);
+    }
+}
