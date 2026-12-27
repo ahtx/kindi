@@ -210,6 +210,10 @@ def choose_backend(g, gguf_path=None, force=None):
         # Qwen2.5 / R1-Distill-Qwen K-quants on Kepler, or too large for the dense engine's one card (14B on 10-12 GB):
         # the K-quant engine (layers split over the cards; on Kepler CuPy, fp32-exact)
         return "nanbeige"
+    if nanbeige_cli.is_olmo2_kq(g) and not (dense_runs_here() and dense_fits(g)):
+        # OLMo 3 / 3.1 K-quants on Kepler or AMD (the dense engine needs Maxwell+ PyTorch), or too large for its one
+        # card (the 32B on two cards): the K-quant engine, layers split over the cards
+        return "nanbeige"
     if dense_cli.is_dense(g):
         return "dense"
     raise SystemExit("kindi convert: expected a qwen35, Gemma 4, llama (K / I-quant), nemotron_h_moe or dense-family "
