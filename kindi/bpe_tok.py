@@ -133,7 +133,7 @@ class BPETokenizer(object):
         self.pre = kv.get("tokenizer.ggml.pre", "")
         # DeepSeek-R1-Distill-Qwen ("deepseek-r1-qwen"): its tokenizer.json has Qwen2.5's split pattern
         self.pre = PRE_ALIAS.get(self.pre, self.pre)
-        if self.pre not in ("minicpm5", "lfm2", "llama-bpe", "qwen2"):
+        if self.pre not in ("minicpm5", "lfm2", "llama-bpe", "qwen2", "dbrx"):
             raise ValueError("no Kindi tokenizer for the GGUF pre-tokenizer %r" % self.pre)
         self.vocab = kv["tokenizer.ggml.tokens"]
         self.types = kv["tokenizer.ggml.token_type"]
@@ -142,7 +142,7 @@ class BPETokenizer(object):
         for r, m in enumerate(kv["tokenizer.ggml.merges"]):
             a, _, b = m.partition(" ")
             self.ranks[(a, b)] = r
-        self.ignore_merges = self.pre in ("lfm2", "llama-bpe")
+        self.ignore_merges = self.pre in ("lfm2", "llama-bpe")   # dbrx (OLMo 3): no ignore_merges flag in its tokenizer.json
         self.bos = kv.get("tokenizer.ggml.bos_token_id")
         self.eos = int(kv.get("tokenizer.ggml.eos_token_id", 2))
         self.add_bos = bool(kv.get("tokenizer.ggml.add_bos_token", False))
