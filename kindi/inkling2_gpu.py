@@ -263,6 +263,10 @@ def _bind(lib):
     lib.ik_gpu_park.restype = ctypes.c_int
     lib.ik_gpu_unpark.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.ik_gpu_unpark.restype = ctypes.c_int
+    lib.ik_gpu_kv_range_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_kv_range_bytes.restype = ctypes.c_size_t
+    lib.ik_gpu_kv_range_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.ik_gpu_kv_range_copy.restype = ctypes.c_int
     lib.ik_gpu_prepare_decode_peer.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.ik_gpu_prepare_decode_peer.restype = ctypes.c_int
     lib.ik_gpu_decode_parallel_launches.argtypes = [ctypes.c_void_p]

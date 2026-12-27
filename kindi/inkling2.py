@@ -709,6 +709,29 @@ class Engine(object):
             raise RuntimeError("Inkling-2: the state could not be copied back to the card")
         self.pos = int(pos)
 
+    def kv_range_bytes(self, lo, hi):
+        """bytes of global-attention K/V rows [lo, hi) across all global layers"""
+        return int(self.gpu_ctx.lib.ik_gpu_kv_range_bytes(self.gpu_ctx.ctx_ptr, int(lo), int(hi)))
+
+    def capture_kv_range(self, lo, hi):
+        """-> a uint8 numpy buffer holding global-attention K/V rows [lo, hi)"""
+        n = self.kv_range_bytes(lo, hi)
+        if n <= 0:
+            raise RuntimeError("Inkling-2: invalid K/V range [%d, %d)" % (lo, hi))
+        buf = np.empty(n, dtype=np.uint8)
+        if self.gpu_ctx.lib.ik_gpu_kv_range_copy(self.gpu_ctx.ctx_ptr, buf.ctypes.data, int(lo), int(hi), 1) != 0:
+            raise RuntimeError("Inkling-2: K/V range [%d, %d) could not be copied to the host" % (lo, hi))
+        return buf
+
+    def restore_kv_range(self, buf, lo, hi):
+        """copy a capture_kv_range() buffer back to global-attention K/V rows [lo, hi)"""
+        buf = np.ascontiguousarray(buf, dtype=np.uint8)
+        expect = self.kv_range_bytes(lo, hi)
+        if expect <= 0 or buf.nbytes != expect:
+            raise RuntimeError("Inkling-2: K/V range [%d, %d) size mismatch (%d != %d)" % (lo, hi, buf.nbytes, expect))
+        if self.gpu_ctx.lib.ik_gpu_kv_range_copy(self.gpu_ctx.ctx_ptr, buf.ctypes.data, int(lo), int(hi), 0) != 0:
+            raise RuntimeError("Inkling-2: K/V range [%d, %d) could not be copied back to the card" % (lo, hi))
+
     def prepare_decode_peer(self):
         """Stage the stable KV prefix for two-card decode when enabled."""
         if not self._is_full_gpu or self.pos < 49152:

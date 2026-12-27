@@ -9971,6 +9971,59 @@ int ik_gpu_unpark(void* ctx, const void* src, int pos, int rings_only) {
     return park_copy(G, (uint8_t*)src, pos, rings_only, 0);
 }
 
+/* Global-attention K/V slice [lo, hi) for tiered block prefix caching (kindi/inkling2_convcache.py).
+   Each block holds rows lo .. hi - 1 of the 8 global layers; the boundary rings and short-conv
+   histories are captured/restored with ik_gpu_park / ik_gpu_unpark (rings_only = 1). */
+size_t ik_gpu_kv_range_bytes(void* ctx, int lo, int hi) {
+    GpuState* G = (GpuState*)ctx;
+    if (!G || G->mode == 0 || lo < 0 || hi <= lo) return 0;
+    size_t row_bytes = (size_t)(hi - lo) * IK_GQADIM * sizeof(uint16_t);
+    size_t tot = 0;
+    for (int il = 0; il < IK_NL_VIRT; il++) {
+        if ((lphys(il) % IK_BLOCK_SZ) != 5 || !G->kv_k[il] || !G->kv_v[il]) continue;
+        if (hi > G->kv_cap[il]) return 0;
+        tot += 2 * row_bytes;
+    }
+    return tot;
+}
+
+int ik_gpu_kv_range_copy(void* ctx, void* host, int lo, int hi, int save) {
+    GpuState* G = (GpuState*)ctx;
+    if (!G || G->mode == 0 || !host || lo < 0 || hi <= lo) return -1;
+    for (int il = 0; il < IK_NL_VIRT; il++) {
+        if ((lphys(il) % IK_BLOCK_SZ) == 5 && G->kv_k[il] && hi > G->kv_cap[il]) return -1;
+    }
+    if (!save) {
+        G->decode_replica_ready = 0;
+        G->decode_int8_valid = 0;
+        memset(G->peer_prefix_tokens, 0, sizeof(G->peer_prefix_tokens));
+    }
+    size_t skip = (size_t)lo * IK_GQADIM;
+    size_t row_bytes = (size_t)(hi - lo) * IK_GQADIM * sizeof(uint16_t);
+    uint8_t* p = (uint8_t*)host;
+    for (int il = 0; il < IK_NL_VIRT; il++) {
+        if ((lphys(il) % IK_BLOCK_SZ) != 5 || !G->kv_k[il] || !G->kv_v[il]) continue;
+        int d = G->layer_dev[lphys(il)];
+        cudaSetDevice(G->devs[d]);
+        cudaStream_t st = G->stream[d];
+        uint16_t* dk = G->kv_k[il] + skip;
+        uint16_t* dv = G->kv_v[il] + skip;
+        if (save) {
+            cudaMemcpyAsync(p, dk, row_bytes, cudaMemcpyDeviceToHost, st);
+            p += row_bytes;
+            cudaMemcpyAsync(p, dv, row_bytes, cudaMemcpyDeviceToHost, st);
+            p += row_bytes;
+        } else {
+            cudaMemcpyAsync(dk, p, row_bytes, cudaMemcpyHostToDevice, st);
+            p += row_bytes;
+            cudaMemcpyAsync(dv, p, row_bytes, cudaMemcpyHostToDevice, st);
+            p += row_bytes;
+        }
+    }
+    for (int d = 0; d < G->n_dev; d++) { cudaSetDevice(G->devs[d]); cudaStreamSynchronize(G->stream[d]); }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 /* Exact-repeat state shares the unchanged global KV prefix with the running conversation. */
 static void gpu_repeat_state_free(GpuState* G) {
     for (int d = 0; d < G->n_dev; ++d) {
