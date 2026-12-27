@@ -303,6 +303,10 @@ def _bind(lib):
         checkpoint.restype = ctypes.c_int
     lib.ik_gpu_set_route_mass_budget.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.ik_gpu_set_route_mass_budget.restype = None
+    lib.ik_gpu_slot_stats.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.ik_gpu_slot_stats.restype = ctypes.c_int
     return lib
 
 
@@ -575,13 +579,26 @@ def attach(engine, usage, log=print):
         ccs = [ginfo[2]]
         c_mode = 1
         layer_dev = [0] * IK_NL_PHYS
+        sc_env = os.environ.get("KINDI_INKLING_SLOT_CACHE", "").strip()
+        slot_cache_on = bool(sc_env and sc_env != "0")
         supports_dc = int(spec.l_tys[25]) in (TY_NVFP4, 13)
-        default_dc = ("128" if ginfo[3] >= 7000 else "105") if supports_dc else "0"
-        n_dcache = int(os.environ.get("KINDI_INKLING2_DCACHE", default_dc)) if supports_dc else 0
-        # (the slots serve NVFP4 experts only; the card makes none for other files: inkling2_gpu.cu)
+        default_dc = ("128" if ginfo[3] >= 7000 else "105") if (supports_dc or slot_cache_on) else "0"
+        if slot_cache_on and sc_env != "1":
+            n_dcache = max(8, int(sc_env))
+        else:
+            n_dcache = int(os.environ.get("KINDI_INKLING2_DCACHE", default_dc)) if (supports_dc or slot_cache_on) else 0
+        # (legacy dcache serves NVFP4 only; unified slot cache serves all gpu_pinned expert formats)
         has_nv = any(int(spec.l_tys[ip * 42 + 25]) == TY_NVFP4 for ip in range(IK_NL_PHYS))
-        dcache_mb = int(round(n_dcache * 4.35)) if has_nv else 0
-        fixed_mb = (dense_total_mb + head_total_mb + kv_total_mb + 180 + dcache_mb
+        max_eb_mb = (max(spec.expert_bytes.values()) / float(1 << 20)) if spec.expert_bytes else 4.35
+        dcache_mb = int(math.ceil(n_dcache * max_eb_mb)) if slot_cache_on else (int(round(n_dcache * 4.35)) if has_nv else 0)
+        # Reserve VRAM for a concrete GPU draft head if the caller plans to attach one
+        draft_mb = 0
+        pd = getattr(engine, "plan_drafter", None)
+        if isinstance(pd, (list, tuple)):
+            pd = next((x for x in pd if isinstance(x, str) and x != "auto" and os.path.exists(x)), None)
+        if isinstance(pd, str) and pd != "auto" and os.path.exists(pd):
+            draft_mb = int(math.ceil(engine._plan_drafter_mb(pd)[0]))
+        fixed_mb = (dense_total_mb + head_total_mb + kv_total_mb + 180 + dcache_mb + draft_mb
                     + int(math.ceil(maxb * PINNED_PER_CHUNK_TOKEN_MB)))
         reserve_mb = int(os.environ.get("KINDI_INKLING2_PINNED_RESERVE_MIB", "800"))
         if reserve_mb < 0:
@@ -593,8 +610,9 @@ def attach(engine, usage, log=print):
         pinned_free = (ginfo, short)
         _pinned_place(exp_plan, pinned_ranked, max(0, ginfo[3] - fixed_mb - reserve_mb))
         engine.on_gpu.fill(2)
-        log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %d DCACHE (%d MiB) + pinned cold" % (
-            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), n_dcache if has_nv else 0, dcache_mb))
+        slots_lbl = ("%d in-graph slots" % n_dcache) if slot_cache_on else ("%d DCACHE" % (n_dcache if has_nv else 0))
+        log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %s (%d MiB) + pinned cold" % (
+            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), slots_lbl, dcache_mb))
 
     elif mode_name == "gpu_full":
         ginfo = max(gpus, key=lambda x: x[4])
