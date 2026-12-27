@@ -154,7 +154,7 @@ def gap_after(eng, seq):
             eng.prefill_batch(seq)
             return top2_gap(eng.logits())
         if hasattr(eng, "reset") and hasattr(eng, "prefill") and not callable(getattr(eng, "logits", None)) \
-                and getattr(eng, "z", None) is not None:                           # the dense card engine
+                and hasattr(eng, "m"):                                             # the dense card engine
             eng.prefill(seq, 0)
             return top2_gap(eng.logits)
         eng.generate(seq, 1)                           # the ternary engine leaves the logits in ylog

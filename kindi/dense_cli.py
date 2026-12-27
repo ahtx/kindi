@@ -82,14 +82,33 @@ def classify_divergences(chosen, plain, gaps, tol=NEAR_TIE):
     return near, hard
 
 
+def _dense_gap_after(eng, ids, got, pre):
+    """Kindi's own top-2 gap at the token after the prompt ids plus got[:pre], measured in the same path the greedy
+    run took (the dense card engine's prefill + step of its decode graph). A chunked re-prefill (verify.gap_after) can
+    differ in the last bits from the decode graph, which matters only where the top two logits are a near tie."""
+    from .verify import gap_after, top2_gap
+    if hasattr(eng, "prefill") and hasattr(eng, "step") and hasattr(eng, "z"):
+        try:
+            eng.prefill(list(ids), 0)
+            for _ in range(pre):
+                eng.step()
+            return top2_gap(eng.logits)
+        except Exception:                               # noqa: BLE001
+            pass
+    return gap_after(eng, list(ids) + got[:pre])
+
+
 def verify(cfg, man, log=print):
     """kindi verify for a kindi_dense pack: greedy output against the llama.cpp reference for the same file (4 prompts,
     the first 40 tokens; kindi/families.json by the source sha256). A first difference where llama.cpp's or Kindi's own
-    top-2 gap is under verify.TIE_GAP, or where Kindi gives the token of another llama.cpp run ("alt"), is a tie. The
-    dense card engine (PyTorch on the GPU) runs when one is visible; else the CPU reference (DenseRef, fp32)."""
+    top-2 gap is within NEAR_TIE nats (0.35, Kindi's near-tie rule from docs/A3B.md: the dense engine runs on the int8
+    fast path, whose logits vary by about 0.2-0.3 between its kernels, e.g. OLMo 3 7B prompt 3 diverges at a 0.076-nat
+    llama.cpp margin while Kindi's own paths prefer either token), or where Kindi gives the token of another llama.cpp
+    run ("alt"), is a tie. The dense card engine (PyTorch on the GPU) runs when one is visible; else the CPU
+    reference (DenseRef, fp32)."""
     import time
 
-    from .verify import find_reference, gap_after, gaps_text, near_tie, TIE_GAP
+    from .verify import find_reference, gap_after, gaps_text, near_tie
     rp, why = find_reference(cfg["pack"])
     if rp is None:
         log(why)
@@ -125,10 +144,10 @@ def verify(cfg, man, log=print):
         pre = next((k for k in range(len(want)) if got[k] != want[k]), len(want))
         gap = r["gap"][pre] if pre < len(want) and r.get("gap") else None
         alt = r.get("alt") or []
-        kgap = gap_after(eng, r["ids"] + got[:pre]) if pre < len(want) else None
+        kgap = _dense_gap_after(eng, r["ids"], got, pre) if pre < len(want) else None
         if pre == len(want):
             state = "PASS"
-        elif near_tie(gap, kgap, TIE_GAP) or (pre < len(alt) and alt[:pre + 1] == got[:pre + 1]):
+        elif near_tie(gap, kgap, NEAR_TIE, inclusive=True) or (pre < len(alt) and alt[:pre + 1] == got[:pre + 1]):
             state = "TIE"
             ties += 1
         else:

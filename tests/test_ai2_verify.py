@@ -22,6 +22,8 @@ class TestDenseVerify(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls._env = mock.patch.dict(os.environ, {"KINDI_DENSE_DEVICE": "cpu"})   # the tiny model is CPU-only (head dim 4)
+        cls._env.start()
         cls.tmp = tempfile.mkdtemp(prefix="kindi-verify-")
         cls.path, cls.W, cls.c = make_olmo2(cls.tmp)
         cls.ids = [3, 9, 1]
@@ -32,6 +34,7 @@ class TestDenseVerify(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls._env.stop()
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def _ref(self, name, prompts):
