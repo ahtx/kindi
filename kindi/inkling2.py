@@ -517,7 +517,8 @@ class Engine(object):
         for d in cands:
             dm, pt = self._plan_drafter_mb(d)
             fits.append((d, dm, pt) + self._plan_fit(free, vram_mb, dm, pt))
-        no_head = self._plan_fit(free, vram_mb, 0.0, 1 / 32.0)
+        base_pt = 8 * self._kv_row_bytes() / float(1 << 20)
+        no_head = self._plan_fit(free, vram_mb, 0.0, base_pt)
         keep = os.environ.get("KINDI_INKLING_HEAD_KEEP", "0") == "1"
         real = [f for f in fits if f[0] not in (None, "auto")]
         if keep or not real:
@@ -529,7 +530,7 @@ class Engine(object):
                          "(card %d MiB free); KINDI_INKLING_HEAD_KEEP=1 keeps the head" % (
                              max(f[4] for f in real), no_head[1], free))
                 self.head_dropped = True
-                pick = (None, 0.0, 1 / 32.0) + no_head
+                pick = (None, 0.0, base_pt) + no_head
             elif pick is None:
                 pick = max(real, key=lambda f: f[4])
             elif pick is not real[0]:
@@ -558,10 +559,14 @@ class Engine(object):
     HEAD_MIN_CTX = 16384
     head_dropped = False
 
+    @staticmethod
+    def _kv_row_bytes():
+        return 1664 if os.environ.get("KINDI_INKLING_KV", "f16").strip().lower() == "k8v4" else 4096
+
     def _plan_fit(self, free, vram_mb, draft_mb, per_tok):
         """(prompt chunk, context) for free MiB of card memory: the largest chunk that fits the asked context, or
         chunks of 128 and the context that fits beside them"""
-        fixed = vram_mb + self.PLAN_RESERVE_MB + draft_mb + 40 * 1024 * 4096 / float(1 << 20)
+        fixed = vram_mb + self.PLAN_RESERVE_MB + draft_mb + 40 * 1024 * self._kv_row_bytes() / float(1 << 20)
         for mb in (4096, 2048, 1024, 512, 256, 128):
             if mb > IK_MAXB:
                 continue
@@ -572,18 +577,18 @@ class Engine(object):
 
     def _plan_drafter_mb(self, d):
         """(MiB for the draft model d, MiB per context token for the K/V of the model and its draft): the target's
-        K/V is 1/32 MiB a token. A DSpark head on the GPU is about 1.2x its file (Q8_0 weights, bf16 tables) plus
-        4 KiB a token (its one global layer; RTX 3090, the gated Q8_0 head: 452 MiB at 512 tokens, 1,020 at 131,072).
-        A DFlash 2 folder: its bf16 safetensors as Q8_0 rows (bf16 selector tables kept), about 0.6x the file, plus
-        a fixed 2,048-slot K/V ring and buffers (150 MiB): the same at any context."""
+        K/V is 1/32 MiB a token in fp16 (or ~1/78.8 MiB in k8v4). A DSpark head on the GPU is about 1.2x its file
+        (Q8_0 weights, bf16 tables) plus 4 KiB a token (its one global layer). A DFlash 2 folder: about 0.6x its
+        file plus a fixed 2,048-slot K/V ring and buffers (150 MiB)."""
+        base_pt = 8 * self._kv_row_bytes() / float(1 << 20)
         if d is None:
-            return 0.0, 1 / 32.0
+            return 0.0, base_pt
         if isinstance(d, str) and d != "auto" and os.path.isfile(d):
-            return os.path.getsize(d) / float(1 << 20) * 1.2 + 64, 1 / 32.0 + 1 / 256.0
+            return os.path.getsize(d) / float(1 << 20) * 1.2 + 64, base_pt + 1 / 256.0
         st = os.path.join(d, "model.safetensors") if isinstance(d, str) and d != "auto" else ""
         if st and os.path.isfile(st):
-            return os.path.getsize(st) / float(1 << 20) * 0.6 + 150, 1 / 32.0
-        return float(self.PLAN_DRAFTER_MB), 1 / 32.0
+            return os.path.getsize(st) / float(1 << 20) * 0.6 + 150, base_pt
+        return float(self.PLAN_DRAFTER_MB), base_pt
 
     def attach_dspark(self, gguf_path, threads=None):
         """Attach a CPU DSpark drafter (Q8_0, zero VRAM) to accelerate greedy decoding."""

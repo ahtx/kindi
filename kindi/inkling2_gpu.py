@@ -392,6 +392,11 @@ def _align16_split(full_rows, gpu_frac):
     return full_rows - gpu_rows
 
 
+def _kv_row_bytes():
+    """Per-layer K+V bytes per cached token: 1664 (k8v4: 8*(136+72)) when KINDI_INKLING_KV=k8v4, else 4096 (f16)."""
+    return 1664 if os.environ.get("KINDI_INKLING_KV", "f16").strip().lower() == "k8v4" else 4096
+
+
 def _balanced_split(spec, ctx, free_mb, reserve_mb=700, max_batch=IK_MAXB, expert_shards=(),
                     required_split=None):
     """the layer split of the two-card mode: layers 0..s-1 on the first card, s..23 on the second, chosen so that the
@@ -410,10 +415,11 @@ def _balanced_split(spec, ctx, free_mb, reserve_mb=700, max_batch=IK_MAXB, exper
             per[int(nm.split(".")[1])] += b
         elif nm == "output.weight":
             head += b
+    kv_row = _kv_row_bytes()
     for ip in range(IK_NL_PHYS):
         virt = 3 if IK_CORE_START <= ip < IK_CORE_END else 1
         cap = ctx if ip % 6 == 5 else (1024 + max_batch)
-        per[ip] += virt * (2 * cap * 1024 * 2 + 3 * 8192 * 4)
+        per[ip] += virt * (cap * kv_row + 3 * 8192 * 4)
     shared = [0] * IK_NL_PHYS
     if expert_shards:
         for ip in range(IK_NL_PHYS):
@@ -446,7 +452,8 @@ PINNED_PER_CHUNK_TOKEN_MB = 0.9
 
 def pinned_refusal(ctx, ginfo, short_mb):
     """the message for a context that does not fit on a gpu_pinned card even with every expert in host memory"""
-    fit = max(0, int(ctx - short_mb * 32) // 1024 * 1024)       # 8 global layers' fp16 K/V: 1/32 MiB per token
+    toks_per_mb = float(1 << 20) / float(8 * _kv_row_bytes())
+    fit = max(0, int(ctx - short_mb * toks_per_mb) // 1024 * 1024)
     hint = ("start with --ctx %d or less, or free card memory (close other programs on this card)" % fit if fit >= 2048
             else "free card memory (close other programs on this card) or use a card with more memory")
     return ("Inkling: context %d does not fit on GPU%d (%s, %d MiB free): about %d MiB short with every expert in host "
@@ -477,7 +484,8 @@ def attach(engine, usage, log=print):
     if not maxb:
         lib_maxb = getattr(getattr(engine, "lib", None), "ik_max_batch", None)
         maxb = min(IK_MAXB, int(lib_maxb())) if lib_maxb is not None else IK_MAXB
-    kv_total_mb = (40 * (1024 + maxb) * 4096 + 8 * engine.ctx * 4096) >> 20
+    kv_row = _kv_row_bytes()
+    kv_total_mb = (40 * (1024 + maxb) * kv_row + 8 * engine.ctx * kv_row) >> 20
     exp_plan = np.zeros((IK_NL_PHYS, IK_NE), dtype=np.uint8)
     n_dcache = 0
     split_q = IK_QDIM
@@ -593,8 +601,9 @@ def attach(engine, usage, log=print):
         pinned_free = (ginfo, short)
         _pinned_place(exp_plan, pinned_ranked, max(0, ginfo[3] - fixed_mb - reserve_mb))
         engine.on_gpu.fill(2)
-        log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %d DCACHE (%d MiB) + pinned cold" % (
-            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), n_dcache if has_nv else 0, dcache_mb))
+        log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %d DCACHE (%d MiB) + pinned cold (kv=%s, %d MiB)" % (
+            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), n_dcache if has_nv else 0, dcache_mb,
+            "k8v4" if kv_row == 1664 else "f16", kv_total_mb))
 
     elif mode_name == "gpu_full":
         ginfo = max(gpus, key=lambda x: x[4])
