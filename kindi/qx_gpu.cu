@@ -8813,11 +8813,23 @@ static __device__ __forceinline__ void fs_down(int K, int F, const int* idx, con
         parts[(size_t)s * K + r] = A;
     }
 }
+extern "C" __global__ void k_fgu_iq1(int ty, int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
+                                     long long rowbytes, const int8_t* xq, const float* xd, float* h, int tok_nsel,
+                                     int min_slot, int end_slot) {
+    /* dedicated shared grid (4096 uint32_t = 16 KB) so k_fgu keeps 8 KB and zero smem tax on IQ2/IQ3/IQ4 */
+    __shared__ __align__(16) uint32_t gts[4096];
+    __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
+    __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
+#define FS_ARGS K, F, idx, slotmap, hot, rowbytes, xq, xd, h, tok_nsel, min_slot, end_slot, gts, Ig, Iu, dg, du
+    if (ty == T_IQ1_S) fs_gate_up<T_IQ1_S>(FS_ARGS);
+    else fs_gate_up<T_IQ1_M>(FS_ARGS);
+#undef FS_ARGS
+}
 extern "C" __global__ void k_fgu(int ty, int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
                                  long long rowbytes, const int8_t* xq, const float* xd, float* h, int tok_nsel,
                                  int min_slot, int end_slot) {
     /* one copy of the shared arrays for all formats (each template's own would add up past 48 KB) */
-    __shared__ __align__(16) uint32_t gts[4096];
+    __shared__ __align__(16) uint32_t gts[2048];
     __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
     __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
 #define FS_ARGS K, F, idx, slotmap, hot, rowbytes, xq, xd, h, tok_nsel, min_slot, end_slot, gts, Ig, Iu, dg, du
@@ -8825,8 +8837,6 @@ extern "C" __global__ void k_fgu(int ty, int K, int F, const int* idx, const int
     case T_IQ2_S: fs_gate_up<T_IQ2_S>(FS_ARGS); return;
     case T_IQ2_XXS: fs_gate_up<T_IQ2_XXS>(FS_ARGS); return;
     case T_IQ2_XS: fs_gate_up<T_IQ2_XS>(FS_ARGS); return;
-    case T_IQ1_S: fs_gate_up<T_IQ1_S>(FS_ARGS); return;
-    case T_IQ1_M: fs_gate_up<T_IQ1_M>(FS_ARGS); return;
     case T_IQ3_XXS: fs_gate_up<T_IQ3_XXS>(FS_ARGS); return;
     case T_IQ3_S: fs_gate_up<T_IQ3_S>(FS_ARGS); return;
     default: fs_gate_up<T_IQ4_XS>(FS_ARGS); return;

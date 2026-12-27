@@ -16,7 +16,7 @@ _F32, _I32, _I64 = struct.Struct("<f"), struct.Struct("<I"), struct.Struct("<Q")
 XG_PER = {22: 256, 18: 256, 21: 256, 23: 256, 20: 32, 42: 64, 16: 256, 17: 256, 19: 256, 29: 256}
 XG_BYTES = {22: 82, 18: 98, 21: 110, 23: 136, 20: 18, 42: 18, 16: 66, 17: 74, 19: 50, 29: 56}
 KERNELS = ("k_quant", "k_quant256", "k_gate_up", "k_down", "k_combine", "k_dense", "k_gdn", "k_gate_up_slots", "k_down_slots",
-           "k_fgu", "k_fdn", "k_fdn256",
+           "k_fgu", "k_fgu_iq1", "k_fdn", "k_fdn256",
            "k_combine_sel", "k_dense1", "k_dense8", "k_rms_g", "k_silu_s", "k_mix_out", "k_write", "k_dot",
            "k_swiglu", "k_router", "k_conv1", "k_gdn1", "k_gnorm", "k_dense8m", "k_combine_hot", "k_deq",
            "k_ma_seq", "k_ma_post", "k_ma_wait", "k_dense8T", "k_dense8mT", "k_dense_tc", "k_dense_tcm",
@@ -959,7 +959,8 @@ class Kernels(object):
         self.check_shape(K, F)
         if self.fslots(ty, K, 40, (16, 17, 18, 19, 21, 22, 23, 29)):
             nw = 256 // self.FS_GL
-            self.launch(dev, st, "k_fgu", ((F + nw - 1) // nw, nsel), 256,
+            kname = "k_fgu_iq1" if ty in (19, 29) else "k_fgu"
+            self.launch(dev, st, kname, ((F + nw - 1) // nw, nsel), 256,
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
                          ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot), ("i", end_slot)])
             return
