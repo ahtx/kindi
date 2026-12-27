@@ -33,6 +33,23 @@ FIT_RESERVE = 512 << 20      # DenseRef.kv_fit: prompt buffers, decoder scratch,
 # bytes as a 600-token one, and 2 MB more reserved; kv_fit counts only the scratch above this
 CHUNK_COVERED = 84017152
 
+
+def _yarn_inv_freq(base, dim, factor, orig, beta_fast=32.0, beta_slow=1.0):
+    """YaRN frequencies [dim / 2] fp64 (HF transformers _compute_yarn_parameters, and kindi/loop9b_ref.yarn): the high
+    frequencies unchanged, the low ones divided by factor, a linear ramp between the correction dims of beta_fast and
+    beta_slow rotations. The caller applies the cos/sin scale (attention_factor) to the full-attention layers."""
+    pos = base ** (torch.arange(0, dim, 2, dtype=torch.float64) / dim)
+    if factor <= 1.0 or orig <= 0:
+        return 1.0 / pos
+
+    def corr(rot):
+        return dim * math.log(orig / (rot * 2 * math.pi)) / (2 * math.log(base))
+    lo, hi = max(math.floor(corr(beta_fast)), 0), min(math.ceil(corr(beta_slow)), dim - 1)
+    ramp = ((torch.arange(dim // 2, dtype=torch.float64) - lo) / max(hi - lo, 1e-3)).clamp(0, 1)
+    keep = 1.0 - ramp                                # 1: extrapolate (the original frequency)
+    return (1.0 / (factor * pos)) * (1 - keep) + (1.0 / pos) * keep
+
+
 FAMILIES = {
     "llama": dict(rope="norm", bias=False, qk_norm=False),
     "qwen2": dict(rope="neox", bias=True, qk_norm=False),
@@ -45,6 +62,11 @@ FAMILIES = {
     "phi3": dict(rope="neox", bias=False, qk_norm=False),
     "gemma2": dict(rope="neox", bias=False, qk_norm=False, gemma=True, window="even"),
     "gemma3": dict(rope="neox", bias=False, qk_norm=True, gemma=True, window="pattern"),
+    # OLMo 3 / OLMo 3.1 (llama.cpp arch olmo2): no learnable pre-norm — the attention and the FFN read the residual
+    # stream itself; a weighted RMSNorm after each sublayer (post_attention_norm, post_ffw_norm); full-width q/k
+    # RMSNorm with weights over nh*hd and nkv*hd (before the heads); SwiGLU, untied head; 3 sliding + 1 full layer
+    # (attention.sliding_window_pattern bool array); YaRN on the full layers only, plain RoPE on the sliding ones
+    "olmo2": dict(rope="neox", bias=False, qk_norm="full", pre_norm=False, post_norm=True, window="bool"),
 }
 
 
@@ -74,6 +96,8 @@ class DenseRef(object):
         self.wdt = wdtype or (torch.float32 if self.dev.type == "cpu" else torch.float16)
         self.keep = keep
         self.rope_style, self.bias, self.qk_norm = fam["rope"], fam["bias"], fam["qk_norm"]
+        self.pre_norm = fam.get("pre_norm", True)       # False: the sublayers read the residual stream (OLMo 3)
+        self.post_norm = fam.get("post_norm", False)    # True: weighted RMSNorm after each sublayer (OLMo 3)
         self.L = g("block_count")
         self.H = g("embedding_length")
         self.nh = g("attention.head_count")
@@ -91,7 +115,11 @@ class DenseRef(object):
         self.gemma = fam.get("gemma", False)
         self.window = int(g("attention.sliding_window", 0) or 0) if fam.get("window") else 0
         self.wkind = fam.get("window")
-        self.pattern = int(g("attention.sliding_window_pattern", 6) or 6)
+        raw_pat = g("attention.sliding_window_pattern", 6)
+        if isinstance(raw_pat, (list, tuple)):                 # OLMo 3: a bool array per layer (True = sliding)
+            self.wpattern, self.pattern = [bool(x) for x in raw_pat], None
+        else:
+            self.wpattern, self.pattern = None, int(raw_pat or 6)
         self.attn_cap = float(g("attn_logit_softcapping", 0) or 0)
         self.final_cap = float(g("final_logit_softcapping", 0) or 0)
         if g("rope.scaling.type") == "linear":                  # the global layers' rotary frequencies, divided
@@ -99,6 +127,17 @@ class DenseRef(object):
         self.inv_local = self.inv_freq
         if a == "gemma3":
             self.inv_local = 1.0 / (10000.0 ** (torch.arange(0, self.rope_dim, 2, dtype=torch.float64) / self.rope_dim))
+        self.rope_scale = 1.0                                   # cos/sin factor on the full-attention layers (YaRN)
+        if g("rope.scaling.type") == "yarn":                    # OLMo 3: YaRN on the full layers, plain RoPE on the sliding ones
+            factor = float(g("rope.scaling.factor", 1.0) or 1.0)
+            orig = int(g("rope.scaling.original_context_length", 0) or 0)
+            bf = float(g("rope.scaling.yarn_beta_fast", 32.0) or 32.0)
+            bs = float(g("rope.scaling.yarn_beta_slow", 1.0) or 1.0)
+            self.inv_freq = _yarn_inv_freq(self.rope_base, self.rope_dim, factor, orig, bf, bs)
+            af = g("rope.scaling.attn_factor", None)            # old converters; newer: yarn_attn_factor
+            if af is None:
+                af = g("rope.scaling.yarn_attn_factor", None)
+            self.rope_scale = float(af) if af is not None else 0.1 * math.log(factor) + 1.0
         self.cache = {}
         self.quant = False
         if self.dev.type == "cuda":
@@ -167,6 +206,8 @@ class DenseRef(object):
             return l % 2 == 0
         if self.wkind == "pattern":
             return (l + 1) % self.pattern != 0
+        if self.wkind == "bool":                                 # OLMo 3: attention.sliding_window_pattern bool array
+            return bool(self.wpattern[l]) if self.wpattern and l < len(self.wpattern) else False
         return False
 
     def rope(self, x, pos, local=False):
@@ -175,6 +216,9 @@ class DenseRef(object):
         inv = self.inv_local if local else self.inv_freq
         ang = (pos[:, None].double() * inv[None, :].to(pos.device)).float()
         c, s = ang.cos()[:, None, :], ang.sin()[:, None, :]
+        ms = 1.0 if local else self.rope_scale                 # YaRN attention_factor: full layers only
+        if ms != 1.0:
+            c, s = c * ms, s * ms
         rot, rest = x[..., :rd], x[..., rd:]
         if self.rope_style == "neox":
             x1, x2 = rot[..., :rd // 2], rot[..., rd // 2:]
@@ -195,8 +239,11 @@ class DenseRef(object):
             q, k, v = self.mm(x, p + "attn_q.weight"), self.mm(x, p + "attn_k.weight"), self.mm(x, p + "attn_v.weight")
         if self.bias:
             q, k, v = q + self.t(p + "attn_q.bias"), k + self.t(p + "attn_k.bias"), v + self.t(p + "attn_v.bias")
+        if self.qk_norm == "full":                               # OLMo 3: one RMSNorm over nh*hd / nkv*hd, before the heads
+            q = R.rms(q, self.t(p + "attn_q_norm.weight"), self.eps)
+            k = R.rms(k, self.t(p + "attn_k_norm.weight"), self.eps)
         q, k, v = q.view(T, nh, hd), k.view(T, nkv, hd), v.view(T, nkv, hd)
-        if self.qk_norm:
+        if self.qk_norm is True:                                 # Qwen3: per-head RMSNorm (weight of head size)
             q = R.rms(q, self.t(p + "attn_q_norm.weight"), self.eps)
             k = R.rms(k, self.t(p + "attn_k_norm.weight"), self.eps)
         p0 = st["pos"]
@@ -353,12 +400,14 @@ class DenseRef(object):
         with torch.no_grad():
             for l in range(self.L):
                 p = "blk.%d." % l
-                a = self.attn(l, R.rms(h, self.t(p + "attn_norm.weight"), self.eps), st)
-                if self.gemma:
+                xin = R.rms(h, self.t(p + "attn_norm.weight"), self.eps) if self.pre_norm else h
+                a = self.attn(l, xin, st)
+                if self.gemma or self.post_norm:                # Gemma: after the sublayer too; OLMo 3: only after it
                     a = R.rms(a, self.t(p + "post_attention_norm.weight"), self.eps)
                 h = h + a
-                f = self.ffn(l, R.rms(h, self.t(p + "ffn_norm.weight"), self.eps))
-                if self.gemma:
+                xin = R.rms(h, self.t(p + "ffn_norm.weight"), self.eps) if self.pre_norm else h
+                f = self.ffn(l, xin)
+                if self.gemma or self.post_norm:
                     f = R.rms(f, self.t(p + "post_ffw_norm.weight"), self.eps)
                 h = h + f
             st["pos"] += len(ids)
