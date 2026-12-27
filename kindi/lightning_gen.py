@@ -90,6 +90,13 @@ def close_call(tail):
     return t
 
 
+def prompt_thinks(prompt):
+    """True when the rendered generation prompt opens a thinking block itself (OLMo 3 Think ends with the open tag
+    <|im_start|>assistant\n thinking): the reply starts inside the block, so its text before the closing tag is
+    reasoning even when the request did not set enable_thinking"""
+    return prompt.rstrip().endswith(THINK_OPEN)
+
+
 class ThinkSorter(object):
     """splits streamed text into ("reasoning", ...) and ("text", ...) pieces. Thinking ends at </think> (the model
     sometimes writes </thought>); a <think> in the answer opens thinking again, and a closing tag outside thinking is
@@ -361,8 +368,10 @@ class LightningBackend(object):
         kw = req.get("chat_template_kwargs") or {}
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
         thinking = thinking and template_thinks(self.path)       # (a template without a thinking mode: the output is the answer)
-        ids = self._encode_prompt(render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
-                                         **self.render_kw))
+        prompt = render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking, **self.render_kw)
+        if not thinking and prompt_thinks(prompt):
+            thinking = True              # the prompt opens the thinking block: the reply starts inside it (OLMo 3 Think)
+        ids = self._encode_prompt(prompt)
         if req.get("_kindi_check"):                       # check_prompt(): the ids (/tokenize counts and returns them)
             return ids
         from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)

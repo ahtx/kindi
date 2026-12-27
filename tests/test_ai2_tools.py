@@ -145,5 +145,19 @@ class TestOLMoNativeCalls(unittest.TestCase):
         self.assertEqual(out, "answer ")          # the call text is not echoed as visible text
 
 
+    def test_think_prompt_opens_thinking(self):
+        from kindi.lightning_chat import render
+        from kindi.lightning_gen import THINK_OPEN
+        tmp = tempfile.mkdtemp()
+        msgs = [{"role": "user", "content": "Say hello."}]
+        think = render(make_template_gguf(tmp, "think"), msgs, tools=None, enable_thinking=False,
+                       add_generation_prompt=True, special=True)
+        instruct = render(make_template_gguf(tmp, "instruct"), msgs, tools=None, enable_thinking=False,
+                          add_generation_prompt=True, special=True)
+        from kindi.lightning_gen import prompt_thinks
+        self.assertTrue(prompt_thinks(think))
+        self.assertFalse(prompt_thinks(instruct))
+
+
 if __name__ == "__main__":
     unittest.main()
