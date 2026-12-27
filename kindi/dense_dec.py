@@ -607,6 +607,18 @@ __global__ void k_rms_add(float* x, const float* y, const float* w, int n, float
     for (int i = threadIdx.x; i < n; i += blockDim.x) x[i] += y[i] * r * w[i];
 }
 
+// rows of x at a stride (one per token, blockIdx.y): x[row] = x[row] * rsqrt(mean(x[row]^2) + eps) * w, in place.
+// OLMo 3: the full-width q/k RMSNorm (nh*hd and nkv*hd) over the q/ k rows of the qkv buffer before the head split
+__global__ void k_rms_s(float* x, const float* w, int len, int stride, float eps) {
+    __shared__ float red[32];
+    x += (size_t)blockIdx.y * stride;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < len; i += blockDim.x) s += x[i] * x[i];
+    s = block_sum(s, red);
+    const float r = rsqrtf(s / len + eps);
+    for (int i = threadIdx.x; i < len; i += blockDim.x) x[i] = x[i] * r * w[i];
+}
+
 // x[i] += y[i] over n values
 __global__ void k_add(float* x, const float* y, long long n) {
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) x[i] += y[i];
@@ -883,11 +895,11 @@ class Decoder(object):
         self.tok_c = self.in_c[32:]
         pos = torch.arange(self.cap, dtype=torch.float64)
 
-        def table(inv):
+        def table(inv, scale=1.0):              # scale: YaRN attention_factor (cos/sin * mscale, OLMo 3 full layers)
             ang = pos[:, None] * inv[None, :]
-            return ang.cos().float().contiguous().to(dev), ang.sin().float().contiguous().to(dev)
+            return (ang.cos() * scale).float().contiguous().to(dev), (ang.sin() * scale).float().contiguous().to(dev)
 
-        self.cs_g = table(m.inv_freq.double())
+        self.cs_g = table(m.inv_freq.double(), getattr(m, "rope_scale", 1.0))
         self.cs_l = self.cs_g if m.inv_local is m.inv_freq else table(m.inv_local.double())
         self.cs_c = {id(t): (_cu(t[0]), _cu(t[1])) for t in (self.cs_g, self.cs_l)}
         self.layers = [self._layer(l) for l in range(m.L)]
@@ -997,6 +1009,8 @@ class Decoder(object):
         if m.gemma:
             loc = m.is_local(l)
             return self._chunk_attn_win(l, scale, m.window if loc else 0, m.attn_cap)
+        if m.window and m.is_local(l):           # OLMo 3's sliding layers: the windowed path (k_fa_chunk has no window)
+            return self._chunk_attn_win(l, scale, m.window, m.attn_cap)
         if self.fa:
             _run("k_fa_chunk_%d_%d" % (hd, nh // nkv), ((nh // nkv * n + 63) // 64, nkv), 128,
                  (self.qo_c, _cu(self.st["k"][l]), _cu(self.st["v"][l]), self.ao_c, self.in_c, _i(nh), _i(n), _i(self.cap),
@@ -1073,9 +1087,13 @@ class Decoder(object):
     def _layer(self, l):
         m = self.m
         p = "blk.%d." % l
-        d = {"an": _cu(m.t(p + "attn_norm.weight")), "fn": _cu(m.t(p + "ffn_norm.weight")), "local": m.is_local(l)}
-        d["q_norm"] = _cu(m.t(p + "attn_q_norm.weight")) if m.qk_norm else None
-        d["k_norm"] = _cu(m.t(p + "attn_k_norm.weight")) if m.qk_norm else None
+        pre = getattr(m, "pre_norm", True)            # False (OLMo 3): the sublayers read the residual stream
+        d = {"an": _cu(m.t(p + "attn_norm.weight")) if pre else None,
+             "fn": _cu(m.t(p + "ffn_norm.weight")) if pre else None, "local": m.is_local(l)}
+        d["q_norm"] = _cu(m.t(p + "attn_q_norm.weight")) if m.qk_norm is True else None     # Qwen3: per-head
+        d["k_norm"] = _cu(m.t(p + "attn_k_norm.weight")) if m.qk_norm is True else None
+        d["q_full"] = _cu(m.t(p + "attn_q_norm.weight")) if m.qk_norm == "full" else None   # OLMo 3: full width
+        d["k_full"] = _cu(m.t(p + "attn_k_norm.weight")) if m.qk_norm == "full" else None
         if m.w.has(p + "attn_qkv.weight"):
             d["qkv"] = [m.qt(p + "attn_qkv.weight")]
         else:
@@ -1085,7 +1103,7 @@ class Decoder(object):
         d["o"] = m.qt(p + "attn_output.weight")
         d["gu"] = [m.qt(p + "ffn_gate.weight"), m.qt(p + "ffn_up.weight")] if m.w.has(p + "ffn_gate.weight") else [m.qt(p + "ffn_up.weight")]
         d["down"] = m.qt(p + "ffn_down.weight")
-        if m.gemma:
+        if m.gemma or getattr(m, "post_norm", False):
             d["pan"] = _cu(m.t(p + "post_attention_norm.weight"))
             d["pfn"] = _cu(m.t(p + "post_ffw_norm.weight"))
         return d
@@ -1145,12 +1163,20 @@ class Decoder(object):
         zero = np.uint64(0)
         self.embd.embed(self.tok_c, self.x_c, math.sqrt(H) if m.gemma else 1.0, n)
         for l, d in enumerate(self.layers):
-            dense_tc.add_rms_q8(self.x_c, None if l == 0 else self.tmp_c, d["an"], n, H, m.eps, self.xq_c, self.xs_c)
+            if m.pre_norm:
+                dense_tc.add_rms_q8(self.x_c, None if l == 0 else self.tmp_c, d["an"], n, H, m.eps, self.xq_c, self.xs_c)
+            else:                       # OLMo 3: x += the last layer's output, then the sublayers read x itself
+                if l > 0:
+                    _run("k_add", 256, 256, (self.x_c, self.tmp_c, np.int64(n * H)))
+                self._q8(self.x_c, H)
             if n > 8 and dense_tc.multi_ok(d["qkv"]):
                 dense_tc.gemm_multi(d["qkv"], (0, qd, qd + kd), self.xq_c, self.xs_c, self.qkv_c, n, tot)
             else:
                 for w, off in zip(d["qkv"], (0, qd, qd + kd)):
                     self._tc(w, self.qkv_c[off:], tot)
+            if d["q_full"] is not None:     # OLMo 3: full-width q/k RMSNorm over the q/ k rows, before the head split
+                _run("k_rms_s", (1, n), 1024, (self.qkv_c, d["q_full"], _i(qd), _i(tot), _f(m.eps)))
+                _run("k_rms_s", (1, n), 1024, (self.qkv_c[qd:], d["k_full"], _i(kd), _i(tot), _f(m.eps)))
             cc, sc = self.cs_c[id(self.cs_l if d["local"] else self.cs_g)]
             kc, vc = _cu(self.st["k"][l]), _cu(self.st["v"][l])
             _run("k_rope_store", (nh + 2 * nkv, n), 128, (
@@ -1166,9 +1192,13 @@ class Decoder(object):
                 self._chunk_attn(l, scale)
             self._q8(self.ao_c, qd)
             self._tc(d["o"], self.tmp_c, H)
-            if m.gemma:                         # Gemma: the norm after the attention, before the residual add
+            if m.gemma or getattr(m, "post_norm", False):   # the norm after the attention, before the residual add
                 dense_tc.rms_rows(self.tmp_c, d["pan"], n, H, m.eps)
-            dense_tc.add_rms_q8(self.x_c, self.tmp_c, d["fn"], n, H, m.eps, self.xq_c, self.xs_c)
+            if m.pre_norm:
+                dense_tc.add_rms_q8(self.x_c, self.tmp_c, d["fn"], n, H, m.eps, self.xq_c, self.xs_c)
+            else:
+                _run("k_add", 256, 256, (self.x_c, self.tmp_c, np.int64(n * H)))
+                self._q8(self.x_c, H)
             if n > 8 and dense_tc.multi_ok(d["gu"]):
                 dense_tc.gemm_multi(d["gu"], (0, ff), self.xq_c, self.xs_c, self.gu_c, n, 2 * ff)
             else:                               # (Phi-3: one fused matrix, gate rows then up rows)
@@ -1176,10 +1206,15 @@ class Decoder(object):
                     self._tc(w, self.gu_c[off:], 2 * ff)
             dense_tc.swiglu_q8(self.gu_c, ff, n, self.xq_c, self.xs_c, gelu=m.gemma)
             self._tc(d["down"], self.tmp_c, H)
-            if m.gemma:                         # Gemma: the norm after the FFN (the add is in the next layer's norm)
+            if m.gemma or getattr(m, "post_norm", False):   # the norm after the FFN (the add is in the next layer's norm)
                 dense_tc.rms_rows(self.tmp_c, d["pfn"], n, H, m.eps)
         if self.head_on:                        # the final norm (adding the last layer's output), the head, the arg-max
-            dense_tc.add_rms_q8(self.x_c, self.tmp_c, self.out_norm, n, H, m.eps, self.xq_c, self.xs_c)
+            if m.pre_norm:
+                dense_tc.add_rms_q8(self.x_c, self.tmp_c, self.out_norm, n, H, m.eps, self.xq_c, self.xs_c)
+            else:
+                _run("k_add", 256, 256, (self.x_c, self.tmp_c, np.int64(n * H)))
+                dense_tc.rms_rows(self.x_c, self.out_norm, n, H, m.eps)
+                self._q8(self.x_c, H)
             self._tc(self.head, self.logits_c, m.vocab)
             if m.final_cap:
                 _run("k_softcap", 1024, 256, (self.logits_c, np.int64(n * m.vocab), _f(m.final_cap)))
@@ -1199,23 +1234,31 @@ class Decoder(object):
         else:
             dense_q.embed_f16(self.embd, tokc, self.x_c, scl, n)
         zero = np.uint64(0)
+        post_norm = m.gemma or getattr(m, "post_norm", False)
         for l, d in enumerate(self.layers):
-            _run("k_rms", (1, n), 1024, (self.x_c, d["an"], self.xn_c, _i(H), _f(m.eps)))
+            if m.pre_norm:
+                _run("k_rms", (1, n), 1024, (self.x_c, d["an"], self.xn_c, _i(H), _f(m.eps)))
+                src_c = self.xn_c
+            else:                                                    # OLMo 3: the products read the residual stream itself
+                src_c = self.x_c
             if self.tc:                                              # tensor cores: rows (n, q|k|v)
-                self._q8(self.xn_c, H)
+                self._q8(src_c, H)
                 tot = qd + 2 * kd
                 for w, off in zip(d["qkv"], (0, qd, qd + kd)):
                     self._tc(w, self.qkv_c[off:], tot)
                 bq, sq, bk, sk, bv, sv = self.qkv_c, tot, self.qkv_c[qd:], tot, self.qkv_c[qd + kd:], tot
             elif len(d["qkv"]) == 1:                                 # Phi-3: one fused product, (n, q|k|v) rows
-                self._mv(d["qkv"][0], self.xn_c, self.qkv_c)
+                self._mv(d["qkv"][0], src_c, self.qkv_c)
                 tot = qd + 2 * kd
                 bq, sq, bk, sk, bv, sv = self.qkv_c, tot, self.qkv_c[qd:], tot, self.qkv_c[qd + kd:], tot
             else:
-                self._mv(d["qkv"][0], self.xn_c, self.qkv_c)
-                self._mv(d["qkv"][1], self.xn_c, self.qkv_c[n * qd:])
-                self._mv(d["qkv"][2], self.xn_c, self.qkv_c[n * (qd + kd):])
+                self._mv(d["qkv"][0], src_c, self.qkv_c)
+                self._mv(d["qkv"][1], src_c, self.qkv_c[n * qd:])
+                self._mv(d["qkv"][2], src_c, self.qkv_c[n * (qd + kd):])
                 bq, sq, bk, sk, bv, sv = self.qkv_c, qd, self.qkv_c[n * qd:], kd, self.qkv_c[n * (qd + kd):], kd
+            if d["q_full"] is not None:     # OLMo 3: full-width q/k RMSNorm over the q/ k rows, before the head split
+                _run("k_rms_s", (1, n), 1024, (bq, d["q_full"], _i(qd), _i(sq), _f(m.eps)))
+                _run("k_rms_s", (1, n), 1024, (bk, d["k_full"], _i(kd), _i(sk), _f(m.eps)))
             cc, sc = self.cs_c[id(self.cs_l if d["local"] else self.cs_g)]
             kc, vc = _cu(self.st["k"][l]), _cu(self.st["v"][l])
             _run("k_rope_store", (nh + 2 * nkv, n), 128, (
@@ -1232,31 +1275,41 @@ class Decoder(object):
             if self.tc:
                 self._q8(self.ao_c, qd)
                 self._tc(d["o"], self.tmp_c, H)
+                if post_norm:                    # the norm after the attention, before the residual add
+                    from . import dense_tc
+                    dense_tc.rms_rows(self.tmp_c, d["pan"], n, H, m.eps)
                 _run("k_add", 256, 256, (self.x_c, self.tmp_c, np.int64(n * H)))
-            elif m.gemma:
+            elif post_norm:                  # Gemma / OLMo 3: the norm after the attention, before the residual add
                 self._mv(d["o"], self.ao_c, self.tmp_c, 0)
                 _run("k_rms_add", (1, n), 1024, (self.x_c, self.tmp_c, d["pan"], _i(H), _f(m.eps)))
             else:
                 self._mv(d["o"], self.ao_c, self.x_c, 1)
-            _run("k_rms", (1, n), 1024, (self.x_c, d["fn"], self.xn_c, _i(H), _f(m.eps)))
+            if m.pre_norm:
+                _run("k_rms", (1, n), 1024, (self.x_c, d["fn"], self.xn_c, _i(H), _f(m.eps)))
+                src_c = self.xn_c
+            else:
+                src_c = self.x_c
             if self.tc:
-                self._q8(self.xn_c, H)
+                self._q8(src_c, H)
                 self._tc(d["gu"][0], self.gu_c, 2 * ff)
                 self._tc(d["gu"][1], self.gu_c[ff:], 2 * ff)
                 g, sg, u, su = self.gu_c, 2 * ff, self.gu_c[ff:], 2 * ff
             elif len(d["gu"]) == 1:                                  # fused gate / up rows (Phi-3): gate first
-                self._mv(d["gu"][0], self.xn_c, self.gu_c)
+                self._mv(d["gu"][0], src_c, self.gu_c)
                 g, sg, u, su = self.gu_c, 2 * ff, self.gu_c[ff:], 2 * ff
             else:
-                self._mv(d["gu"][0], self.xn_c, self.gu_c)
-                self._mv(d["gu"][1], self.xn_c, self.gu_c[n * ff:])
+                self._mv(d["gu"][0], src_c, self.gu_c)
+                self._mv(d["gu"][1], src_c, self.gu_c[n * ff:])
                 g, sg, u, su = self.gu_c, ff, self.gu_c[n * ff:], ff
             _run("k_glu", (64, n), 256, (g, _i(sg), u, _i(su), self.act_c, _i(ff), _i(1 if m.gemma else 0)))
             if self.tc:
                 self._q8(self.act_c, ff)
                 self._tc(d["down"], self.tmp_c, H)
+                if post_norm:                    # the norm after the FFN, before the residual add
+                    from . import dense_tc
+                    dense_tc.rms_rows(self.tmp_c, d["pfn"], n, H, m.eps)
                 _run("k_add", 256, 256, (self.x_c, self.tmp_c, np.int64(n * H)))
-            elif m.gemma:
+            elif post_norm:                  # Gemma / OLMo 3: the norm after the FFN, before the residual add
                 self._mv(d["down"], self.act_c, self.tmp_c, 0)
                 _run("k_rms_add", (1, n), 1024, (self.x_c, self.tmp_c, d["pfn"], _i(H), _f(m.eps)))
             else:
@@ -1306,6 +1359,8 @@ class Decoder(object):
             ok = (kp <= (torch.arange(self.n, device=self.m.dev) + pos)[:, None])
             self._mask = torch.zeros(1, 1, self.n, pos + self.n, device=self.m.dev, dtype=torch.float16).masked_fill_(~ok, float("-inf"))
             self.use_graph = False
+        elif self.tc and self.n > 8:
+            self._pos0 = int(pos)                       # (OLMo 3: sliding layers take _chunk_attn_win with self.fa on)
         elif not self._built:
             self._built = True
             self._build()
