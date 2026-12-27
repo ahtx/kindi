@@ -6,8 +6,9 @@ import os
 from collections import Counter
 
 TYPES = {0, 1, 8, 12, 13, 14, 30}               # F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16
-ARCHS = ("llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3")
-BPE_PRE = ("llama-bpe", "qwen2", "deepseek-r1-qwen")     # deepseek-r1-qwen: R1-Distill-Qwen (Qwen2.5's split pattern)
+ARCHS = ("llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3", "olmo2")
+# olmo2: OLMo 3 / OLMo 3.1 (llama.cpp maps them to arch olmo2); dbrx: its pre-tokenizer (the llama-3/cl100k split)
+BPE_PRE = ("llama-bpe", "qwen2", "deepseek-r1-qwen", "dbrx")     # deepseek-r1-qwen: R1-Distill-Qwen (Qwen2.5's split pattern)
 
 
 TURN_ENDS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<|eom_id|>", "</s>", "<end_of_turn>", "<|end|>")
