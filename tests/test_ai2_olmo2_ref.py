@@ -252,5 +252,57 @@ class TestOLMo2Reference(unittest.TestCase):
         self.assertAlmostEqual(m.rope_scale, 1.3, places=6)
 
 
+class TestOLMo2WindowAndYarn(unittest.TestCase):
+    """scn-4: sliding layers see only the last `window` keys (ring K/V), full layers see all; YaRN at long positions"""
+
+    def test_prompt_beyond_window_matches_reference(self):
+        tmp = tempfile.mkdtemp(prefix="kindi-olmo2-win-")
+        try:
+            path, W, c = make_olmo2(tmp, window=4, orig=8, pattern=[True, False])
+            m = dense_ref.DenseRef(path, device="cpu")
+            ids = [5, 2, 9, 1, 7, 3, 8, 4, 6, 0, 12, 11]      # T=12 > window 4 and > original_context_length 8
+            got = m.logits(ids)
+            ref = ref_logits(ids, W, c)
+            self.assertLess(float((got - ref).abs().max()), 1e-4)
+            # the window actually cuts: with window == T the sliding-layer answer differs
+            c2 = dict(c, window=len(ids))
+            self.assertGreater(float((got - ref_logits(ids, W, c2)).abs().max()), 1e-6)
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_chunked_prefill_through_ring_matches_one_pass(self):
+        tmp = tempfile.mkdtemp(prefix="kindi-olmo2-ring-")
+        try:
+            path, W, c = make_olmo2(tmp, window=4, orig=8, pattern=[True, False])
+            m = dense_ref.DenseRef(path, device="cpu")
+            ids = [5, 2, 9, 1, 7, 3, 8, 4, 6, 0, 12, 11, 13, 14, 15, 16]
+            one = m.logits(ids)
+            st = m.new_state()
+            m.logits(ids[:5], st, head=False)              # chunks advance the state: ring rows wrap
+            m.logits(ids[5:10], st, head=False)
+            chunked = m.logits(ids[10:], st)
+            self.assertLess(float((one - chunked).abs().max()), 1e-4)
+            self.assertLess(float((one - ref_logits(ids, W, c)).abs().max()), 1e-4)
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_yarn_scales_only_full_layers(self):
+        tmp = tempfile.mkdtemp(prefix="kindi-olmo2-yarn-")
+        try:
+            path, _, _ = make_olmo2(tmp)
+            m = dense_ref.DenseRef(path, device="cpu")
+            pos = torch.arange(3)
+            x = torch.ones(3, 1, 4)
+            plain = m.rope(x, pos, local=True)
+            full = m.rope(x, pos, local=False)
+            self.assertFalse(torch.allclose(plain, full))
+            self.assertAlmostEqual(m.rope_scale, 1.3, places=6)
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
