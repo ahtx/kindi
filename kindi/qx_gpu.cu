@@ -113,7 +113,7 @@ static __device__ __forceinline__ float f2h2f(float x) {       /* round to fp16 
 }
 #endif
 
-enum { T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ1_M = 29 };
+enum { T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ1_S = 19, T_IQ1_M = 29 };
 enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
        T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42, T_Q8R = 108 };
 #define PB 8
@@ -150,7 +150,7 @@ static __device__ int blk_bytes(int ty) {
     case T_Q8_0: case T_Q8R: return 34; case T_IQ4_NL: return 18; case T_Q2_0: return 18;
     case T_Q3_K: return 110; case T_Q4_K: return 144; case T_Q5_K: return 176; case T_Q6_K: return 210;
     case T_IQ3_XXS: return 98; case T_IQ3_S: return 110; case T_IQ2_S: return 82; case T_IQ4_XS: return 136;
-    case T_IQ2_XXS: return 66; case T_IQ2_XS: return 74; case T_IQ1_M: return 56;
+    case T_IQ2_XXS: return 66; case T_IQ2_XS: return 74; case T_IQ1_S: return 50; case T_IQ1_M: return 56;
     }
     return 0;
 }
@@ -177,6 +177,20 @@ static __device__ __forceinline__ int codes4(int ty, const uint8_t* b, int j, in
         *m = i < 4 ? 2 * (sc & 15) + 1 : 2 * (sc >> 4) + 1;
         *dw = __fmul_rn(f16(b), 0.125f);
         return pack4((uint32_t)(g >> (32 * (i & 1))), nbq_ksigns_iq2xs[w >> 9] >> (4 * (i & 1)));
+    }
+    case T_IQ1_S: {                                      /* f16 d, qs[32], qh[8] u16: 4x3-bit high idx, 3-bit scale, 1-bit delta sign */
+        const int l = i >> 1;
+        const int qh = b[34 + 2 * j] | (b[35 + 2 * j] << 8);
+        const uint64_t g = nbq_iq1s_grid[b[2 + 4 * j + l] | (((qh >> (3 * l)) & 7) << 8)];
+        const int dl = (qh & 0x8000) ? -1 : 1;
+        *m = 2 * ((qh >> 12) & 7) + 1;
+        *dw = __fmul_rn(f16(b), 0.125f);
+        uint32_t out = 0;
+        for (int k = 0; k < 4; k++) {
+            const int v = 8 * (int)(int8_t)(uint8_t)(g >> (8 * (4 * (i & 1) + k))) + dl;
+            out |= (uint32_t)(uint8_t)(int8_t)v << (8 * k);
+        }
+        return (int)out;
     }
     case T_IQ1_M: {                                      /* codes 8 g + 8 delta = 8 g +- 1, dw = d / 8 (d spread over the scale words) */
         const int l = i >> 1, qh = b[32 + 2 * j + (l >> 1)];

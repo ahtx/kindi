@@ -13,20 +13,20 @@ import numpy as np
 F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0 = (
     0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42)
 Q3_K = 11                                                   # routed experts only (Ornith-1.5 K1 mixed file)
-IQ2_XXS, IQ2_XS, IQ1_M = 16, 17, 29
+IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M = 16, 17, 19, 29
 
 # type -> (values per block, bytes per block)
 BLOCK = {
     F32: (1, 4), F16: (1, 2), BF16: (1, 2),
     Q8_0: (32, 34), IQ4_NL: (32, 18), Q2_0: (64, 18),
     Q3_K: (256, 110), Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
-    IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ1_M: (256, 56),
+    IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ1_S: (256, 50), IQ1_M: (256, 56),
     IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136),
     108: (32, 34),        # Q8R: Q8_0 regrouped on the card (kindi/qwen4exp_gpu.py q8r_regroup), not a file type
 }
 NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q3_K: "Q3_K", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
          IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0",
-         IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ1_M: "IQ1_M"}
+         IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ1_S: "IQ1_S", IQ1_M: "IQ1_M"}
 
 # the 16 levels of IQ4_NL / IQ4_XS (a non-uniform 4-bit code)
 IQ4_LEVELS = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
@@ -256,6 +256,21 @@ def _iq2xs(b):
     return (d[:, None, None] * (0.5 + s) * 0.25 * vals * sign).reshape(-1, 256)
 
 
+def _iq1s(b):
+    """GGUF IQ1_S block (50 bytes -> 256 values): f16 d, qs[32] low index bytes, qh[8] uint16 (4x3-bit high index, 3-bit scale, 1-bit delta sign)."""
+    *_, g1 = _iq2_tables()
+    d = b[:, 0:2].copy().view(np.float16).astype(np.float32)              # (nb, 1)
+    lo = b[:, 2:34].reshape(-1, 8, 4).astype(np.int32)
+    qh = b[:, 34:50].copy().view(np.uint16).astype(np.int32)             # (nb, 8)
+    sh = np.array([0, 3, 6, 9], dtype=np.int32)
+    hi = (qh[:, :, None] >> sh) & 7                                     # (nb, 8, 4)
+    idx = lo | (hi << 8)
+    s = (qh >> 12) & 7                                                  # (nb, 8)
+    dl = d * (2 * s + 1).astype(np.float32)                             # (nb, 8)
+    delta = np.where((qh & 0x8000) != 0, -0.125, 0.125).astype(np.float32)[:, :, None, None]
+    return (dl[:, :, None, None] * (g1[idx].astype(np.float32) + delta)).reshape(-1, 256)
+
+
 def _iq1m(b):
     *_, g1 = _iq2_tables()
     lo = b[:, 0:32].reshape(-1, 8, 4).astype(np.int32)         # low 8 bits of the grid index of each group of 8
@@ -274,7 +289,7 @@ def _iq1m(b):
 
 
 _DEC = {Q3_K: _q3k, Q4_K: _q4k, Q5_K: _q5k, Q6_K: _q6k, Q8_0: _q8_0, IQ4_NL: _iq4nl, IQ4_XS: _iq4xs, Q2_0: _q2_0,
-        IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, IQ2_XXS: _iq2xxs, IQ2_XS: _iq2xs, IQ1_M: _iq1m}
+        IQ3_XXS: _iq3xxs, IQ3_S: _iq3s, IQ2_S: _iq2s, IQ2_XXS: _iq2xxs, IQ2_XS: _iq2xs, IQ1_S: _iq1s, IQ1_M: _iq1m}
 
 
 def decode(ty, raw, n):
