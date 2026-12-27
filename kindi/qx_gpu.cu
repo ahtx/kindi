@@ -7141,6 +7141,60 @@ template <> struct XG<T_IQ2_XS> {
         *dw = __fmul_rn(h2f((unsigned short)r[0]), 0.125f);
     }
 };
+static __device__ __forceinline__ uint32_t xg_iq1_pack(uint32_t w, int dl) {
+    uint32_t out = 0;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int v = 8 * (int)(int8_t)(uint8_t)(w >> (8 * k)) + dl;
+        out |= (uint32_t)(uint8_t)(int8_t)v << (8 * k);
+    }
+    return out;
+}
+template <> struct XG<T_IQ1_S> {
+    enum { PER = 256, BYTES = 50, MODE = 0, GW = 4096, NR = 3 };
+    static __device__ __forceinline__ const uint32_t* grid() { return (const uint32_t*)nbq_iq1s_grid; }
+    static __device__ __forceinline__ void fetch(const uint8_t* b, int j, uint32_t* r) {
+        r[0] = xg_u16(b); r[1] = xg_u32(b + 2 + 4 * j); r[2] = xg_u16(b + 34 + 2 * j);
+    }
+    static __device__ __forceinline__ void decode(const uint32_t* r, int j, const uint32_t* gt, const uint32_t* lv,
+                                                  uint32_t* q, int* m, float* dw) {
+        const int dl = (r[2] & 0x8000u) ? -1 : 1;
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t idx = ((r[1] >> (8 * l)) & 255u) | (((r[2] >> (3 * l)) & 7u) << 8);
+            const uint2 gg = *(const uint2*)&gt[2 * idx];
+            q[2 * l] = xg_iq1_pack(gg.x, dl);
+            q[2 * l + 1] = xg_iq1_pack(gg.y, dl);
+        }
+        m[0] = m[1] = 2 * (int)((r[2] >> 12) & 7u) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)r[0]), 0.125f);
+    }
+};
+template <> struct XG<T_IQ1_M> {
+    enum { PER = 256, BYTES = 56, MODE = 0, GW = 4096, NR = 4 };
+    static __device__ __forceinline__ const uint32_t* grid() { return (const uint32_t*)nbq_iq1s_grid; }
+    static __device__ __forceinline__ void fetch(const uint8_t* b, int j, uint32_t* r) {
+        r[0] = xg_u32(b + 4 * j); r[1] = xg_u16(b + 32 + 2 * j);
+        r[2] = xg_u16(b + 48 + 2 * (j >> 1));
+        r[3] = (xg_u16(b + 48) >> 12) | ((xg_u16(b + 50) >> 8) & 0xF0u) | ((xg_u16(b + 52) >> 4) & 0xF00u) | (xg_u16(b + 54) & 0xF000u);
+    }
+    static __device__ __forceinline__ void decode(const uint32_t* r, int j, const uint32_t* gt, const uint32_t* lv,
+                                                  uint32_t* q, int* m, float* dw) {
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t qh = (r[1] >> (8 * (l >> 1))) & 0xFFu;
+            const uint32_t idx = ((r[0] >> (8 * l)) & 255u) | ((qh << (8 - 4 * (l & 1))) & 0x700u);
+            const uint2 gg = *(const uint2*)&gt[2 * idx];
+            const int dl = ((qh >> (3 + 4 * (l & 1))) & 1u) ? -1 : 1;
+            q[2 * l] = xg_iq1_pack(gg.x, dl);
+            q[2 * l + 1] = xg_iq1_pack(gg.y, dl);
+        }
+        const int sh = 6 * (j & 1);
+        m[0] = 2 * (int)((r[2] >> sh) & 7u) + 1;
+        m[1] = 2 * (int)((r[2] >> (sh + 3)) & 7u) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)r[3]), 0.125f);
+    }
+};
 template <> struct XG<T_IQ4_XS> {
     enum { PER = 256, BYTES = 136, MODE = 1, GW = 1, NR = 6 };
     static __device__ __forceinline__ const uint32_t* grid() { return 0; }
@@ -8763,7 +8817,7 @@ extern "C" __global__ void k_fgu(int ty, int K, int F, const int* idx, const int
                                  long long rowbytes, const int8_t* xq, const float* xd, float* h, int tok_nsel,
                                  int min_slot, int end_slot) {
     /* one copy of the shared arrays for all formats (each template's own would add up past 48 KB) */
-    __shared__ __align__(16) uint32_t gts[2048];
+    __shared__ __align__(16) uint32_t gts[4096];
     __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
     __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
 #define FS_ARGS K, F, idx, slotmap, hot, rowbytes, xq, xd, h, tok_nsel, min_slot, end_slot, gts, Ig, Iu, dg, du
@@ -8771,6 +8825,8 @@ extern "C" __global__ void k_fgu(int ty, int K, int F, const int* idx, const int
     case T_IQ2_S: fs_gate_up<T_IQ2_S>(FS_ARGS); return;
     case T_IQ2_XXS: fs_gate_up<T_IQ2_XXS>(FS_ARGS); return;
     case T_IQ2_XS: fs_gate_up<T_IQ2_XS>(FS_ARGS); return;
+    case T_IQ1_S: fs_gate_up<T_IQ1_S>(FS_ARGS); return;
+    case T_IQ1_M: fs_gate_up<T_IQ1_M>(FS_ARGS); return;
     case T_IQ3_XXS: fs_gate_up<T_IQ3_XXS>(FS_ARGS); return;
     case T_IQ3_S: fs_gate_up<T_IQ3_S>(FS_ARGS); return;
     default: fs_gate_up<T_IQ4_XS>(FS_ARGS); return;
