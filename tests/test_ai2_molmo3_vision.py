@@ -115,5 +115,30 @@ class TestMolmo3Encoder(unittest.TestCase):
         self.assertLess(float((ours - rows_hf).abs().max()), 1e-4)
 
 
+class TestMolmo3Mmproj(unittest.TestCase):
+    MMPROJ = os.environ.get("KINDI_MOLMO3_MMPROJ",
+                            r"C:\development\Code-Work\.models\molmo3\molmo3-4b-mmproj-f16.gguf")
+
+    def test_real_mmproj_encodes(self):
+        if not os.path.exists(self.MMPROJ):
+            self.skipTest("Molmo3 mmproj file not present")
+        w = M.load_mmproj(self.MMPROJ)
+        self.assertEqual(tuple(w["v.patch_embd.weight"].shape), (1152, 588))
+        self.assertEqual(tuple(w["v.blk.24.ffn_down.weight"].shape), (1152, 4304))
+        self.assertEqual(tuple(w["mm.pool.pos_bias"].shape), (9, 2304))
+        enc = M.Molmo3Encoder(w)
+        img = torch.randint(0, 256, (3, 300, 420), generator=torch.Generator().manual_seed(5), dtype=torch.uint8)
+        rows = enc.encode(img)
+        self.assertEqual(tuple(rows.shape), (518, 2560))
+        self.assertTrue(bool(torch.isfinite(rows).all()))
+
+    def test_rejects_other_mmproj(self):
+        other = os.environ.get("KINDI_QWEN35_MMPROJ", "")
+        if not other or not os.path.exists(other):
+            self.skipTest("no non-Molmo3 mmproj given")
+        with self.assertRaises(ValueError):
+            M.load_mmproj(other)
+
+
 if __name__ == "__main__":
     unittest.main()

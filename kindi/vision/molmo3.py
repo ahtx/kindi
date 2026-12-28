@@ -250,3 +250,44 @@ class Molmo3Encoder(object):
         p = preprocess(image, **kw)
         with torch.no_grad():
             return self.encode_preprocessed(p["pixel_values"], p["image_position_ids"], p["image_token_pooling"])
+
+
+def load_mmproj(path):
+    """the Molmo3Encoder weight dict from a Molmo3 mmproj GGUF (general.architecture clip, clip.projector_type molmo2;
+    f16 matrices, f32 biases and norms). 2-D GGUF tensors have ne = [in, out] (Linear layout reversed in C order);
+    v.patch_embd.weight [14,14,3,1152] is laid out (channel, row, col) per output row and is permuted to the pixel
+    vector's (row, col, channel). mm.pool.out and mm.image_patch_add are not part of the Transformers adapter."""
+    import mmap
+
+    import numpy as np
+
+    from kindi.gguf import GGUF
+    g = GGUF(path)
+    kv = g.kv
+    if kv.get("general.architecture") != "clip" or kv.get("clip.projector_type") != "molmo2":
+        raise ValueError("not a Molmo3 mmproj (architecture %r, projector %r)" % (
+            kv.get("general.architecture"), kv.get("clip.projector_type")))
+    fh = open(path, "rb")
+    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+    fh.close()
+    raw = {}
+    for name, ne, ty, off in g.tensors:
+        n = 1
+        for x in ne:
+            n *= int(x)
+        b0 = g.data_start + off
+        if ty == 1:
+            a = np.frombuffer(mm, np.float16, n, b0).astype(np.float32)
+        elif ty == 0:
+            a = np.frombuffer(mm, np.float32, n, b0).astype(np.float32)
+        else:
+            raise ValueError("%s: tensor type %d is not F16/F32" % (name, ty))
+        raw[name] = a.reshape(list(reversed([int(x) for x in ne]))).copy()
+    w = {}
+    pe = raw["v.patch_embd.weight"]                                  # [1152, 3, 14, 14] -> [1152, 588]
+    w["v.patch_embd.weight"] = torch.from_numpy(pe.transpose(0, 2, 3, 1).reshape(pe.shape[0], -1).copy())
+    for name, a in raw.items():
+        if name == "v.patch_embd.weight" or name in ("mm.pool.out.weight", "mm.pool.out.bias", "mm.image_patch_add"):
+            continue
+        w[name] = torch.from_numpy(a)
+    return w
