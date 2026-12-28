@@ -619,6 +619,15 @@ __global__ void k_rms_s(float* x, const float* w, int len, int stride, float eps
     for (int i = threadIdx.x; i < len; i += blockDim.x) x[i] = x[i] * r * w[i];
 }
 
+// x[t] = src[idx[t]] for the rows idx[t] >= 0 (Molmo3 image rows over the token embeddings of the chunk's tokens)
+__global__ void k_emb_rows(float* x, const float* src, const int* idx, int n, int H) {
+    const int t = blockIdx.y;
+    const int r = idx[t];
+    if (r < 0) return;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += gridDim.x * blockDim.x)
+        x[(long long)t * H + i] = src[(long long)r * H + i];
+}
+
 // x[i] += y[i] over n values
 __global__ void k_add(float* x, const float* y, long long n) {
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) x[i] += y[i];
@@ -893,6 +902,9 @@ class Decoder(object):
             setattr(self, nm + "_c", _cu(getattr(self, nm)))
         self.in_c = _cu(self.dev_in)
         self.tok_c = self.in_c[32:]
+        self.eb_rows_c = None                   # (Molmo3) the image rows on the card; None: the token embeddings only
+        self.eb_idx_t = torch.full((n,), -1, device=dev, dtype=torch.int32)     # row per token of the chunk (-1: none)
+        self.eb_idx_c = _cu(self.eb_idx_t)
         pos = torch.arange(self.cap, dtype=torch.float64)
 
         def table(inv, scale=1.0):              # scale: YaRN attention_factor (cos/sin * mscale, OLMo 3 full layers)
@@ -1162,6 +1174,8 @@ class Decoder(object):
         tot = qd + 2 * kd
         zero = np.uint64(0)
         self.embd.embed(self.tok_c, self.x_c, math.sqrt(H) if m.gemma else 1.0, n)
+        if self.eb_rows_c is not None:
+            _run("k_emb_rows", (64, n), 256, (self.x_c, self.eb_rows_c, self.eb_idx_c, _i(n), _i(H)))
         for l, d in enumerate(self.layers):
             if m.pre_norm:
                 dense_tc.add_rms_q8(self.x_c, None if l == 0 else self.tmp_c, d["an"], n, H, m.eps, self.xq_c, self.xs_c)
@@ -1233,6 +1247,8 @@ class Decoder(object):
             self.embd.embed(tokc, self.x_c, scl, n)
         else:
             dense_q.embed_f16(self.embd, tokc, self.x_c, scl, n)
+        if self.eb_rows_c is not None:
+            _run("k_emb_rows", (64, n), 256, (self.x_c, self.eb_rows_c, self.eb_idx_c, _i(n), _i(H)))
         zero = np.uint64(0)
         post_norm = m.gemma or getattr(m, "post_norm", False)
         for l, d in enumerate(self.layers):
@@ -1458,3 +1474,9 @@ class Decoder(object):
 
     def step(self, tok, pos):
         return self.run([tok], pos)[0]
+
+    def set_rows(self, rows_c, idx):
+        """(Molmo3) rows_c: the engine's image rows (cupy view of a torch float32 [R, H] buffer); idx: this chunk's
+        row per token (n host indices, -1: the token embedding). Written before run(), on the card."""
+        self.eb_rows_c = rows_c
+        self.eb_idx_t.copy_(torch.tensor(list(idx), dtype=torch.int32))

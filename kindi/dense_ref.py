@@ -389,12 +389,17 @@ class DenseRef(object):
             st["kvq"] = kvq.Cache(self.L, self.nkv, self.hd, cap, bits, kvq.window() if win is None else win, self.dev)
         return st
 
-    def logits(self, ids, state=None, last_only=True, head=True):
+    def logits(self, ids, state=None, last_only=True, head=True, embeds=None):
         """logits (vocab,) of the last position (or (T, vocab)) for the ids appended to the state; head=False: only
-        the state advances (a prompt chunk that is not the last)"""
+        the state advances (a prompt chunk that is not the last). embeds: (rows [R, H], {index: row}) replaces the
+        token embedding of those positions of ids (Molmo3 image rows)"""
         st = state if state is not None else self.new_state()
         ids = torch.as_tensor(list(ids), dtype=torch.long)
         h = self.w.rows("token_embd.weight", ids.tolist()).to(self.dev)
+        if embeds is not None:
+            rows, where = embeds
+            for t, r in where.items():
+                h[t] = rows[r].to(device=h.device, dtype=h.dtype)
         if self.gemma:
             h = h * math.sqrt(self.H)
         with torch.no_grad():

@@ -367,15 +367,38 @@ class Molmo3Vision(object):
         log("vision: Molmo3 tower loaded from %s (%s): 25 blocks, hidden 1152 on %s, %d tensors" % (
             mmproj_path, source or "given", self.device, len(self.w)))
 
+    def _open(self, ref):
+        """PIL image from a vision.parts.ImageRef (its bytes), a PIL image or an array-like RGB image"""
+        import io
+
+        import numpy as np
+        from PIL import Image
+        if isinstance(ref, (bytes, bytearray)):
+            return Image.open(io.BytesIO(bytes(ref)))
+        if not isinstance(ref, Image.Image) and isinstance(getattr(ref, "data", None), (bytes, bytearray)):
+            return Image.open(io.BytesIO(bytes(ref.data)))          # (vision.parts.ImageRef: the raw image bytes)
+        if not isinstance(ref, Image.Image):
+            return Image.fromarray(np.asarray(ref, dtype=np.uint8))
+        return ref
+
+    def count(self, ref):
+        """the tokens of one image's layout (a prompt check: the tower does not run)"""
+        import numpy as np
+        import torch
+        im = self._open(ref)
+        arr = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+        p = preprocess(torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous())
+        g = p["image_grids"].tolist()
+        return len(layout(g[:2], g[2:]))
+
     def encode(self, image):
-        """PIL image (or array-like RGB) -> ImageEncoded (rows [N, text_hidden] on the CPU, pooled grids, digest)"""
+        """image (a vision.parts.ImageRef, a PIL image or array-like RGB) -> ImageEncoded (rows [N, text_hidden] on the
+        CPU, pooled grids, digest)"""
         import hashlib
 
         import numpy as np
         import torch
-        from PIL import Image
-        if not isinstance(image, Image.Image):
-            image = Image.fromarray(np.asarray(image, dtype=np.uint8))
+        image = self._open(image)
         arr = np.ascontiguousarray(np.asarray(image.convert("RGB"), dtype=np.uint8))
         digest = hashlib.sha256(arr.tobytes()).hexdigest()[:16]
         hit = self.cache.get(digest)
