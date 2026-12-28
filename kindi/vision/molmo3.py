@@ -172,8 +172,10 @@ class Molmo3Encoder(object):
     (the mmproj's mm.pool.out and mm.image_patch_add are not used by the Transformers adapter: no output projection,
     no per-patch add.)"""
 
-    def __init__(self, weights, device="cpu"):
-        self.w = {k: v.to(device) for k, v in weights.items()}
+    def __init__(self, weights, device="cpu", dtype=None):
+        import torch
+        dtype = torch.float32 if dtype is None else dtype
+        self.w = {k: (v.to(device=device, dtype=dtype) if v.is_floating_point() else v.to(device)) for k, v in weights.items()}
         self.device = device
         inv = 1.0 / (PATCH_POS_THETA ** (torch.arange(0, PATCH_POS_DIM, 2, dtype=torch.float32) / PATCH_POS_DIM))
         self.pos_inv_freq = inv.to(device)
@@ -210,13 +212,15 @@ class Molmo3Encoder(object):
         cos, sin = emb.cos(), emb.sin()
         half = cos.shape[-1] // 2
         e = torch.stack([sin[..., :half], cos[..., :half]], dim=-1).flatten(-2).flatten(-2)
-        return self._linear(e, self.w["mm.patchpos.proj.weight"], self.w["mm.patchpos.proj.bias"])
+        w = self.w["mm.patchpos.proj.weight"]
+        return self._linear(e.to(w.dtype), w, self.w["mm.patchpos.proj.bias"])
 
     def encode_preprocessed(self, pixel_values, image_position_ids, image_token_pooling):
         """pixel_values [crops, 729, 588], image_position_ids [crops, 729, 3], image_token_pooling [T, 4] ->
         rows [T, text_hidden] for the image placeholder tokens"""
         w = self.w
-        pv = pixel_values.to(self.device).float()
+        dt = w["v.patch_embd.weight"].dtype                      # (fp16 on the card, fp32 on the CPU)
+        pv = pixel_values.to(self.device).to(dt)
         h = self._linear(pv, w["v.patch_embd.weight"], w["v.patch_embd.bias"]) + w["v.position_embd.weight"][None]
         taps = {}
         for l in range(VISION_LAYERS):
@@ -244,7 +248,7 @@ class Molmo3Encoder(object):
         g = self._linear(o, w["mm.gate.weight"])
         u = self._linear(o, w["mm.up.weight"])
         out = self._linear(torch.nn.functional.silu(g) * u, w["mm.down.weight"])
-        return out[valid.any(-1)]
+        return out[valid.any(-1)].float()                        # (rows fp32 on the device: the prompt's embedding rows)
 
     def encode(self, image, **kw):
         """image: uint8 tensor [C, H, W] (RGB) -> rows [T, text_hidden]"""
@@ -362,11 +366,13 @@ class Molmo3Vision(object):
         self.w = load_mmproj(mmproj_path)
         if device is None:
             device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        self.enc = Molmo3Encoder(self.w, device=device)
+        dtype = torch.float16 if str(device).startswith("cuda") else torch.float32     # (the tower is fp16 on the card)
+        self.enc = Molmo3Encoder(self.w, device=device, dtype=dtype)
         self.device = self.enc.device
+        self.dtype = dtype
         self.cache = {}
-        log("vision: Molmo3 tower loaded from %s (%s): 25 blocks, hidden 1152 on %s, %d tensors" % (
-            mmproj_path, source or "given", self.device, len(self.w)))
+        log("vision: Molmo3 tower loaded from %s (%s): 25 blocks, hidden 1152 on %s (%s), %d tensors" % (
+            mmproj_path, source or "given", self.device, str(dtype).replace("torch.", ""), len(self.w)))
 
     def _open(self, ref):
         """PIL image from a vision.parts.ImageRef (its bytes), a PIL image or an array-like RGB image"""
@@ -382,34 +388,43 @@ class Molmo3Vision(object):
             return Image.fromarray(np.asarray(ref, dtype=np.uint8))
         return ref
 
+    @staticmethod
+    def max_crops_for(detail):
+        """the OpenAI detail parameter -> the high-res crops: "low" is one crop of the whole view, else the most (8)"""
+        return 1 if str(detail or "auto").lower() == "low" else MAX_CROPS
+
     def count(self, ref):
         """the tokens of one image's layout (a prompt check: the tower does not run)"""
         import numpy as np
         import torch
         im = self._open(ref)
         arr = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
-        p = preprocess(torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous())
+        p = preprocess(torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous(),
+                       max_crops=self.max_crops_for(getattr(ref, "detail", None)))
         g = p["image_grids"].tolist()
         return len(layout(g[:2], g[2:]))
 
     def encode(self, image):
         """image (a vision.parts.ImageRef, a PIL image or array-like RGB) -> ImageEncoded (rows [N, text_hidden] on the
-        CPU, pooled grids, digest)"""
+        CPU, pooled grids, digest). The crops follow the image part's detail: "low" one crop of the whole view, else
+        the most (8); the cache is keyed by the pixels and the crop count"""
         import hashlib
 
         import numpy as np
         import torch
+        mc = self.max_crops_for(getattr(image, "detail", None))
         image = self._open(image)
         arr = np.ascontiguousarray(np.asarray(image.convert("RGB"), dtype=np.uint8))
         digest = hashlib.sha256(arr.tobytes()).hexdigest()[:16]
-        hit = self.cache.get(digest)
+        key = "%s:%d" % (digest, mc)
+        hit = self.cache.get(key)
         if hit is not None:
             return hit
-        p = preprocess(torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous())
+        p = preprocess(torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous(), max_crops=mc)
         with torch.no_grad():
             rows = self.enc.encode_preprocessed(p["pixel_values"], p["image_position_ids"], p["image_token_pooling"])
         im = ImageEncoded(rows.float().cpu(), p["image_grids"][:2].tolist(), p["image_grids"][2:].tolist(), digest)
         if len(self.cache) >= 16:
             self.cache.pop(next(iter(self.cache)))
-        self.cache[digest] = im
+        self.cache[key] = im
         return im

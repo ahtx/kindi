@@ -148,6 +148,42 @@ class TestMolmo3Mmproj(unittest.TestCase):
         self.assertEqual(rows.shape[1], 4096)
         self.assertTrue(bool(torch.isfinite(rows).all()))
 
+    def test_detail_low_uses_fewer_crops(self):
+        if not os.path.exists(self.MMPROJ):
+            self.skipTest("Molmo3 mmproj file not present")
+        import io
+
+        from PIL import Image
+        from kindi.vision.parts import ImageRef
+        v = M.Molmo3Vision(self.MMPROJ, device="cpu", log=lambda m: None)
+        b = io.BytesIO()
+        Image.new("RGB", (800, 800), (90, 120, 150)).save(b, format="PNG")
+        data = b.getvalue()
+        auto, low = ImageRef(data, "auto"), ImageRef(data, "low")
+        self.assertEqual(v.count(auto), 752)                   # (layout tokens: 196 low-res + 23 x 24 high-res + markers)
+        self.assertEqual(v.count(low), 410)
+        im_auto, im_low = v.encode(auto), v.encode(low)
+        self.assertEqual(tuple(im_auto.rows.shape), (725, 2560))
+        self.assertEqual(tuple(im_low.rows.shape), (392, 2560))
+        self.assertEqual(len(v.cache), 2)                      # (the same pixels at two crop counts: two entries)
+
+    def test_fp16_tower_matches_fp32(self):
+        if not os.path.exists(self.MMPROJ):
+            self.skipTest("Molmo3 mmproj file not present")
+        if not torch.cuda.is_available():
+            self.skipTest("no CUDA card")
+        w = M.load_mmproj(self.MMPROJ)
+        img = torch.randint(0, 256, (3, 150, 200), generator=torch.Generator().manual_seed(11), dtype=torch.uint8)
+        p = M.preprocess(img)
+        a = M.Molmo3Encoder(w, device="cpu", dtype=torch.float32).encode_preprocessed(
+            p["pixel_values"], p["image_position_ids"], p["image_token_pooling"])
+        b = M.Molmo3Encoder(w, device="cuda:0", dtype=torch.float16).encode_preprocessed(
+            p["pixel_values"], p["image_position_ids"], p["image_token_pooling"]).cpu()
+        self.assertEqual(tuple(a.shape), tuple(b.shape))
+        cos = torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()
+        self.assertGreater(cos, 0.999)
+        self.assertLess(float((a - b).norm() / a.norm()), 0.02)
+
     def test_rejects_other_mmproj(self):
         other = os.environ.get("KINDI_QWEN35_MMPROJ", "")
         if not other or not os.path.exists(other):

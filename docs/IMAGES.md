@@ -32,7 +32,9 @@ pooled 2x2, then the SwiGLU adapter to the text width. The image is cut the same
 (overlapping 378x378 crops, at most 8, plus the low-resolution view); the adapter rows replace the token
 embeddings of the `<im_low>` / `<im_patch>` tokens of the image's layout. Image input is Q&A only: the reply is
 text. Pointing, segmentation, 3D boxes and video are not produced. The template has no system role: a system
-message is folded into the first user message. Molmo3-8B is not pinned: no GGUF build of it exists.
+message is folded into the first user message. The tower runs in fp16 on the card (fp32 on the CPU). The
+image part's `detail` sets the high-resolution crops: `low` sends one crop of the whole view, `auto` sends up
+to 8. Molmo3-8B is not pinned: no GGUF build of it exists.
 
 ## Setup
 
