@@ -269,9 +269,9 @@ variables, and are therefore not listed twice here.
 | `KINDI_DEVICE` | `gpu` | `kindi/bench.py:8` (+11 more) |
 | `KINDI_DF2_ADAPT` | `4` | `kindi/inkling2.py:1140` (+1 more) |
 | `KINDI_DF2_EMBED` | `normed` | `kindi/inkling2.py:1052` |
-| `KINDI_DF2_FP` | (unset) | `kindi/inkling2_gpu.cu:11543` |
+| `KINDI_DF2_FP` | (unset) | `kindi/inkling2_gpu.cu:11674` |
 | `KINDI_DF2_KMIN` | `2` | `kindi/inkling2.py:1141` (+1 more) |
-| `KINDI_DF2_LAST` | (unset) | `kindi/inkling2_gpu.cu:9429` |
+| `KINDI_DF2_LAST` | (unset) | `kindi/inkling2_gpu.cu:9560` |
 | `KINDI_DF2_SCMODE` | (empty) | `kindi/inkling2_df2.py:76` |
 | `KINDI_DF2_TAPS` | (empty) | `kindi/inkling2.py:1055` |
 | `KINDI_DOWNLOAD` | `1` | `kindi/container.py:117` |
@@ -445,97 +445,98 @@ variables, and are therefore not listed twice here.
 | `KINDI_IMAGE_MAX_TOKENS` | `"256" if small else "1024"` | `kindi/vision/serve.py:96` |
 | `KINDI_IMAGE_MAX_TOTAL_MB` | `50` | `kindi/vision/parts.py:34` |
 | `KINDI_IMAGE_URLS` | `0` | `kindi/vision/parts.py:36` |
-| `KINDI_INKLING2_DCACHE` | `default_dc` | `kindi/inkling2_gpu.py:564` |
+| `KINDI_INKLING2_DCACHE` | `default_dc` | `kindi/inkling2_gpu.py:580` |
 | `KINDI_INKLING2_MODE` | (empty) | `kindi/inkling2.py:318` (+1 more) |
-| `KINDI_INKLING2_PINNED_RESERVE_MIB` | `800` | `kindi/inkling2_gpu.py:570` |
-| `KINDI_INKLING_ATTN_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5780` |
-| `KINDI_INKLING_ATTN_BLAS_EARLY` | (unset) | `kindi/inkling2_gpu.cu:5781` |
-| `KINDI_INKLING_ATTN_BLAS_LOCAL_SCORES` | (unset) | `kindi/inkling2_gpu.cu:5782` |
-| `KINDI_INKLING_ATTN_FAST_EXP` | (unset) | `kindi/inkling2_gpu.cu:5794` |
-| `KINDI_INKLING_ATTN_FAST_SPLIT` | (unset) | `kindi/inkling2_gpu.cu:5793` |
-| `KINDI_INKLING_ATTN_GQA` | (unset) | `kindi/inkling2_gpu.cu:5784` |
-| `KINDI_INKLING_ATTN_GQA_SHORT` | (unset) | `kindi/inkling2_gpu.cu:5785` |
-| `KINDI_INKLING_ATTN_LOOKAHEAD` | (unset) | `kindi/inkling2_gpu.cu:5788` |
-| `KINDI_INKLING_ATTN_PARALLEL` | (unset) | `kindi/inkling2_gpu.cu:5776` (+1 more) |
-| `KINDI_INKLING_ATTN_SETUP_GRAPH` | (unset) | `kindi/inkling2_gpu.cu:5790` |
-| `KINDI_INKLING_ATTN_SWA_DECODE_SPLITS` | (unset) | `kindi/inkling2_gpu.cu:5786` |
-| `KINDI_INKLING_ATTN_TILE` | (unset) | `kindi/inkling2_gpu.cu:5783` |
-| `KINDI_INKLING_ATTS` | (unset) | `kindi/inkling2_gpu.cu:5795` |
-| `KINDI_INKLING_ATTS_SWA` | (unset) | `kindi/inkling2_gpu.cu:5796` |
-| `KINDI_INKLING_BUCKETP` | (unset) | `kindi/inkling2_gpu.cu:5798` |
-| `KINDI_INKLING_BUCKET_ONE` | (unset) | `kindi/inkling2_gpu.cu:5760` |
+| `KINDI_INKLING2_PINNED_RESERVE_MIB` | `800` | `kindi/inkling2_gpu.py:586` |
+| `KINDI_INKLING_ATTN_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5892` |
+| `KINDI_INKLING_ATTN_BLAS_EARLY` | (unset) | `kindi/inkling2_gpu.cu:5893` |
+| `KINDI_INKLING_ATTN_BLAS_LOCAL_SCORES` | (unset) | `kindi/inkling2_gpu.cu:5894` |
+| `KINDI_INKLING_ATTN_FAST_EXP` | (unset) | `kindi/inkling2_gpu.cu:5906` |
+| `KINDI_INKLING_ATTN_FAST_SPLIT` | (unset) | `kindi/inkling2_gpu.cu:5905` |
+| `KINDI_INKLING_ATTN_GQA` | (unset) | `kindi/inkling2_gpu.cu:5896` |
+| `KINDI_INKLING_ATTN_GQA_SHORT` | (unset) | `kindi/inkling2_gpu.cu:5897` |
+| `KINDI_INKLING_ATTN_LOOKAHEAD` | (unset) | `kindi/inkling2_gpu.cu:5900` |
+| `KINDI_INKLING_ATTN_PARALLEL` | (unset) | `kindi/inkling2_gpu.cu:5888` (+1 more) |
+| `KINDI_INKLING_ATTN_SETUP_GRAPH` | (unset) | `kindi/inkling2_gpu.cu:5902` |
+| `KINDI_INKLING_ATTN_SWA_DECODE_SPLITS` | (unset) | `kindi/inkling2_gpu.cu:5898` |
+| `KINDI_INKLING_ATTN_TILE` | (unset) | `kindi/inkling2_gpu.cu:5895` |
+| `KINDI_INKLING_ATTS` | (unset) | `kindi/inkling2_gpu.cu:5907` |
+| `KINDI_INKLING_ATTS_SWA` | (unset) | `kindi/inkling2_gpu.cu:5908` |
+| `KINDI_INKLING_BUCKETP` | (unset) | `kindi/inkling2_gpu.cu:5910` |
+| `KINDI_INKLING_BUCKET_ONE` | (unset) | `kindi/inkling2_gpu.cu:5872` |
 | `KINDI_INKLING_CHUNK` | (unset) | `kindi/inkling2.py:406` (+1 more) |
-| `KINDI_INKLING_CROSS_BATCH` | (unset) | `kindi/inkling2_gpu.cu:5757` |
-| `KINDI_INKLING_CTA` | (unset) | `kindi/inkling2_gpu.cu:5756` |
-| `KINDI_INKLING_DECODE_PARALLEL` | (unset) | `kindi/inkling2_gpu.cu:5774` |
-| `KINDI_INKLING_DECODE_PEER_REDUCE` | (unset) | `kindi/inkling2_gpu.cu:5771` |
-| `KINDI_INKLING_DECODE_RECLAIM` | (unset) | `kindi/inkling2_gpu.cu:5772` |
-| `KINDI_INKLING_DECODE_RECLAIM_INT8` | (unset) | `kindi/inkling2_gpu.cu:5773` |
-| `KINDI_INKLING_DENSE_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5767` |
+| `KINDI_INKLING_CROSS_BATCH` | (unset) | `kindi/inkling2_gpu.cu:5869` |
+| `KINDI_INKLING_CTA` | (unset) | `kindi/inkling2_gpu.cu:5868` |
+| `KINDI_INKLING_DECODE_PARALLEL` | (unset) | `kindi/inkling2_gpu.cu:5886` |
+| `KINDI_INKLING_DECODE_PEER_REDUCE` | (unset) | `kindi/inkling2_gpu.cu:5883` |
+| `KINDI_INKLING_DECODE_RECLAIM` | (unset) | `kindi/inkling2_gpu.cu:5884` |
+| `KINDI_INKLING_DECODE_RECLAIM_INT8` | (unset) | `kindi/inkling2_gpu.cu:5885` |
+| `KINDI_INKLING_DENSE_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5879` |
 | `KINDI_INKLING_DRAFT` | (unset) | `kindi/inkling2_gen.py:329` |
 | `KINDI_INKLING_EDIT_PREFIX` | `auto` | `kindi/inkling2.py:613` (+1 more) |
 | `KINDI_INKLING_EDIT_WAVEFRONT` | `1` | `kindi/inkling2.py:625` |
 | `KINDI_INKLING_EFFORT` | (unset) | `kindi/inkling2_gen.py:305` |
-| `KINDI_INKLING_EXPERT_COPY_STREAM` | (unset) | `kindi/inkling2_gpu.cu:5762` |
-| `KINDI_INKLING_EXPERT_EXACT` | (unset) | `kindi/inkling2_gpu.cu:5759` |
-| `KINDI_INKLING_EXPERT_PARALLEL` | (unset) | `kindi/inkling2_gpu.cu:5763` (+1 more) |
-| `KINDI_INKLING_EXPERT_PIPELINE` | (unset) | `kindi/inkling2_gpu.cu:5761` |
-| `KINDI_INKLING_EXPERT_Q5` | (unset) | `kindi/inkling2_gpu.cu:5758` (+1 more) |
-| `KINDI_INKLING_F32T` | (unset) | `kindi/inkling2_gpu.cu:5802` |
-| `KINDI_INKLING_FA` | `1` | `kindi/inkling2_gpu.cu:7350` (+2 more) |
-| `KINDI_INKLING_FA_BTC` | `1` | `kindi/inkling2_gpu.py:678` |
-| `KINDI_INKLING_FFN_SETUP_GRAPH` | (unset) | `kindi/inkling2_gpu.cu:5791` |
-| `KINDI_INKLING_GRAPHS` | (unset) | `kindi/inkling2_gpu.cu:9644` |
+| `KINDI_INKLING_EXPERT_COPY_STREAM` | (unset) | `kindi/inkling2_gpu.cu:5874` |
+| `KINDI_INKLING_EXPERT_EXACT` | (unset) | `kindi/inkling2_gpu.cu:5871` |
+| `KINDI_INKLING_EXPERT_PARALLEL` | (unset) | `kindi/inkling2_gpu.cu:5875` (+1 more) |
+| `KINDI_INKLING_EXPERT_PIPELINE` | (unset) | `kindi/inkling2_gpu.cu:5873` |
+| `KINDI_INKLING_EXPERT_Q5` | (unset) | `kindi/inkling2_gpu.cu:5870` (+1 more) |
+| `KINDI_INKLING_F32T` | (unset) | `kindi/inkling2_gpu.cu:5914` |
+| `KINDI_INKLING_FA` | `1` | `kindi/inkling2_gpu.cu:7476` (+2 more) |
+| `KINDI_INKLING_FA_BTC` | `1` | `kindi/inkling2_gpu.py:697` |
+| `KINDI_INKLING_FFN_SETUP_GRAPH` | (unset) | `kindi/inkling2_gpu.cu:5903` |
+| `KINDI_INKLING_GRAPHS` | (unset) | `kindi/inkling2_gpu.cu:9775` |
 | `KINDI_INKLING_HEAD_KEEP` | `0` | `kindi/inkling2.py:521` |
 | `KINDI_INKLING_HIP` | `auto` | `kindi/inkling2_hip.py:62` |
 | `KINDI_INKLING_HIP_TORCH` | `1` | `kindi/inkling2_hip.py:37` |
 | `KINDI_INKLING_KEPLER_DECODE` | (unset) | `kindi/inkling2.py:678` (+1 more) |
-| `KINDI_INKLING_KEPLER_DN_WARPS` | (unset) | `kindi/inkling2_gpu.cu:10417` |
-| `KINDI_INKLING_KEPLER_E4M3_BITS` | `"1" if dual_kepler else "0"` | `kindi/inkling2_gpu.py:607` |
-| `KINDI_INKLING_KEPLER_GU_WARPS` | (unset) | `kindi/inkling2_gpu.cu:10415` |
-| `KINDI_INKLING_LOCAL_EXPERT_PARITY` | (unset) | `kindi/inkling2_gpu.cu:5800` |
-| `KINDI_INKLING_LOCAL_LAYER_SPLIT` | (unset) | `kindi/inkling2_gpu.py:524` |
-| `KINDI_INKLING_MIX3` | (unset) | `kindi/inkling2_gpu.cu:5797` |
-| `KINDI_INKLING_MMA` | (unset) | `kindi/inkling2_gpu.cu:5753` |
-| `KINDI_INKLING_MOE_BATCH_ORDER` | (unset) | `kindi/inkling2_gpu.cu:5766` |
-| `KINDI_INKLING_MOE_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5768` |
-| `KINDI_INKLING_MOE_DN_CUDA` | (unset) | `kindi/inkling2_gpu.cu:5769` |
-| `KINDI_INKLING_MOE_GU_CUDA` | (unset) | `kindi/inkling2_gpu.cu:5770` |
-| `KINDI_INKLING_MOE_PRUNE` | (unset) | `kindi/inkling2_gpu.cu:5765` |
-| `KINDI_INKLING_MOE_UNPACK4` | (unset) | `kindi/inkling2_gpu.cu:5764` |
-| `KINDI_INKLING_MV` | (unset) | `kindi/inkling2_gpu.cu:5752` |
-| `KINDI_INKLING_MVM` | (unset) | `kindi/inkling2_gpu.cu:5755` |
-| `KINDI_INKLING_NVFP4_BYTE_PERM` | `0` | `kindi/inkling2_gpu.py:610` |
+| `KINDI_INKLING_KEPLER_DN_WARPS` | (unset) | `kindi/inkling2_gpu.cu:10548` |
+| `KINDI_INKLING_KEPLER_E4M3_BITS` | `"1" if dual_kepler else "0"` | `kindi/inkling2_gpu.py:623` |
+| `KINDI_INKLING_KEPLER_GU_WARPS` | (unset) | `kindi/inkling2_gpu.cu:10546` |
+| `KINDI_INKLING_LOCAL_EXPERT_PARITY` | (unset) | `kindi/inkling2_gpu.cu:5912` |
+| `KINDI_INKLING_LOCAL_LAYER_SPLIT` | (unset) | `kindi/inkling2_gpu.py:540` |
+| `KINDI_INKLING_MIX3` | (unset) | `kindi/inkling2_gpu.cu:5909` |
+| `KINDI_INKLING_MMA` | (unset) | `kindi/inkling2_gpu.cu:5865` |
+| `KINDI_INKLING_MOE_BATCH_ORDER` | (unset) | `kindi/inkling2_gpu.cu:5878` |
+| `KINDI_INKLING_MOE_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5880` |
+| `KINDI_INKLING_MOE_DN_CUDA` | (unset) | `kindi/inkling2_gpu.cu:5881` |
+| `KINDI_INKLING_MOE_GU_CUDA` | (unset) | `kindi/inkling2_gpu.cu:5882` |
+| `KINDI_INKLING_MOE_PRUNE` | (unset) | `kindi/inkling2_gpu.cu:5877` |
+| `KINDI_INKLING_MOE_UNPACK4` | (unset) | `kindi/inkling2_gpu.cu:5876` |
+| `KINDI_INKLING_MV` | (unset) | `kindi/inkling2_gpu.cu:5864` |
+| `KINDI_INKLING_MVM` | (unset) | `kindi/inkling2_gpu.cu:5867` |
+| `KINDI_INKLING_NVFP4_BYTE_PERM` | `0` | `kindi/inkling2_gpu.py:626` |
 | `KINDI_INKLING_PARK_MB` | `0` | `kindi/inkling2_gen.py:246` |
 | `KINDI_INKLING_PARK_MIN` | `1024` | `kindi/inkling2_gen.py:248` |
-| `KINDI_INKLING_PREFILL_MIRROR` | (unset) | `kindi/inkling2_gpu.cu:5775` |
+| `KINDI_INKLING_PREFILL_MIRROR` | (unset) | `kindi/inkling2_gpu.cu:5887` |
 | `KINDI_INKLING_PREFILL_PIPE_TAIL` | `auto` | `kindi/inkling2.py:621` |
 | `KINDI_INKLING_PREFILL_WAVEFRONT` | (unset) | `kindi/inkling2.py:626` (+2 more) |
 | `KINDI_INKLING_PRELAST_WINDOW` | `auto` | `kindi/inkling2.py:481` |
-| `KINDI_INKLING_PROMPT_BUCKET` | (unset) | `kindi/inkling2_gpu.cu:5799` |
-| `KINDI_INKLING_Q5Q` | (unset) | `kindi/inkling2_gpu.cu:5801` |
-| `KINDI_INKLING_Q8_MMA_PIPELINE` | (unset) | `kindi/inkling2_gpu.cu:5754` |
-| `KINDI_INKLING_Q8_SINGLE` | (unset) | `kindi/inkling2_gpu.cu:5750` (+1 more) |
+| `KINDI_INKLING_PROMPT_BUCKET` | (unset) | `kindi/inkling2_gpu.cu:5911` |
+| `KINDI_INKLING_Q4MV` | (empty) | `kindi/inkling2_gpu.py:191` |
+| `KINDI_INKLING_Q5Q` | (unset) | `kindi/inkling2_gpu.cu:5913` |
+| `KINDI_INKLING_Q8_MMA_PIPELINE` | (unset) | `kindi/inkling2_gpu.cu:5866` |
+| `KINDI_INKLING_Q8_SINGLE` | (unset) | `kindi/inkling2_gpu.cu:5862` (+1 more) |
 | `KINDI_INKLING_REPEAT_LOGITS` | `auto` | `kindi/inkling2_gen.py:290` |
-| `KINDI_INKLING_REPEAT_WINDOW` | (unset) | `kindi/inkling2_gpu.cu:10406` |
+| `KINDI_INKLING_REPEAT_WINDOW` | (unset) | `kindi/inkling2_gpu.cu:10537` |
 | `KINDI_INKLING_SELFCHECK` | `1` | `kindi/inkling2_gen.py:296` |
 | `KINDI_INKLING_SPEC` | `1` | `kindi/inkling2_gen.py:228` (+1 more) |
 | `KINDI_INKLING_SPEC_AMIN` | `0.5` | `kindi/inkling2.py:1131` (+1 more) |
 | `KINDI_INKLING_SPEC_BACKOFF` | `16` | `kindi/inkling2.py:1132` (+1 more) |
 | `KINDI_INKLING_SPEC_K` | `3` | `kindi/inkling2_gen.py:257` |
 | `KINDI_INKLING_SPEC_SAMPLED` | `0` | `kindi/inkling2_gen.py:267` |
-| `KINDI_INKLING_SWA_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5777` |
-| `KINDI_INKLING_SWA_PREFILL_PEER` | (unset) | `kindi/inkling2_gpu.cu:5792` (+1 more) |
-| `KINDI_INKLING_SWA_PREFILL_PREFETCH` | (unset) | `kindi/inkling2_gpu.cu:5789` |
-| `KINDI_INKLING_SWA_REL_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5778` |
-| `KINDI_INKLING_SWA_TRIM_PADDING` | (unset) | `kindi/inkling2_gpu.cu:5779` |
-| `KINDI_INKLING_TRACE` | (unset) | `kindi/inkling2_gpu.cu:5653` (+2 more) |
-| `KINDI_INKLING_WAVEFRONT_ROUTE_BPS` | `0` | `kindi/inkling2_gpu.py:602` |
-| `KINDI_INKLING_XT` | `1` | `kindi/inkling2_gpu.cu:7245` (+1 more) |
-| `KINDI_INKLING_XT_I` | `1` | `kindi/inkling2_gpu.py:707` |
-| `KINDI_INKLING_XT_NV_COMPACT` | (unset) | `kindi/inkling2_gpu.py:708` |
-| `KINDI_K420_MAX_EXPS` | `64` | `kindi/inkling2_gpu.py:498` |
-| `KINDI_K420_SPLIT` | `0.10` | `kindi/inkling2_gpu.py:485` |
+| `KINDI_INKLING_SWA_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5889` |
+| `KINDI_INKLING_SWA_PREFILL_PEER` | (unset) | `kindi/inkling2_gpu.cu:5904` (+1 more) |
+| `KINDI_INKLING_SWA_PREFILL_PREFETCH` | (unset) | `kindi/inkling2_gpu.cu:5901` |
+| `KINDI_INKLING_SWA_REL_BLAS` | (unset) | `kindi/inkling2_gpu.cu:5890` |
+| `KINDI_INKLING_SWA_TRIM_PADDING` | (unset) | `kindi/inkling2_gpu.cu:5891` |
+| `KINDI_INKLING_TRACE` | (unset) | `kindi/inkling2_gpu.cu:5762` (+2 more) |
+| `KINDI_INKLING_WAVEFRONT_ROUTE_BPS` | `0` | `kindi/inkling2_gpu.py:618` |
+| `KINDI_INKLING_XT` | `1` | `kindi/inkling2_gpu.cu:7371` (+1 more) |
+| `KINDI_INKLING_XT_I` | `1` | `kindi/inkling2_gpu.py:726` |
+| `KINDI_INKLING_XT_NV_COMPACT` | (unset) | `kindi/inkling2_gpu.py:727` |
+| `KINDI_K420_MAX_EXPS` | `64` | `kindi/inkling2_gpu.py:514` |
+| `KINDI_K420_SPLIT` | `0.10` | `kindi/inkling2_gpu.py:501` |
 | `KINDI_KEEPALIVE_S` | `10` | `kindi/dsv41_server.py:77` (+1 more) |
 | `KINDI_KERNEL_CACHE` | `1` | `kindi/qx_gpu.py:134` |
 | `KINDI_KEXPF` | (empty) or `0` | `kindi/spec.py:153` (+1 more) |

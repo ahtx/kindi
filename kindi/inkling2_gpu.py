@@ -182,6 +182,20 @@ def _compile_gpu_hip(ccs, src, tbl, h, cache_dir):
     return _bind(ctypes.CDLL(so_path)), ptx_map
 
 
+def q4mv_modes(ccs, hip=False, env=None):
+    """the Q4_0 kernel for decode and verify steps (T <= 8) on each card, for ik_gpu_set_q4mv: 1 = the split-K
+    matvec k_q4g16_mv, 0 = k_q4g16_mm. The matvec is the default where it takes its dp4a form (compute capability
+    6.1 and later, and AMD); older cards keep k_q4g16_mm until the fp32 form has run on one.
+    KINDI_INKLING_Q4MV=0 keeps k_q4g16_mm everywhere; KINDI_INKLING_Q4MV=fp32 (test only) runs the matvec's fp32
+    form on every card (2), so that form can be checked against k_q4g16_mm on a newer card."""
+    v = (os.environ.get("KINDI_INKLING_Q4MV", "") if env is None else env.get("KINDI_INKLING_Q4MV", "")).strip()
+    if v == "0":
+        return [0] * len(ccs)
+    if v.lower() == "fp32":
+        return [2] * len(ccs)
+    return [1 if hip or int(c) >= 61 else 0 for c in ccs]
+
+
 def _bind(lib):
     lib.ik_gpu_init.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t,
@@ -196,6 +210,8 @@ def _bind(lib):
     ]
     lib.ik_gpu_init.restype = ctypes.c_void_p
     lib.ik_gpu_free.argtypes = [ctypes.c_void_p]
+    lib.ik_gpu_set_q4mv.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.ik_gpu_set_q4mv.restype = None
     lib.ik_gpu_free.restype = None
     lib.ik_gpu_set_dspark_targets.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
@@ -622,6 +638,9 @@ def attach(engine, usage, log=print):
     moe_fn = ctypes.cast(engine.lib.ik_cpu_moe_slots, ctypes.c_void_p)
     hooks = _IkGpuHooks()
 
+    from . import inkling2_hip
+    q4 = q4mv_modes(ccs, hip=inkling2_hip.enabled())
+    lib.ik_gpu_set_q4mv(len(q4), (ctypes.c_int * len(q4))(*q4))
     if lib.ik_gpu_set_max_batch(int(maxb)) != 0:
         raise RuntimeError("ik_gpu_set_max_batch(%d) failed" % maxb)
     init = lambda: lib.ik_gpu_init(

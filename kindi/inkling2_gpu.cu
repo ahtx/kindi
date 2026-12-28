@@ -2634,6 +2634,115 @@ extern "C" __global__ void k_q8g16_mv_bytefloat(const uint16_t* w_sc, const int8
     q8_mv_group<1, true, 2, true>(w_sc, w_qs, rows, K, T, xf, xq4, xd, y, ys, blockIdx.x);
 }
 
+/* Q4_0 matrices (16-row g16 groups, 256 bytes of nibbles per 32-column block) at small T: the q8_mv_group
+   scheme, one block per 16-row group with K split across its warps. k_q4g16_mm walks K alone in one warp per group,
+   so a decode matvec ran on a few dozen blocks; Q4_0 projections were most of an Inkling 2 Mini token.
+   ForceF32 takes the fp32 form (the pre-Pascal one) on any card, so that form can be checked on newer cards. */
+template<int TokenLimit, bool ForceF32 = false>
+__device__ __forceinline__ void q4_mv_group(const uint16_t* __restrict__ w_sc, const int8_t* __restrict__ w_qs,
+                                            int rows, int K, int T,
+                                            const float* __restrict__ xf, const int32_t* __restrict__ xq4,
+                                            const float* __restrict__ xd, float* __restrict__ y, int ys, int g) {
+    __shared__ float sm[8][TokenLimit][16];
+    int tokens = TokenLimit == 1 ? 1 : T;
+    int t = threadIdx.x, w = threadIdx.y, nw = blockDim.y;
+    int r = t >> 1, h = t & 1;
+    int nb = K >> 5;
+    float acc[TokenLimit];
+#pragma unroll
+    for (int i = 0; i < TokenLimit; i++) acc[i] = 0.f;
+    for (int b = w; b < nb; b += nw) {
+        size_t boff = (size_t)g * nb + b;
+        float ws = d_h2f(w_sc[boff * 16 + r]);
+        uint4 wv = ((const uint4*)((const uint8_t*)w_qs + boff * 256))[r];
+#if IK_ARCH >= 610
+        if (xq4 && !ForceF32) {
+            int32_t p0 = q4_unpack4(wv.x, h), p1 = q4_unpack4(wv.y, h), p2 = q4_unpack4(wv.z, h), p3 = q4_unpack4(wv.w, h);
+            int xb = b * 8 + h * 4;
+#pragma unroll
+            for (int i = 0; i < TokenLimit; i++) {
+                if (i < tokens) {
+                    int4 xv = *(const int4*)(xq4 + (size_t)i * nb * 8 + xb);
+                    int s = __dp4a(p0, xv.x, 0);
+                    s = __dp4a(p1, xv.y, s);
+                    s = __dp4a(p2, xv.z, s);
+                    s = __dp4a(p3, xv.w, s);
+                    acc[i] = fmaf((float)s, ws * xd[(size_t)i * nb + b], acc[i]);
+                }
+            }
+            continue;
+        }
+#endif
+        {
+            uint32_t u[4] = {wv.x, wv.y, wv.z, wv.w};
+            int k0 = b * 32 + h * 16;
+#pragma unroll
+            for (int i = 0; i < TokenLimit; i++) {
+                if (i < tokens) {
+                    const float* xp = xf + (size_t)i * K + k0;
+                    float d = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        uint32_t n = h ? ((u[j] >> 4) & 0x0F0F0F0Fu) : (u[j] & 0x0F0F0F0Fu);
+                        float4 xv = *(const float4*)(xp + j * 4);
+                        d = fmaf((float)((int)(n & 15u) - 8), xv.x, d);
+                        d = fmaf((float)((int)((n >> 8) & 15u) - 8), xv.y, d);
+                        d = fmaf((float)((int)((n >> 16) & 15u) - 8), xv.z, d);
+                        d = fmaf((float)((int)(n >> 24) - 8), xv.w, d);
+                    }
+                    acc[i] = fmaf(d, ws, acc[i]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TokenLimit; i++) {
+        if (i < tokens) {
+            float a = acc[i] + __shfl_xor_sync(0xFFFFFFFFu, acc[i], 1);
+            if (h == 0) sm[w][i][r] = a;
+        }
+    }
+    __syncthreads();
+    if (w == 0 && t < 16) {
+        int row = g * 16 + t;
+        if (row < rows) {
+            for (int i = 0; i < tokens; i++) {
+                float s = 0.f;
+                for (int ww = 0; ww < nw; ww++) s += sm[ww][i][t];
+                y[(size_t)i * ys + row] = s;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void k_q4g16_mv(const uint16_t* __restrict__ w_sc, const int8_t* __restrict__ w_qs,
+                                      int rows, int K, int T,
+                                      const float* __restrict__ xf, const int32_t* __restrict__ xq4, const float* __restrict__ xd,
+                                      float* __restrict__ y, int ys) {
+    q4_mv_group<MV_TMAX>(w_sc, w_qs, rows, K, T, xf, xq4, xd, y, ys, blockIdx.x);
+}
+
+extern "C" __global__ void k_q4g16_mv_single(const uint16_t* __restrict__ w_sc, const int8_t* __restrict__ w_qs,
+                                             int rows, int K, int T,
+                                             const float* __restrict__ xf, const int32_t* __restrict__ xq4, const float* __restrict__ xd,
+                                             float* __restrict__ y, int ys) {
+    q4_mv_group<1>(w_sc, w_qs, rows, K, T, xf, xq4, xd, y, ys, blockIdx.x);
+}
+
+extern "C" __global__ void k_q4g16_mv_f32(const uint16_t* __restrict__ w_sc, const int8_t* __restrict__ w_qs,
+                                          int rows, int K, int T,
+                                          const float* __restrict__ xf, const int32_t* __restrict__ xq4, const float* __restrict__ xd,
+                                          float* __restrict__ y, int ys) {
+    q4_mv_group<MV_TMAX, true>(w_sc, w_qs, rows, K, T, xf, xq4, xd, y, ys, blockIdx.x);
+}
+
+extern "C" __global__ void k_q4g16_mv_single_f32(const uint16_t* __restrict__ w_sc, const int8_t* __restrict__ w_qs,
+                                                 int rows, int K, int T,
+                                                 const float* __restrict__ xf, const int32_t* __restrict__ xq4, const float* __restrict__ xd,
+                                                 float* __restrict__ y, int ys) {
+    q4_mv_group<1, true>(w_sc, w_qs, rows, K, T, xf, xq4, xd, y, ys, blockIdx.x);
+}
+
 /* several matvecs of one forward step in one launch (the attention projections, the loop-control gates): the
    blocks of job j are g0[j] .. g0[j+1]-1, each block computes exactly what k_q8g16_mv computes for that group, so
    the results are bit-identical; small matrices (1,024 rows = 64 blocks) no longer leave most SMs idle */
@@ -5696,6 +5805,9 @@ int ik_gpu_set_max_batch(int maxb) {
 /* KINDI_INKLING_MV=0: the 0.9 kernels for small T (A/B); read once at the first launch helper call */
 static int g_mv_off = -1;
 static int g_mma_off = 0;          /* KINDI_INKLING_MMA=0: prompt chunks on the dp4a kernels (A/B) */
+/* Q4_0 matrices at small T, per card (ik_gpu_set_q4mv, from inkling2_gpu.q4mv_modes): 0 k_q4g16_mm, 1 k_q4g16_mv,
+   2 its fp32 form (test only). Unset (an older caller) keeps k_q4g16_mm. */
+static int g_q4mv_dev[IK_MAX_DEV];
 static int g_q8_mma_pipeline = 0;
 static int g_mvm_off = 0;          /* KINDI_INKLING_MVM=0: one launch per matvec instead of k_q8g16_mv_multi (A/B) */
 static int g_q8_single = 0;
@@ -5935,6 +6047,10 @@ typedef enum {
     FN_DF2_ATTN,
     FN_DF2_TOPK,
     FN_DF2_SELECT,
+    FN_Q4_MV,
+    FN_Q4_MV_SINGLE,
+    FN_Q4_MV_F32,
+    FN_Q4_MV_SINGLE_F32,
     FN_COUNT
 } IkKernelId;
 
@@ -6076,7 +6192,11 @@ static const char* k_kernel_names[FN_COUNT] = {
     "k_df2_rope",
     "k_df2_attn",
     "k_df2_topk",
-    "k_df2_select"
+    "k_df2_select",
+    "k_q4g16_mv",
+    "k_q4g16_mv_single",
+    "k_q4g16_mv_f32",
+    "k_q4g16_mv_single_f32"
 };
 
 typedef int (*ik_cpu_moe_fn)(int il, int ip, int T, const float* x_in, const int* sel, const uint8_t* skip_mask, float* slot_outs);
@@ -6469,6 +6589,12 @@ static void launch_q8g16(GpuState* G, int d, cudaStream_t st, const GpuQ8Mat* m,
     uint16_t* sc = m->sc;
     int8_t*   qs = m->qs;
     void* args[10] = { &sc, &qs, &rows, &cols, &T, &xf, &xq4, &xd, &y, &ys };
+    int q4mv = (d >= 0 && d < IK_MAX_DEV) ? g_q4mv_dev[d] : 0;
+    if (m->ty == TY_Q4_0 && T <= IK_MV_TMAX && !g_mv_off && q4mv) {   /* decode / verify, Q4_0 */
+        int fn = q4mv == 2 ? (T == 1 ? FN_Q4_MV_SINGLE_F32 : FN_Q4_MV_F32) : (T == 1 ? FN_Q4_MV_SINGLE : FN_Q4_MV);
+        kl_launch(G->fn[d][fn], (unsigned)g, 1, 1, 32, 8, 1, st, args);
+        return;
+    }
     if (m->ty != TY_Q4_0 && T <= IK_MV_TMAX && !g_mv_off) {   /* decode / verify: split-K matvec */
         int mode = G->cc[d] == 35 && T == 1 ? G->q8_single_mode : 0;
         const int variants[] = {FN_Q8_MV, FN_Q8_MV_SINGLE, FN_Q8_MV_STREAM_WEIGHTS, FN_Q8_MV_STREAM2_WEIGHTS, FN_Q8_MV_BYTEFLOAT};
@@ -8901,6 +9027,11 @@ static void transfer_blk_state_if_needed(GpuState* G, int src_d, int dst_d, int 
     for (int i = 0; i < count; i++)
         cudaMemcpyAsync(dst[i], G->h_pin_f + (size_t)i * vf, bytes, cudaMemcpyHostToDevice, G->stream[dst_d]);
     cudaStreamSynchronize(G->stream[dst_d]);
+}
+
+/* the Q4_0 small-T kernel of each card (index = device slot of ik_gpu_init): see g_q4mv_dev; call before init */
+void ik_gpu_set_q4mv(int n, const int* modes) {
+    for (int d = 0; d < IK_MAX_DEV; d++) g_q4mv_dev[d] = (d < n && modes && modes[d] >= 0 && modes[d] <= 2) ? modes[d] : 0;
 }
 
 void ik_gpu_set_dspark_targets(void* ctx, int n, const int* ids, float* h_feat) {

@@ -22,7 +22,7 @@
 {
 set -euo pipefail
 
-KINDI_VERSION="1.3.4"
+KINDI_VERSION="1.3.5"
 # the image tag (kindi:TAG); KINDI_IMAGE_TAG sets another one, so a test install never replaces an image that other
 # containers on the machine use
 IMAGE_TAG="${KINDI_IMAGE_TAG:-$KINDI_VERSION}"
@@ -182,6 +182,7 @@ Options:
 EOF
 }
 
+RUNTIME_GIVEN=""                # the --runtime value as given (native_runtime_note)
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
@@ -190,7 +191,7 @@ while [ $# -gt 0 ]; do
     --dflash) WANT_DFLASH=1 ;;
     --no-dflash) WANT_DFLASH=0; NO_DFLASH=1 ;;
     --no-pair) KINDI_NO_PAIR=1 ;;
-    --runtime) shift; RUNTIME="${1:-}" ;;
+    --runtime) shift; RUNTIME="${1:-}"; RUNTIME_GIVEN="$RUNTIME" ;;
     --no-mtp) NO_MTP=1 ;;
     --yes|-y) YES=1 ;;
     --auto) AUTO=1; YES=1 ;;
@@ -229,6 +230,13 @@ step() { STEP=$((STEP + 1)); echo; echo "${B}[$STEP] $1${N}"; [ -n "${2:-}" ] &&
 info() { echo "    $*"; }
 ok() { echo "    ${G}ok${N}  $*"; }
 warn() { echo "    ${Y}note${N} $*"; }
+# --runtime picks the container runtime; a native install (a systemd user service) has no container, so the flag does
+# nothing there: say so instead of ignoring it (#138). $1 = what is installed natively, $2 = an optional addition.
+native_runtime_note() {
+  case "${RUNTIME_GIVEN:-}" in
+    docker|podman) warn "--runtime ${RUNTIME_GIVEN}: $1 is a native install (systemd user service), not a container; the flag has no effect${2:+ $2}" ;;
+  esac
+}
 die() { echo; echo "${R}stopped:${N} $*"; exit 1; }
 # apt-get failed: say which package we wanted and that an unrelated half-configured package (a kernel or DKMS build the
 # machine began itself) is the usual cause, instead of ending with apt's bare exit code 100
@@ -661,6 +669,7 @@ if [ "$GPU" = arc ]; then   # the Arc engine runs natively (no container): tools
   case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4) ;;
     *) die "--gpu arc runs --model a3b, ornith, inkling, qwen38-27b or qwen4 (not ${MODEL})" ;; esac
   step "Kindi on the Intel Arc card (native install)" "tools/install_arc.sh: the Intel compute runtime, a Python environment, the model, the gate and a systemd user service."
+  native_runtime_note "--model ${MODEL} on the Intel Arc card"
   src_dir
   [ -f "$SRC/tools/install_arc.sh" ] || die "the Kindi source in ${SRC} has no tools/install_arc.sh (Kindi 1.0 or later is needed for --gpu arc)"
   AARGS=(--model "$MODEL" --dir "$DIR/arc-$MODEL")
@@ -675,6 +684,7 @@ fi
 if [ "$GPU" = vulkan ]; then   # experimental Vulkan engine for Ternary Bonsai 2 (any Vulkan 1.1 card): native install
   case "$MODEL" in auto) MODEL=2b ;; 2b|4b) ;; *) die "--gpu vulkan runs --model 2b or 4b (not ${MODEL})" ;; esac
   step "Kindi on the Vulkan engine (experimental)" "tools/install_vulkan.sh: a Python environment, the model, the gate and a systemd user service."
+  native_runtime_note "--model ${MODEL} on the Vulkan engine"
   src_dir
   [ -f "$SRC/tools/install_vulkan.sh" ] || die "the Kindi source in ${SRC} has no tools/install_vulkan.sh"
   VARGS=(--model "$MODEL" --dir "$DIR/vulkan-$MODEL")
@@ -1227,12 +1237,14 @@ for s in p["servers"]:
   [ "${#SV_B[@]}" -gt 0 ] || [ "$DSV_PLAN" = 1 ] || [ "${FN_PLAN:-0}" = 1 ] || die "the plan has no server"
   if [ "${#SV_B[@]}" = 0 ] && [ "${FN_PLAN:-0}" = 1 ] && [ "$DSV_PLAN" = 0 ]; then
     step "$(model_label "${FN_MODEL:-flashnext}") (native install)" "The plan has only the $(model_label "${FN_MODEL:-flashnext}") server: tools/install_flashnext.sh installs it with the plan's cards."
+    native_runtime_note "$(model_label "${FN_MODEL:-flashnext}")"
     bash "$SRC/tools/install_flashnext.sh" --model "${FN_MODEL:-flashnext}" --plan "$PLAN" --dir "$DIR/${FN_MODEL:-flashnext}" $([ "$YES" = 1 ] && echo --yes) \
       $([ "$DRY" = 1 ] && echo --dry-run) $([ "${NO_MTP:-0}" = 1 ] && echo --no-mtp)
     exit $?
   fi
   if [ "${#SV_B[@]}" = 0 ]; then
     step "DeepSeek V4.1 Flash (native install)" "The plan has only the DeepSeek server: tools/install_dsv41.sh installs it with the plan's cards."
+    native_runtime_note "DeepSeek V4.1 Flash"
     bash "$SRC/tools/install_dsv41.sh" --plan "$PLAN" $([ "$YES" = 1 ] && echo --yes) $([ "$DRY" = 1 ] && echo --dry-run)
     exit $?
   fi
@@ -1788,12 +1800,14 @@ EOF
 
 if [ "$PLAN_MODE" = 1 ] && [ "${FN_PLAN:-0}" = 1 ]; then
   step "$(model_label "${FN_MODEL:-flashnext}") (native install)" "The plan's $(model_label "${FN_MODEL:-flashnext}") server: tools/install_flashnext.sh with the plan's cards and port."
+  native_runtime_note "$(model_label "${FN_MODEL:-flashnext}")" "(the plan's container servers use it)"
   run bash "$SRC/tools/install_flashnext.sh" --model "${FN_MODEL:-flashnext}" --plan "$PLAN" --dir "$DIR/${FN_MODEL:-flashnext}" $([ "$YES" = 1 ] && echo --yes) \
     $([ "$DRY" = 1 ] && echo --dry-run) $([ "${NO_MTP:-0}" = 1 ] && echo --no-mtp) \
     || warn "the $(model_label "${FN_MODEL:-flashnext}") install stopped (see above); the other servers run"
 fi
 if [ "$PLAN_MODE" = 1 ] && [ "$DSV_PLAN" = 1 ]; then
   step "DeepSeek V4.1 Flash (native install)" "The plan's DeepSeek server: tools/install_dsv41.sh with the plan's main card, expert cards and port."
+  native_runtime_note "DeepSeek V4.1 Flash" "(the plan's container servers use it)"
   run bash "$SRC/tools/install_dsv41.sh" --plan "$PLAN" $([ "$YES" = 1 ] && echo --yes) $([ "$DRY" = 1 ] && echo --dry-run) \
     || warn "the DeepSeek install stopped (see above); the other servers run"
 fi

@@ -1,6 +1,18 @@
 # Changelog
 
-## 1.3.4 (2026-12-26)
+## 1.3.5 (2026-12-28)
+
+- Inkling 2 Mini writes faster on NVIDIA cards from the GTX 10 series on and on AMD cards: the Q4_0 projections
+  use a split-K matrix-vector kernel when writing, as the Q8_0 ones already did. With the IQ2_M file at a 448-token
+  context on Linux, writing went from 51.0 to 104.2 tokens/s on an RTX 3080, from 27.6 to 44.0 on a GTX 1080 and from
+  23.4 to 26.2 on a Radeon 780M; prompt reading is unchanged. Older cards keep the previous kernel.
+  `KINDI_INKLING_Q4MV=0` restores it everywhere.
+- Fixed: `install.sh --runtime podman` (or `docker`) with a native install ignored the flag without a word. Native
+  installs are Qwen4-35B-A3B, Qwen4-35B-A3B-TableFree and the rest of the Flash-Next family, DeepSeek V4.1 Flash,
+  Intel Arc and Vulkan, and they run as a systemd user service with no container. The installer now prints one line
+  that says the flag has no effect for that model (#138).
+
+## 1.3.4 (2026-12-27)
 
 - Fixed: on a card with less than 11 GB free, such as a Quadro M4000 8 GB, installing Qwen4-35B-A3B or
   Qwen4-35B-A3B-TableFree stopped with "CUDA out of memory" during `kindi verify` (#138). The installer sets the
