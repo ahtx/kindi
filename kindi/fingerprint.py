@@ -395,13 +395,13 @@ def _qwen_dense_types():
     return {0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42}     # kindi/qwen4exp_quant.py BLOCK
 
 
-QX_EXPERTS = {11, 12, 13, 14, 18, 20, 21, 22, 23, 42}                   # kindi/qx_cpu.c QX_TYPES, kindi/qx_gpu.cu
+QX_EXPERTS = {11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 42}                   # kindi/qx_cpu.c QX_TYPES, kindi/qx_gpu.cu
 ENGINES = {
     "ternary": {"what": "Kindi ternary engine (kindi.cu; CPU engine cpu/)",
                 "card": {"*": {143, 0, 30}}, "cpu": {"*": {143, 0, 30}}},
     "qwen": {"what": "Kindi Flash-Next / qwen MoE engine (qwen4exp_gpu, qx_gpu card experts, qx_cpu CPU experts)",
              "card": {"experts": QX_EXPERTS, "*": _qwen_dense_types()},
-             "cpu": {"experts": QX_EXPERTS, "*": _qwen_dense_types()}},
+             "cpu": {"experts": QX_EXPERTS - {16, 17, 29}, "*": _qwen_dense_types()}},   # (fn_cpu.py: no kernels for these)
     "kq": {"what": "Kindi K/I-quant engine (nanbeige.py; host layers nbq_cpu.c)",
            "card": {"*": {0, 12, 13, 14, 18, 21, 22}}, "cpu": {"*": {0, 18}}},
     "lightning": {"what": "Kindi Lightning engine (Nemotron-H MoE, lightning.cu)",
