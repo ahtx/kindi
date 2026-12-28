@@ -307,6 +307,8 @@ def _bind(lib):
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.ik_gpu_slot_stats.restype = ctypes.c_int
+    lib.ik_gpu_hostcap_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+    lib.ik_gpu_hostcap_stats.restype = ctypes.c_int
     return lib
 
 
@@ -457,14 +459,34 @@ def pinned_refusal(ctx, ginfo, short_mb):
             "memory; %s" % (ctx, ginfo[0], ginfo[1], ginfo[3], short_mb, hint))
 
 
-def _pinned_place(exp_plan, ranked, budget_mb):
-    """gpu_pinned: the most used experts that fit budget_mb on the card (2), the rest pinned in host memory (1)"""
+def _pinned_place(exp_plan, ranked, budget_mb, host_cap_mb=0, n_ring=64):
+    """gpu_pinned: the most used experts that fit budget_mb on the card (2), the rest pinned in host memory (1),
+    or when host_cap_mb > 0, hottest cold experts in host RAM (1) up to host_cap_mb - ring and the rest on disk (3)."""
     exp_plan.fill(1)
     budget = int(budget_mb) * (1 << 20)
-    for _, ip, e, eb in ranked:
+    cold = []
+    max_eb = 0
+    for item in ranked:
+        _, ip, e, eb = item
+        if eb > max_eb:
+            max_eb = eb
         if budget >= eb:
             exp_plan[ip, e] = 2
             budget -= eb
+        else:
+            cold.append(item)
+    if host_cap_mb > 0 and cold:
+        ent_stride = ((max_eb + 4095) // 4096) * 4096
+        ring_eff = min(max(16, int(n_ring)), len(cold))
+        ring_bytes = ring_eff * ent_stride
+        host_budget = max(0, (int(host_cap_mb) << 20) - ring_bytes - 4096)
+        for _, ip, e, eb in cold:
+            aligned = ((eb + 15) // 16) * 16
+            if host_budget >= aligned:
+                exp_plan[ip, e] = 1
+                host_budget -= aligned
+            else:
+                exp_plan[ip, e] = 3
 
 
 def attach(engine, usage, log=print):
@@ -580,10 +602,14 @@ def attach(engine, usage, log=print):
         c_mode = 1
         layer_dev = [0] * IK_NL_PHYS
         sc_env = os.environ.get("KINDI_INKLING_SLOT_CACHE", "").strip()
-        slot_cache_on = bool(sc_env and sc_env != "0")
+        hc_env = os.environ.get("KINDI_INKLING_HOST_RAM_MB", "").strip()
+        host_cap_mb = max(0, int(hc_env)) if hc_env else 0
+        n_ring_env = os.environ.get("KINDI_INKLING_HOST_RING", "").strip()
+        n_ring = max(16, int(n_ring_env)) if n_ring_env else 64
+        slot_cache_on = bool((sc_env and sc_env != "0") or host_cap_mb > 0)
         supports_dc = int(spec.l_tys[25]) in (TY_NVFP4, 13)
         default_dc = ("128" if ginfo[3] >= 7000 else "105") if (supports_dc or slot_cache_on) else "0"
-        if slot_cache_on and sc_env != "1":
+        if slot_cache_on and sc_env and sc_env not in ("0", "1"):
             n_dcache = max(8, int(sc_env))
         else:
             n_dcache = int(os.environ.get("KINDI_INKLING2_DCACHE", default_dc)) if (supports_dc or slot_cache_on) else 0
@@ -608,11 +634,23 @@ def attach(engine, usage, log=print):
             raise RuntimeError(pinned_refusal(engine.ctx, ginfo, short))
         pinned_ranked = list(_rank_experts(spec, usage, range(IK_NL_PHYS)))
         pinned_free = (ginfo, short)
-        _pinned_place(exp_plan, pinned_ranked, max(0, ginfo[3] - fixed_mb - reserve_mb))
+        _pinned_place(exp_plan, pinned_ranked, max(0, ginfo[3] - fixed_mb - reserve_mb),
+                      host_cap_mb=host_cap_mb, n_ring=n_ring)
+        # Guarantee prefill chunks can never exceed n_ring disk-tier experts in any single layer
+        n_disk_tot = int((exp_plan == 3).sum())
+        if n_disk_tot > 0:
+            max_disk_layer = int((exp_plan == 3).sum(axis=1).max())
+            ring_eff = min(n_ring, n_disk_tot)
+            if ring_eff < max_disk_layer:
+                hc_maxb = max(1, ring_eff // 8)
+                if maxb > hc_maxb:
+                    engine._hostcap_maxb = hc_maxb
         engine.on_gpu.fill(2)
         slots_lbl = ("%d in-graph slots" % n_dcache) if slot_cache_on else ("%d DCACHE" % (n_dcache if has_nv else 0))
-        log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %s (%d MiB) + pinned cold" % (
-            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), slots_lbl, dcache_mb))
+        cold_lbl = ("%d RAM + %d disk (cap %d MiB, ring %d)" % (
+            int((exp_plan == 1).sum()), n_disk_tot, host_cap_mb, min(n_ring, n_disk_tot))) if n_disk_tot else "pinned cold"
+        log("inkling2 gpu_pinned: GPU%d (%s, cc%d, %d MiB free), %d static + %s (%d MiB) + %s" % (
+            dev_list[0], ginfo[1], ccs[0], ginfo[3], int((exp_plan == 2).sum()), slots_lbl, dcache_mb, cold_lbl))
 
     elif mode_name == "gpu_full":
         ginfo = max(gpus, key=lambda x: x[4])
@@ -680,7 +718,7 @@ def attach(engine, usage, log=print):
         n_stat = int((exp_plan == 2).sum())
         while not ctx_ptr and n_stat:
             budget_mb = max(0, sum(eb for _, ip, e, eb in pinned_ranked if exp_plan[ip, e] == 2) // (1 << 20) - 2048)
-            _pinned_place(exp_plan, pinned_ranked, budget_mb)
+            _pinned_place(exp_plan, pinned_ranked, budget_mb, host_cap_mb=host_cap_mb, n_ring=n_ring)
             n_new = int((exp_plan == 2).sum())
             log("inkling2 gpu_pinned: card memory ran short at start with %d experts on the card; retrying with %d" % (
                 n_stat, n_new))
