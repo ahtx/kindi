@@ -291,3 +291,101 @@ def load_mmproj(path):
             continue
         w[name] = torch.from_numpy(a)
     return w
+
+
+# ---------------------------------------------------------------------------------------------- prompt layout
+IMAGE_TOKEN = 151941            # <|image|>: the Molmo3 chat template's placeholder in the rendered prompt
+LOW_RES_START = 151940          # <low_res_im_start>
+IMAGE_LOW_RES = 151942          # <im_low>
+IMAGE_START = 151936            # <im_start>
+IMAGE_PATCH = 151938            # <im_patch>
+IMAGE_COL = 151939              # <im_col>
+IMAGE_END = 151937              # <im_end>
+
+
+class ImageEncoded(object):
+    """one encoded image: rows [N, text_hidden] (torch), the low-res pooled grid, the high-res pooled grid, a digest"""
+    def __init__(self, rows, low, high, digest):
+        self.rows, self.low, self.high, self.digest = rows, tuple(low), tuple(high), digest
+
+    @property
+    def n(self):
+        return self.low[0] * self.low[1] + self.high[0] * self.high[1]
+
+
+def layout(low, high):
+    """the token ids of one image (transformers Molmo3Processor.replace_image_token): the low-res view
+    (<low_res_im_start> <im_low> x rows*cols <im_end>), then the high-res crops (<im_start>
+    (<im_patch> x cols <im_col>) x rows <im_end>)"""
+    lr, lc = low
+    hr, hc = high
+    return ([LOW_RES_START] + [IMAGE_LOW_RES] * (lr * lc) + [IMAGE_END]
+            + [IMAGE_START] + ([IMAGE_PATCH] * hc + [IMAGE_COL]) * hr + [IMAGE_END])
+
+
+def expand_prompt(ids, images):
+    """ids: the rendered, tokenized prompt with one <|image|> (151941) per image; images: [ImageEncoded] in order ->
+    (new ids, embeds [(positions, rows)]): each <|image|> is replaced by that image's layout tokens, and embeds gives
+    the positions of its <im_low> / <im_patch> tokens (the low-res pooled grid row-major, then the high-res pooled
+    grid row-major: the tokens whose embeddings are the adapter's rows)."""
+    ids = list(ids)
+    where = [i for i, t in enumerate(ids) if int(t) == IMAGE_TOKEN]
+    if len(where) != len(images):
+        raise ValueError("the prompt has %d image placeholders for %d images" % (len(where), len(images)))
+    out, embeds, last = [], [], 0
+    for w, im in zip(where, images):
+        out += ids[last:w]
+        lr, lc = im.low
+        hr, hc = im.high
+        start = len(out)
+        toks = layout(im.low, im.high)
+        pos = [start + 1 + i for i in range(lr * lc)]
+        hi0 = start + 1 + lr * lc + 2                       # first <im_patch> of the high-res view
+        pos += [hi0 + r * (hc + 1) + c for r in range(hr) for c in range(hc)]
+        if len(pos) != im.rows.shape[0]:
+            raise ValueError("image rows %d do not match its grids %s %s" % (im.rows.shape[0], im.low, im.high))
+        embeds.append((pos, im.rows))
+        out += toks
+        last = w + 1
+    out += ids[last:]
+    return out, embeds
+
+
+class Molmo3Vision(object):
+    """Molmo3 image input: the mmproj (clip, projector_type molmo2) loaded into Molmo3Encoder, image encoding and the
+    prompt expansion above. Rows are fp32 on the encoder's device."""
+
+    def __init__(self, mmproj_path, device=None, log=print, source=None):
+        import torch
+        self.path, self.log = mmproj_path, log
+        self.w = load_mmproj(mmproj_path)
+        if device is None:
+            device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.enc = Molmo3Encoder(self.w, device=device)
+        self.device = self.enc.device
+        self.cache = {}
+        log("vision: Molmo3 tower loaded from %s (%s): 25 blocks, hidden 1152 on %s, %d tensors" % (
+            mmproj_path, source or "given", self.device, len(self.w)))
+
+    def encode(self, image):
+        """PIL image (or array-like RGB) -> ImageEncoded (rows [N, text_hidden] on the CPU, pooled grids, digest)"""
+        import hashlib
+
+        import numpy as np
+        import torch
+        from PIL import Image
+        if not isinstance(image, Image.Image):
+            image = Image.fromarray(np.asarray(image, dtype=np.uint8))
+        arr = np.ascontiguousarray(np.asarray(image.convert("RGB"), dtype=np.uint8))
+        digest = hashlib.sha256(arr.tobytes()).hexdigest()[:16]
+        hit = self.cache.get(digest)
+        if hit is not None:
+            return hit
+        p = preprocess(torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous())
+        with torch.no_grad():
+            rows = self.enc.encode_preprocessed(p["pixel_values"], p["image_position_ids"], p["image_token_pooling"])
+        im = ImageEncoded(rows.float().cpu(), p["image_grids"][:2].tolist(), p["image_grids"][2:].tolist(), digest)
+        if len(self.cache) >= 16:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[digest] = im
+        return im

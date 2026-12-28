@@ -140,5 +140,47 @@ class TestMolmo3Mmproj(unittest.TestCase):
             M.load_mmproj(other)
 
 
+class TestMolmo3Layout(unittest.TestCase):
+
+    def test_layout_tokens(self):
+        toks = M.layout((14, 14), (14, 23))
+        self.assertEqual(len(toks), 1 + 196 + 1 + 1 + (23 + 1) * 14 + 1)
+        self.assertEqual(toks[0], M.LOW_RES_START)
+        self.assertEqual(toks[-1], M.IMAGE_END)
+        self.assertEqual(toks.count(M.IMAGE_LOW_RES), 196)
+        self.assertEqual(toks.count(M.IMAGE_PATCH), 14 * 23)
+        self.assertEqual(toks.count(M.IMAGE_COL), 14)
+
+    def test_expand_prompt_positions(self):
+        rows = torch.zeros(14 * 14 + 14 * 23, 2560)
+        im = M.ImageEncoded(rows, (14, 14), (14, 23), "d")
+        ids = [151644, 10, M.IMAGE_TOKEN, 20, M.IMAGE_TOKEN, 30]
+        out, embeds = M.expand_prompt(ids, [im, im])
+        self.assertEqual(len(embeds), 2)
+        for pos, r in embeds:
+            self.assertEqual(len(pos), rows.shape[0])
+            self.assertTrue(all(out[p] == M.IMAGE_LOW_RES for p in pos[:196]))
+            self.assertTrue(all(out[p] == M.IMAGE_PATCH for p in pos[196:]))
+        self.assertEqual(out[-1], 30)
+        with self.assertRaises(ValueError):
+            M.expand_prompt([M.IMAGE_TOKEN], [im, im])
+
+    def test_molmo3_vision_encodes_and_expands(self):
+        path = TestMolmo3Mmproj.MMPROJ
+        if not os.path.exists(path):
+            self.skipTest("Molmo3 mmproj file not present")
+        import numpy as np
+        vis = M.Molmo3Vision(path, device="cpu", log=lambda m: None)
+        img = np.random.RandomState(3).randint(0, 256, (240, 320, 3), dtype=np.uint8)
+        e = vis.encode(img)
+        self.assertEqual(e.low, (14, 14))
+        self.assertEqual(e.high, (14, 14))
+        self.assertEqual(tuple(e.rows.shape), (392, 2560))
+        out, embeds = M.expand_prompt([1, M.IMAGE_TOKEN, 2], [e])
+        self.assertEqual(len(out), 3 + 1 + 392 + 1 + 1 + (14 + 1) * 14 + 1)
+        self.assertEqual(embeds[0][0][-1], len(out) - 2)
+        self.assertIs(vis.encode(img), e)                 # cached by pixel digest
+
+
 if __name__ == "__main__":
     unittest.main()
