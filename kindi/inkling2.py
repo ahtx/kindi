@@ -41,18 +41,43 @@ IK_V_UNPAD = 200058
 IK_MAXB = 4096   # tokens per forward call on the whole-GPU paths (= IK_MAXB of inkling2_gpu.cu): a prompt chunk of
                  # 4,096 gives each expert ~256 tokens (11K read on a 3090: 2,911 -> 3,123 tok/s vs 2,048 chunks)
 
-TY_F32, TY_Q4_0, TY_Q8, TY_Q5K, TY_BF16, TY_NVFP4, TY_IQ2XXS_128, TY_IQ2XS_128 = 0, 2, 8, 13, 30, 40, 116, 117
+TY_F32, TY_F16, TY_Q4_0, TY_Q8 = 0, 1, 2, 8
+TY_Q3K, TY_Q4K, TY_Q5K, TY_Q6K = 11, 12, 13, 14
+TY_IQ2_XXS, TY_IQ2_XS, TY_IQ3_XXS, TY_IQ1_S, TY_IQ4_NL, TY_IQ3_S, TY_IQ2_S, TY_IQ4_XS, TY_IQ1_M = (
+    16, 17, 18, 19, 20, 21, 22, 23, 29
+)
+TY_BF16, TY_NVFP4, TY_Q2_0 = 30, 40, 42
+TY_IQ2XXS_128, TY_IQ2XS_128 = 116, 117
 _BLK_PARAMS = {
     TY_F32: (4, 1),
+    TY_F16: (2, 1),
     TY_Q4_0: (18, 32),
     TY_Q8: (34, 32),
+    TY_Q3K: (110, 256),
+    TY_Q4K: (144, 256),
     TY_Q5K: (176, 256),
+    TY_Q6K: (210, 256),
+    TY_IQ2_XXS: (66, 256),
+    TY_IQ2_XS: (74, 256),
+    TY_IQ3_XXS: (98, 256),
+    TY_IQ1_S: (50, 256),
+    TY_IQ4_NL: (18, 32),
+    TY_IQ3_S: (110, 256),
+    TY_IQ2_S: (82, 256),
+    TY_IQ4_XS: (136, 256),
+    TY_IQ1_M: (56, 256),
     TY_BF16: (2, 1),
     TY_NVFP4: (36, 64),
+    TY_Q2_0: (18, 64),
     TY_IQ2XXS_128: (34, 128),
     TY_IQ2XS_128: (38, 128),
 }
-GT_COUNT = 5
+QX_EXP_GU_TYPES = frozenset((
+    TY_IQ2_XXS, TY_IQ2_XS, TY_IQ3_XXS, TY_IQ1_S, TY_IQ3_S, TY_IQ2_S, TY_IQ4_XS, TY_IQ1_M,
+))
+QX_EXP_DN_TYPES = frozenset((TY_IQ4_NL, TY_Q2_0))
+QX_DENSE_TYPES = frozenset((TY_Q4K, TY_Q5K, TY_Q6K, TY_IQ4_XS, TY_IQ4_NL, TY_BF16))
+GT_COUNT = 7
 LT_COUNT = 42
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -63,7 +88,24 @@ _GLOBAL_NAMES = (
     "output.weight",
     "output_norm.weight",
     "output_res_query.weight",
+    "loop_res_query.weight",
+    "loop_kv_res_query.weight",
 )
+
+_LAYER_SUFFIX_ALIASES = {
+    "loop_q_ctrl_down.weight": "loop_attn_down.weight",
+    "loop_q_ctrl_gain.weight": "loop_attn_gain.weight",
+    "loop_q_ctrl_forget.weight": "loop_attn_forget.weight",
+    "loop_k_ctrl_down.weight": "loop_k_down.weight",
+    "loop_k_ctrl_gain.weight": "loop_k_gain.weight",
+    "loop_k_ctrl_forget.weight": "loop_k_forget.weight",
+    "loop_v_ctrl_down.weight": "loop_v_down.weight",
+    "loop_v_ctrl_gain.weight": "loop_v_gain.weight",
+    "loop_v_ctrl_forget.weight": "loop_v_forget.weight",
+    "loop_ffn_ctrl_down.weight": "loop_mlp_down.weight",
+    "loop_ffn_ctrl_gain.weight": "loop_mlp_gain.weight",
+    "loop_ffn_ctrl_forget.weight": "loop_mlp_forget.weight",
+}
 
 _LAYER_SUFFIXES = (
     "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
@@ -240,20 +282,27 @@ class Spec(object):
     def __init__(self, g):
         kv = g.kv
         a = kv["general.architecture"]
-        if a != "inkling2_loop":
-            raise ValueError("expected inkling2_loop architecture, got %r" % a)
-        self.n_layer = int(kv[a + ".block_count"])
+        if a not in ("inkling2_loop", "inkling2"):
+            raise ValueError("expected inkling2_loop or inkling2 architecture, got %r" % a)
+        self.arch = a
         self.n_embd = int(kv[a + ".embedding_length"])
         self.ff = int(kv[a + ".expert_feed_forward_length"])
         self.n_exp = int(kv[a + ".expert_count"])
         self.n_used = int(kv[a + ".expert_used_count"])
         self.vocab_padded = int(kv[a + ".vocab_size"])
         self.vocab = int(kv[a + ".vocab_size_unpadded"])
-        self.core_start = int(kv[a + ".loop.start"])
-        self.core_end = int(kv[a + ".loop.end"])
-        self.n_passes = int(kv[a + ".loop.count"])
+        self.core_start = int(kv.get(a + ".loop.start", kv.get(a + ".loop.core_start", IK_CORE_START)))
+        self.core_end = int(kv.get(a + ".loop.end", kv.get(a + ".loop.core_end", IK_CORE_END)))
+        self.n_passes = int(kv.get(a + ".loop.count", kv.get(a + ".num_loops", IK_N_PASS)))
+        raw_bc = int(kv[a + ".block_count"])
+        core_extra = (self.core_end - self.core_start) * (self.n_passes - 1)
+        if a == "inkling2" and raw_bc == IK_NL_PHYS + core_extra:
+            self.n_layer = IK_NL_PHYS
+        else:
+            self.n_layer = raw_bc
         self.swa = int(kv[a + ".attention.sliding_window"])
-        self.swa_pattern = [bool(x) for x in kv[a + ".attention.sliding_window_pattern"]]
+        swa_pat = [bool(x) for x in kv[a + ".attention.sliding_window_pattern"]]
+        self.swa_pattern = swa_pat[:self.n_layer] if len(swa_pat) > self.n_layer else swa_pat
         shape = (self.n_layer, self.n_embd, self.ff, self.n_exp, self.n_used, self.vocab,
                  self.core_start, self.core_end, self.n_passes, self.swa)
         expected = (IK_NL_PHYS, IK_D, IK_FF, IK_NE, IK_NU, IK_V_UNPAD,
@@ -279,6 +328,8 @@ class Spec(object):
         for ip in range(self.n_layer):
             for j, suf in enumerate(_LAYER_SUFFIXES):
                 nm = "blk.%d.%s" % (ip, suf)
+                if nm not in tmap and suf in _LAYER_SUFFIX_ALIASES:
+                    nm = "blk.%d.%s" % (ip, _LAYER_SUFFIX_ALIASES[suf])
                 idx = ip * LT_COUNT + j
                 if nm in tmap:
                     self.l_offs[idx] = tmap[nm][2]
@@ -296,6 +347,19 @@ class Spec(object):
             gu_b = self.ff * 2 * (self.n_embd // g_blk) * g_bpe
             dn_b = self.n_embd * (self.ff // d_blk) * d_bpe
             self.expert_bytes[ip] = gu_b + dn_b
+
+        self.has_qx_dense = (
+            int(self.g_tys[2]) in QX_DENSE_TYPES
+            or any(
+                int(self.l_tys[ip * LT_COUNT + j]) in QX_DENSE_TYPES
+                for ip in range(self.n_layer) for j in range(6)
+            )
+        )
+        self.has_qx_exps = any(
+            int(self.l_tys[ip * LT_COUNT + 25]) in QX_EXP_GU_TYPES
+            or int(self.l_tys[ip * LT_COUNT + 27]) in QX_EXP_DN_TYPES
+            for ip in range(self.n_layer)
+        )
 
     def vram_weight_bytes(self):
         """Return exact GPU-resident model weight bytes (all tensors except CPU token_embd)."""
@@ -382,10 +446,14 @@ def _load_usage(spec):
 
 
 class Engine(object):
-    def __init__(self, model_path, ctx=4096, device=None, log=print, drafter="auto"):
+    def __init__(self, model_path, ctx=4096, device=None, log=print, drafter="auto", exact=None):
         self.model_path = os.path.abspath(model_path)
         self.ctx = max(512, int(ctx))
         self.log = log
+        self.exact = (
+            os.environ.get("KINDI_INKLING_EXACT") == "1"
+            or os.environ.get("KINDI_EXACT") == "1"
+        ) if exact is None else bool(exact)
         # the draft model the context plan leaves room for: "auto" (unknown: PLAN_DRAFTER_MB), None (none), or the
         # path the server will attach (a DSpark GGUF: its size and K/V; a DFlash 2 folder: PLAN_DRAFTER_MB)
         self.plan_drafter = drafter

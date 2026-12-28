@@ -312,6 +312,12 @@ extern "C" __global__ void k_quant_ab(const float* x, long long nblk, int8_t* q,
 static __device__ __forceinline__ float qx_silu_product(float gate, float up) {
     return __fmul_rn(__fdiv_rn(gate, __fadd_rn(1.f, qx_expf(-gate))), up);
 }
+static __device__ __forceinline__ float qx_situ_product(float gate, float up) {
+    const float sig = __fdiv_rn(1.f, __fadd_rn(1.f, qx_expf(-gate)));
+    const float act = __fmul_rn(__fmul_rn(4.f, tanhf(__fdiv_rn(gate, 4.f))), sig);
+    const float upv = __fmul_rn(25.f, tanhf(__fdiv_rn(up, 25.f)));
+    return __fmul_rn(act, upv);
+}
 
 /* One warp per block of ab values. Each lane reads i, i + 32, ... and uses the same scale and rounding as
    k_quant_ab. The optional SiLU epilogue keeps the FP32 product in registers until quantization. */
@@ -562,6 +568,52 @@ extern "C" __global__ void k_down(int ty, int K, int F, int nsel, const uint8_t*
         else row_dot(ty, dr, F, np, q, d, v);
         if ((threadIdx.x & 7) == 0)
             for (int i = 0; i < np; i++) parts[((size_t)ptok[p0 + i] * nsel + pslot[p0 + i]) * K + r] = v[i];
+    }
+}
+
+/* Inkling-2-Mini GSQ prefill MoE: per-expert pointer table (VRAM or mapped pinned host) + SiTU activation,
+   consuming inkling2_gpu.cu's bucket arrays (uniq_e, u_off, tok_idx, tok_slot, uniq_n) with zero host sync. */
+extern "C" __global__ void k_gate_up_ik_situ(int ty, int K, int F, const uint8_t* const* ptrs, const int* uniq_e,
+                                             const int* u_off, const int* tok_idx, const int* uniq_n,
+                                             const int8_t* xq, const float* xd, float* h) {
+    const int u = blockIdx.y, r = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    if (u >= *uniq_n || r >= F) return;
+    const uint8_t* base = ptrs[uniq_e[u]];
+    if (!base) return;
+    const long long rb = (long long)(K / blk_vals(ty)) * blk_bytes(ty);
+    const uint8_t* gr = base + (size_t)r * rb;
+    const uint8_t* ur = base + (size_t)(F + r) * rb;
+    for (int p0 = u_off[u]; p0 < u_off[u + 1]; p0 += PB) {
+        const int np = min(PB, u_off[u + 1] - p0);
+        const int8_t* q[PB]; const float* d[PB];
+        for (int i = 0; i < np; i++) { const int t = tok_idx[p0 + i]; q[i] = xq + (size_t)t * K; d[i] = xd + (size_t)t * (K / 256); }
+        float g[PB], v[PB];
+        row_dot256(ty, gr, K, np, q, d, g);
+        row_dot256(ty, ur, K, np, q, d, v);
+        if ((threadIdx.x & 7) == 0)
+            for (int i = 0; i < np; i++)
+                h[(size_t)(p0 + i) * F + r] = qx_situ_product(g[i], v[i]);
+    }
+}
+
+extern "C" __global__ void k_down_ik(int ty, int K, int F, int nsel, const uint8_t* const* ptrs, const int* uniq_e,
+                                     const int* u_off, const int* tok_idx, const int* tok_slot, const int* uniq_n,
+                                     const int8_t* hq, const float* hd, float* parts, int dab) {
+    const int u = blockIdx.y, r = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    if (u >= *uniq_n || r >= K) return;
+    const uint8_t* base = ptrs[uniq_e[u]];
+    if (!base) return;
+    const long long rb = (long long)(F / blk_vals(ty)) * blk_bytes(ty);
+    const uint8_t* dr = base + (size_t)r * rb;
+    for (int p0 = u_off[u]; p0 < u_off[u + 1]; p0 += PB) {
+        const int np = min(PB, u_off[u + 1] - p0);
+        const int8_t* q[PB]; const float* d[PB];
+        for (int i = 0; i < np; i++) { q[i] = hq + (size_t)(p0 + i) * F; d[i] = hd + (size_t)(p0 + i) * (F / dab); }
+        float v[PB];
+        if (dab >= 64) row_dot256(ty, dr, F, np, q, d, v, dab);
+        else row_dot(ty, dr, F, np, q, d, v);
+        if ((threadIdx.x & 7) == 0)
+            for (int i = 0; i < np; i++) parts[((size_t)tok_idx[p0 + i] * nsel + tok_slot[p0 + i]) * K + r] = v[i];
     }
 }
 
@@ -8699,17 +8751,25 @@ static __device__ __forceinline__ int fs_isum(const uint32_t* q, const int* xw, 
     if (D::MODE == 2) return s0 + s1;
     return s0 * m[0] + s1 * m[1];
 }
-template <int TY>
+template <int TY, bool Situ = false, bool PtrTable = false>
 static __device__ __forceinline__ void fs_gate_up(int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
                                                   long long rowbytes, const int8_t* xq, const float* xd, float* h,
                                                   int tok_nsel, int min_slot, int end_slot, uint32_t* gts, int (*Ig)[40],
-                                                  int (*Iu)[40], float (*dg)[40], float (*du)[40]) {
+                                                  int (*Iu)[40], float (*dg)[40], float (*du)[40],
+                                                  const uint8_t* const* ptrs = nullptr) {
     typedef XG<TY> D;
     enum { SUBS = D::PER / 32 };
     enum { GL = XG_GL, NW = 256 / XG_GL };
     const int s = blockIdx.y, warp = threadIdx.x / GL, lane = threadIdx.x % GL, r = blockIdx.x * NW + warp;
-    const int sl = slotmap[idx[s]];
-    if (!qx_in_slot_range(sl, min_slot, end_slot)) return;                             /* the whole block: one slot */
+    const uint8_t* exp_base;
+    if (PtrTable) {
+        exp_base = ptrs[idx[s]];
+        if (!exp_base) return;
+    } else {
+        const int sl = slotmap[idx[s]];
+        if (!qx_in_slot_range(sl, min_slot, end_slot)) return;                             /* the whole block: one slot */
+        exp_base = hot + (size_t)sl * rowbytes;
+    }
     if (D::GW > 1)
         for (int i = threadIdx.x; i < D::GW; i += blockDim.x) gts[i] = D::grid()[i];
     uint32_t lv[4];
@@ -8720,8 +8780,8 @@ static __device__ __forceinline__ void fs_gate_up(int K, int F, const int* idx, 
     __syncthreads();
     if (r >= F) return;
     const long long rb = (long long)(K / D::PER) * D::BYTES;
-    const uint8_t* g_row = hot + (size_t)sl * rowbytes + (size_t)r * rb;
-    const uint8_t* u_row = hot + (size_t)sl * rowbytes + (size_t)F * rb + (size_t)r * rb;
+    const uint8_t* g_row = exp_base + (size_t)r * rb;
+    const uint8_t* u_row = exp_base + (size_t)F * rb + (size_t)r * rb;
     const int8_t* x = xq + (size_t)(s / tok_nsel) * K;
     const float* xs = xd + (size_t)(s / tok_nsel) * (K / 256);
     const int nsb = K / 32, nblk = K / D::PER;
@@ -8761,21 +8821,33 @@ static __device__ __forceinline__ void fs_gate_up(int K, int F, const int* idx, 
             A0 = __fadd_rn(A0, __fmul_rn((float)Ig[warp][bk], __fmul_rn(dg[warp][bk], dx)));
             A1 = __fadd_rn(A1, __fmul_rn((float)Iu[warp][bk], __fmul_rn(du[warp][bk], dx)));
         }
-        const float sl_ = __fdiv_rn(A0, __fadd_rn(1.f, qx_expf(-A0)));
-        h[(size_t)s * F + r] = __fmul_rn(sl_, A1);
+        if (Situ) {
+            h[(size_t)s * F + r] = qx_situ_product(A0, A1);
+        } else {
+            const float sl_ = __fdiv_rn(A0, __fadd_rn(1.f, qx_expf(-A0)));
+            h[(size_t)s * F + r] = __fmul_rn(sl_, A1);
+        }
     }
 }
-template <int TY>
+template <int TY, bool PtrTable = false>
 static __device__ __forceinline__ void fs_down(int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
                                                long long rowbytes, long long dn_off, const int8_t* hq, const float* hd,
-                                               float* parts, int min_slot, int end_slot) {
+                                               float* parts, int min_slot, int end_slot,
+                                               const uint8_t* const* ptrs = nullptr) {
     typedef XG<TY> D;
     enum { SUBS = D::PER / 32 };
-    __shared__ int Id[16][24];
-    __shared__ float dd[16][24];
+    __shared__ int Id[16][40];
+    __shared__ float dd[16][40];
     const int s = blockIdx.y, hw = threadIdx.x >> 4, ln = threadIdx.x & 15, r = blockIdx.x * 16 + hw;
-    const int sl = slotmap[idx[s]];
-    if (!qx_in_slot_range(sl, min_slot, end_slot)) return;
+    const uint8_t* exp_base;
+    if (PtrTable) {
+        exp_base = ptrs[idx[s]];
+        if (!exp_base) return;
+    } else {
+        const int sl = slotmap[idx[s]];
+        if (!qx_in_slot_range(sl, min_slot, end_slot)) return;
+        exp_base = hot + (size_t)sl * rowbytes + dn_off;
+    }
     uint32_t lv[4];
 #pragma unroll
     for (int k = 0; k < 4; k++)
@@ -8783,7 +8855,7 @@ static __device__ __forceinline__ void fs_down(int K, int F, const int* idx, con
                 ((uint32_t)(uint8_t)c_lv4[4 * k + 2] << 16) | ((uint32_t)(uint8_t)c_lv4[4 * k + 3] << 24);
     if (r >= K) return;
     const long long rb = (long long)(F / D::PER) * D::BYTES;
-    const uint8_t* row = hot + (size_t)sl * rowbytes + dn_off + (size_t)r * rb;
+    const uint8_t* row = exp_base + (size_t)r * rb;
     const int8_t* x = hq + (size_t)s * F;
     const float* xs = hd + (size_t)s * (F / 64);
     const int nsb = F / 32, nblk = F / D::PER;
@@ -8848,6 +8920,39 @@ extern "C" __global__ void k_fdn(int ty, int K, int F, const int* idx, const int
                                  int min_slot, int end_slot) {
     if (ty == T_Q2_0) fs_down<T_Q2_0>(K, F, idx, slotmap, hot, rowbytes, dn_off, hq, hd, parts, min_slot, end_slot);
     else fs_down<T_IQ4_NL>(K, F, idx, slotmap, hot, rowbytes, dn_off, hq, hd, parts, min_slot, end_slot);
+}
+
+/* Inkling-2-Mini GSQ fast decode/verify kernels: per-expert pointer table + SiTU activation */
+extern "C" __global__ void k_fgu_iq1_ptrs_situ(int ty, int K, int F, const int* idx, const uint8_t* const* ptrs,
+                                               const int8_t* xq, const float* xd, float* h, int tok_nsel) {
+    __shared__ __align__(16) uint32_t gts[4096];
+    __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
+    __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
+#define FSP_ARGS K, F, idx, nullptr, nullptr, 0LL, xq, xd, h, tok_nsel, 0, 0, gts, Ig, Iu, dg, du, ptrs
+    if (ty == T_IQ1_S) fs_gate_up<T_IQ1_S, true, true>(FSP_ARGS);
+    else fs_gate_up<T_IQ1_M, true, true>(FSP_ARGS);
+#undef FSP_ARGS
+}
+extern "C" __global__ void k_fgu_ptrs_situ(int ty, int K, int F, const int* idx, const uint8_t* const* ptrs,
+                                           const int8_t* xq, const float* xd, float* h, int tok_nsel) {
+    __shared__ __align__(16) uint32_t gts[2048];
+    __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
+    __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
+#define FSP_ARGS K, F, idx, nullptr, nullptr, 0LL, xq, xd, h, tok_nsel, 0, 0, gts, Ig, Iu, dg, du, ptrs
+    switch (ty) {
+    case T_IQ2_S: fs_gate_up<T_IQ2_S, true, true>(FSP_ARGS); return;
+    case T_IQ2_XXS: fs_gate_up<T_IQ2_XXS, true, true>(FSP_ARGS); return;
+    case T_IQ2_XS: fs_gate_up<T_IQ2_XS, true, true>(FSP_ARGS); return;
+    case T_IQ3_XXS: fs_gate_up<T_IQ3_XXS, true, true>(FSP_ARGS); return;
+    case T_IQ3_S: fs_gate_up<T_IQ3_S, true, true>(FSP_ARGS); return;
+    default: fs_gate_up<T_IQ4_XS, true, true>(FSP_ARGS); return;
+    }
+#undef FSP_ARGS
+}
+extern "C" __global__ void k_fdn_ptrs(int ty, int K, int F, const int* idx, const uint8_t* const* ptrs,
+                                      const int8_t* hq, const float* hd, float* parts) {
+    if (ty == T_Q2_0) fs_down<T_Q2_0, true>(K, F, idx, nullptr, nullptr, 0LL, 0LL, hq, hd, parts, 0, 0, ptrs);
+    else fs_down<T_IQ4_NL, true>(K, F, idx, nullptr, nullptr, 0LL, 0LL, hq, hd, parts, 0, 0, ptrs);
 }
 
 #if !QX_HIP
