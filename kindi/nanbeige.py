@@ -1344,10 +1344,17 @@ class Engine(object):
         self._hstart(c)
         for il in range(c.lo, c.hi):
             self._hpre(c, il)
-            add = c.BR if il > c.lo else NULL
-            k["nbq_add_rms_q8_rows"]((n,), (1024,), (c.X, add, c.w[(il, "attn_norm")], np.int32(E), eps, c.XQ, c.XS))
+            local = self.is_local(il)
+            if self.olmo2:                       # no pre-norm: x += the last layer's normed output, q8 of x itself
+                if il > c.lo:
+                    k["nbq_add"](((n * E + 255) // 256,), (256,), (c.X, c.BR, np.int32(n * E)))
+                k["nbq_q8_rows"](((E // 32 + 7) // 8, n), (256,), (c.X, np.int32(E), c.XQ, c.XS))
+            else:
+                add = c.BR if il > c.lo else NULL
+                k["nbq_add_rms_q8_rows"]((n,), (1024,), (c.X, add, c.w[(il, "attn_norm")], np.int32(E), eps, c.XQ, c.XS))
             wq, wk, wv = c.w[(il, "attn_q")], c.w[(il, "attn_k")], c.w[(il, "attn_v")]
-            if FUSED_QKV and (wq.ty, wk.ty, wv.ty) == (22, 22, 12) and n <= 4 and not c.k35 and not self.q8 and not self.qkv_bias:
+            if FUSED_QKV and (wq.ty, wk.ty, wv.ty) == (22, 22, 12) and n <= 4 and not c.k35 and not self.q8 and not self.qkv_bias \
+                    and not self.olmo2:
                 k["nbq_qkvn_rope_%d" % n]((self._grid((wq.rows + wk.rows + wv.rows) // 2),), (256,),
                                           (wq.body, wq.d, wk.body, wk.d, wv.body, c.XQ, c.XS, np.int32(self.n_head),
                                            np.int32(self.n_kv), np.int32(E), c.P, theta_scale, c.QKV, np.int32(ld),
@@ -1357,17 +1364,33 @@ class Engine(object):
                 self._mvn(c, wk, n, c.QKV, ld, E)
                 self._mvn(c, wv, n, c.QKV, ld, E + self.n_kv * self.hd)
                 self._qkv_bias(c, il, n, ld)
-                if self.q8:
+                if self.olmo2:
+                    k["nbq_rms_s"]((n,), (1024,), (c.QKV, c.w[(il, "attn_q_norm")], np.int32(E), np.int32(ld), np.int32(0), eps))
+                    k["nbq_rms_s"]((n,), (1024,), (c.QKV, c.w[(il, "attn_k_norm")], np.int32(self.n_kv * self.hd), np.int32(ld),
+                                         np.int32(E), eps))
+                    cs = c.csl if local else c.csf
+                    k["nbq_rope_store_rows_tab"]((self.n_head + self.n_kv, n), (64,), (c.QKV, c.P, np.int32(self.n_head),
+                                                 np.int32(self.n_kv), cs[0], cs[1], c.kc[il], c.vc[il], np.int32(self.ctx)))
+                elif self.q8:
                     self._store_q8(c, il, c.QKV, c.QKV[0, E:], c.QKV[0, E + self.n_kv * self.hd:], ld, n, c.P,
                                    theta_scale)
                 else:
                     k["nbq_rope_store_rows"]((self.n_head + self.n_kv, n), (64,), (c.QKV, c.P, np.int32(self.n_head),
                                              np.int32(self.n_kv), theta_scale, c.kc[il], c.vc[il], np.int32(self.ctx)))
-            k[self.k_attn]((self.n_kv, NSPLIT, n), (256,), (c.QKV,) + self._kv(c, il) + (c.P, np.int32(self.ctx), scale,
-                           c.PO, c.PMS, np.int32(ld)))
+            if self.olmo2 and local:
+                k[self.k_attn_w]((self.n_kv, NSPLIT, n), (256,), (c.QKV,) + self._kv(c, il) + (c.P, np.int32(self.ctx), scale,
+                                    c.PO, c.PMS, np.int32(ld), np.int32(self.window)))
+            else:
+                k[self.k_attn]((self.n_kv, NSPLIT, n), (256,), (c.QKV,) + self._kv(c, il) + (c.P, np.int32(self.ctx), scale,
+                               c.PO, c.PMS, np.int32(ld)))
             k["nbq_attn_merge_q8_rows"]((self.n_head, n), (128,), (c.PO, c.PMS, np.int32(NSPLIT), c.XQ, c.XS))
             self._mvn(c, c.w[(il, "attn_output")], n, c.BR, E, 0)
-            k["nbq_add_rms_q8_rows"]((n,), (1024,), (c.X, c.BR, c.w[(il, "ffn_norm")], np.int32(E), eps, c.XQ, c.XS))
+            if self.olmo2:
+                k["nbq_rms_s"]((n,), (1024,), (c.BR, c.w[(il, "post_attention_norm")], np.int32(E), np.int32(E), np.int32(0), eps))
+                k["nbq_add"](((n * E + 255) // 256,), (256,), (c.X, c.BR, np.int32(n * E)))
+                k["nbq_q8_rows"](((E // 32 + 7) // 8, n), (256,), (c.X, np.int32(E), c.XQ, c.XS))
+            else:
+                k["nbq_add_rms_q8_rows"]((n,), (1024,), (c.X, c.BR, c.w[(il, "ffn_norm")], np.int32(E), eps, c.XQ, c.XS))
             wg, wu = c.w[(il, "ffn_gate")], c.w[(il, "ffn_up")]
             if wg.ty == wu.ty == 18 and n <= 4 and not c.k35:
                 k["nbq_mv2n_iq3xxs_%d" % n]((self._grid(2 * F),), (256,), (wg.body, wg.d, wu.body, wu.d, c.XQ, c.XS, c.GU,
@@ -1377,6 +1400,8 @@ class Engine(object):
                 self._mvn(c, wu, n, c.GU, 2 * F, F)
             k["nbq_swiglu_q8_rows"](((F // 32 + 7) // 8, n), (256,), (c.GU, np.int32(F), c.XQ, c.XS))
             self._mvn(c, c.w[(il, "ffn_down")], n, c.BR, E, 0)
+            if self.olmo2:
+                k["nbq_rms_s"]((n,), (1024,), (c.BR, c.w[(il, "post_ffw_norm")], np.int32(E), np.int32(E), np.int32(0), eps))
             self._hpost(c, il)
         k["nbq_add"](((n * E + 255) // 256,), (256,), (c.X, c.BR, np.int32(n * E)))
         if head:

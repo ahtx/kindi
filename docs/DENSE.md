@@ -25,6 +25,21 @@ llama.cpp's parser generation). Tool calls `<function_calls>name(key=value)</fun
 variants' `reasoning_content` are parsed for the dense engine. On a 12 GB card the 7B Q4_K_M fits with a
 context of about 32K (65,536 needs ~15 GB); the 32B needs a 24 GB card or larger.
 
+OLMo 3 runtime support (validated with `kindi verify` / `nanbeige_cli.verify` on Olmo-3-7B-Instruct Q4_K_M against
+the llama.cpp reference; "implemented" = code path present, not run by the author):
+
+| Runtime | Engine | Status |
+|---|---|---|
+| NVIDIA sm_80+ (RTX 4080 Laptop, sm_89, CUDA 12): `kindi_dense` (PyTorch) | dense | validated: ALL PASS, 3 of 4 prompts token-exact, 1 near-tie |
+| NVIDIA sm_80+ (RTX 4080 Laptop): `kindi_kq` (CuPy, tensor-core prompt path + decode graph) | k-quant | validated: PASS, 130 of 131 tokens agree (1 near-tie) |
+| Non-tensor-core K-quant prompt path (Pascal / Volta code path, `KINDI_NB_TC=0`) | k-quant | validated on the RTX 4080 by forcing the path: PASS, 131 of 131 tokens agree; not run on Pascal/Volta cards |
+| NVIDIA Kepler (sm_30): `kindi_kq` | k-quant | implemented, not validated (needs an sm_30 card) |
+| AMD ROCm / HIP: `kindi_kq` | k-quant | implemented, not validated (needs a ROCm card) |
+| Two cards (layer split): `kindi_kq` | k-quant | implemented, not validated (needs two GPUs) |
+| OLMo 3.1 32B (7B 32B / Think variants) | dense, k-quant | not run for 32B (needs a 24 GB card or two cards); 7B Think not run |
+| CPU (PyTorch fp32) | dense | not run for the 7B file (unit-tested on a synthetic model) |
+| Intel Arc (OpenCL), Vulkan | - | not covered |
+
 ## Run a model
 
 Download the GGUF file, then build the pack and start the server:
