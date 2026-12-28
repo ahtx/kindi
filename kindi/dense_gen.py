@@ -726,6 +726,8 @@ class DenseBackend(LightningBackend):
         from .native_calls import Tools
         self.tools = Tools(self, kv)               # tool calls in the model's native format
         self.eng = DenseEngine(self.path, int(cfg["ctx"]), log)
+        if getattr(self.eng.m, "arch", "") == "olmo2":   # OLMo 3 model card: temperature 0.6, top_p 0.95
+            self.sampling_default = {"temperature": 0.6, "top_p": 0.95, "top_k": 0, "min_p": 0.0}
         self._attach_draft(cfg, kv, log)
         self._attach_vision(man, cfg, kv)
         self.cached = []

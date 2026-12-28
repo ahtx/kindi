@@ -79,3 +79,15 @@ class TestOLMo3BackendChoice(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOLMo3Sampling(unittest.TestCase):
+    """OLMo 3 defaults to its model card's sampling (temperature 0.6, top_p 0.95) when a request omits it"""
+
+    def test_default_sampling_precedence(self):
+        from kindi import config, lightning_gen
+        d = dict((k, str(v)) for k, v in config.DEFAULTS.items())
+        self.assertEqual(lightning_gen.default_sampling(d, "temperature"), 1.0)          # (no override: MODEL_SAMPLING)
+        card = {"temperature": 0.6, "top_p": 0.95, "top_k": 0, "min_p": 0.0}
+        self.assertEqual(lightning_gen.default_sampling(d, "temperature", card), 0.6)
+        self.assertEqual(lightning_gen.default_sampling(dict(d, temperature="0.3"), "temperature", card), "0.3")
