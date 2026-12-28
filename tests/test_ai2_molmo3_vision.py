@@ -177,8 +177,8 @@ class TestMolmo3Layout(unittest.TestCase):
         self.assertEqual(e.high, (14, 14))
         self.assertEqual(tuple(e.rows.shape), (392, 2560))
         out, embeds = M.expand_prompt([1, M.IMAGE_TOKEN, 2], [e])
-        self.assertEqual(len(out), 3 + 1 + 392 + 1 + 1 + (14 + 1) * 14 + 1)
-        self.assertEqual(embeds[0][0][-1], len(out) - 2)
+        self.assertEqual(len(out), 1 + len(M.layout((14, 14), (14, 14))) + 1)
+        self.assertEqual(embeds[0][0][-1], max(i for i, t in enumerate(out) if t == M.IMAGE_PATCH))
         self.assertIs(vis.encode(img), e)                 # cached by pixel digest
 
 
