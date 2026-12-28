@@ -12,6 +12,7 @@ Kindi 1.2 runs the common dense model families from their GGUF files. The weight
 | Gemma 2 and Gemma 3 | gemma2, gemma3 | Gemma 2 9B, Gemma 3 4B |
 | Phi-3 | phi3 | Phi-3 mini 4K Instruct |
 | OLMo 3 and OLMo 3.1 (Instruct, Think) | olmo2 | Olmo-3-7B-Instruct, Olmo-3-7B-Think |
+| Molmo3 4B (text + image input) | qwen3 + clip mmproj (`molmo2`) | Molmo3-4B text Q4_K_M + `molmo3-4b-mmproj-f16.gguf` |
 
 Tensor types: Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 and F32.
 
@@ -37,6 +38,10 @@ the llama.cpp reference; "implemented" = code path present, not run by the autho
 | AMD ROCm / HIP: `kindi_kq` | k-quant | implemented, not validated (needs a ROCm card) |
 | Two cards (layer split): `kindi_kq` | k-quant | implemented, not validated (needs two GPUs) |
 | OLMo 3.1 32B (7B 32B / Think variants) | dense, k-quant | not run for 32B (needs a 24 GB card or two cards); 7B Think not run |
+| Molmo3 4B text: RTX 4080 Laptop, `kindi_dense` (PyTorch) | dense | validated vs HF Transformers 5.27.1 greedy oracle: prompts identical (13 / 20 tokens); "Count 1 to 5" identical; "The capital of France is" near-tie (HF top-2 gap 0.11 nats, the same two tokens, order flipped) |
+| Molmo3 4B image input (mmproj f16 + `kindi_dense`): RTX 4080 Laptop | dense | validated vs HF Transformers 5.27.1: 427-token prompt identical to HF, "Blue" identical, top-1 "Red" on a red square (HF Red 3.22 / Blue -2.19); red reply differs only after "Red" |
+| Molmo3 8B | dense | not run: no GGUF published (shape support unit-tested with an 8B-width adapter) |
+| Molmo3 on CPU / AMD PyTorch image | dense | not run |
 | CPU (PyTorch fp32) | dense | not run for the 7B file (unit-tested on a synthetic model) |
 | Intel Arc (OpenCL), Vulkan | - | not covered |
 

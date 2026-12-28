@@ -21,9 +21,18 @@ model then answers about the image as it would about text.
 | Ternary-Bonsai-2-2B (PTQ1_0) | Bonsai | `Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf` from [prism-ml/Ternary-Bonsai-2-2B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf) | NVIDIA card or CPU |
 | Qwen3.5-0.8B (Q8_0, BF16) | Flash-Next (`kindi convert`) | `mmproj-F16.gguf` or `mmproj-F32.gguf` from [unsloth/Qwen3.5-0.8B-GGUF](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) | NVIDIA card |
 | Qwen3.5-2B (Q8_0) | Flash-Next (`kindi convert`) | `mmproj-F16.gguf` from [unsloth/Qwen3.5-2B-GGUF](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) | NVIDIA card |
+| Molmo3-4B (Q4_K_M) | Deep Dense (`kindi_dense`) | `molmo3-4b-mmproj-f16.gguf` from [mu2solutions/Molmo3-4B-GGUF](https://huggingface.co/mu2solutions/Molmo3-4B-GGUF) | NVIDIA card or CPU |
 
 The Bonsai 2B tower is the Qwen3.5-2B vision tower, stored as Q8_0. The larger Bonsai models (4B, 9B, 27B) have no
 vision tower file yet. They stay text only.
+
+**Molmo3 4B (kindi_dense).** `kindi use molmo3-4b` downloads the text GGUF and the mmproj beside it. The tower is
+the `clip` / `projector_type molmo2` mmproj: 25 ViT blocks, 1152 hidden, 378x378 crops, blocks 18 and 24 tapped and
+pooled 2x2, then the SwiGLU adapter to the text width. The image is cut the same way as the reference processor
+(overlapping 378x378 crops, at most 8, plus the low-resolution view); the adapter rows replace the token
+embeddings of the `<im_low>` / `<im_patch>` tokens of the image's layout. Image input is Q&A only: the reply is
+text. Pointing, segmentation, 3D boxes and video are not produced. The template has no system role: a system
+message is folded into the first user message. Molmo3-8B is not pinned: no GGUF build of it exists.
 
 ## Setup
 

@@ -79,6 +79,14 @@ MODELS = {
                                size=19482034816, one=22000, two=0,
                                what="Ai2 OLMo 3.1 32B Think, Q4_K_M (Apache-2.0; 24 GB card or larger)",
                                card="https://huggingface.co/allenai/Olmo-3.1-32B-Think"),
+    # Ai2 Molmo3 4B (Apache-2.0): Qwen3-shaped text backbone on the dense engine + the Molmo3 vision tower (clip
+    # mmproj, projector molmo2) downloaded beside it. Image Q&A only in 1.3; Molmo3-8B has no GGUF yet (unpinned).
+    "molmo3-4b": dict(engine="dense", file="molmo3-4b-text-Q4_K_M.gguf", repo="mu2solutions/Molmo3-4B-GGUF",
+                      sha="1f14095976f49c90474eda0fd2e9bbb9f6cfd85f71112ed0d2a195a0be74b49f", size=2769138432,
+                      one=5200, two=0, what="Ai2 Molmo3 4B, Q4_K_M (Apache-2.0) with the vision tower, image input",
+                      card="https://huggingface.co/allenai/Molmo3-4B",
+                      vision=dict(file="molmo3-4b-mmproj-f16.gguf",
+                                  sha="c378091b989ab450a9b1c9c82497871acc4e557f8143194fb6734306b936ec23", size=887858528)),
 }
 
 
@@ -234,6 +242,11 @@ def use(cfg, mid, gguf=None, log=print):
                                  "kindi use %s --gguf FILE" % (mid, m["file"], mid))
             log("downloading %s (%.1f GB)" % (m["file"], m["size"] / 1e9))
             _download("%s/%s/resolve/main/%s" % (HF, m["repo"], m["file"]), gguf, m["size"], m["sha"], log)
+        v = m.get("vision")                               # (a vision tower file: beside the model GGUF, where serve finds it)
+        if v and not os.path.isfile(os.path.join(d, v["file"])):
+            log("downloading %s (%.0f MB)" % (v["file"], v["size"] / 1e6))
+            _download("%s/%s/resolve/main/%s" % (HF, m["repo"], v["file"]), os.path.join(d, v["file"]), v["size"],
+                      v["sha"], log)
     pack = os.path.join(os.path.dirname(model_dir(cfg)), "packs", mid)
     from .convert import convert
     if not os.path.isfile(os.path.join(pack, "kindi_pack.json")):
