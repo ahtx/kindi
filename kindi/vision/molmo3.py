@@ -33,7 +33,8 @@ def select_tiling(height, width, patch_size, max_num_crops):
     tiles, then the shorter height); the Transformers select_tiling, in plain floats"""
     tilings = [(th, tw) for th, tw in itertools.product(range(1, max_num_crops + 1), repeat=2) if th * tw <= max_num_crops]
     tilings.sort(key=lambda x: (x[0] * x[1], x[0]))
-    scales = [min(th * patch_size / height, tw * patch_size / width) for th, tw in tilings]
+    div = lambda a, b: float("inf") if b == 0 else a / b   # noqa: E731  (Transformers divides in a tensor: x / 0 = inf)
+    scales = [min(div(th * patch_size, height), div(tw * patch_size, width)) for th, tw in tilings]
     if all(s < 1 for s in scales):
         best = max(range(len(scales)), key=lambda i: (scales[i], -i))
     else:

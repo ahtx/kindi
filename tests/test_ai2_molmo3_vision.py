@@ -28,7 +28,7 @@ def _hf_processor():
 class TestMolmo3Preprocess(unittest.TestCase):
 
     def test_shapes_and_layout(self):
-        for (h, w), crops in (((200, 150), 2), ((300, 420), 3), ((500, 500), 5), ((1080, 1920), 9)):
+        for (h, w), crops in (((200, 150), 2), ((300, 420), 3), ((500, 500), 5), ((1080, 1920), 9), ((112, 112), 2)):
             img = torch.randint(0, 256, (3, h, w), generator=torch.Generator().manual_seed(h), dtype=torch.uint8)
             out = M.preprocess(img)
             self.assertEqual(out["image_num_crops"], crops, (h, w))
@@ -52,7 +52,7 @@ class TestMolmo3Preprocess(unittest.TestCase):
             from transformers.models.molmo3.processing_molmo3 import get_image_position_ids
         except ImportError:
             self.skipTest("transformers Molmo3 not available")
-        for (h, w) in ((300, 420), (500, 500), (1080, 1920), (200, 150)):
+        for (h, w) in ((300, 420), (500, 500), (1080, 1920), (200, 150), (112, 112), (60, 90)):
             img = torch.randint(0, 256, (3, h, w), generator=torch.Generator().manual_seed(h * 1000 + w),
                                 dtype=torch.uint8)
             hf = proc(images=[img], return_tensors="pt")
@@ -130,6 +130,22 @@ class TestMolmo3Mmproj(unittest.TestCase):
         img = torch.randint(0, 256, (3, 300, 420), generator=torch.Generator().manual_seed(5), dtype=torch.uint8)
         rows = enc.encode(img)
         self.assertEqual(tuple(rows.shape), (518, 2560))
+        self.assertTrue(bool(torch.isfinite(rows).all()))
+
+    def test_8b_shaped_adapter(self):
+        # Molmo3-8B: the same tower (1152), an adapter with the 8B widths (FFN 12288 -> text hidden 4096). The encoder is
+        # shape-driven, so the 8B mmproj needs no code change; no Molmo3-8B GGUF has been published to test the real one.
+        if not os.path.exists(self.MMPROJ):
+            self.skipTest("Molmo3 mmproj file not present")
+        w = M.load_mmproj(self.MMPROJ)
+        g = torch.Generator().manual_seed(3)
+        for k, shape in (("mm.up.weight", (12288, 1152)), ("mm.gate.weight", (12288, 1152)),
+                         ("mm.down.weight", (4096, 12288))):
+            w[k] = torch.randn(*shape, generator=g) * 0.02
+        enc = M.Molmo3Encoder(w)
+        img = torch.randint(0, 256, (3, 224, 224), generator=g, dtype=torch.uint8)
+        rows = enc.encode(img)
+        self.assertEqual(rows.shape[1], 4096)
         self.assertTrue(bool(torch.isfinite(rows).all()))
 
     def test_rejects_other_mmproj(self):
