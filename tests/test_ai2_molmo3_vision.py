@@ -66,5 +66,54 @@ class TestMolmo3Preprocess(unittest.TestCase):
             self.assertTrue(torch.equal(pos, ours["image_position_ids"]))
 
 
+class TestMolmo3Encoder(unittest.TestCase):
+
+    def test_encoder_matches_transformers(self):
+        try:
+            from transformers.models.molmo3.configuration_molmo3 import Molmo3Config
+            from transformers.models.molmo3.modeling_molmo3 import Molmo3VisionModel, Molmo3Adapter, \
+                Molmo3PatchPositionEmbedding
+            cfg = Molmo3Config.from_pretrained("allenai/Molmo3-4B")
+        except Exception as e:                           # noqa: BLE001 - no transformers / no cached config
+            self.skipTest("transformers Molmo3 not available: %s" % e)
+        torch.manual_seed(0)
+        vision = Molmo3VisionModel(cfg.vision_config).eval()
+        adapter = Molmo3Adapter(cfg.adapter_config).eval()
+        patchpos = Molmo3PatchPositionEmbedding(cfg).eval()
+        sv = vision.state_dict()
+        w = {"v.patch_embd.weight": sv["patch_embedding.weight"], "v.patch_embd.bias": sv["patch_embedding.bias"],
+             "v.position_embd.weight": sv["positional_embedding"]}
+        for i in range(25):
+            a, b = "layers.%d." % i, "v.blk.%d." % i
+            w[b + "ln1.weight"], w[b + "ln1.bias"] = sv[a + "layer_norm1.weight"], sv[a + "layer_norm1.bias"]
+            w[b + "ln2.weight"], w[b + "ln2.bias"] = sv[a + "layer_norm2.weight"], sv[a + "layer_norm2.bias"]
+            for nm in ("weight", "bias"):
+                w[b + "attn_qkv." + nm] = torch.cat([sv[a + "self_attn." + x + "_proj." + nm] for x in "qkv"], 0)
+                w[b + "attn_out." + nm] = sv[a + "self_attn.o_proj." + nm]
+            w[b + "ffn_up.weight"], w[b + "ffn_up.bias"] = sv[a + "mlp.fc1.weight"], sv[a + "mlp.fc1.bias"]
+            w[b + "ffn_down.weight"], w[b + "ffn_down.bias"] = sv[a + "mlp.fc2.weight"], sv[a + "mlp.fc2.bias"]
+        w["mm.patchpos.proj.weight"], w["mm.patchpos.proj.bias"] = patchpos.proj.weight, patchpos.proj.bias
+        for x in "qkv":
+            w["mm.pool.%s.weight" % x] = getattr(adapter.image_pooling_2d, x + "_proj").weight
+            w["mm.pool.%s.bias" % x] = getattr(adapter.image_pooling_2d, x + "_proj").bias
+        w["mm.pool.pos_bias"] = adapter.positional_embeddings.bias
+        w["mm.up.weight"] = adapter.image_projector.up_proj.weight
+        w["mm.gate.weight"] = adapter.image_projector.gate_proj.weight
+        w["mm.down.weight"] = adapter.image_projector.down_proj.weight
+        enc = M.Molmo3Encoder(w)
+        img = torch.randint(0, 256, (3, 300, 420), generator=torch.Generator().manual_seed(5), dtype=torch.uint8)
+        p = M.preprocess(img)
+        with torch.no_grad():
+            vo = vision(p["pixel_values"], output_hidden_states=True)
+            hs = vo.hidden_states
+            pf = torch.cat([hs[l + 1 if l >= 0 else l] for l in cfg.adapter_config.vision_feature_layer], dim=-1)
+            pf = pf + patchpos(pf, p["image_position_ids"].clamp(min=0))
+            rows_hf = adapter(pf, p["image_token_pooling"]).last_hidden_state
+        ours = enc.encode(img)
+        self.assertEqual(tuple(ours.shape), tuple(rows_hf.shape))
+        self.assertEqual(tuple(ours.shape), (518, 2560))
+        self.assertLess(float((ours - rows_hf).abs().max()), 1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

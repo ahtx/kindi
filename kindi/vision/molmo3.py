@@ -136,3 +136,117 @@ def preprocess(image, crop_size=CROP_SIZE, patch_size=PATCH_SIZE, pooling=POOLIN
     return {"pixel_values": pixel_values.contiguous(), "image_token_pooling": pooling_indices,
             "image_grids": torch.tensor(image_grid, dtype=torch.int64), "image_num_crops": num_crops,
             "image_position_ids": pos}
+
+
+# ---------------------------------------------------------------------------------------------- tower + adapter
+import math  # noqa: E402
+
+import torch.nn as nn  # noqa: E402
+
+VISION_HIDDEN = 1152
+VISION_HEADS = 16
+VISION_HEAD_DIM = 72
+VISION_LAYERS = 25
+FEATURE_LAYERS = (24, 18)              # outputs of these 0-based ViT blocks, concatenated in this order
+POOL_SLOTS = 9                         # learned slots of the pooling positional bias (2x2 = 4 used for images)
+PATCH_POS_DIM = 512
+PATCH_POS_THETA = 10000.0
+
+
+def _gelu_tanh(x):
+    return 0.5 * x * (1.0 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+
+
+class Molmo3Encoder(object):
+    """Molmo3 vision tower + patch position embedding + adapter (Transformers Molmo3VisionModel, Molmo3PatchPositionEmbedding,
+    Molmo3Adapter), on torch tensors. weights: a dict of tensors in the mmproj layout:
+      v.patch_embd.weight [1152, 588] (Linear: patch row, col, channel), v.patch_embd.bias [1152]
+      v.position_embd.weight [729, 1152]
+      v.blk.N.attn_qkv.weight [3456, 1152] / .bias, v.blk.N.attn_out.weight [1152, 1152] / .bias,
+      v.blk.N.ln1.weight / .bias, v.blk.N.ln2.weight / .bias, v.blk.N.ffn_up.weight [4304, 1152] / .bias,
+      v.blk.N.ffn_down.weight [1152, 4304] / .bias   (N = 0..24)
+      mm.patchpos.proj.weight [2304, 1536] / .bias, mm.pool.q/k/v.weight [1152, 2304] / .bias,
+      mm.pool.pos_bias [9, 2304], mm.up.weight [9728, 1152], mm.gate.weight [9728, 1152],
+      mm.down.weight [2560, 9728]
+    (the mmproj's mm.pool.out and mm.image_patch_add are not used by the Transformers adapter: no output projection,
+    no per-patch add.)"""
+
+    def __init__(self, weights, device="cpu"):
+        self.w = {k: v.to(device) for k, v in weights.items()}
+        self.device = device
+        inv = 1.0 / (PATCH_POS_THETA ** (torch.arange(0, PATCH_POS_DIM, 2, dtype=torch.float32) / PATCH_POS_DIM))
+        self.pos_inv_freq = inv.to(device)
+
+    @staticmethod
+    def _linear(x, w, b=None):
+        y = torch.matmul(x, w.t())
+        return y + b if b is not None else y
+
+    def _layer(self, h, l):
+        p = "v.blk.%d." % l
+        w = self.w
+        x = nn.functional.layer_norm(h, (VISION_HIDDEN,), w[p + "ln1.weight"], w[p + "ln1.bias"], eps=1e-6)
+        qkv = self._linear(x, w[p + "attn_qkv.weight"], w[p + "attn_qkv.bias"])
+        shape = h.shape[:-1]
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.reshape(*shape, VISION_HEADS, VISION_HEAD_DIM).transpose(-3, -2)
+        k = k.reshape(*shape, VISION_HEADS, VISION_HEAD_DIM).transpose(-3, -2)
+        v = v.reshape(*shape, VISION_HEADS, VISION_HEAD_DIM).transpose(-3, -2)
+        s = torch.matmul(q, k.transpose(-1, -2)) * (VISION_HEAD_DIM ** -0.5)
+        o = torch.matmul(torch.softmax(s, dim=-1), v).transpose(-3, -2).reshape(*shape, VISION_HIDDEN)
+        h = h + self._linear(o, w[p + "attn_out.weight"], w[p + "attn_out.bias"])
+        x = nn.functional.layer_norm(h, (VISION_HIDDEN,), w[p + "ln2.weight"], w[p + "ln2.bias"], eps=1e-6)
+        x = self._linear(x, w[p + "ffn_up.weight"], w[p + "ffn_up.bias"])
+        x = _gelu_tanh(x)
+        h = h + self._linear(x, w[p + "ffn_down.weight"], w[p + "ffn_down.bias"])
+        return h
+
+    def patch_position_embedding(self, position_ids):
+        """(time, row, column) per patch -> sinusoidal features (3 x 512, sin/cos interleaved) -> Linear 1536 -> 2304"""
+        pos = position_ids.clamp(min=0).to(self.device)
+        freqs = pos.float()[..., None] * self.pos_inv_freq
+        emb = torch.cat([freqs, freqs], dim=-1)
+        cos, sin = emb.cos(), emb.sin()
+        half = cos.shape[-1] // 2
+        e = torch.stack([sin[..., :half], cos[..., :half]], dim=-1).flatten(-2).flatten(-2)
+        return self._linear(e, self.w["mm.patchpos.proj.weight"], self.w["mm.patchpos.proj.bias"])
+
+    def encode_preprocessed(self, pixel_values, image_position_ids, image_token_pooling):
+        """pixel_values [crops, 729, 588], image_position_ids [crops, 729, 3], image_token_pooling [T, 4] ->
+        rows [T, text_hidden] for the image placeholder tokens"""
+        w = self.w
+        pv = pixel_values.to(self.device).float()
+        h = self._linear(pv, w["v.patch_embd.weight"], w["v.patch_embd.bias"]) + w["v.position_embd.weight"][None]
+        taps = {}
+        for l in range(VISION_LAYERS):
+            h = self._layer(h, l)
+            if l in FEATURE_LAYERS:
+                taps[l] = h
+        feats = torch.cat([taps[l] for l in FEATURE_LAYERS], dim=-1)          # [crops, 729, 2304]
+        feats = feats + self.patch_position_embedding(image_position_ids)
+        flat = feats.reshape(-1, feats.shape[-1])                              # [crops * 729, 2304]
+        idx = image_token_pooling.to(self.device)
+        valid = idx >= 0
+        slots = flat[idx.clamp(min=0)] * valid.to(flat.dtype)[..., None]       # [T, 4, 2304]
+        slots = slots + w["mm.pool.pos_bias"][:slots.shape[-2]].to(slots.dtype)
+        nvalid = valid.to(slots.dtype).sum(-1, keepdim=True).clamp(min=1)      # [T, 1]
+        query = slots.sum(-2, keepdim=True) / nvalid[:, :, None]              # [T, 1, 2304]
+        q = self._linear(query, w["mm.pool.q.weight"], w["mm.pool.q.bias"]).reshape(-1, 1, VISION_HEADS, VISION_HEAD_DIM)
+        k = self._linear(slots, w["mm.pool.k.weight"], w["mm.pool.k.bias"]).reshape(-1, slots.shape[-2], VISION_HEADS, VISION_HEAD_DIM)
+        v = self._linear(slots, w["mm.pool.v.weight"], w["mm.pool.v.bias"]).reshape(-1, slots.shape[-2], VISION_HEADS, VISION_HEAD_DIM)
+        q = q.transpose(1, 2)                                                 # [T, heads, 1, 72]
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        s = torch.matmul(q, k.transpose(-1, -2)) * (VISION_HEAD_DIM ** -0.5)  # [T, heads, 1, 4]
+        s = s.masked_fill(~valid[:, None, None, :], float("-inf"))
+        o = torch.matmul(torch.softmax(s, dim=-1), v).transpose(1, 2).reshape(-1, VISION_HIDDEN)
+        g = self._linear(o, w["mm.gate.weight"])
+        u = self._linear(o, w["mm.up.weight"])
+        out = self._linear(torch.nn.functional.silu(g) * u, w["mm.down.weight"])
+        return out[valid.any(-1)]
+
+    def encode(self, image, **kw):
+        """image: uint8 tensor [C, H, W] (RGB) -> rows [T, text_hidden]"""
+        p = preprocess(image, **kw)
+        with torch.no_grad():
+            return self.encode_preprocessed(p["pixel_values"], p["image_position_ids"], p["image_token_pooling"])
