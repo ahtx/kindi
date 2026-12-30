@@ -8,6 +8,7 @@ from jinja2 import ChainableUndefined, Environment, nodes
 from jinja2.ext import Extension
 
 from .gguf import GGUF
+from .msgparts import text_messages
 
 _compiled = {}
 
@@ -84,9 +85,10 @@ def _template(model_path):
 
 
 def _args(messages):
-    """tool-call arguments as a mapping (the template iterates them); clients send a JSON string"""
+    """tool-call arguments as a mapping (the template iterates them); clients send a JSON string. A list of content
+    parts is its text (#147: the templates take a string; kindi/msgparts.py)"""
     out = []
-    for m in messages:
+    for m in text_messages(messages):
         calls = m.get("tool_calls")
         if calls:
             m = dict(m)

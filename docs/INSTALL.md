@@ -29,14 +29,14 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "cf518af3085582dce8dc650bdfcfda6655579416b4d2862215b29a2be0122cb2  install.sh" | sha256sum -c -
+echo "a30b277746e5344add6e80edf6ba4c5d9a59a25ec902330962162756022006fb  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 1.3.5) | `cf518af3085582dce8dc650bdfcfda6655579416b4d2862215b29a2be0122cb2` |
+| `install.sh` (Kindi 1.3.6) | `a30b277746e5344add6e80edf6ba4c5d9a59a25ec902330962162756022006fb` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
 and in the source archive of the release.
@@ -48,7 +48,7 @@ and in the source archive of the release.
 | 1. Check the machine | Linux x86-64, RAM, free disk, each NVIDIA GPU with its compute capability, and each AMD RDNA2, RDNA3 or RDNA 3.5 GPU. No GPU: the CPU engine. | no |
 | 2. Docker and GPU access | Finds Docker, and the NVIDIA Container Toolkit or the AMD devices `/dev/kfd` and `/dev/dri`. If something is missing, it asks before it installs it (apt). Without the toolkit, it gives the container the NVIDIA devices and the driver libraries directly. | only to install |
 | 3. Select the setup | Shows each setup for this computer, the recommended one first, and asks which one (below). | no |
-| 4. Build the image | Builds `kindi:1.3.5` (CUDA 10.2), `kindi-rocm:1.3.5` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.3.5` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
+| 4. Build the image | Builds `kindi:1.3.6` (CUDA 10.2), `kindi-rocm:1.3.6` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.3.6` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
 | 5. Download the models | Downloads each GGUF from Hugging Face. The sha256 must match the value in the script (table below). | no |
 | 6. Convert and verify | `kindi convert`, then `kindi verify` one time for each model on each kind of card. | no |
 | 7. Start the servers | One Docker container for each server, with `--restart unless-stopped`, on `127.0.0.1`. It waits until each `/health` answers. | no |
@@ -167,7 +167,7 @@ questions; they only print what to do.
 
 ## Model files
 
-The script pins these files. It does not use a file with a different sha256.
+`install.sh` and the native installers in `tools/` pin these files. They do not use a file with a different sha256.
 
 | Model | File | Size (bytes) | sha256 |
 |---|---|---|---|
@@ -176,6 +176,28 @@ The script pins these files. It does not use a file with a different sha256.
 | 9B | `Ternary-Bonsai-2-9B-PTQ1_0.gguf` | 1,997,486,976 | `3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b` |
 | 27B | `Ternary-Bonsai-2-27B-PTQ1_0.gguf` | 5,946,648,928 | `53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3` |
 | Nemotron | `NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf` (unsloth) | 4,219,133,120 | `3f8032b9d2c18536c4ac51b97959a563cc27434de99823640c98147edc62ce9b` |
+| Bonsai 2.5 27B | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | 5,993,834,848 | `929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe` |
+| Nemotron Lightning 30B-A3B | `Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF.gguf` | 9,472,656,320 | `38854de649212dc2761006b75afbc41412e7531f763c3ff965bd31f969bb14f3` |
+| Nanbeige4.3 33B | `AH-Nanbeige4.3-33B-IQ3_XXS.gguf` | 13,108,685,952 | `9d4f18e8a22573c94b18a455147e807a8b9d2cd4b30302f2a4639c2db0a6c239` |
+| Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-Q4_K_M.gguf` | 20,542,732,576 | `f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8` |
+| Ornith-1.5-35B-A3B | `Ornith-1.5-35B-Q4_K_M.gguf` | 21,713,463,040 | `42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f` |
+| Qwen3.8-27B | `Qwen3.8-27B-Q4_K_M.gguf` | 16,810,714,336 | `e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520` |
+| Inkling 2 Mini | `Inkling-2-Mini-UD-Q4_K_M.gguf` | 16,610,544,608 | `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` |
+| Qwen4-35B-A3B (1 of 3) | `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` | 10,948,032 | `3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c` |
+| Qwen4-35B-A3B (2 of 3) | `Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf` | 27,989,660,224 | `5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634` |
+| Qwen4-35B-A3B (3 of 3) | `Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf` | 4,897,230,240 | `70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7` |
+| Qwen4-35B-A3B-TableFree | `wolle-one-checkpoint-Q3_K_XL.gguf` | 15,521,959,520 | `840186e806863f2d87a79c09ab6dba44976e35d8f3bc1677cb15e3a72d4b3be6` |
+| Qwen3.8-Flash-Next (1 of 2) | `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 54,817,524,224 | `4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3` |
+| Qwen3.8-Flash-Next (2 of 2) | `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf` | 28,800,138,432 | `316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113` |
+| DeepSeek V4.1 Flash (1 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00001-of-00009.gguf` | 5,780,589 | `cc15d470afcb030558bbc4d8e2ccd840182e2e95de1a95198138efe63a5fd99f` |
+| DeepSeek V4.1 Flash (2 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00002-of-00009.gguf` | 48,129,640,000 | `17df217d8fc26a39f21ea40805dc6ab788c7ce8623a59a95c431051df7eafc94` |
+| DeepSeek V4.1 Flash (3 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00003-of-00009.gguf` | 48,129,640,000 | `0c8065f620a049cb437024c54ff12c314c94603a1cc683f5191be4689d6d6d3b` |
+| DeepSeek V4.1 Flash (4 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00004-of-00009.gguf` | 48,129,640,000 | `3bd8b2ebf8f51d8708a73ae0895f8d4acc7e4c983ba4e89d038492b203cc89ac` |
+| DeepSeek V4.1 Flash (5 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00005-of-00009.gguf` | 48,129,640,000 | `929054a6bbf3701765779b58c37988b6c6284a3b8413901858b59c0e95f37cc3` |
+| DeepSeek V4.1 Flash (6 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00006-of-00009.gguf` | 48,129,640,000 | `49d3de04bd6a09de786c9ef7db900eae02ee9fd391573f91a923013d7d5b24d3` |
+| DeepSeek V4.1 Flash (7 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00007-of-00009.gguf` | 48,129,640,000 | `f18feae5878dd680f1ea87ecd1d84f4fb098480298b25a3162dcbdab8dc2ca5b` |
+| DeepSeek V4.1 Flash (8 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00008-of-00009.gguf` | 202,758,032,592 | `12df293355efbd104b088a77e13ee22410fb1ec3f7ab3863947f09896e64bec7` |
+| DeepSeek V4.1 Flash (9 of 9) | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00009-of-00009.gguf` | 9,165,923,392 | `c21ad6105a780bc2f44eb7dd41f9b1a1efb4e8ec87618f60b733bc2652bd2ffe` |
 
 ## Options
 

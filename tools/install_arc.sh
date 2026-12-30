@@ -97,6 +97,7 @@ case "$SVC_NAME" in kindi-arc-*) ;; *) echo "--name must start with kindi-arc- (
 GGUF=$DIR/model/$(basename "$URL")
 say() { echo "$SVC_NAME: $*"; }
 . "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
+. "$HERE/tools/native_cmd.sh"   # native_cmd: the kindi command of a native install, ~/.local/bin/<service> (#138)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 ask() {   # ask QUESTION -> 0 for yes
@@ -316,4 +317,6 @@ if [ $SERVICE = 0 ]; then
     say "no service (--no-service); start the server with:"
     echo "  env $SVC_ENV PYTHONPATH=$HERE $PY -m kindi serve --host 127.0.0.1 --port $PORT"
 fi
+# the kindi command of this install (#138): ~/.local/bin/SVC_NAME, a wrapper that runs kindi with the unit's settings
+if [ -f "$UNIT" ] || { [ $DRY = 1 ] && [ $SERVICE = 1 ]; }; then native_cmd "$SVC_NAME" "$PY"; fi
 say "done"

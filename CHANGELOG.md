@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.3.6 (2026-12-30)
+
+- Fixed (Windows): Ctrl+C in the window running `kindi serve` (or `kindi route`) did not stop the server, which kept
+  answering on its port. Ctrl+C now stops Python, closes the port and ends `kindi.exe` with Python's exit code.
+  `windows/tests/launcher-kill.ps1` checks this too.
+- Fixed (Windows): stopping `kindi.exe` by its PID (Task Manager, `Stop-Process`, a script) left its `python.exe`
+  running, so a stopped `kindi serve` still answered on its port. kindi.exe now runs Python in a Windows job that
+  ends with the launcher: when kindi.exe stops for any reason (stopped, crashed, window closed), Python stops with it
+  and the port closes. Ctrl+C, Kindi Monitor's stop and `kindi uninstall` work as before. Programs that Kindi starts
+  to keep running on their own (the window that finishes `kindi uninstall`, Kindi Bridge's agents) are not part of
+  the job. `windows/tests/launcher-kill.ps1` checks both directions within 5 seconds.
+- Fixed: a native install (Qwen4-35B-A3B and TableFree, the rest of the Flash-Next family, DeepSeek V4.1 Flash,
+  Intel Arc, Vulkan and AMD without Docker) put no `kindi` command on the PATH, so `kindi bench` was not found (#138).
+  Each native install now writes `~/.local/bin/<service>`, for example `kindi-qwen4tf`, which runs `kindi` with the
+  settings of the service. When you have no `kindi` command, `kindi` runs it too. While the service runs,
+  `bench` and `verify` tell you to stop it first, because they need the card. The installer names the command and
+  says when `~/.local/bin` is not on the PATH.
+- Fixed: `kindi info` said "GPU: not available" on installs that run the card through torch without CuPy, such as
+  the Flash-Next family, while `kindi bench` ran on the card (#138). It now names the card that torch sees.
+- Fixed: docs/INSTALL.md listed only five of the model files that the installers pin. Its model table now has
+  the file, size and sha256 of every model the installers download, including Qwen4-35B-A3B-TableFree,
+  Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Inkling 2 Mini and the AMD and Intel Arc models.
+- Fixed: Qwen4-35B-A3B-TableFree on a 32 GB host warned that "part of the experts is read from the drive for each
+  token" when they all stayed in RAM (#138). The check now counts the experts, the copies the engine actually makes
+  and a 6 GB system margin, instead of a fixed 16 GB. With 28 GB available and 6 expert cores, the engine read
+  nothing from the drive while writing, and the warning no longer appears there.
+- Fixed: on Windows, `setup.ps1 -Dir` with a relative folder, such as `-Dir Kindi` run from the folder above the
+  unpacked one, deleted the unpacked folder, and `-Dir` naming a folder that holds the unpacked one (for example
+  Downloads) deleted that folder. Setup now makes `-Dir` absolute once and never replaces or deletes a folder that
+  holds the setup folder or lies inside it, a drive root, the profile or a well-known folder (Desktop, Documents,
+  Downloads, AppData), or a folder that is not empty and is not a Kindi install. It stops with one line and changes
+  nothing. `-CheckOnly` shows what setup would do. A double-clicked `Install Kindi.cmd` uses the default folder and
+  was not affected.
+- Fixed: on Windows, setup stopped when Kindi Monitor could not start (for example "Access is denied" from a folder
+  that does not allow running programs), after it had written the Run and Settings > Apps entries and the PATH
+  entry. Setup now finishes the install and says how to start Kindi Monitor later. When another step fails after
+  the copy, setup prints the exact `setup.ps1 -Uninstall -Dir` command that removes what it wrote. When setup ran
+  from the folder it was unpacked to, the command adds the new `-KeepFiles` option, which keeps that folder.
+- Fixed: on a Windows PC with no visible NVIDIA card, `kindi serve` stopped with a cudaErrorNoDevice traceback. It
+  now says that the Windows package needs an NVIDIA card and how to run the CPU engine in WSL2
+  (`install.ps1 -LinuxArgs '--gpu cpu'`).
+- Fixed: Nemotron 3.5 Lightning 30B answered a request whose message content is a list of parts
+  (`[{"type": "text", "text": ...}]`, as OpenHands sends it) with a 400 "the Lightning chat template failed:
+  must be str, not list" (#147). Before the chat template, Kindi now joins the text parts of each system, user,
+  assistant and tool message into one text, so the prompt is the same as for the text sent as a string. Gemma 4 and
+  Inkling-2, whose templates read the parts themselves, are unchanged.
+
 ## 1.3.5 (2026-12-28)
 
 - Inkling 2 Mini writes faster on NVIDIA cards from the GTX 10 series on and on AMD cards: the Q4_0 projections

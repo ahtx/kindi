@@ -41,6 +41,13 @@ The installer:
 5. runs `kindi verify`: 8 prompts, 174 generated tokens, read teacher-forced against a reference run of the same
    file; each token must be the reference's top token or a near-tie (the reference's or Kindi's top two within 0.35 nats);
 6. installs and starts the service `kindi-flashnext.service`: Kindi's OpenAI server on `127.0.0.1:8102`.
+7. writes the command `~/.local/bin/kindi-flashnext`. It runs `kindi` with the settings of the service, for example
+   `kindi-flashnext bench`. If you have no `kindi` command, `kindi` also runs it.
+
+`kindi-flashnext bench` and `kindi-flashnext verify` need the card. While the service runs, they tell you to stop it
+first (`systemctl --user stop kindi-flashnext.service`). The other native installs (Qwen4-35B-A3B and TableFree,
+Qwen3.6-35B-A3B, DeepSeek V4.1 Flash, Intel Arc, Vulkan and AMD without Docker) write the same command, named after
+their service, for example `kindi-qwen4tf`.
 
 `--no-mtp` (or `KINDI_MTP=0`) leaves out the MTP head. `tools/install_flashnext.sh --help` lists the other options.
 

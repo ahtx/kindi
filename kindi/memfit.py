@@ -19,6 +19,12 @@ STAGE_FLOOR = 34 * GB              # ... and never below the lowest RAM measured
 HEADROOM = 16 * GB                 # the OS, the server, the dense mmaps and the page cache of other files
 FILE_GB, EXPERTS_GB, TABLES_GB = 83.6, 50.0, 29.0           # the IQ3_S release file, docs/FLASHNEXT.md
 NIB_GB, DOWN_GB = 45.0, 20.5       # its qx_cpu copies: the nibble gate/up and the down matrices (coverage09, rc3)
+# what the system and the server take beside the experts and their copies, for the "read from the drive" warning:
+# Qwen4-35B-A3B-TableFree Q3_K_XL (12.92 GB of experts, a 4.46 GB down copy) on a 32.9 GB host with 28 GB available
+# and 6 expert cores (#138, reality 12-28): the server's peak charge was 20.6-20.8 GB with the down copy and 15.3-15.4
+# GB without (2.5-3.4 GB beside the experts and the copy), 0 major faults and 0 bytes read from the drive while it
+# wrote. 6 GB covers that with room for the page cache of other files. HEADROOM above stays for the locks and copies.
+SYSTEM_MARGIN = 6 * GB
 
 
 def qx_copies(total, locked, nib, down):
@@ -37,12 +43,26 @@ def qx_copies(total, locked, nib, down):
     return False, False, room
 
 
-def plan_flashnext(avail, experts=EXPERTS_GB * GB, tables=TABLES_GB * GB, pinned=0):
+def copy_plan(total, avail, locked, nib, down, nib_env="auto", dnc_env="auto"):
+    """-> (nibble copy, down copy, keep_nib, keep_down, room): the CPU experts' anonymous copies (kindi.qx_cpu) that the
+    engine makes. nib, down: their bytes; nib_env, dnc_env: KINDI_QX_NIB / KINDI_QX_DNCOPY ("1", "0", "auto"); locked:
+    the bytes the engine page-locks. auto: the available RAM holds the copy (1.5 x its bytes + 8 GB) and so does the
+    one budget of qx_copies"""
+    forced = (nib if nib_env == "1" else 0) + (down if dnc_env == "1" else 0)    # forced copies take their RAM too
+    kn, kd, room = qx_copies(total, locked + forced, nib if nib_env == "auto" else 0, down if dnc_env == "auto" else 0)
+    on = nib_env == "1" or nib_env == "auto" and avail > 1.5 * nib + 8e9 and kn
+    dn = dnc_env == "1" or dnc_env == "auto" and avail > 1.5 * down + 8e9 + (nib if on else 0) and kd
+    return on, dn, kn, kd, room
+
+
+def plan_flashnext(avail, experts=EXPERTS_GB * GB, tables=TABLES_GB * GB, pinned=0, copies=0):
     """-> dict(mode, lock_tables, note). avail: bytes of RAM available (hostram.available()); experts, tables: bytes of
-    the routed experts and of the embedding tables; pinned: bytes of experts the engine locks itself (KINDI_QXG_PIN).
-    The experts count whether they are locked or stay in the page cache: the lock only fits next to them."""
+    the routed experts and of the embedding tables; pinned: bytes of experts the engine locks itself (KINDI_QXG_PIN);
+    copies: bytes of the CPU experts' copies the engine makes (copy_plan). The experts count whether they are locked
+    or stay in the page cache: the lock only fits next to them. The drive warning ("disk") counts the experts, the
+    copies and SYSTEM_MARGIN; the table lock keeps HEADROOM."""
     need_lock = max(experts, pinned) + tables * 1.25 + HEADROOM
-    need_ram = experts + HEADROOM
+    need_ram = experts + copies + SYSTEM_MARGIN
     if avail >= need_lock:
         return {"mode": "all-ram", "lock_tables": True, "need_gb": need_lock / GB,
                 "note": "the experts stay in RAM and the embedding tables are locked in RAM (needs %.0f GB available)"
@@ -134,7 +154,8 @@ def main(argv=None):
     if avail is None:
         print("kindi.memfit: the RAM size is unknown on this system")
         return 0
-    p = plan_flashnext(avail)
+    on, dn = copy_plan(avail + 4 * GB, avail, 0, NIB_GB * GB, DOWN_GB * GB)[:2]   # the copies the engine makes
+    p = plan_flashnext(avail, copies=(NIB_GB * GB if on else 0) + (DOWN_GB * GB if dn else 0))
     pin = EXPERTS_GB * GB if p["mode"] == "all-ram" else 0          # the cards' fast path page-locks the experts
     kn, kd, _ = qx_copies(avail + 4 * GB, pin + (TABLES_GB * GB if p["lock_tables"] else 0), NIB_GB * GB, DOWN_GB * GB)
     print("Flash-Next, %.0f GB of RAM: %s: %s; CPU expert copies: nibble %s, down %s" % (

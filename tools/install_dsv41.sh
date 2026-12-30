@@ -53,6 +53,7 @@ NEED_GB=530                     # 494 GB GGUF + 20 GB drafter shards + 8 GB conv
 #  + 18 = kernel, slab and the rest of the OS (16.3 GiB of slab on that host), with a small margin
 RAM_NEED_GB=496
 say() { echo "kindi-dsv41: $*"; }
+. "$HERE/tools/native_cmd.sh"   # native_cmd: the kindi command of a native install, ~/.local/bin/<service> (#138)
 die() { echo "kindi-dsv41: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 
@@ -206,4 +207,6 @@ EOF
     say "started; the first start compiles the kernels and reads the model (minutes to an hour on a cold disk)."
     say "check: curl -s 127.0.0.1:$PORT/health ; gate: python3 -m kindi.dsv41 verify $MODEL (needs the gate data)"
 fi
+# the kindi command of this install (#138): ~/.local/bin/kindi-dsv41, a wrapper that runs kindi with the unit's settings
+if [ -f "$UNIT" ] || { [ $DRY = 1 ] && [ $SERVICE = 1 ]; }; then native_cmd "kindi-dsv41" /usr/bin/python3; fi
 say "done (profile $PROFILE)"

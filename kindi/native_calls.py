@@ -64,12 +64,9 @@ MISTRAL_TOOLS_TEMPLATE = (
 
 
 def flat_content(c):
-    """message content as text: None is empty, a list of parts is the text of its text parts"""
-    if c is None:
-        return ""
-    if isinstance(c, list):
-        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in c if not isinstance(p, dict) or p.get("type", "text") == "text")
-    return c
+    """message content as text: None is empty, a list of parts is the text of its text parts (kindi/msgparts.py)"""
+    from .msgparts import text_of
+    return text_of(c)
 
 
 def short_id(i):

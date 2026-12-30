@@ -1935,6 +1935,22 @@ class Model(object):
             cu.cuMemHostUnregister(ctypes.c_void_p(lo))
         return int(r)
 
+    def _planned_copies(self, avail):
+        """bytes of the CPU experts' copies that kindi.qx_cpu.Experts will make (the same rule, memfit.copy_plan), for
+        the RAM plan's drive warning (issue 138: the fixed headroom of 1.3.5 warned of drive reads that never came)"""
+        if float(os.environ.get("KINDI_QX_XS_GB", "0") or 0) > 0:
+            return 0
+        from kindi import hostram, memfit
+        nib = down = 0
+        for name, (mm_, b_, ne, ty) in self.ref.w.t.items():
+            if name.endswith(("ffn_gate_exps.weight", "ffn_up_exps.weight")) and ty in (18, 21, 22):
+                nib += ne[0] // 256 * ne[1] * ne[2] * 146
+            elif name.endswith("ffn_down_exps.weight"):
+                down += Q.nbytes(ty, int(np.prod(ne)))
+        on, dn, _, _, _ = memfit.copy_plan(hostram.total(), avail, self._locked_ram(), nib, down,
+                                           os.environ.get("KINDI_QX_NIB", "auto"), os.environ.get("KINDI_QX_DNCOPY", "auto"))
+        return (nib if on else 0) + (down if dn else 0)
+
     def _locked_ram(self):
         """bytes of RAM the engine has page-locked or will: the experts (KINDI_QXG_PIN=1, the prompt stream or
         KINDI_QXG_FETCH page-lock them) and the embedding tables (the PLE lock, decided in _willneed). The CPU experts'
@@ -2144,7 +2160,7 @@ class Model(object):
             exp = sum(Q.nbytes(ty, int(np.prod(ne))) for name, (mm_, b_, ne, ty) in self.ref.w.t.items()
                       if "_exps." in name)
             pin = exp if os.environ.get("KINDI_QXG_PIN", "0") == "1" else 0
-            fit = memfit.plan_flashnext(avail, experts=exp, tables=need, pinned=pin)
+            fit = memfit.plan_flashnext(avail, experts=exp, tables=need, pinned=pin, copies=self._planned_copies(avail))
             self.log("host RAM %.0f GB available: %s" % (avail / 1e9, fit["note"]))
             if not fit["lock_tables"]:
                 self.log("embedding tables: not locked in RAM (KINDI_QXG_PLE_LOCK=1 forces it)")

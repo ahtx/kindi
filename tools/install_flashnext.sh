@@ -119,6 +119,7 @@ esac
 [ -n "$PORT" ] || PORT=$PORT_DEFAULT
 say() { echo "$SVC_NAME: $*"; }
 . "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
+. "$HERE/tools/native_cmd.sh"   # native_cmd: the kindi command of a native install, ~/.local/bin/<service> (#138)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 # ---- 1. host checks
@@ -322,4 +323,6 @@ EOF
     fi
     say "started; the first start reads the model (minutes on a cold disk). check: curl -s 127.0.0.1:$PORT/health"
 fi
+# the kindi command of this install (#138): ~/.local/bin/SVC_NAME, a wrapper that runs kindi with the unit's settings
+if [ -f "$UNIT" ] || { [ $DRY = 1 ] && [ $SERVICE = 1 ]; }; then native_cmd "$SVC_NAME" "$PY"; fi
 say "done"

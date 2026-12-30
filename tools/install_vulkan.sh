@@ -49,6 +49,7 @@ URL=$HF/$REPO/resolve/main/$FILE
 [ -n "$PORT" ] || PORT=$PORT_DEFAULT
 [ -n "$NAME" ] || NAME=kindi-vulkan-$MODEL_KEY
 say() { echo "[kindi vulkan] $*"; }
+. "$HERE/tools/native_cmd.sh"   # native_cmd: the kindi command of a native install, ~/.local/bin/<service> (#138)
 die() { echo "[kindi vulkan] error: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "+ $*"; else "$@"; fi; }
 ask() { [ $YES = 1 ] && return 0; read -r -p "$1 [y/N] " a; [ "$a" = y ] || [ "$a" = Y ]; }
@@ -129,3 +130,5 @@ else
     say "no service (--no-service); start the server with:"
     say "  env PYTHONPATH=$HERE $SVC_ENV $PY -m kindi --pack $DIR/pack --state-dir $DIR/state ${CTXARG[*]} serve --port $PORT"
 fi
+# the kindi command of this install (#138): ~/.local/bin/NAME, a wrapper that runs kindi with the unit's settings
+if [ -f "$UNIT" ] || { [ $DRY = 1 ] && [ $SERVICE = 1 ]; }; then native_cmd "$NAME" "$PY" --pack "$DIR/pack" --state-dir "$DIR/state" "${CTXARG[@]}"; fi

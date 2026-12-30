@@ -182,6 +182,30 @@ def _build_cmd(src, so, win=None, native_fma=None, isa=None):
     return cmd
 
 
+def windows_engine_missing():
+    """Windows: (compiler, reason) when the CPU engine cannot start on this PC (no clang to build it, and no library
+    built earlier in the cache), else None. Other OSes: None (gcc errors are reported by _build)"""
+    if os.name != "nt":
+        return None
+    cc = os.environ.get("KINDI_CC", "clang")
+    if shutil.which(cc):
+        return None
+    cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
+    try:
+        if any(n.startswith("libkcpu-") and n.endswith(".dll") for n in os.listdir(cache)):
+            return None
+    except OSError:
+        pass
+    return cc, "not found on PATH"
+
+def windows_no_cpu_engine(cc, err):
+    """the Windows package (1.3) runs the models on an NVIDIA card; its CPU engine is built on first use with clang,
+    which a Windows PC usually does not have. Reached when no card is visible (engine._no_gpu)"""
+    return ("kindi: no NVIDIA card is visible, and the CPU engine is not part of this Windows package: it is built "
+            "on first use with clang and libomp, which this PC does not have (%s: %s). Check the NVIDIA driver and "
+            "CUDA_VISIBLE_DEVICES; for the CPU engine on Windows, install Kindi in WSL2 with install.ps1 -LinuxArgs "
+            "'--gpu cpu' (docs/WINDOWS.md)" % (cc, err))
+
 def _build(src, so, isa=None):
     """Compile kcpu.c for one ISA tier without a shell, so paths from KINDI_CPU_CACHE stay literal."""
     if isa is not None:
@@ -195,6 +219,8 @@ def _build(src, so, isa=None):
     try:
         result = subprocess.run(cmd)
     except OSError as e:
+        if os.name == "nt":
+            raise SystemExit(windows_no_cpu_engine(cmd[0], e))
         raise SystemExit("kindi: could not run %s (%s); it needs gcc with OpenMP, or clang and libomp on Windows "
                          "and macOS (brew install libomp)"
                          % (cmd[0], e))

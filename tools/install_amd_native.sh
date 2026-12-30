@@ -65,6 +65,7 @@ CTX=${CTX:-16384}               # 32K is not yet measured on AMD GPUs
 GGUF=$DIR/model/$(basename "$URL")
 say() { echo "$SVC_NAME: $*"; }
 . "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
+. "$HERE/tools/native_cmd.sh"   # native_cmd: the kindi command of a native install, ~/.local/bin/<service> (#138)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 ask() {
@@ -156,6 +157,7 @@ if [ -f "$UNIT" ] && [ $FORCE = 0 ]; then
     # the unit has none (#112; a value set there stays)
     say "$UNIT exists already; it is left as it is (use --force to replace it)"
     unit_env_add "$UNIT" KINDI_MAX_TOKENS "${KINDI_MAX_TOKENS:-65536}" "$SVC_NAME"
+    native_cmd "$SVC_NAME" "$PY"   # the kindi command of this install (#138)
     say "done"
     exit 0
 fi
@@ -186,4 +188,6 @@ else
     say "start the server with:"
     echo "  $CMD"
 fi
+# the kindi command of this install (#138): ~/.local/bin/SVC_NAME, a wrapper that runs kindi with the unit's settings
+if [ -f "$UNIT" ] || { [ $DRY = 1 ] && [ $SERVICE = 1 ]; }; then native_cmd "$SVC_NAME" "$PY"; fi
 say "done"

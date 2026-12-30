@@ -505,8 +505,23 @@ def cmd_info(cfg, a):
         name = name.decode() if isinstance(name, bytes) else name
         print("GPU: %s, compute %s, %.0f of %.0f MiB free" % (name, d.compute_capability, free / 2 ** 20, total / 2 ** 20))
     except Exception as e:  # noqa: BLE001
-        print("GPU: not available (%s)" % e)
+        print(_torch_gpu_line() or "GPU: not available (%s)" % e)
     return 0
+
+
+def _torch_gpu_line():
+    """Flash-Next, Lightning and Gemma 4 installs run the card through torch and have no CuPy (issue #138: info said
+    "GPU: not available" while bench ran on the card). Report the card torch sees, or None when torch has none."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        p = torch.cuda.get_device_properties(0)
+        free, total = torch.cuda.mem_get_info(0)
+        return "GPU: %s, compute %d%d, %.0f of %.0f MiB free (through torch)" % (
+            p.name, p.major, p.minor, free / 2 ** 20, total / 2 ** 20)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _malloc_tuning():

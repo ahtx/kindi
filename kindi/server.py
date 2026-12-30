@@ -194,6 +194,16 @@ def _pack_source(pack, man):
     return os.path.join(pack, name)
 
 
+def _on_card(K):
+    """the server's engine runs on a card. CuPy can be importable on a CPU run: the Windows package always carries it,
+    and with no card visible the engine falls back to the CPU (engine._no_gpu); /health then must not ask CuPy for
+    card memory (cudaErrorNoDevice, found by the Windows feature matrix)"""
+    if getattr(K, "cp", None) is None or os.environ.get("KINDI_DEVICE", "gpu") == "cpu":
+        return False
+    eng = getattr(K, "eng", None)
+    return not (eng is not None and type(eng).__module__.endswith(".cpu"))
+
+
 class Kindi(object):
     """Engine + tokenizer + cache + sampler, shared by the HTTP layer and `kindi chat`."""
 
@@ -1125,7 +1135,7 @@ def _after_engine_error(K, e):
             fb.drop_state()
         except Exception:
             pass
-    if getattr(K, "cp", None) is None or os.environ.get("KINDI_DEVICE", "gpu") == "cpu":
+    if not _on_card(K):
         return                                   # the CPU engine has no GPU context to lose
     broken = "IllegalAddress" in str(e) or "illegal memory access" in str(e)
     try:
@@ -1198,7 +1208,7 @@ def create_app(cfg, log=print):
         key = cfg["api_key"]
         return not key or request.headers.get("authorization", "") == "Bearer " + key
 
-    on_gpu = K.cp is not None and os.environ.get("KINDI_DEVICE", "gpu") != "cpu"
+    on_gpu = _on_card(K)
     card = {}
     if on_gpu:   # the card this server runs on, so a monitor can match it with NVML (CUDA_VISIBLE_DEVICES renumbers)
         try:

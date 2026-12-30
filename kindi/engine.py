@@ -18,6 +18,31 @@ except ImportError as _e:             # a CPU-only host (KINDI_DEVICE=cpu), or n
     cp, _CP_ERR = None, _e
 
 
+def _no_gpu():
+    """None when a card is visible, else the reason. CuPy can load and still see no device: the Windows package always
+    carries CuPy, so a PC without an NVIDIA card (or CUDA_VISIBLE_DEVICES=-1) reached the card engine and stopped with
+    cudaErrorNoDevice instead of running on the CPU engine (found by the Windows feature matrix)"""
+    if cp is None:
+        return str(_CP_ERR).splitlines()[0][:160] if _CP_ERR and str(_CP_ERR) else "CuPy is not installed"
+    try:
+        n = cp.cuda.runtime.getDeviceCount()
+    except Exception as e:                  # cudaErrorNoDevice, cudaErrorInsufficientDriver, hipErrorNoDevice ...
+        return str(e).splitlines()[0][:160] or type(e).__name__
+    return None if n > 0 else "no CUDA device is visible"
+
+def _no_gpu_notice(why, log):
+    """No card visible: say that Kindi runs on the CPU engine. On Windows without a CPU engine (the 1.3 package
+    builds it with clang on first use, and a PC without clang and without a library built earlier cannot) stop
+    with the card / WSL2 message first, before saying that it runs on the CPU"""
+    from .cpu import windows_engine_missing, windows_no_cpu_engine
+    miss = windows_engine_missing()
+    if miss:
+        raise SystemExit(windows_no_cpu_engine(*miss))
+    log("WARNING: no GPU is visible (%s). Kindi runs on the CPU engine, much slower. In Docker, start the "
+        "container with --gpus all (NVIDIA) or the AMD devices, also when you publish the port to the "
+        "network; set KINDI_DEVICE=cpu to use the CPU on purpose" % why)
+
+
 def _cupy_arch_fix():
     """CuPy 9.6 picks the NVRTC target with min() on strings: min("120", "75") is "120", which NVRTC 10.2 rejects
     (NVRTC_ERROR_INVALID_OPTION for every kernel on Blackwell, sm_120). The same choice, compared as numbers."""
@@ -866,14 +891,12 @@ def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None, tandem="off
         check(pack, "size")                # B16: a pack file that changed size after kindi convert stops here
     except PackError as e:
         raise SystemExit("kindi: %s" % e)
-    if os.environ.get("KINDI_DEVICE", "gpu") == "cpu" or cp is None:
+    nogpu = _no_gpu() if os.environ.get("KINDI_DEVICE", "gpu") != "cpu" else None
+    if os.environ.get("KINDI_DEVICE", "gpu") == "cpu" or nogpu:
         if os.environ.get("KINDI_DEVICE", "gpu") != "cpu":
             # B11: a container started without --gpus has no CUDA driver library, CuPy does not load, and the server
             # ran on the CPU without a word. Say so (KINDI_DEVICE=cpu, as the installer sets for the CPU, is quiet).
-            why = str(_CP_ERR).splitlines()[0][:160] if _CP_ERR and str(_CP_ERR) else "CuPy is not installed"
-            log("WARNING: no GPU is visible (%s). Kindi runs on the CPU engine, much slower. In Docker, start the "
-                "container with --gpus all (NVIDIA) or the AMD devices, also when you publish the port to the "
-                "network; set KINDI_DEVICE=cpu to use the CPU on purpose" % why)
+            _no_gpu_notice(nogpu, log)
         from .cpu import Engine as CPUEngine
         if clusters is not None:
             log("the fast head is not available on the CPU: exact head")
