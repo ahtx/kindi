@@ -909,7 +909,15 @@ static __device__ __forceinline__ float dot8(int ty, const uint8_t* row, int j, 
 
 /* item 9: the body above inlined once per dense weight type (the type a constant: its decode without the switch,
    unrolled); the same operations in the same order, so the same bits */
-#define DENSE_TYPES(F) F(T_Q6_K) F(T_Q4_K) F(T_Q5_K) F(T_IQ4_XS) F(T_BF16) F(T_Q8_0) F(T_IQ4_NL)
+/* every type the integer dense bodies (k_dense8T2*, k_dense8mT2*, k_dense8 / k_dense8m with IDENSE) take has its case
+   here (tests/test_qx_gpu_dense_types.py): a type left out takes the switches' default branch, the generic per-value
+   decode (#138: Q8R rows in a list with Q6_K ones on k_dense8mT2_1, M4000 763 -> 316 us a Gated DeltaNet layer with
+   their case, the same bits on every shape and window size) */
+#define DENSE_TYPES(F) DENSE_TYPES_V1(F) F(T_Q8R) F(T_F32) F(T_F16)
+/* the float bodies (k_dense8 without IDENSE: AMD; k_dense8T: KINDI_QXG_D8T2=0; k_dense_tc) keep the 1.3 list: a constant
+   type there is not always the same bits (M4000: k_dense8T at T = 3 gave last-place differences on Q8R and F32 rows), and
+   these are the bits their paths have shipped with; their other types take the default branch as in 1.3 */
+#define DENSE_TYPES_V1(F) F(T_Q6_K) F(T_Q4_K) F(T_Q5_K) F(T_IQ4_XS) F(T_BF16) F(T_Q8_0) F(T_IQ4_NL)
 
 __device__ int qx_q6pf = 1;
 __device__ int qx_d8pf = 1;
@@ -988,7 +996,7 @@ static __device__ __forceinline__ void dense8_body_any(int ty, const uint8_t* W,
 static __device__ __forceinline__ void dense8_body(int ty, const uint8_t* W, int rows, int cols, long long rb, const float* X, float* Y, int split, int bid) {
     switch (ty) {
 #define DT_C(TYC) case TYC: dense8_body_any(TYC, W, rows, cols, rb, X, Y, split, bid); return;
-    DENSE_TYPES(DT_C)
+    DENSE_TYPES_V1(DT_C)
 #undef DT_C
     default: dense8_body_any(ty, W, rows, cols, rb, X, Y, split, bid);
     }
@@ -1210,7 +1218,7 @@ static __device__ __forceinline__ void dense_tc_body_any(int ty, const uint8_t* 
 static __device__ __forceinline__ void dense_tc_body(int ty, const uint8_t* W, int rows, int cols, long long rb, const float* X, int ldx, int T, float* Y, int ldy, int bid) {
     switch (ty) {
 #define DT_C(TYC) case TYC: dense_tc_body_any(TYC, W, rows, cols, rb, X, ldx, T, Y, ldy, bid); return;
-    DENSE_TYPES(DT_C)
+    DENSE_TYPES_V1(DT_C)
 #undef DT_C
     default: dense_tc_body_any(ty, W, rows, cols, rb, X, ldx, T, Y, ldy, bid);
     }
@@ -1267,7 +1275,7 @@ static __device__ __forceinline__ void dense8_bodyT_any(int ty, const uint8_t* W
 static __device__ __forceinline__ void dense8_bodyT(int ty, const uint8_t* W, int rows, int cols, long long rb, const float* X, float* Y, int ldy, int T, int split, int bid) {
     switch (ty) {
 #define DT_C(TYC) case TYC: dense8_bodyT_any(TYC, W, rows, cols, rb, X, Y, ldy, T, split, bid); return;
-    DENSE_TYPES(DT_C)
+    DENSE_TYPES_V1(DT_C)
 #undef DT_C
     default: dense8_bodyT_any(ty, W, rows, cols, rb, X, Y, ldy, T, split, bid);
     }
@@ -1615,22 +1623,27 @@ static __device__ __forceinline__ void dense8_bodyT2_any(int ty, const uint8_t* 
         }
     }
 }
+/* one kernel per window size (KINDI_QXG_T2FIX): each gets its own register budget (the all-sizes kernel holds the
+   largest one's and spills under the 3-blocks launch bounds) */
+template <int TT>
+static __device__ __forceinline__ void dense8_bodyT2_fix(int ty, const uint8_t* W, int rows, int cols, long long rb,
+                                                         const float* X, const int8_t* XQ, float* Y, int ldy,
+                                                         int split, int bid) {
+    switch (ty) {
+#define DT2_C(TYC) case TYC: dense8_bodyT2_any<TT, XG_RW>(TYC, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
+    DENSE_TYPES(DT2_C)
+#undef DT2_C
+    default: dense8_bodyT2_any<TT, XG_RW>(ty, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
+    }
+}
 static __device__ __forceinline__ void dense8_bodyT2(int ty, const uint8_t* W, int rows, int cols, long long rb,
                                                      const float* X, const int8_t* XQ, float* Y, int ldy, int T,
                                                      int split, int bid) {
     switch (T) {
-#define T2_C(TT) case TT: switch (ty) { \
-        case T_Q6_K: dense8_bodyT2_any<TT, XG_RW>(T_Q6_K, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        case T_Q4_K: dense8_bodyT2_any<TT, XG_RW>(T_Q4_K, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        case T_Q5_K: dense8_bodyT2_any<TT, XG_RW>(T_Q5_K, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        case T_IQ4_XS: dense8_bodyT2_any<TT, XG_RW>(T_IQ4_XS, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        case T_BF16: dense8_bodyT2_any<TT, XG_RW>(T_BF16, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        case T_Q8_0: dense8_bodyT2_any<TT, XG_RW>(T_Q8_0, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        case T_IQ4_NL: dense8_bodyT2_any<TT, XG_RW>(T_IQ4_NL, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; \
-        default: dense8_bodyT2_any<TT, XG_RW>(ty, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return; }
+#define T2_C(TT) case TT: dense8_bodyT2_fix<TT>(ty, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
     T2_C(1) T2_C(2) T2_C(3) T2_C(4) T2_C(5) T2_C(6) T2_C(7)
-    default: T2_C(8)
 #undef T2_C
+    default: dense8_bodyT2_fix<8>(ty, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
     }
 }
 #ifndef XG_D8TMINB
@@ -1639,23 +1652,6 @@ static __device__ __forceinline__ void dense8_bodyT2(int ty, const uint8_t* W, i
 extern "C" __global__ void __launch_bounds__(256, XG_D8TMINB) k_dense8T2(int ty, const uint8_t* W, int rows, int cols, long long rb, const float* X,
                                       float* Y, int split, int T, const int8_t* XQ) {
     dense8_bodyT2(ty, W, rows, cols, rb, X, XQ, Y, rows, T, split, blockIdx.x);
-}
-/* one kernel per window size (KINDI_QXG_T2FIX): each gets its own register budget (the all-sizes kernel holds the
-   largest one's and spills under the 3-blocks launch bounds) */
-template <int TT>
-static __device__ __forceinline__ void dense8_bodyT2_fix(int ty, const uint8_t* W, int rows, int cols, long long rb,
-                                                         const float* X, const int8_t* XQ, float* Y, int ldy,
-                                                         int split, int bid) {
-    switch (ty) {
-    case T_Q6_K: dense8_bodyT2_any<TT, XG_RW>(T_Q6_K, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    case T_Q4_K: dense8_bodyT2_any<TT, XG_RW>(T_Q4_K, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    case T_Q5_K: dense8_bodyT2_any<TT, XG_RW>(T_Q5_K, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    case T_IQ4_XS: dense8_bodyT2_any<TT, XG_RW>(T_IQ4_XS, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    case T_BF16: dense8_bodyT2_any<TT, XG_RW>(T_BF16, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    case T_Q8_0: dense8_bodyT2_any<TT, XG_RW>(T_Q8_0, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    case T_IQ4_NL: dense8_bodyT2_any<TT, XG_RW>(T_IQ4_NL, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    default: dense8_bodyT2_any<TT, XG_RW>(ty, W, rows, cols, rb, X, XQ, Y, ldy, split, bid); return;
-    }
 }
 static __device__ void dense8_body1(int ty, const uint8_t* W, int rows, int cols, long long rb, const float* X,
                                     const int8_t* XQ, float* Y, int split, int bid) {

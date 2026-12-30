@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.7 (2026-12-30)
+
+- Faster: Qwen4-35B-A3B-TableFree writes faster on Maxwell cards. On a Quadro M4000 8 GB, it writes 19% faster after
+  a 512-token prompt and 18% faster after 4,096 tokens. The output does not change.
+
 ## 1.3.6 (2026-12-30)
 
 - Fixed (Windows): Ctrl+C in the window running `kindi serve` (or `kindi route`) did not stop the server, which kept
