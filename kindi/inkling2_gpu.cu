@@ -76,6 +76,10 @@
 #define IK_DECODE_PEER_KEYS 32768
 #define IK_INT8_OWNER_BEGIN (IK_DECODE_PEER_KEYS - 2048)
 #define IK_INT8_KV_ROW (2 * IK_HD + 2 * 4)
+#define IK_K8_ROW 136          /* 128 int8 keys + 4 fp16 scales (one per 32 channels) */
+#define IK_V4_ROW 72           /* 64 packed 4-bit value bytes + 4 fp16 scales (one per 32 channels) */
+#define IK_K8V4_CH 256         /* keys per k8v4 split-KV chunk (4 warps x 64 keys) */
+#define IK_K8V4_SMAX 1024      /* max split-KV chunks per layer (up to 262,144 tokens) */
 #define IK_ATTN_BLAS_QUERIES 128
 
 typedef struct { int tok; float m1, m2; } IkTop2;
@@ -3800,6 +3804,613 @@ extern "C" __global__ void k_attn_table(
     attn_table<false>(Q, R, sinks, rel_bias, kv_k, kv_v, gate, kv_cap, is_swa, pos0p, T, out);
 }
 
+/* ---- k8v4 quantized KV cache (8-bit symmetric K, 4-bit symmetric V, per-32-channel fp16 scales) ---- */
+extern "C" __global__ void k_clip_vnorm_kvstore_k8v4(
+        float* __restrict__ Q, float* __restrict__ K, float* __restrict__ V, float* __restrict__ R,
+        const float* __restrict__ q_clip, const float* __restrict__ rel_clip,
+        uint8_t* __restrict__ kv_k, uint8_t* __restrict__ kv_v,
+        int kv_cap, int is_swa, const int* __restrict__ pos0p, int T) {
+    int pos0 = *pos0p;
+    int blk = blockIdx.x;
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float ratio = (float)(pos0 + t + 1) / IK_LOG_FLOOR;
+    float tau = is_swa ? 1.0f : (1.0f + IK_LOG_ALPHA * logf(ratio > 1.0f ? ratio : 1.0f));
+    int slot = is_swa ? ((pos0 + t) % kv_cap) : (pos0 + t);
+
+    if (blk < 24) {
+        int h = blk;
+        float* p = Q + ((size_t)t * IK_NH + h) * IK_HD;
+        float v = p[tid] * q_clip[(size_t)h * IK_HD + tid];
+        float ss = warp_sum(v * v);
+        __shared__ float sm[4];
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3];
+        float fac = IK_QK_CLIP / (sqrtf(tot) + 1e-6f);
+        if (fac > 1.0f) fac = 1.0f;
+        p[tid] = v * fac * tau;
+    } else if (blk < 32) {
+        int h = blk - 24;
+        float* p = K + ((size_t)t * IK_NKV + h) * IK_HD;
+        float v = p[tid];
+        float ss = warp_sum(v * v);
+        __shared__ float sm[4];
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3];
+        float fac = IK_QK_CLIP / (sqrtf(tot) + 1e-6f);
+        if (fac > 1.0f) fac = 1.0f;
+        float outv = v * fac;
+        p[tid] = outv;
+        float amax = warp_max(fabsf(outv));
+        uint16_t dh = d_f2h(amax * (1.0f / 127.0f));
+        float df = d_h2f(dh);
+        float invd = df > 0.0f ? (1.0f / df) : 0.0f;
+        int q = __float2int_rn(outv * invd);
+        if (q < -127) q = -127;
+        if (q > 127) q = 127;
+        uint8_t* dst = kv_k + ((size_t)slot * IK_NKV + h) * IK_K8_ROW;
+        ((signed char*)dst)[tid] = (signed char)q;
+        if (lane == 0) ((uint16_t*)(dst + IK_HD))[warp] = dh;
+    } else if (blk < 40) {
+        int h = blk - 32;
+        float* p = V + ((size_t)t * IK_NKV + h) * IK_HD;
+        float v = p[tid];
+        float ss = warp_sum(v * v);
+        __shared__ float sm[4];
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3];
+        float inv = rsqrtf(tot / (float)IK_HD + IK_RMS_EPS);
+        float outv = v * inv;
+        p[tid] = outv;
+        float amax = warp_max(fabsf(outv));
+        uint16_t dh = d_f2h(amax * (1.0f / 7.0f));
+        float df = d_h2f(dh);
+        float invd = df > 0.0f ? (1.0f / df) : 0.0f;
+        int q = __float2int_rn(outv * invd) + 8;
+        if (q < 0) q = 0;
+        if (q > 15) q = 15;
+        int q_hi = __shfl_xor_sync(0xFFFFFFFFu, q, 1);
+        uint8_t* dst = kv_v + ((size_t)slot * IK_NKV + h) * IK_V4_ROW;
+        if ((tid & 1) == 0) dst[tid >> 1] = (uint8_t)((q & 15) | ((q_hi & 15) << 4));
+        if (lane == 0) ((uint16_t*)(dst + (IK_HD >> 1)))[warp] = dh;
+    } else {
+        int h = blk - 40;
+        if (tid < IK_NREL) {
+            float* p = R + ((size_t)t * IK_NH + h) * IK_NREL;
+            float v = p[tid] * rel_clip[(size_t)h * IK_NREL + tid];
+            float ss = v * v;
+            #pragma unroll
+            for (int o = 8; o > 0; o >>= 1) ss += __shfl_xor_sync(0x0000FFFFu, ss, o);
+            float fac = IK_REL_CLIP / (sqrtf(ss) + 1e-6f);
+            if (fac > 1.0f) fac = 1.0f;
+            p[tid] = v * fac * tau;
+        }
+    }
+}
+
+extern "C" __global__ void k_attn_table_k8v4(
+        const float* __restrict__ Q, const float* __restrict__ R,
+        const float* __restrict__ sinks, const float* __restrict__ rel_bias,
+        const uint8_t* __restrict__ kv_k, const uint8_t* __restrict__ kv_v,
+        const float* __restrict__ gate,
+        int kv_cap, int is_swa, const int* __restrict__ pos0p, int T, float* __restrict__ out) {
+    int pos0 = *pos0p;
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int pq = pos0 + t;
+    int k_start = is_swa ? (pq + 1 > IK_SWA ? pq - IK_SWA + 1 : 0) : 0;
+    int max_dist = pq - k_start;
+    int max_tbl = max_dist < IK_RELEXT ? max_dist : (IK_RELEXT - 1);
+
+    __shared__ float s_table[IK_RELEXT + 1];
+    __shared__ __align__(16) float s_R[IK_NREL];
+    __shared__ float s_mw[4], s_sw[4], s_acc[4][IK_HD];
+
+    float sink = sinks[(size_t)t * IK_NH + h];
+    if (tid < IK_NREL) s_R[tid] = R[((size_t)t * IK_NH + h) * IK_NREL + tid];
+    __syncthreads();
+
+    for (int d = tid; d <= max_tbl; d += 128) {
+        const float* rb = rel_bias + (size_t)d * IK_NREL;
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < IK_NREL; k++) s = fmaf(rb[k], s_R[k], s);
+        s_table[d] = s - sink;
+    }
+    if (tid == 0) s_table[IK_RELEXT] = -sink;
+    __syncthreads();
+
+    int hkv = h / (IK_NH / IK_NKV);
+    const float* Qh = Q + ((size_t)t * IK_NH + h) * IK_HD + lane * 4;
+    float q0 = Qh[0], q1 = Qh[1], q2 = Qh[2], q3 = Qh[3];
+    float inv_s = rsqrtf((float)IK_HD);
+
+    float m = (warp_id == 0) ? 0.0f : -1e30f;
+    float sum = (warp_id == 0) ? 1.0f : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int pk = k_start + warp_id; pk <= pq; pk += 4) {
+        int slot = is_swa ? (pk % kv_cap) : pk;
+        const uint8_t* kr = kv_k + ((size_t)slot * IK_NKV + hkv) * IK_K8_ROW;
+        uint32_t kw = ((const uint32_t*)kr)[lane];
+        float dk = d_h2f(((const uint16_t*)(kr + IK_HD))[lane >> 3]);
+        float k0 = (float)(signed char)(kw & 255u) * dk;
+        float k1 = (float)(signed char)((kw >> 8) & 255u) * dk;
+        float k2 = (float)(signed char)((kw >> 16) & 255u) * dk;
+        float k3 = (float)(signed char)(kw >> 24) * dk;
+        float dot = warp_sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        int dist = pq - pk;
+        if (dist > IK_RELEXT) dist = IK_RELEXT;
+        float sc = dot * inv_s + s_table[dist];
+        float w;
+        if (sc > m) {
+            float f = expf(m - sc);
+            sum = sum * f + 1.0f;
+            m = sc;
+            w = 1.0f;
+            a0 *= f; a1 *= f; a2 *= f; a3 *= f;
+        } else {
+            w = expf(sc - m);
+            sum += w;
+        }
+        const uint8_t* vr = kv_v + ((size_t)slot * IK_NKV + hkv) * IK_V4_ROW;
+        uint16_t vw = ((const uint16_t*)vr)[lane];
+        float dv = d_h2f(((const uint16_t*)(vr + (IK_HD >> 1)))[lane >> 3]);
+        float v0 = (float)((int)(vw & 15u) - 8) * dv;
+        float v1 = (float)((int)((vw >> 4) & 15u) - 8) * dv;
+        float v2 = (float)((int)((vw >> 8) & 15u) - 8) * dv;
+        float v3 = (float)((int)((vw >> 12) & 15u) - 8) * dv;
+        a0 = fmaf(v0, w, a0);
+        a1 = fmaf(v1, w, a1);
+        a2 = fmaf(v2, w, a2);
+        a3 = fmaf(v3, w, a3);
+    }
+
+    if (lane == 0) { s_mw[warp_id] = m; s_sw[warp_id] = sum; }
+    s_acc[warp_id][lane * 4 + 0] = a0;
+    s_acc[warp_id][lane * 4 + 1] = a1;
+    s_acc[warp_id][lane * 4 + 2] = a2;
+    s_acc[warp_id][lane * 4 + 3] = a3;
+    __syncthreads();
+
+    float M_all = s_mw[0];
+    for (int w = 1; w < 4; w++) if (s_mw[w] > M_all) M_all = s_mw[w];
+    float f0 = (s_sw[0] > 0.f) ? expf(s_mw[0] - M_all) : 0.f;
+    float f1 = (s_sw[1] > 0.f) ? expf(s_mw[1] - M_all) : 0.f;
+    float f2 = (s_sw[2] > 0.f) ? expf(s_mw[2] - M_all) : 0.f;
+    float f3 = (s_sw[3] > 0.f) ? expf(s_mw[3] - M_all) : 0.f;
+    float S_all = s_sw[0] * f0 + s_sw[1] * f1 + s_sw[2] * f2 + s_sw[3] * f3;
+    float inv = 1.0f / S_all;
+    float val = (s_acc[0][tid] * f0 + s_acc[1][tid] * f1 + s_acc[2][tid] * f2 + s_acc[3][tid] * f3) * inv;
+    size_t ooff = ((size_t)t * IK_NH + h) * IK_HD + tid;
+    out[ooff] = val * (1.0f / (1.0f + expf(-gate[ooff])));
+}
+
+/* GQA-shared Split-KV decode for k8v4 global layers (T=1, graph-capturable via pos0p).
+   Grid (IK_NKV, S), block 128: each block owns one KV head and one 256-key chunk, sharing K/V loads
+   across all rep=3 query heads with 8-key reduce-scatter score reductions. */
+extern "C" __global__ void __launch_bounds__(128) k_attn_k8v4_split(
+        const float* __restrict__ Q, const float* __restrict__ R,
+        const float* __restrict__ rel_bias,
+        const uint8_t* __restrict__ kv_k, const uint8_t* __restrict__ kv_v,
+        int kv_cap, const int* __restrict__ pos0p, int S, float* __restrict__ part) {
+    const int REP = IK_NH / IK_NKV;
+    __shared__ float sc[3][IK_K8V4_CH];
+    __shared__ float red[4][3][IK_HD];
+    __shared__ float s_bias[3][IK_K8V4_CH];
+    __shared__ float s_R[3][IK_NREL];
+    __shared__ float sm_m[3], sm_l[3];
+
+    const int kv = blockIdx.x;
+    const int s = blockIdx.y;
+    const int pos = *pos0p;
+    const int t0 = s * IK_K8V4_CH;
+    if (t0 > pos) return;
+    int t1 = t0 + IK_K8V4_CH;
+    if (t1 > pos + 1) t1 = pos + 1;
+    if (t1 > kv_cap) t1 = kv_cap;
+    const int n = t1 - t0;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kpw = IK_K8V4_CH >> 2;
+    const float inv_s = rsqrtf((float)IK_HD);
+    const int has_bias = (pos - (t1 - 1)) < IK_RELEXT;
+
+    if (has_bias) {
+        if (tid < REP * IK_NREL) {
+            int r = tid / IK_NREL;
+            int k = tid - r * IK_NREL;
+            s_R[r][k] = R[(size_t)(kv * REP + r) * IK_NREL + k];
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += 128) {
+            int dist = pos - (t0 + i);
+            if (dist < IK_RELEXT) {
+                const float* rb = rel_bias + (size_t)dist * IK_NREL;
+                #pragma unroll
+                for (int r = 0; r < REP; r++) {
+                    float acc_b = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < IK_NREL; k++) acc_b = fmaf(rb[k], s_R[r][k], acc_b);
+                    s_bias[r][i] = acc_b;
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < REP; r++) s_bias[r][i] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+
+    float qf[3][4];
+    #pragma unroll
+    for (int r = 0; r < REP; r++) {
+        const float* Qh = Q + (size_t)(kv * REP + r) * IK_HD + lane * 4;
+        qf[r][0] = Qh[0]; qf[r][1] = Qh[1]; qf[r][2] = Qh[2]; qf[r][3] = Qh[3];
+    }
+
+    const int kbeg = warp * kpw;
+    for (int b = 0; b < kpw; b += 8) {
+        if (kbeg + b >= n) break;
+        float a[8][3];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int i = kbeg + b + j;
+            #pragma unroll
+            for (int r = 0; r < REP; r++) a[j][r] = 0.0f;
+            if (i < n) {
+                const uint8_t* kr = kv_k + ((size_t)(t0 + i) * IK_NKV + kv) * IK_K8_ROW;
+                const uint32_t w = ((const uint32_t*)kr)[lane];
+                const float dd = d_h2f(((const uint16_t*)(kr + IK_HD))[lane >> 3]);
+                const float k0 = (float)(signed char)(w & 255u) * dd;
+                const float k1 = (float)(signed char)((w >> 8) & 255u) * dd;
+                const float k2 = (float)(signed char)((w >> 16) & 255u) * dd;
+                const float k3 = (float)(signed char)(w >> 24) * dd;
+                #pragma unroll
+                for (int r = 0; r < REP; r++)
+                    a[j][r] = k0 * qf[r][0] + k1 * qf[r][1] + k2 * qf[r][2] + k3 * qf[r][3];
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < REP; r++) {
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) v[j] = a[j][r];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int up = (lane & 16) != 0;
+                const float send = up ? v[i] : v[i + 4], keep = up ? v[i + 4] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 16);
+            }
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const int up = (lane & 8) != 0;
+                const float send = up ? v[i] : v[i + 2], keep = up ? v[i + 2] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 8);
+            }
+            {
+                const int up = (lane & 4) != 0;
+                const float send = up ? v[0] : v[1], keep = up ? v[1] : v[0];
+                v[0] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 4);
+            }
+            v[0] += __shfl_xor_sync(0xFFFFFFFFu, v[0], 2);
+            v[0] += __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
+            if ((lane & 3) == 0) {
+                const int j = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
+                const int i = kbeg + b + j;
+                if (i < n) sc[r][i] = v[0] * inv_s + (has_bias ? s_bias[r][i] : 0.0f);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < REP) {
+        float m = -1e30f;
+        for (int i = lane; i < n; i += 32) m = fmaxf(m, sc[warp][i]);
+        m = warp_max(m);
+        float l = 0.0f;
+        for (int i = lane; i < n; i += 32) {
+            const float p = expf(sc[warp][i] - m);
+            sc[warp][i] = p;
+            l += p;
+        }
+        l = warp_sum(l);
+        if (lane == 0) { sm_m[warp] = m; sm_l[warp] = l; }
+    }
+    __syncthreads();
+
+    float acc[3][4];
+    #pragma unroll
+    for (int r = 0; r < REP; r++) { acc[r][0] = 0.f; acc[r][1] = 0.f; acc[r][2] = 0.f; acc[r][3] = 0.f; }
+    const int kend = n < (kbeg + kpw) ? n : (kbeg + kpw);
+    for (int i = kbeg; i < kend; i++) {
+        const uint8_t* vr = kv_v + ((size_t)(t0 + i) * IK_NKV + kv) * IK_V4_ROW;
+        const uint16_t pr = ((const uint16_t*)vr)[lane];
+        const float dv = d_h2f(((const uint16_t*)(vr + (IK_HD >> 1)))[lane >> 3]);
+        const float x0 = (float)((int)(pr & 15u) - 8) * dv;
+        const float x1 = (float)((int)((pr >> 4) & 15u) - 8) * dv;
+        const float x2 = (float)((int)((pr >> 8) & 15u) - 8) * dv;
+        const float x3 = (float)((int)((pr >> 12) & 15u) - 8) * dv;
+        #pragma unroll
+        for (int r = 0; r < REP; r++) {
+            const float p = sc[r][i];
+            acc[r][0] = fmaf(p, x0, acc[r][0]);
+            acc[r][1] = fmaf(p, x1, acc[r][1]);
+            acc[r][2] = fmaf(p, x2, acc[r][2]);
+            acc[r][3] = fmaf(p, x3, acc[r][3]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < REP; r++) {
+        red[warp][r][lane * 4 + 0] = acc[r][0];
+        red[warp][r][lane * 4 + 1] = acc[r][1];
+        red[warp][r][lane * 4 + 2] = acc[r][2];
+        red[warp][r][lane * 4 + 3] = acc[r][3];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < REP; r++) {
+        const float o = red[0][r][tid] + red[1][r][tid] + red[2][r][tid] + red[3][r][tid];
+        float* pp = part + ((size_t)(kv * REP + r) * S + s) * (IK_HD + 2);
+        pp[2 + tid] = o;
+        if (tid == 0) { pp[0] = sm_m[r]; pp[1] = sm_l[r]; }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_attn_k8v4_combine(
+        const float* __restrict__ sinks, const float* __restrict__ part,
+        const float* __restrict__ gate, const int* __restrict__ pos0p,
+        int S, float* __restrict__ out) {
+    __shared__ float wgt[IK_K8V4_SMAX];
+    __shared__ float rm[4], rl[4];
+    const int h = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int nact = (*pos0p) / IK_K8V4_CH + 1;
+    if (nact > S) nact = S;
+    const float* pp = part + (size_t)h * S * (IK_HD + 2);
+    float M = -1e30f;
+    for (int p = tid; p < nact; p += 128) M = fmaxf(M, pp[(size_t)p * (IK_HD + 2)]);
+    M = warp_max(M);
+    if (lane == 0) rm[warp] = M;
+    __syncthreads();
+    M = fmaxf(fmaxf(fmaxf(rm[0], rm[1]), fmaxf(rm[2], rm[3])), sinks[h]);
+    float den = 0.0f;
+    for (int p = tid; p < nact; p += 128) {
+        const float w = expf(pp[(size_t)p * (IK_HD + 2)] - M);
+        wgt[p] = w;
+        den += pp[(size_t)p * (IK_HD + 2) + 1] * w;
+    }
+    den = warp_sum(den);
+    if (lane == 0) rl[warp] = den;
+    __syncthreads();
+    den = rl[0] + rl[1] + rl[2] + rl[3] + expf(sinks[h] - M);
+    float acc = 0.0f;
+    for (int p = 0; p < nact; p++) acc = fmaf(wgt[p], pp[(size_t)p * (IK_HD + 2) + 2 + tid], acc);
+    const size_t ooff = (size_t)h * IK_HD + tid;
+    out[ooff] = (acc / den) * (1.0f / (1.0f + expf(-gate[ooff])));
+}
+
+/* GQA-shared fused SWA decode for k8v4 sliding-window layers (T=1, graph-capturable via pos0p).
+   Indexes the live window j = 0 .. n-1 (n <= IK_SWA = 1024), supporting any ring capacity kv_cap >= 1024. */
+extern "C" __global__ void __launch_bounds__(128) k_attn_k8v4_swa_scores(
+        const float* __restrict__ Q, const float* __restrict__ R,
+        const float* __restrict__ rel_bias, const uint8_t* __restrict__ kv_k,
+        int kv_cap, const int* __restrict__ pos0p, float* __restrict__ lg) {
+    const int REP = IK_NH / IK_NKV;
+    __shared__ float s_R[3][IK_NREL];
+    const int pos = *pos0p;
+    const int k_start = (pos + 1 > IK_SWA) ? (pos - IK_SWA + 1) : 0;
+    const int n = pos - k_start + 1;
+    const int t0 = blockIdx.x * 32;
+    if (t0 >= n) return;
+    const int kv = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wp = tid >> 5;
+    const int lane = tid & 31;
+    const float inv_s = rsqrtf((float)IK_HD);
+
+    if (tid < REP * IK_NREL) {
+        int r = tid / IK_NREL;
+        int k = tid - r * IK_NREL;
+        s_R[r][k] = R[(size_t)(kv * REP + r) * IK_NREL + k];
+    }
+    __syncthreads();
+
+    float qf[3][4];
+    #pragma unroll
+    for (int r = 0; r < REP; r++) {
+        const float* Qh = Q + (size_t)(kv * REP + r) * IK_HD + lane * 4;
+        qf[r][0] = Qh[0]; qf[r][1] = Qh[1]; qf[r][2] = Qh[2]; qf[r][3] = Qh[3];
+    }
+
+    const int kb = t0 + wp * 8;
+    uint32_t w[8];
+    float dd[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int idx = kb + j;
+        if (idx >= n) idx = n - 1;
+        const int slot = (k_start + idx) % kv_cap;
+        const uint8_t* kr = kv_k + ((size_t)slot * IK_NKV + kv) * IK_K8_ROW;
+        w[j] = ((const uint32_t*)kr)[lane];
+        dd[j] = d_h2f(((const uint16_t*)(kr + IK_HD))[lane >> 3]);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < REP; r++) {
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const float d = dd[j];
+            const uint32_t ww = w[j];
+            v[j] = (float)(signed char)(ww & 255u) * d * qf[r][0]
+                 + (float)(signed char)((ww >> 8) & 255u) * d * qf[r][1]
+                 + (float)(signed char)((ww >> 16) & 255u) * d * qf[r][2]
+                 + (float)(signed char)(ww >> 24) * d * qf[r][3];
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int up = (lane & 16) != 0;
+            const float send = up ? v[i] : v[i + 4], keep = up ? v[i + 4] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 16);
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int up = (lane & 8) != 0;
+            const float send = up ? v[i] : v[i + 2], keep = up ? v[i + 2] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 8);
+        }
+        {
+            const int up = (lane & 4) != 0;
+            const float send = up ? v[0] : v[1], keep = up ? v[1] : v[0];
+            v[0] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 4);
+        }
+        v[0] += __shfl_xor_sync(0xFFFFFFFFu, v[0], 2);
+        v[0] += __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
+        if ((lane & 3) == 0) {
+            const int j = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
+            const int idx = kb + j;
+            if (idx < n) {
+                const int dist = pos - (k_start + idx);
+                const float* rb = rel_bias + (size_t)dist * IK_NREL;
+                float bias = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < IK_NREL; k++) bias = fmaf(rb[k], s_R[r][k], bias);
+                lg[(size_t)(kv * REP + r) * IK_SWA + idx] = v[0] * inv_s + bias;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_attn_k8v4_swa_out(
+        const uint8_t* __restrict__ kv_v, const float* __restrict__ lg,
+        const float* __restrict__ sinks, const float* __restrict__ gate,
+        int kv_cap, const int* __restrict__ pos0p, float* __restrict__ out) {
+    const int REP = IK_NH / IK_NKV;
+    __shared__ float sc[3][IK_SWA];
+    __shared__ float red[3][256];
+    __shared__ float sm[8][3][32];
+    __shared__ float sh[3][2];
+    __shared__ uint8_t vb[IK_SWA][16];
+    __shared__ float dvs[IK_SWA];
+
+    const int kv = blockIdx.x, qd = blockIdx.y;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int pos = *pos0p;
+    const int k_start = (pos + 1 > IK_SWA) ? (pos - IK_SWA + 1) : 0;
+    const int n = pos - k_start + 1;
+
+    uint2 st0[4], st1[4];
+    uint16_t stdv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int j = tid + 256 * i;
+        int idx = j < n ? j : (n - 1);
+        const int slot = (k_start + idx) % kv_cap;
+        const uint8_t* vr = kv_v + ((size_t)slot * IK_NKV + kv) * IK_V4_ROW;
+        st0[i] = *(const uint2*)(vr + 16 * qd);
+        st1[i] = *(const uint2*)(vr + 16 * qd + 8);
+        stdv[i] = ((const uint16_t*)(vr + (IK_HD >> 1)))[qd];
+    }
+
+    float mx[3] = { -1e30f, -1e30f, -1e30f };
+    float lgv[4][3];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int j = tid + 256 * i;
+        const int ok = j < n;
+        #pragma unroll
+        for (int r = 0; r < REP; r++) {
+            lgv[i][r] = ok ? lg[(size_t)(kv * REP + r) * IK_SWA + j] : 0.0f;
+            if (ok) mx[r] = fmaxf(mx[r], lgv[i][r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < REP; r++) {
+        float v = warp_max(mx[r]);
+        if (lane == 0) red[r][wp] = v;
+    }
+    __syncthreads();
+    if (tid < REP) {
+        float v = red[tid][0];
+        #pragma unroll
+        for (int w = 1; w < 8; w++) v = fmaxf(v, red[tid][w]);
+        const float sk = sinks[kv * REP + tid];
+        const float m = fmaxf(v, sk);
+        sh[tid][0] = m;
+        sh[tid][1] = expf(sk - m);
+    }
+    __syncthreads();
+
+    float sp[3] = { 0.0f, 0.0f, 0.0f };
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int j = tid + 256 * i;
+        if (j < n) {
+            #pragma unroll
+            for (int r = 0; r < REP; r++) {
+                float e = expf(lgv[i][r] - sh[r][0]);
+                sc[r][j] = e;
+                sp[r] += e;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < REP; r++) red[r][tid] = sp[r];
+    __syncthreads();
+    if (tid < REP) {
+        float tot = sh[tid][1];
+        for (int w = 0; w < 256; w += 16) {
+            #pragma unroll
+            for (int i = 0; i < 16; i++) tot += red[tid][w + i];
+        }
+        sh[tid][1] = tot;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int j = tid + 256 * i;
+        if (j < n) {
+            *(uint2*)&vb[j][0] = st0[i];
+            *(uint2*)&vb[j][8] = st1[i];
+            dvs[j] = d_h2f(stdv[i]);
+        }
+    }
+    __syncthreads();
+    for (int j = tid; j < n; j += 256) {
+        #pragma unroll
+        for (int r = 0; r < REP; r++) sc[r][j] /= sh[r][1];
+    }
+    __syncthreads();
+
+    float acc[3] = { 0.0f, 0.0f, 0.0f };
+    const int sh4 = 4 * (lane & 1), bi = lane >> 1;
+    for (int j = wp; j < n; j += 8) {
+        const float x = (float)((int)((vb[j][bi] >> sh4) & 15u) - 8) * dvs[j];
+        #pragma unroll
+        for (int r = 0; r < REP; r++) acc[r] = fmaf(sc[r][j], x, acc[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < REP; r++) sm[wp][r][lane] = acc[r];
+    __syncthreads();
+    if (tid < REP * 32) {
+        const int r = tid >> 5, c = tid & 31;
+        float v = sm[0][r][c];
+        #pragma unroll
+        for (int w = 1; w < 8; w++) v += sm[w][r][c];
+        const size_t ooff = (size_t)(kv * REP + r) * IK_HD + 32 * qd + c;
+        out[ooff] = v * (1.0f / (1.0f + expf(-gate[ooff])));
+    }
+}
+
 extern "C" __global__ void k_attn_swa_prefill_prefetch(
         const float* __restrict__ Q, const float* __restrict__ R,
         const float* __restrict__ sinks, const float* __restrict__ rel_bias,
@@ -6051,6 +6662,12 @@ typedef enum {
     FN_Q4_MV_SINGLE,
     FN_Q4_MV_F32,
     FN_Q4_MV_SINGLE_F32,
+    FN_CLIP_KV_K8V4,
+    FN_ATTN_TABLE_K8V4,
+    FN_ATTN_K8V4_SPLIT,
+    FN_ATTN_K8V4_COMBINE,
+    FN_ATTN_K8V4_SWA_SCORES,
+    FN_ATTN_K8V4_SWA_OUT,
     FN_COUNT
 } IkKernelId;
 
@@ -6196,7 +6813,13 @@ static const char* k_kernel_names[FN_COUNT] = {
     "k_q4g16_mv",
     "k_q4g16_mv_single",
     "k_q4g16_mv_f32",
-    "k_q4g16_mv_single_f32"
+    "k_q4g16_mv_single_f32",
+    "k_clip_vnorm_kvstore_k8v4",
+    "k_attn_table_k8v4",
+    "k_attn_k8v4_split",
+    "k_attn_k8v4_combine",
+    "k_attn_k8v4_swa_scores",
+    "k_attn_k8v4_swa_out"
 };
 
 typedef int (*ik_cpu_moe_fn)(int il, int ip, int T, const float* x_in, const int* sel, const uint8_t* skip_mask, float* slot_outs);
@@ -6296,6 +6919,8 @@ typedef struct {
     uint16_t* kv_k[IK_NL_VIRT];
     uint16_t* kv_v[IK_NL_VIRT];
     int kv_cap[IK_NL_VIRT];
+    int kv_k8v4, k8v4_splitkv, k8v4_swa;
+    size_t kv_k_row_bytes, kv_v_row_bytes;
     float* d_conv_hist[IK_NL_VIRT];
     float* d_conv_trace[IK_NL_VIRT];
     int trace_active;
@@ -6413,6 +7038,7 @@ typedef struct {
     int8_t* xt_xq256[IK_MAX_DEV];
     float* conv_halo[IK_MAX_DEV];   /* k_conv_halo's saved inputs (prompt chunks) */
     float* att_part[IK_MAX_DEV];    /* k_attn_split's per-range partials (global layers, T <= 8) */
+    float* swa_lg[IK_MAX_DEV];      /* k_attn_k8v4_swa_scores's per-head logits [IK_NH, IK_SWA] */
     float* mix_part[IK_MAX_DEV];    /* k_mix_part's per-slice sums (T <= 8) */
     float* xt_xs256[IK_MAX_DEV];
     int *xt_pstart[IK_MAX_DEV], *xt_ptok[IK_MAX_DEV], *xt_pslot[IK_MAX_DEV], *xt_info[IK_MAX_DEV];
@@ -7461,6 +8087,14 @@ static void att_part_alloc(GpuState* G, int d) {
     int ranges = (g_attn_fast_split || g_attn_gqa_tile || g_decode_parallel) && G->n_dev > 1 && G->cc[d] == 35 ? 64 : ATT_NSPLIT_H;
     size_t rows = (size_t)IK_MV_TMAX * IK_NH * ranges;
     if (g_decode_peer_reduce && g_decode_parallel && ranges == 64) rows += IK_NH;
+    if (G->kv_k8v4) {
+        int s_k8 = (G->ctx_cap + IK_K8V4_CH - 1) / IK_K8V4_CH;
+        if (s_k8 > IK_K8V4_SMAX) s_k8 = IK_K8V4_SMAX;
+        size_t k8_rows = (size_t)IK_NH * (size_t)s_k8;
+        if (k8_rows > rows) rows = k8_rows;
+        if (!G->swa_lg[d] && cudaMalloc((void**)&G->swa_lg[d], (size_t)IK_NH * IK_SWA * sizeof(float)) != cudaSuccess)
+            G->swa_lg[d] = NULL;
+    }
     if (cudaMalloc((void**)&G->att_part[d], rows * (IK_HD + 2) * sizeof(float))
         != cudaSuccess) G->att_part[d] = NULL;
     if (!G->mix_part[d] && cudaMalloc((void**)&G->mix_part[d], (size_t)IK_MV_TMAX * (IK_D / 256) * 25 * sizeof(float))
@@ -7473,6 +8107,7 @@ static int g_fa_off = -1;
 /* a prompt chunk's attention on the shared tiled kernel (P1): T > 8 only (no graph holds a host position) */
 static int launch_fa_prefill(GpuState* G, int d, cudaStream_t st, int il, const GpuPhysLayer* gl, int is_swa,
                              int T, int pos0) {
+    if (G->kv_k8v4) return 0;
     if (g_fa_off < 0) { const char* e = getenv("KINDI_INKLING_FA"); g_fa_off = (e && *e == '0') ? 1 : 0; }
     if (g_fa_off || !G->fa_fn[d] || T <= IK_MV_TMAX || !gl->rel_bias) return 0;
     IkFaArgs A;
@@ -8135,7 +8770,7 @@ int ik_gpu_attn_parallel_launches(void* ctx, int d) {
 
 static int launch_attn_blas(GpuState* G, int d, cudaStream_t st, int il,
                             const GpuPhysLayer* gl, int is_swa, int T, int pos0) {
-    if (G->n_dev != 2 || G->cc[d] != 35 || !gl->rel_bias) return 0;
+    if (G->kv_k8v4 || G->n_dev != 2 || G->cc[d] != 35 || !gl->rel_bias) return 0;
     int ring = is_swa ? G->kv_cap[il] : 0;
     int begin = ring && pos0 >= IK_SWA ? pos0 - IK_SWA + 1 : 0;
     int end = pos0 + T;
@@ -8353,7 +8988,7 @@ unsigned int ik_gpu_nvfp4_shared_lut_calls(void* ctx, int d) {
 
 int ik_gpu_prepare_decode_peer(void* ctx, int pos) {
     GpuState* G = ctx;
-    if (!G || !g_decode_parallel || G->decode_replica_disabled || G->n_dev != 2 ||
+    if (!G || G->kv_k8v4 || !g_decode_parallel || G->decode_replica_disabled || G->n_dev != 2 ||
         G->cc[0] != 35 || G->cc[1] != 35 || pos < 49152) return 0;
     if (G->decode_replica_ready) {
         if (g_decode_reclaim && g_decode_reclaim_int8 && !G->decode_int8_valid) reclaim_decode_workspace(G, pos);
@@ -8421,7 +9056,7 @@ static void launch_decode_span(GpuState* G, int d, int il, int remote, int pos0,
 /* Partials are merged in the same order as the single-card split. */
 static int launch_decode_parallel(GpuState* G, int d, cudaStream_t local, int il,
                                   const GpuPhysLayer* gl, int is_swa, int T, int pos0) {
-    if (!G->decode_replica_ready || !G->decode_replica[il] || is_swa || T != 1 || pos0 < 49152) return 0;
+    if (G->kv_k8v4 || !G->decode_replica_ready || !G->decode_replica[il] || is_swa || T != 1 || pos0 < 49152) return 0;
     int peer = d ^ 1;
     if (!G->att_part[d] || !G->att_part[peer]) return 0;
     const int ranges = 64;
@@ -8509,7 +9144,7 @@ unsigned int ik_gpu_swa_prefill_peer_calls(void* ctx, int d) {
 }
 
 static int launch_swa_prefill_peer(GpuState* G, int d, int il, int T, int pos0, const float* bias) {
-    if (!g_swa_prefill_peer || !g_swa_prefill_prefetch || !bias || g_attn_fast_exp ||
+    if (G->kv_k8v4 || !g_swa_prefill_peer || !g_swa_prefill_prefetch || !bias || g_attn_fast_exp ||
         G->n_dev != 2 || G->cc[0] != 35 || G->cc[1] != 35 || T < 1024) return 0;
     int peer = d ^ 1, half = T / 2, tail = T - half, is_swa = 1;
     int cap = G->kv_cap[il];
@@ -8690,7 +9325,7 @@ static void launch_attention_setup(GpuState* G, int d, int il, int ip, int T, in
         int kv_cap = G->kv_cap[il];
         void* args[12] = { &G->q[d], &G->k[d], &G->v[d], &G->r[d], &gl->q_clip, &gl->rel_clip,
                            &G->kv_k[il], &G->kv_v[il], &kv_cap, &is_swa, &G->d_pos[d], &T };
-        kl_launch(G->fn[d][FN_CLIP_KV], 64, (unsigned)T, 1, 128, 1, 1, st, args);
+        kl_launch(G->fn[d][G->kv_k8v4 ? FN_CLIP_KV_K8V4 : FN_CLIP_KV], 64, (unsigned)T, 1, 128, 1, 1, st, args);
     }
 }
 
@@ -8840,6 +9475,23 @@ static int gpu_run_layer(GpuState* G, int il, int ip, int T, int pos0,
         int kv_cap = G->kv_cap[il];
         void* args[12] = { &G->q[d], &G->r[d], &G->sinks[d], &gl->rel_bias,
                            &G->kv_k[il], &G->kv_v[il], &G->g[d], &kv_cap, &is_swa, &G->d_pos[d], &T, &G->attn[d] };
+        if (G->kv_k8v4) {
+            int s_k8 = (kv_cap + IK_K8V4_CH - 1) / IK_K8V4_CH;
+            if (T == 1 && !is_swa && G->k8v4_splitkv && att_part_ready(G, d) && s_k8 <= IK_K8V4_SMAX) {
+                void* a1[9] = { &G->q[d], &G->r[d], &gl->rel_bias, &G->kv_k[il], &G->kv_v[il],
+                                &kv_cap, &G->d_pos[d], &s_k8, &G->att_part[d] };
+                kl_launch(G->fn[d][FN_ATTN_K8V4_SPLIT], (unsigned)IK_NKV, (unsigned)s_k8, 1, 128, 1, 1, st, a1);
+                void* a2[6] = { &G->sinks[d], &G->att_part[d], &G->g[d], &G->d_pos[d], &s_k8, &G->attn[d] };
+                kl_launch(G->fn[d][FN_ATTN_K8V4_COMBINE], (unsigned)IK_NH, 1, 1, 128, 1, 1, st, a2);
+            } else if (T == 1 && is_swa && G->k8v4_swa && G->swa_lg[d]) {
+                void* a1[7] = { &G->q[d], &G->r[d], &gl->rel_bias, &G->kv_k[il], &kv_cap, &G->d_pos[d], &G->swa_lg[d] };
+                kl_launch(G->fn[d][FN_ATTN_K8V4_SWA_SCORES], (unsigned)(IK_SWA / 32), (unsigned)IK_NKV, 1, 128, 1, 1, st, a1);
+                void* a2[7] = { &G->kv_v[il], &G->swa_lg[d], &G->sinks[d], &G->g[d], &kv_cap, &G->d_pos[d], &G->attn[d] };
+                kl_launch(G->fn[d][FN_ATTN_K8V4_SWA_OUT], (unsigned)IK_NKV, 4, 1, 256, 1, 1, st, a2);
+            } else {
+                kl_launch(G->fn[d][FN_ATTN_TABLE_K8V4], (unsigned)IK_NH, (unsigned)T, 1, 128, 1, 1, st, args);
+            }
+        } else {
         int peer_decode = launch_decode_parallel(G, d, st, il, gl, is_swa, T, pos0);
         if (!peer_decode && is_swa)
             peer_decode = launch_swa_prefill_peer(G, d, il, T, pos0, gl->rel_bias);
@@ -8904,6 +9556,7 @@ static int gpu_run_layer(GpuState* G, int il, int ip, int T, int pos0,
                 G->swa_prefill_prefetch_calls[d]++;
             }
             kl_launch(G->fn[d][fn], (unsigned)IK_NH, (unsigned)T, 1, 128, 1, 1, st, args);
+        }
         }
     }
 
@@ -9115,8 +9768,8 @@ static void park_layer_ranges(GpuState* G, int il, int pos, int rings_only, void
     bytes[0] = device[0] ? (size_t)3 * IK_CHSCONV * sizeof(float) : 0;
     int global = lphys(il) % IK_BLOCK_SZ == 5;
     int rows = global ? (rings_only ? 0 : pos) : G->kv_cap[il];
-    bytes[1] = device[1] ? (size_t)rows * IK_GQADIM * sizeof(uint16_t) : 0;
-    bytes[2] = device[2] ? (size_t)rows * IK_GQADIM * sizeof(uint16_t) : 0;
+    bytes[1] = device[1] ? (size_t)rows * G->kv_k_row_bytes : 0;
+    bytes[2] = device[2] ? (size_t)rows * G->kv_v_row_bytes : 0;
 }
 
 typedef struct {
@@ -9960,15 +10613,18 @@ static void gpu_state_ranges(GpuState* G, int il, int pos, void* dev[5], size_t 
     const int live = pos < IK_SWA ? pos : IK_SWA;
     const int first = (pos - live) % cap;
     const int head = live < cap - first ? live : cap - first;
-    const size_t stride = (size_t)IK_GQADIM * sizeof(uint16_t);
+    const size_t k_stride = G->kv_k_row_bytes;
+    const size_t v_stride = G->kv_v_row_bytes;
     if (head < live) {
         dev[3] = dev[1];
         dev[4] = dev[2];
-        sz[3] = sz[4] = (size_t)(live - head) * stride;
+        sz[3] = (size_t)(live - head) * k_stride;
+        sz[4] = (size_t)(live - head) * v_stride;
     }
-    dev[1] = (uint8_t*)dev[1] + (size_t)first * stride;
-    dev[2] = (uint8_t*)dev[2] + (size_t)first * stride;
-    sz[1] = sz[2] = (size_t)head * stride;
+    dev[1] = (uint8_t*)dev[1] + (size_t)first * k_stride;
+    dev[2] = (uint8_t*)dev[2] + (size_t)first * v_stride;
+    sz[1] = (size_t)head * k_stride;
+    sz[2] = (size_t)head * v_stride;
 }
 
 static int gpu_state_copy(GpuState* G, int save, int pos) {
@@ -10422,9 +11078,8 @@ static void ik_gpu_reset(void* ctx) {
         cudaSetDevice(G->devs[d]);
         if (G->d_conv_hist[il]) CKV(cudaMemsetAsync(G->d_conv_hist[il], 0, (size_t)3 * IK_CHSCONV * sizeof(float), G->stream[d]));
         if (G->kv_k[il]) {
-            size_t kvb = (size_t)G->kv_cap[il] * IK_GQADIM * sizeof(uint16_t);
-            CKV(cudaMemsetAsync(G->kv_k[il], 0, kvb, G->stream[d]));
-            CKV(cudaMemsetAsync(G->kv_v[il], 0, kvb, G->stream[d]));
+            CKV(cudaMemsetAsync(G->kv_k[il], 0, (size_t)G->kv_cap[il] * G->kv_k_row_bytes, G->stream[d]));
+            CKV(cudaMemsetAsync(G->kv_v[il], 0, (size_t)G->kv_cap[il] * G->kv_v_row_bytes, G->stream[d]));
         }
     }
     for (int d = 0; d < G->n_dev; d++) { cudaSetDevice(G->devs[d]); cudaStreamSynchronize(G->stream[d]); }
@@ -10495,6 +11150,16 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
     G->n_dev = n_dev;
     G->max_batch = g_maxb;
     G->ctx_cap = ctx;
+    {
+        const char* kv_env = getenv("KINDI_INKLING_KV");
+        G->kv_k8v4 = (kv_env && strcmp(kv_env, "k8v4") == 0) ? 1 : 0;
+        const char* sk_env = getenv("KINDI_INKLING_K8V4_SPLITKV");
+        G->k8v4_splitkv = (sk_env && *sk_env == '0') ? 0 : 1;
+        const char* sw_env = getenv("KINDI_INKLING_K8V4_SWA");
+        G->k8v4_swa = (sw_env && *sw_env == '0') ? 0 : 1;
+        G->kv_k_row_bytes = G->kv_k8v4 ? (size_t)IK_NKV * IK_K8_ROW : (size_t)IK_GQADIM * sizeof(uint16_t);
+        G->kv_v_row_bytes = G->kv_k8v4 ? (size_t)IK_NKV * IK_V4_ROW : (size_t)IK_GQADIM * sizeof(uint16_t);
+    }
     G->cpu_conv_hist_ptr = cpu_conv_hist;
     G->cpu_moe_fn = cpu_moe_fn;
     G->split_q = split_q; G->split_k = split_k; G->split_v = split_v;
@@ -11016,11 +11681,12 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
             int cap = is_swa ? (IK_SWA + G->max_batch) : ctx;
             G->kv_cap[il] = cap;
             cudaSetDevice(G->devs[d]);
-            size_t kvb = (size_t)cap * IK_GQADIM * sizeof(uint16_t);
-            cudaMalloc((void**)&G->kv_k[il], kvb);
-            cudaMalloc((void**)&G->kv_v[il], kvb);
-            cudaMemset(G->kv_k[il], 0, kvb);
-            cudaMemset(G->kv_v[il], 0, kvb);
+            size_t kvkb = (size_t)cap * G->kv_k_row_bytes;
+            size_t kvvb = (size_t)cap * G->kv_v_row_bytes;
+            cudaMalloc((void**)&G->kv_k[il], kvkb);
+            cudaMalloc((void**)&G->kv_v[il], kvvb);
+            cudaMemset(G->kv_k[il], 0, kvkb);
+            cudaMemset(G->kv_v[il], 0, kvvb);
             cudaMalloc((void**)&G->d_conv_hist[il], (size_t)3 * IK_CHSCONV * sizeof(float));
             cudaMemset(G->d_conv_hist[il], 0, (size_t)3 * IK_CHSCONV * sizeof(float));
         }
@@ -11109,9 +11775,10 @@ void ik_gpu_free(void* ctx) {
         if (G->expert_local_parity_mask[d]) cudaFree((void*)G->expert_local_parity_mask[d]);
         if (G->cu_mod[d] && fn_cuModuleUnload) fn_cuModuleUnload(G->cu_mod[d]);
         /* the P4 / prompt-chunk buffers (ik_gpu_set_xtile, run_k_convolve) */
-        void* pb[12] = { G->xt_pstart[d], G->xt_ptok[d], G->xt_pslot[d], G->xt_info[d], G->xt_tiles[d], G->xt_g[d],
-                         G->xt_u[d], G->xt_xq256[d], G->xt_xs256[d], G->conv_halo[d], G->att_part[d], G->mix_part[d] };
-        for (int i = 0; i < 12; i++) if (pb[i]) cudaFree(pb[i]);
+        void* pb[13] = { G->xt_pstart[d], G->xt_ptok[d], G->xt_pslot[d], G->xt_info[d], G->xt_tiles[d], G->xt_g[d],
+                         G->xt_u[d], G->xt_xq256[d], G->xt_xs256[d], G->conv_halo[d], G->att_part[d], G->mix_part[d],
+                         G->swa_lg[d] };
+        for (int i = 0; i < 13; i++) if (pb[i]) cudaFree(pb[i]);
     }
     for (int ip = 0; ip < IK_NL_PHYS; ip++) {
         GpuPhysLayer* gl = &G->L[ip];
