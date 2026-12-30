@@ -80,6 +80,13 @@
 
 typedef struct { int tok; float m1, m2; } IkTop2;
 
+#define IK_SLOT_MAX_JOBS 64
+typedef struct {
+    const unsigned char* src;
+    unsigned char* dst;
+    unsigned long long bytes;
+} IkSlotCopyJob;
+
 /* the jobs of one k_q8g16_mv_multi launch (shared by the device and host halves: plain C types only) */
 #define MV_MAXJOB 6
 typedef struct {
@@ -1318,6 +1325,124 @@ extern "C" __global__ void k_bucket_moe_p(int T, const int* __restrict__ sel, co
         d_tok_idx[pos] = i / IK_NU;
         d_tok_slot[pos] = i % IK_NU;
     }
+}
+
+/* In-graph device LRU expert slot cache for gpu_pinned mode (supports NVFP4, IQ2XXS/XS_128, Q5_K, Q8_0).
+   Runs 100% inside the captured CUDA decode graph with zero host syncs: hits reuse VRAM slots at full
+   bandwidth; misses evict the least-recently-used slot not touched by this layer, restore the evicted
+   expert's live pointer table to its mapped host copy, point the incoming expert at the VRAM slot, and
+   enqueue a vectorized PCIe->VRAM copy for k_slot_fill. */
+extern "C" __global__ void k_slot_lookup(
+        int ip, const int* __restrict__ d_uniq_e, const int* __restrict__ d_uniq_n,
+        const uint8_t* __restrict__ d_static_mask,
+        int n_slots, uint64_t slot_stride, uint8_t* __restrict__ d_slot_slab,
+        int* __restrict__ d_slot_key, uint64_t* __restrict__ d_slot_lu,
+        uint64_t* __restrict__ d_clock, uint64_t* __restrict__ d_stats,
+        const uint8_t*** __restrict__ d_live_gu_sc, const uint8_t*** __restrict__ d_live_gu_qs,
+        const uint8_t*** __restrict__ d_live_dn_sc, const uint8_t*** __restrict__ d_live_dn_qs,
+        const uint8_t* const* __restrict__ d_prist_gu_sc, const uint8_t* const* __restrict__ d_prist_gu_qs,
+        const uint8_t* const* __restrict__ d_prist_dn_sc, const uint8_t* const* __restrict__ d_prist_dn_qs,
+        const uint64_t* __restrict__ d_exp_layout,
+        IkSlotCopyJob* __restrict__ d_jobs, int* __restrict__ d_njobs) {
+    __shared__ int s_hit;
+    __shared__ uint64_t s_lu[32];
+    __shared__ int s_idx[32];
+    __shared__ uint64_t s_batch_clk;
+
+    int lane = threadIdx.x;
+    int nu = *d_uniq_n;
+    if (nu > IK_SLOT_MAX_JOBS) nu = IK_SLOT_MAX_JOBS;
+    if (lane == 0) {
+        *d_njobs = 0;
+        s_batch_clk = ++(*d_clock);
+    }
+    __syncthreads();
+    uint64_t batch_clk = s_batch_clk;
+
+    for (int u = 0; u < nu; u++) {
+        int e = d_uniq_e[u];
+        if (e < 0 || e >= IK_NE) continue;
+        int key = ip * IK_NE + e;
+        if (d_static_mask[key]) continue;
+
+        if (lane == 0) s_hit = -1;
+        __syncthreads();
+        for (int idx = lane; idx < n_slots; idx += 32) {
+            if (d_slot_key[idx] == key) s_hit = idx;
+        }
+        __syncthreads();
+        if (s_hit >= 0) {
+            if (lane == 0) {
+                d_slot_lu[s_hit] = ++(*d_clock);
+                d_stats[0]++;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        uint64_t best_lu = ~((uint64_t)0);
+        int best_idx = -1;
+        for (int idx = lane; idx < n_slots; idx += 32) {
+            uint64_t lu = d_slot_lu[idx];
+            if (lu < batch_clk && (best_idx < 0 || lu < best_lu)) {
+                best_lu = lu;
+                best_idx = idx;
+            }
+        }
+        s_lu[lane] = best_lu;
+        s_idx[lane] = best_idx;
+        __syncthreads();
+
+        if (lane == 0) {
+            int victim = -1;
+            uint64_t vlu = ~((uint64_t)0);
+            for (int k = 0; k < 32; k++) {
+                if (s_idx[k] >= 0 && (victim < 0 || s_lu[k] < vlu)) {
+                    vlu = s_lu[k];
+                    victim = s_idx[k];
+                }
+            }
+            if (victim >= 0) {
+                int old_key = d_slot_key[victim];
+                if (old_key >= 0) {
+                    int oip = old_key / IK_NE;
+                    int oe = old_key - oip * IK_NE;
+                    d_live_gu_sc[oip][oe] = d_prist_gu_sc[old_key];
+                    d_live_gu_qs[oip][oe] = d_prist_gu_qs[old_key];
+                    d_live_dn_sc[oip][oe] = d_prist_dn_sc[old_key];
+                    d_live_dn_qs[oip][oe] = d_prist_dn_qs[old_key];
+                }
+                d_slot_key[victim] = key;
+                d_slot_lu[victim] = ++(*d_clock);
+                d_stats[1]++;
+                uint8_t* dst = d_slot_slab + (size_t)victim * (size_t)slot_stride;
+                uint64_t gs = d_exp_layout[ip * 4 + 0];
+                uint64_t gq = d_exp_layout[ip * 4 + 1];
+                uint64_t ds = d_exp_layout[ip * 4 + 2];
+                uint64_t dq = d_exp_layout[ip * 4 + 3];
+                d_live_gu_sc[ip][e] = dst;
+                d_live_gu_qs[ip][e] = gq ? (dst + gs) : NULL;
+                d_live_dn_sc[ip][e] = dst + gs + gq;
+                d_live_dn_qs[ip][e] = dq ? (dst + gs + gq + ds) : NULL;
+                int j = (*d_njobs)++;
+                d_jobs[j].src = d_prist_gu_sc[key];
+                d_jobs[j].dst = dst;
+                d_jobs[j].bytes = gs + gq + ds + dq;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void k_slot_fill(const IkSlotCopyJob* __restrict__ jobs, const int* __restrict__ n_jobs) {
+    int j = blockIdx.x;
+    if (j >= *n_jobs) return;
+    const uint4* src = (const uint4*)jobs[j].src;
+    uint4* dst = (uint4*)jobs[j].dst;
+    size_t n16 = (size_t)(jobs[j].bytes >> 4);
+    size_t tid = (size_t)blockIdx.y * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.y * blockDim.x;
+    for (size_t i = tid; i < n16; i += stride) dst[i] = src[i];
 }
 
 /* A single token's top-k routes are distinct and already in reduction order. */
@@ -6051,6 +6176,8 @@ typedef enum {
     FN_Q4_MV_SINGLE,
     FN_Q4_MV_F32,
     FN_Q4_MV_SINGLE_F32,
+    FN_SLOT_LOOKUP,
+    FN_SLOT_FILL,
     FN_COUNT
 } IkKernelId;
 
@@ -6196,7 +6323,9 @@ static const char* k_kernel_names[FN_COUNT] = {
     "k_q4g16_mv",
     "k_q4g16_mv_single",
     "k_q4g16_mv_f32",
-    "k_q4g16_mv_single_f32"
+    "k_q4g16_mv_single_f32",
+    "k_slot_lookup",
+    "k_slot_fill"
 };
 
 typedef int (*ik_cpu_moe_fn)(int il, int ip, int T, const float* x_in, const int* sel, const uint8_t* skip_mask, float* slot_outs);
@@ -6375,6 +6504,25 @@ typedef struct {
     uint64_t dcache_clock;
     DcacheSlot* dcache;
     uint8_t* d_dcache_slab;
+    int use_slot_cache, n_slot_cache;
+    uint64_t slot_stride;
+    uint8_t* d_slot_slab;
+    int* d_slot_key;
+    uint64_t* d_slot_lu;
+    uint64_t* d_slot_clock;
+    uint64_t* d_slot_stats;
+    IkSlotCopyJob* d_slot_jobs;
+    int* d_slot_njobs;
+    const uint8_t*** d_all_live_gu_sc;
+    const uint8_t*** d_all_live_gu_qs;
+    const uint8_t*** d_all_live_dn_sc;
+    const uint8_t*** d_all_live_dn_qs;
+    const uint8_t** d_prist_gu_sc;
+    const uint8_t** d_prist_gu_qs;
+    const uint8_t** d_prist_dn_sc;
+    const uint8_t** d_prist_dn_qs;
+    uint8_t* d_static_mask;
+    uint64_t* d_exp_layout;
     uint8_t* d_static_slab[IK_MAX_DEV];
     void* h_cold_mapped_slab;
     void* h_cold_k20_slab;
@@ -8916,6 +9064,27 @@ static int gpu_run_layer(GpuState* G, int il, int ip, int T, int pos0,
 
     if (gl->expert_peer) {
         CK(run_expert_parallel(G, d, gl, T) == 0 ? cudaSuccess : cudaErrorUnknown);
+    } else if (G->use_slot_cache) {
+        /* Unified in-graph LRU slot cache: every expert (static or mapped host) is GPU-accessible,
+           so zero host syncs and zero CPU MoE fallbacks; decode / verify (T <= 8) fills VRAM slots
+           inside the captured CUDA graph. */
+        launch_moe_bucket(G, d, st, gl, T, NULL);
+        int uniq_n = T * IK_NU < IK_NE ? T * IK_NU : IK_NE;
+        if (T <= IK_MV_TMAX && G->n_slot_cache > 0) {
+            void* la[22] = {
+                &ip, &G->d_uniq_e[d], &G->d_uniq_n[d], &G->d_static_mask,
+                &G->n_slot_cache, &G->slot_stride, &G->d_slot_slab,
+                &G->d_slot_key, &G->d_slot_lu, &G->d_slot_clock, &G->d_slot_stats,
+                &G->d_all_live_gu_sc, &G->d_all_live_gu_qs, &G->d_all_live_dn_sc, &G->d_all_live_dn_qs,
+                &G->d_prist_gu_sc, &G->d_prist_gu_qs, &G->d_prist_dn_sc, &G->d_prist_dn_qs,
+                &G->d_exp_layout, &G->d_slot_jobs, &G->d_slot_njobs
+            };
+            kl_launch(G->fn[d][FN_SLOT_LOOKUP], 1, 1, 1, 32, 1, 1, st, la);
+            int max_jobs = uniq_n < IK_SLOT_MAX_JOBS ? uniq_n : IK_SLOT_MAX_JOBS;
+            void* fa[2] = { &G->d_slot_jobs, &G->d_slot_njobs };
+            kl_launch(G->fn[d][FN_SLOT_FILL], (unsigned)max_jobs, 4, 1, 256, 1, 1, st, fa);
+        }
+        launch_static_moe_kernels(G, d, st, gl, T, T * IK_NU, uniq_n);
     } else if (G->use_dcache && gl->exp_gu_type == TY_NVFP4) {
         cudaMemcpyAsync(G->h_pin_sel, G->d_sel[d], (size_t)T * IK_NU * sizeof(int), cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
@@ -9773,10 +9942,10 @@ static int gpu_graphs_allowed(GpuState* G, int T, int need_logits) {
     if (G->graphs_off) return 0;
     if (!G->graphs) {
         const char* e = getenv("KINDI_INKLING_GRAPHS");
-        if ((e && *e == '0') || G->n_dev != 1 || G->use_dcache) { G->graphs_off = 1; return 0; }
+        if ((e && *e == '0') || G->n_dev != 1 || (G->use_dcache && !G->use_slot_cache)) { G->graphs_off = 1; return 0; }
         G->all_resident = 1;
         for (int ip = 0; ip < IK_NL_PHYS; ip++)
-            if (G->L[ip].n_resident_experts != IK_NE) G->all_resident = 0;
+            if (G->L[ip].n_resident_experts != IK_NE && !G->use_slot_cache) G->all_resident = 0;
         if (!G->all_resident) { G->graphs_off = 1; return 0; }
         G->graphs = (struct IkGraphSlot*)calloc(IK_NGRAPH, sizeof(struct IkGraphSlot));
         if (!G->graphs) { G->graphs_off = 1; return 0; }
@@ -10469,6 +10638,34 @@ static size_t raw_exp_bytes(int rows, int cols, int ty) {
     return (size_t)rows * (cols / QK_Q8) * BQ8;
 }
 
+static void ik_gpu_slot_stats_reset(GpuState* G) {
+    if (!G || !G->d_slot_stats) return;
+    cudaSetDevice(G->devs[0]);
+    cudaMemset(G->d_slot_stats, 0, 2 * sizeof(uint64_t));
+}
+
+int ik_gpu_slot_stats(void* ctx, uint64_t* hits, uint64_t* misses) {
+    GpuState* G = (GpuState*)ctx;
+    if (!G || !G->use_slot_cache || !G->d_slot_stats) return -1;
+    uint64_t tmp[2] = {0, 0};
+    cudaSetDevice(G->devs[0]);
+    if (cudaMemcpy(tmp, G->d_slot_stats, sizeof(tmp), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    if (hits) *hits = tmp[0];
+    if (misses) *misses = tmp[1];
+    return 0;
+}
+
+static size_t layer_exp_layout(int gu_ty, int dn_ty, uint64_t out[4]) {
+    size_t gs = 0, gq = 0, ds = 0, dq = 0;
+    mat_slab_bytes(IK_FF2, IK_D, gu_ty, &gs, &gq);
+    mat_slab_bytes(IK_D, IK_FF, dn_ty, &ds, &dq);
+    if (gu_ty == TY_Q5K) { gs = raw_exp_bytes(IK_FF2, IK_D, TY_Q5K); gq = 0; }
+    if (gu_ty == TY_Q8)  { gs = (size_t)(IK_FF2 / 16) * (IK_D / QK_Q8) * 32u; gq = (size_t)(IK_FF2 / 16) * (IK_D / QK_Q8) * 512u; }
+    if (dn_ty == TY_Q8)  { ds = (size_t)(IK_D / 16) * (IK_FF / QK_Q8) * 32u; dq = (size_t)(IK_D / 16) * (IK_FF / QK_Q8) * 512u; }
+    out[0] = (uint64_t)gs; out[1] = (uint64_t)gq; out[2] = (uint64_t)ds; out[3] = (uint64_t)dq;
+    return gs + gq + ds + dq;
+}
+
 void* ik_gpu_init(const char* gguf_path, size_t data_start,
                   const uint64_t* g_offs, const int* g_tys,
                   const uint64_t* l_offs, const int* l_tys,
@@ -10651,7 +10848,73 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
     }
 
     int n_cold_nv = 0, n_cold_k20 = 0;
-    if (n_dcache > 0) {
+    uint64_t h_exp_layout[IK_NL_PHYS * 4];
+    memset(h_exp_layout, 0, sizeof(h_exp_layout));
+    uint8_t* d_iq2_tmp = NULL;
+    {
+        const char* sc_env = getenv("KINDI_INKLING_SLOT_CACHE");
+        int sc_on = (mode == 1 && n_dev == 1 && sc_env && *sc_env && strcmp(sc_env, "0") != 0);
+        if (sc_on) {
+            int n_cold_all = 0;
+            size_t cold_total = 0, max_exp = 0;
+            for (int ip = 0; ip < IK_NL_PHYS; ip++) {
+                size_t eb = layer_exp_layout(l_tys[ip * 42 + 25], l_tys[ip * 42 + 27], &h_exp_layout[ip * 4]);
+                if (eb > max_exp) max_exp = eb;
+                for (int e = 0; e < IK_NE; e++) {
+                    if (exp_plan[ip * IK_NE + e] == 1) {
+                        n_cold_all++;
+                        cold_total += (eb + 15u) & ~(size_t)15u;
+                    }
+                }
+            }
+            if (n_cold_all > 0 && max_exp > 0) {
+                int want = (strcmp(sc_env, "1") == 0) ? (n_dcache > 0 ? n_dcache : 128) : atoi(sc_env);
+                if (want < 8) want = 8;
+                if (want > n_cold_all) want = n_cold_all;
+                G->use_slot_cache = 1;
+                G->n_slot_cache = want;
+                G->slot_stride = (uint64_t)((max_exp + 15u) & ~(size_t)15u);
+                cudaSetDevice(G->devs[0]);
+                if (cudaMalloc((void**)&G->d_slot_slab, (size_t)want * (size_t)G->slot_stride) != cudaSuccess) {
+                    fprintf(stderr, "inkling2_gpu: slot cache slab OOM (%d slots = %.1f MiB)\n",
+                            want, ((size_t)want * (size_t)G->slot_stride) / 1048576.0);
+                    ik_gpu_free(G);
+                    return NULL;
+                }
+                if (cudaHostAlloc(&G->h_cold_mapped_slab, cold_total, cudaHostAllocMapped) != cudaSuccess) {
+                    fprintf(stderr, "inkling2_gpu: cold mapped slab OOM (%.1f MiB)\n", cold_total / 1048576.0);
+                    ik_gpu_free(G);
+                    return NULL;
+                }
+                if (cudaMalloc((void**)&G->d_slot_key, (size_t)want * sizeof(int)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_slot_lu, (size_t)want * sizeof(uint64_t)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_slot_clock, sizeof(uint64_t)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_slot_stats, 2 * sizeof(uint64_t)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_slot_jobs, IK_SLOT_MAX_JOBS * sizeof(IkSlotCopyJob)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_slot_njobs, sizeof(int)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_all_live_gu_sc, IK_NL_PHYS * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_all_live_gu_qs, IK_NL_PHYS * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_all_live_dn_sc, IK_NL_PHYS * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_all_live_dn_qs, IK_NL_PHYS * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_prist_gu_sc, (size_t)IK_NL_PHYS * IK_NE * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_prist_gu_qs, (size_t)IK_NL_PHYS * IK_NE * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_prist_dn_sc, (size_t)IK_NL_PHYS * IK_NE * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_prist_dn_qs, (size_t)IK_NL_PHYS * IK_NE * sizeof(void*)) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_static_mask, (size_t)IK_NL_PHYS * IK_NE) != cudaSuccess ||
+                    cudaMalloc((void**)&G->d_exp_layout, sizeof(h_exp_layout)) != cudaSuccess ||
+                    cudaMalloc((void**)&d_iq2_tmp, (size_t)G->slot_stride) != cudaSuccess) {
+                    ik_gpu_free(G);
+                    return NULL;
+                }
+                cudaMemset(G->d_slot_key, 0xFF, (size_t)want * sizeof(int));   /* -1 */
+                cudaMemset(G->d_slot_lu, 0, (size_t)want * sizeof(uint64_t));
+                cudaMemset(G->d_slot_clock, 0, sizeof(uint64_t));
+                ik_gpu_slot_stats_reset(G);
+                cudaMemcpy(G->d_exp_layout, h_exp_layout, sizeof(h_exp_layout), cudaMemcpyHostToDevice);
+            }
+        }
+    }
+    if (n_dcache > 0 && !G->use_slot_cache) {
         /* the cache slots serve NVFP4 experts only (dcache_resolve_experts); a file without them (UD-Q4_K_M: Q5_K)
            still needs use_dcache for its cold-expert layout, but no slots (12-13: 557 MiB unused on a 12 GB card) */
         int any_nv = 0;
@@ -10935,6 +11198,44 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
                         return NULL;
                     }
                 }
+            } else if (plan_v == 1 && G->use_slot_cache) {
+                uint64_t gs = h_exp_layout[ip * 4 + 0];
+                uint64_t gq = h_exp_layout[ip * 4 + 1];
+                uint64_t ds = h_exp_layout[ip * 4 + 2];
+                uint64_t dq = h_exp_layout[ip * 4 + 3];
+                size_t total_e = ((size_t)(gs + gq + ds + dq) + 15u) & ~(size_t)15u;
+                uint8_t* p = (uint8_t*)G->h_cold_mapped_slab + slab_cur;
+                slab_cur += total_e;
+                uint8_t* h_gs = p;
+                uint8_t* h_gq = gq ? (p + gs) : NULL;
+                uint8_t* h_ds = p + gs + gq;
+                uint8_t* h_dq = dq ? (p + gs + gq + ds) : NULL;
+                if (gl->exp_gu_type == TY_NVFP4) {
+                    dcache_prepare_cold_nvfp4(G, d, gu_raw0 + (size_t)e * gu_eb, IK_FF2, IK_D, h_gs, h_gq);
+                    dcache_prepare_cold_nvfp4(G, d, dn_raw0 + (size_t)e * dn_eb, IK_D, IK_FF, h_ds, h_dq);
+                } else if (gl->exp_gu_type == TY_IQ2XXS_128 || gl->exp_gu_type == TY_IQ2XS_128) {
+                    uint8_t* tg_sc = d_iq2_tmp;
+                    uint8_t* tg_qs = d_iq2_tmp + gs;
+                    uint8_t* td_sc = d_iq2_tmp + gs + gq;
+                    uint8_t* td_qs = d_iq2_tmp + gs + gq + ds;
+                    if (upload_iq2_g16(G, d, gu_raw0 + (size_t)e * gu_eb, gl->exp_gu_type, IK_FF2, IK_D, &tg_sc, &tg_qs) != 0 ||
+                        upload_iq2_g16(G, d, dn_raw0 + (size_t)e * dn_eb, gl->exp_dn_type, IK_D, IK_FF, &td_sc, &td_qs) != 0 ||
+                        cudaMemcpy(p, d_iq2_tmp, (size_t)(gs + gq + ds + dq), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        cudaFree(d_iq2_tmp);
+                        ik_gpu_free(G);
+                        return NULL;
+                    }
+                } else if (gl->exp_gu_type == TY_Q8) {
+                    dcache_prepare_cold_q8g16(gu_raw0 + (size_t)e * gu_eb, IK_FF2, IK_D, (uint16_t*)h_gs, (int8_t*)h_gq);
+                    dcache_prepare_cold_q8g16(dn_raw0 + (size_t)e * dn_eb, IK_D, IK_FF, (uint16_t*)h_ds, (int8_t*)h_dq);
+                } else {
+                    memcpy(h_gs, gu_raw0 + (size_t)e * gu_eb, (size_t)gs);
+                    dcache_prepare_cold_q8g16(dn_raw0 + (size_t)e * dn_eb, IK_D, IK_FF, (uint16_t*)h_ds, (int8_t*)h_dq);
+                }
+                cudaHostGetDevicePointer((void**)&gl->d_exp_gu_sc[e], h_gs, 0);
+                if (h_gq) cudaHostGetDevicePointer((void**)&gl->d_exp_gu_qs[e], h_gq, 0);
+                cudaHostGetDevicePointer((void**)&gl->d_exp_dn_sc[e], h_ds, 0);
+                if (h_dq) cudaHostGetDevicePointer((void**)&gl->d_exp_dn_qs[e], h_dq, 0);
             } else if (plan_v == 1 && G->use_dcache && gl->exp_gu_type == TY_NVFP4) {
                 uint8_t* p = (uint8_t*)G->h_cold_mapped_slab + slab_cur;
                 slab_cur += gu_sc_sz + gu_qs_sz + dn_sc_sz + dn_qs_sz;
@@ -10974,6 +11275,44 @@ void* ik_gpu_init(const char* gguf_path, size_t data_start,
             cudaSetDevice(G->devs[d]);
         }
         if ((ip & 1) == 1) madvise(G->mmap_ptr, G->mmap_sz, MADV_DONTNEED);
+    }
+
+    if (d_iq2_tmp) { cudaSetDevice(G->devs[0]); cudaFree(d_iq2_tmp); d_iq2_tmp = NULL; }
+    if (G->use_slot_cache) {
+        const uint8_t** h_live_gs[IK_NL_PHYS];
+        const uint8_t** h_live_gq[IK_NL_PHYS];
+        const uint8_t** h_live_ds[IK_NL_PHYS];
+        const uint8_t** h_live_dq[IK_NL_PHYS];
+        const uint8_t* h_prist_gs[IK_NL_PHYS * IK_NE];
+        const uint8_t* h_prist_gq[IK_NL_PHYS * IK_NE];
+        const uint8_t* h_prist_ds[IK_NL_PHYS * IK_NE];
+        const uint8_t* h_prist_dq[IK_NL_PHYS * IK_NE];
+        uint8_t h_stat[IK_NL_PHYS * IK_NE];
+        for (int ip = 0; ip < IK_NL_PHYS; ip++) {
+            GpuPhysLayer* gl = &G->L[ip];
+            h_live_gs[ip] = gl->d_ptrs_gu_sc;
+            h_live_gq[ip] = gl->d_ptrs_gu_qs;
+            h_live_ds[ip] = gl->d_ptrs_dn_sc;
+            h_live_dq[ip] = gl->d_ptrs_dn_qs;
+            for (int e = 0; e < IK_NE; e++) {
+                int k = ip * IK_NE + e;
+                h_prist_gs[k] = gl->d_exp_gu_sc[e];
+                h_prist_gq[k] = gl->d_exp_gu_qs[e];
+                h_prist_ds[k] = gl->d_exp_dn_sc[e];
+                h_prist_dq[k] = gl->d_exp_dn_qs[e];
+                h_stat[k] = gl->on_dev[e] ? 1 : 0;
+            }
+        }
+        cudaSetDevice(G->devs[0]);
+        cudaMemcpy(G->d_all_live_gu_sc, h_live_gs, sizeof(h_live_gs), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_all_live_gu_qs, h_live_gq, sizeof(h_live_gq), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_all_live_dn_sc, h_live_ds, sizeof(h_live_ds), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_all_live_dn_qs, h_live_dq, sizeof(h_live_dq), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_prist_gu_sc, h_prist_gs, sizeof(h_prist_gs), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_prist_gu_qs, h_prist_gq, sizeof(h_prist_gq), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_prist_dn_sc, h_prist_ds, sizeof(h_prist_ds), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_prist_dn_qs, h_prist_dq, sizeof(h_prist_dq), cudaMemcpyHostToDevice);
+        cudaMemcpy(G->d_static_mask, h_stat, sizeof(h_stat), cudaMemcpyHostToDevice);
     }
 
     if (mode == 0) {
@@ -11085,6 +11424,17 @@ void ik_gpu_free(void* ctx) {
     if (G->d_dcache_slab) {
         cudaSetDevice(G->devs[0]);
         cudaFree(G->d_dcache_slab);
+    }
+    if (G->d_slot_slab || G->d_slot_key) {
+        cudaSetDevice(G->devs[0]);
+        void* sb[17] = {
+            G->d_slot_slab, G->d_slot_key, G->d_slot_lu, G->d_slot_clock, G->d_slot_stats,
+            G->d_slot_jobs, G->d_slot_njobs,
+            G->d_all_live_gu_sc, G->d_all_live_gu_qs, G->d_all_live_dn_sc, G->d_all_live_dn_qs,
+            G->d_prist_gu_sc, G->d_prist_gu_qs, G->d_prist_dn_sc, G->d_prist_dn_qs,
+            G->d_static_mask, G->d_exp_layout
+        };
+        for (int i = 0; i < 17; i++) if (sb[i]) cudaFree(sb[i]);
     }
     for (int il = 0; il < IK_NL_VIRT; il++) {
         if (G->d_conv_trace[il]) {
