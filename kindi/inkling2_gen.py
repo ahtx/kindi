@@ -251,6 +251,31 @@ class InklingBackend(object):
             self.park_max = 0
         if self.park_max:
             self.log("Inkling: up to %d parked conversations in %d MB of host RAM" % (self.park_max, self.park_mb))
+        # tiered conversation block prefix cache (kindi/inkling2_convcache.py): opt-in via KINDI_INKLING_CONV_CACHE=1
+        # (or explicit KINDI_INKLING_CONV_RAM_MB / KINDI_INKLING_CONV_DISK_MB / KINDI_INKLING_CONV_DIR).
+        self.blocks = None
+        conv_env = os.environ.get("KINDI_INKLING_CONV_CACHE", "").strip()
+        env_ram = os.environ.get("KINDI_INKLING_CONV_RAM_MB")
+        env_disk = os.environ.get("KINDI_INKLING_CONV_DISK_MB")
+        env_dir = os.environ.get("KINDI_INKLING_CONV_DIR")
+        conv_on = (conv_env == "1") or (conv_env != "0" and any(v is not None and v.strip() != ""
+                                                                for v in (env_ram, env_disk, env_dir)))
+        if conv_on:
+            if not (self.eng.can_park() and hasattr(self.eng, "capture_kv_range")):
+                self.log("Inkling: conversation block cache needs whole-GPU execution; off")
+            else:
+                from .inkling2_convcache import BlockStore, fingerprint, resolve_limits
+                bsize = max(64, int(os.environ.get("KINDI_INKLING_CONV_BLOCK", "1024") or 1024))
+                root = env_dir or os.path.join(os.path.expanduser(cfg.get("state_dir") or "~/.kindi/state"),
+                                               "inkling2-conv-cache")
+                lim = resolve_limits(root, env_ram=env_ram, env_disk=env_disk)
+                ram_mb, disk_mb = lim["ram"]["mb"], lim["disk"]["mb"]
+                if ram_mb > 0 or disk_mb > 0:
+                    fp = fingerprint(self.eng, self.path, bsize)
+                    self.blocks = BlockStore(root, fp, bsize, ram_mb << 20, disk_mb << 20,
+                                             log=self.log, sizing=lim)
+                    self.log("Inkling: conversation block cache on (block %d, RAM %d MiB [%s], disk %d MiB [%s], dir %s)" % (
+                        bsize, ram_mb, lim["ram"]["source"], disk_mb, lim["disk"]["source"], self.blocks.dir or "off"))
         # speculative decoding (0.9.1): the official draft head (dspark-*.gguf next to the model, or KINDI_INKLING_DRAFT)
         # on the same card; greedy requests only (temperature 0, no repeat penalty), the same tokens as without it.
         # KINDI_INKLING_SPEC=0 turns it off; KINDI_INKLING_SPEC_K is the number of drafted tokens per pass.
@@ -363,9 +388,24 @@ class InklingBackend(object):
             hit = self._best_parked(ids) if self.park_max else None
             if self.park_max:
                 self._park_active(keep=hit[0] if hit else None)
-            if hit is not None:
+            use_blocks = self.blocks is not None and not spec
+            block_len = self.blocks.prefix_len(ids, len(ids) - 1) if use_blocks else 0
+            if hit is not None and hit[2] >= block_len:
                 start = self._unpark(*hit)
+            elif use_blocks and block_len > 0:
+                from .inkling2_convcache import restore_blocks
+                t0 = time.time()
+                blks = self.blocks.longest(ids, len(ids) - 1)
+                if blks:
+                    start = restore_blocks(eng, blks, self.blocks.B)
+                    self.log("Inkling: restored %d tokens (%d blocks) from block cache (%.2f s)" % (
+                        start, len(blks), time.time() - t0))
+                else:
+                    eng.reset()
+                    start = 0
             else:
+                if use_blocks:
+                    self.blocks.longest(ids, len(ids) - 1)      # opens a fresh active conversation in the store
                 eng.reset()
                 start = 0
         self.cached = []                                   # (until the read is done)
@@ -377,6 +417,25 @@ class InklingBackend(object):
             done = (lambda n: busy.update(read=n)) if busy is not None else None
             if spec:
                 eng.ds_prefill(body, start, progress=done)  # (also fills the draft head's cache)
+            elif self.blocks is not None and not getattr(eng, "edit_prefix", False):
+                from .inkling2_convcache import capture_block, chain_keys
+                B = self.blocks.B
+                keys = chain_keys(ids[:-1], B)
+                cur, read_done = start, 0
+                for b in range(start // B, len(keys)):
+                    if self.blocks.has(keys[b]):
+                        continue
+                    end = (b + 1) * B
+                    seg = ids[cur:end]
+                    cb = (lambda n, base=read_done: done(base + n)) if done is not None else None
+                    eng.prefill(seg, cur, progress=cb, _prefix_only=True)
+                    read_done += len(seg)
+                    cur = end
+                    self.blocks.put(keys[b], capture_block(eng, b, B), parent=keys[b - 1] if b else None)
+                if cur < len(ids) - 1:
+                    seg = ids[cur:len(ids) - 1]
+                    cb = (lambda n, base=read_done: done(base + n)) if done is not None else None
+                    eng.prefill(seg, cur, progress=cb, _prefix_only=True)
             else:
                 read_body = getattr(eng, "prefill_body", eng.prefill)
                 body_start = start
@@ -722,6 +781,11 @@ class InklingBackend(object):
                                   "engine": "inkling"}}
 
     # ---- /health
+    def health_extra(self):
+        if self.blocks is None:
+            return {}
+        return {"conv_cache": self.blocks.health()}
+
     def drafting(self):
         """the official draft head on the GPU and/or suffix drafts (greedy requests), or off"""
         if not self.spec:
