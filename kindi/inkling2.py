@@ -416,9 +416,11 @@ class Engine(object):
             zero_copy_gpu_mem = 1
             host_need = 2 << 30
         elif self.mode == "gpu_pinned":
-            # GPU drives full forward with zero-copy pinned cold experts
+            # GPU drives full forward with zero-copy pinned cold experts (or capped RAM + O_DIRECT disk tier)
             zero_copy_gpu_mem = 1
-            host_need = 10 << 30
+            hc_env = os.environ.get("KINDI_INKLING_HOST_RAM_MB", "").strip()
+            hc_mb = max(0, int(hc_env)) if hc_env else 0
+            host_need = ((hc_mb + 512) << 20) if hc_mb > 0 else (10 << 30)
         elif self.mode == "hybrid_multi":
             zero_copy_gpu_mem = 1
             host_need = 2 << 30
@@ -470,6 +472,8 @@ class Engine(object):
         # tokens per forward call: the C build's IK_MAXB (512 on AArch64; the whole-GPU modes build it with 512), at
         # most what the GPU paths are sized for whenever a GPU takes part
         self.maxb = int(self.lib.ik_max_batch()) if self.gpu_ctx is None else min(IK_MAXB, int(self.lib.ik_max_batch()))
+        if getattr(self, "_hostcap_maxb", None):
+            self.maxb = min(self.maxb, int(self._hostcap_maxb))
         self._state_sz = int(self.lib.ik_state_bytes())
         self.dspark = None
         self.dspark_path = None
@@ -1010,13 +1014,13 @@ class Engine(object):
         return self._mm
 
     def attach_dspark_gpu(self, gguf_path):
-        """Load a GGUF DSpark head for whole-GPU execution, including layer splits."""
+        """Load a GGUF DSpark head for whole-GPU execution, including layer splits and gpu_pinned."""
         from .inkling2_dspark import DSparkDrafter
-        if self.mode not in ("gpu_full", "gpu_full_multi") or self.gpu_ctx is None:
+        if self.mode not in ("gpu_full", "gpu_full_multi", "gpu_pinned") or self.gpu_ctx is None:
             raise RuntimeError("the GPU drafter needs whole-GPU execution (got %s)" % self.mode)
         if os.path.isdir(gguf_path):
-            if self.mode != "gpu_full":
-                raise RuntimeError("the DFlash 2 drafter needs mode gpu_full")
+            if self.mode not in ("gpu_full", "gpu_pinned"):
+                raise RuntimeError("the DFlash 2 drafter needs single-card whole-GPU execution")
             return self._attach_df2(gguf_path)
         dr = DSparkDrafter(gguf_path, max_ctx=self.ctx + 16, cpu=False)
         try:
@@ -1482,6 +1486,32 @@ class Engine(object):
         first = self.ds_prefill(ids, 0)
         out = self.ds_decode(first, max_new, stop=stop, k=k, stats=st)
         return (out, st) if return_stats else out
+
+    def slot_cache_stats(self):
+        """Return {"hits": int, "misses": int} for the in-graph expert slot cache, or None when off."""
+        if self.gpu_ctx is None:
+            return None
+        hits, misses = ctypes.c_uint64(), ctypes.c_uint64()
+        if self.gpu_ctx.lib.ik_gpu_slot_stats(self.gpu_ctx.ctx_ptr, ctypes.byref(hits), ctypes.byref(misses)) != 0:
+            return None
+        return {"hits": int(hits.value), "misses": int(misses.value)}
+
+    def hostcap_stats(self):
+        """Return host RAM cap / O_DIRECT disk ring telemetry dict, or None when off."""
+        if self.gpu_ctx is None:
+            return None
+        out = (ctypes.c_uint64 * 7)()
+        if self.gpu_ctx.lib.ik_gpu_hostcap_stats(self.gpu_ctx.ctx_ptr, out) != 0:
+            return None
+        return {
+            "resident": int(out[0]),
+            "disk": int(out[1]),
+            "ring": int(out[2]),
+            "arena_mb": round(int(out[3]) / 1048576.0, 1),
+            "ring_hits": int(out[4]),
+            "sync_reads": int(out[5]),
+            "prefetch_reads": int(out[6]),
+        }
 
     def profile(self, reset=False):
         cnt = np.zeros((IK_NL_PHYS, IK_NE), dtype=np.uint64)
