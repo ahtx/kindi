@@ -12,7 +12,7 @@ def run(args):
     def log(message):
         print(message, file=sys.stderr)
 
-    eng = Engine(args.gguf, ctx=args.ctx or 2048, log=log)
+    eng = Engine(args.gguf, ctx=args.ctx or 2048, log=log, exact=getattr(args, "exact", None))
     try:
         tok = Inkling2Tokenizer(eng.gguf.kv)
         prompt = args.prompt
@@ -34,18 +34,19 @@ def run(args):
 
 
 def is_inkling(g):
-    return g.kv.get("general.architecture") == "inkling2_loop"
+    return g.kv.get("general.architecture") in ("inkling2_loop", "inkling2")
 
 
 def convert(g, gguf_path, out_dir, version, pack_format, sha256, log=print):
     from collections import Counter
     os.makedirs(out_dir, exist_ok=True)
     kv = g.kv
+    arch = kv.get("general.architecture", "inkling2_loop")
     man = {
         "kindi_version": version, "pack_format": pack_format, "backend": "kindi_inkling2",
         "model": kv.get("general.name"), "model_id": "inkling-2-mini",
         "source_file": os.path.basename(gguf_path), "model_path": os.path.abspath(gguf_path),
-        "source_sha256": sha256(gguf_path), "context_length": kv.get("inkling2_loop.context_length"),
+        "source_sha256": sha256(gguf_path), "context_length": kv.get(arch + ".context_length"),
         "tensor_types": dict(Counter(str(t) for _, _, t, _ in g.tensors)),
     }
     with open(os.path.join(out_dir, "kindi_pack.json"), "w") as f:
@@ -117,3 +118,36 @@ def _ink_gate(eng, cases, prompt_path, log):
     for x in misses:
         log("  miss %s" % x)
     return ok
+
+
+def capture_reference(eng, prompts, n_decode=16):
+    """Capture a deterministic fp16-KV teacher-forcing reference for an Inkling 2 Mini Engine.
+
+    prompts: list of {"name": str, "ids": [int, ...]} dicts.
+    Returns a list of cases compatible with `_ink_gate` / `verify_cases` (recording greedy
+    token IDs and top-2 logit gaps from token-by-token stepping on `eng`)."""
+    cases = []
+    for p in prompts:
+        ids = [int(t) for t in p["ids"]]
+        eng.reset()
+        top, gap = 0, 0.0
+        for t in ids:
+            top, gap = eng.step(t, return_gap=True)
+        expected, gaps = [int(top)], [round(float(gap), 4)]
+        for _ in range(max(0, int(n_decode) - 1)):
+            top, gap = eng.step(int(top), return_gap=True)
+            expected.append(int(top))
+            gaps.append(round(float(gap), 4))
+        cases.append({
+            "name": p["name"],
+            "ids": ids,
+            "expected": expected,
+            "gap": gaps,
+        })
+    return cases
+
+
+def verify_cases(eng, cases, log=print):
+    """Run the Inkling exactness gate (both prefill prompt read and step-by-step decode) against `cases`.
+    Returns True iff both passes have zero non-tie misses (gap <= INKLING_TIE)."""
+    return all([_ink_gate(eng, cases, True, log), _ink_gate(eng, cases, False, log)])

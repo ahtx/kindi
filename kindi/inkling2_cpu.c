@@ -141,7 +141,8 @@ enum {
 };
 
 enum {
-    GT_TOK_EMBD = 0, GT_TOK_NORM, GT_OUTPUT, GT_OUTPUT_NORM, GT_OUTPUT_RES_Q, GT_COUNT
+    GT_TOK_EMBD = 0, GT_TOK_NORM, GT_OUTPUT, GT_OUTPUT_NORM, GT_OUTPUT_RES_Q,
+    GT_LOOP_RES_Q, GT_LOOP_KV_RES_Q, GT_COUNT
 };
 
 typedef struct {
@@ -1744,6 +1745,7 @@ typedef struct {
     size_t data_start;
     int ctx;
     const uint8_t* tok_embd;
+    int tok_embd_type;
     float* tok_norm;
     Mat output_head;
     float* output_norm;
@@ -2820,6 +2822,7 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
     const uint8_t* base = M.map + data_start;
     #define TPTR(off) ((const uint8_t*)(base + (off)))
     M.tok_embd = TPTR(g_offs[GT_TOK_EMBD]);
+    M.tok_embd_type = g_tys[GT_TOK_EMBD];
     M.tok_norm = (float*)huge_alloc(IK_D * 4);
     memcpy(M.tok_norm, TPTR(g_offs[GT_TOK_NORM]), IK_D * 4);
     M.output_norm = (float*)huge_alloc(IK_D * 4);
@@ -2881,6 +2884,7 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
         size_t gu_eb = (pl->exp_gu_type == TY_NVFP4)      ? (size_t)IK_FF2 * (IK_D / QK_NV) * BNV :
                        (pl->exp_gu_type == TY_IQ2XS_128)  ? (size_t)IK_FF2 * (IK_D / QK_IQ2) * BIQ2_XS :
                        (pl->exp_gu_type == TY_IQ2XXS_128) ? (size_t)IK_FF2 * (IK_D / QK_IQ2) * BIQ2_XXS :
+                       (pl->exp_gu_type == TY_Q8)         ? (size_t)IK_FF2 * (IK_D / QK_Q8) * BQ8 :
                                                             (size_t)IK_FF2 * (IK_D / QK_K) * BQ5K;
         size_t dn_eb = (pl->exp_dn_type == TY_NVFP4)      ? (size_t)IK_D * (IK_FF / QK_NV) * BNV :
                        (pl->exp_dn_type == TY_IQ2XS_128)  ? (size_t)IK_D * (IK_FF / QK_IQ2) * BIQ2_XS :
@@ -2906,7 +2910,18 @@ int ik_init(const char* gguf_path, size_t data_start, const uint64_t* g_offs, co
 
         pl->has_loop = (ip >= IK_CORE_START && ip < IK_CORE_END);
         if (pl->has_loop) {
-            CP_TENS(pl->loop_msg_q, LT_LOOP_MSG_Q, 4 * IK_D);
+            if (lt[LT_LOOP_MSG_Q] >= 0) {
+                CP_TENS(pl->loop_msg_q, LT_LOOP_MSG_Q, 4 * IK_D);
+            } else if (g_tys[GT_LOOP_RES_Q] >= 0 && g_tys[GT_LOOP_KV_RES_Q] >= 0) {
+                pl->loop_msg_q = (float*)huge_alloc((size_t)4 * IK_D * 4);
+                int k_ = ip - IK_CORE_START;
+                const float* lrq = (const float*)TPTR(g_offs[GT_LOOP_RES_Q]);
+                const float* lkv = (const float*)TPTR(g_offs[GT_LOOP_KV_RES_Q]);
+                memcpy(pl->loop_msg_q + (size_t)0 * IK_D, lrq + (size_t)(2 * k_ + 0) * IK_D, IK_D * 4);
+                memcpy(pl->loop_msg_q + (size_t)1 * IK_D, lkv + (size_t)(2 * k_ + 0) * IK_D, IK_D * 4);
+                memcpy(pl->loop_msg_q + (size_t)2 * IK_D, lkv + (size_t)(2 * k_ + 1) * IK_D, IK_D * 4);
+                memcpy(pl->loop_msg_q + (size_t)3 * IK_D, lrq + (size_t)(2 * k_ + 1) * IK_D, IK_D * 4);
+            }
             int d_idx[4] = {LT_LOOP_Q_D, LT_LOOP_K_D, LT_LOOP_V_D, LT_LOOP_FFN_D};
             int g_idx[4] = {LT_LOOP_Q_G, LT_LOOP_K_G, LT_LOOP_V_G, LT_LOOP_FFN_G};
             int f_idx[4] = {LT_LOOP_Q_F, LT_LOOP_K_F, LT_LOOP_V_F, LT_LOOP_FFN_F};
@@ -3019,17 +3034,26 @@ void ik_rollback_conv(int k_acc) {
     }
 }
 
-void ik_get_tok_embd_normed(int tok, float* out_2304) {
-    size_t emb_rb = (size_t)(IK_D / QK_Q8) * BQ8;
-    const uint8_t* er = M.tok_embd + (size_t)tok * emb_rb;
-    for (int b = 0; b < IK_D / QK_Q8; b++) {
-        const uint8_t* B = er + (size_t)b * BQ8;
-        uint16_t hs; memcpy(&hs, B, 2);
-        float d = h2f(hs);
-        const int8_t* qs = (const int8_t*)(B + 2);
-        for (int j = 0; j < QK_Q8; j++) out_2304[b * QK_Q8 + j] = (float)qs[j] * d;
+static void decode_tok_embd_row(int tok, float* out_2304) {
+    if (M.tok_embd_type == TY_BF16) {
+        const uint16_t* er = (const uint16_t*)M.tok_embd + (size_t)tok * IK_D;
+        for (int i = 0; i < IK_D; i++) out_2304[i] = bf16_to_f32(er[i]);
+    } else {
+        size_t emb_rb = (size_t)(IK_D / QK_Q8) * BQ8;
+        const uint8_t* er = M.tok_embd + (size_t)tok * emb_rb;
+        for (int b = 0; b < IK_D / QK_Q8; b++) {
+            const uint8_t* B = er + (size_t)b * BQ8;
+            uint16_t hs; memcpy(&hs, B, 2);
+            float d = h2f(hs);
+            const int8_t* qs = (const int8_t*)(B + 2);
+            for (int j = 0; j < QK_Q8; j++) out_2304[b * QK_Q8 + j] = (float)qs[j] * d;
+        }
     }
     rmsnorm_f32(out_2304, out_2304, M.tok_norm, IK_D);
+}
+
+void ik_get_tok_embd_normed(int tok, float* out_2304) {
+    decode_tok_embd_row(tok, out_2304);
 }
 
 /* The state that the positions alone do not give back: the short-conv history and, when the host holds the KV, the
@@ -3103,18 +3127,8 @@ static inline void maybe_tap_dspark(int visit, int T, const float* src) {
 static int run_forward_internal(const int* toks, int T, int pos0, float* logits_out, int need_logits, int apply_cap) {
     if (T <= 0 || T > M.max_t) return -1;
     double t_all0 = now_sec();
-    size_t emb_rb = (size_t)(IK_D / QK_Q8) * BQ8;
     for (int t = 0; t < T; t++) {
-        const uint8_t* er = M.tok_embd + (size_t)toks[t] * emb_rb;
-        float* dst = M.buf_cur + (size_t)t * IK_D;
-        for (int b = 0; b < IK_D / QK_Q8; b++) {
-            const uint8_t* B = er + (size_t)b * BQ8;
-            uint16_t hs; memcpy(&hs, B, 2);
-            float d = h2f(hs);
-            const int8_t* qs = (const int8_t*)(B + 2);
-            for (int j = 0; j < QK_Q8; j++) dst[b * QK_Q8 + j] = (float)qs[j] * d;
-        }
-        rmsnorm_f32(dst, dst, M.tok_norm, IK_D);
+        decode_tok_embd_row(toks[t], M.buf_cur + (size_t)t * IK_D);
     }
     M.timers[0] += now_sec() - t_all0;
 

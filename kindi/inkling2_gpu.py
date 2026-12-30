@@ -243,6 +243,10 @@ def _bind(lib):
     lib.ik_gpu_set_xtile.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                      ctypes.c_void_p]
     lib.ik_gpu_set_xtile.restype = ctypes.c_int
+    lib.ik_gpu_set_exact.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ik_gpu_set_exact.restype = ctypes.c_int
+    lib.ik_gpu_set_qx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 11
+    lib.ik_gpu_set_qx.restype = ctypes.c_int
     lib.ik_gpu_set_fa.restype = ctypes.c_int
     lib.ik_gpu_ds_tap.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.ik_gpu_ds_tap.restype = None
@@ -489,8 +493,25 @@ def attach(engine, usage, log=print):
     is_q4_head = (int(spec.g_tys[2]) == TY_Q4_0)
     is_q4_dense = (int(spec.l_tys[0]) == TY_Q4_0)
     ctrl_save = 80 if (not is_q4_dense and int(spec.l_tys[6 * 42 + 30]) == 8) else 0
-    dense_total_mb = 410 if is_q4_dense else (835 - ctrl_save)
-    head_total_mb = 250 if is_q4_head else 495
+    if getattr(spec, "has_qx_dense", False):
+        dense_b, head_b = 0, 0
+        for nm, (ne, ty, _) in spec.tmap.items():
+            if nm in ("token_embd.weight", "token_embd_norm.weight") or "exps.weight" in nm:
+                continue
+            elems = 1
+            for x in ne:
+                elems *= int(x)
+            bpe, blk = _BLK_PARAMS.get(int(ty), (4, 1))
+            sz = (elems // blk) * bpe
+            if nm == "output.weight":
+                head_b += sz
+            else:
+                dense_b += sz
+        dense_total_mb = int(math.ceil(dense_b / float(1 << 20)))
+        head_total_mb = int(math.ceil(head_b / float(1 << 20)))
+    else:
+        dense_total_mb = 410 if is_q4_dense else (835 - ctrl_save)
+        head_total_mb = 250 if is_q4_head else 495
 
     if mode_name == "hetero_k420":
         dev_list = [engine.device]
@@ -675,9 +696,33 @@ def attach(engine, usage, log=print):
         raise RuntimeError("ik_gpu_init failed for mode %s" % mode_name)
     if route_budget:
         lib.ik_gpu_set_route_mass_budget(ctx_ptr, route_budget)
+    if getattr(engine, "exact", False):
+        lib.ik_gpu_set_exact(ctx_ptr, 1)
+        log("Inkling: exact deterministic mode enabled (fp16 KV, single-pass k_attn_table, fast paths off)")
+    if getattr(spec, "has_qx_dense", False) or getattr(spec, "has_qx_exps", False):
+        _attach_qx(lib, ctx_ptr, dev_list, log)
     engine.lib.ik_set_gpu_hooks(ctypes.byref(hooks))
-    _attach_fa(lib, ctx_ptr, dev_list, log)
+    if not getattr(engine, "exact", False):
+        _attach_fa(lib, ctx_ptr, dev_list, log)
     return _GpuHandle(lib, ctx_ptr, engine)
+
+
+def _attach_qx(lib, ctx_ptr, dev_list, log):
+    """Attach qx_gpu.cu kernels for GSQ dense projections and SiTU MoE experts (pure CUDA driver API, no PyTorch)."""
+    from . import qx_gpu
+    K = qx_gpu.Kernels()
+    for i, dev in enumerate(dev_list):
+        fns = K._ctx(dev)
+        rc = lib.ik_gpu_set_qx(
+            ctx_ptr, i, int(K.FS_GL),
+            fns["k_dense"], fns["k_dense8"], fns["k_dense8T"], fns["k_qx8"],
+            fns["k_quant256"], fns["k_quant_ab"],
+            fns["k_fgu_ptrs_situ"], fns["k_fgu_iq1_ptrs_situ"], fns["k_fdn_ptrs"],
+            fns["k_gate_up_ik_situ"], fns["k_down_ik"],
+        )
+        if rc != 0:
+            raise RuntimeError("ik_gpu_set_qx failed on GPU %d (%d)" % (dev, rc))
+    log("Inkling: attached qx_gpu GSQ dense/SiTU kernels on GPU %s (FS_GL=%d)" % (dev_list, K.FS_GL))
 
 
 def _attach_fa(lib, ctx_ptr, dev_list, log):

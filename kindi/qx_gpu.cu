@@ -113,6 +113,7 @@ static __device__ __forceinline__ float f2h2f(float x) {       /* round to fp16 
 }
 #endif
 
+enum { T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ1_S = 19, T_IQ1_M = 29 };
 enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ3_XXS = 18, T_IQ4_NL = 20,
        T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42, T_Q8R = 108 };
 #define PB 8
@@ -149,6 +150,7 @@ static __device__ int blk_bytes(int ty) {
     case T_Q8_0: case T_Q8R: return 34; case T_IQ4_NL: return 18; case T_Q2_0: return 18;
     case T_Q3_K: return 110; case T_Q4_K: return 144; case T_Q5_K: return 176; case T_Q6_K: return 210;
     case T_IQ3_XXS: return 98; case T_IQ3_S: return 110; case T_IQ2_S: return 82; case T_IQ4_XS: return 136;
+    case T_IQ2_XXS: return 66; case T_IQ2_XS: return 74; case T_IQ1_S: return 50; case T_IQ1_M: return 56;
     }
     return 0;
 }
@@ -161,6 +163,50 @@ static __device__ __forceinline__ int q3k_scale(const uint8_t* sc, int s) {
 /* the codes of values 4i .. 4i + 3 of 32-value sub-block j of block b (expert formats), with m and dw (qx_cpu.c) */
 static __device__ __forceinline__ int codes4(int ty, const uint8_t* b, int j, int i, int* m, float* dw) {
     switch (ty) {
+    case T_IQ2_XXS: {
+        const int l = i >> 1;
+        const uint32_t aux = u32(b + 6 + 8 * j);
+        const uint64_t g = nbq_iq2xxs_grid[b[2 + 8 * j + l]];
+        *m = 2 * (int)(aux >> 28) + 1;
+        *dw = __fmul_rn(f16(b), 0.125f);
+        return pack4((uint32_t)(g >> (32 * (i & 1))), nbq_ksigns_iq2xs[(aux >> (7 * l)) & 127] >> (4 * (i & 1)));
+    }
+    case T_IQ2_XS: {
+        const int l = i >> 1, sc = b[66 + j], w = b[2 + 8 * j + 2 * l] | (b[3 + 8 * j + 2 * l] << 8);
+        const uint64_t g = nbq_iq2xs_grid[w & 511];
+        *m = i < 4 ? 2 * (sc & 15) + 1 : 2 * (sc >> 4) + 1;
+        *dw = __fmul_rn(f16(b), 0.125f);
+        return pack4((uint32_t)(g >> (32 * (i & 1))), nbq_ksigns_iq2xs[w >> 9] >> (4 * (i & 1)));
+    }
+    case T_IQ1_S: {                                      /* f16 d, qs[32], qh[8] u16: 4x3-bit high idx, 3-bit scale, 1-bit delta sign */
+        const int l = i >> 1;
+        const int qh = b[34 + 2 * j] | (b[35 + 2 * j] << 8);
+        const uint64_t g = nbq_iq1s_grid[b[2 + 4 * j + l] | (((qh >> (3 * l)) & 7) << 8)];
+        const int dl = (qh & 0x8000) ? -1 : 1;
+        *m = 2 * ((qh >> 12) & 7) + 1;
+        *dw = __fmul_rn(f16(b), 0.125f);
+        uint32_t out = 0;
+        for (int k = 0; k < 4; k++) {
+            const int v = 8 * (int)(int8_t)(uint8_t)(g >> (8 * (4 * (i & 1) + k))) + dl;
+            out |= (uint32_t)(uint8_t)(int8_t)v << (8 * k);
+        }
+        return (int)out;
+    }
+    case T_IQ1_M: {                                      /* codes 8 g + 8 delta = 8 g +- 1, dw = d / 8 (d spread over the scale words) */
+        const int l = i >> 1, qh = b[32 + 2 * j + (l >> 1)];
+        const uint64_t g = nbq_iq1s_grid[b[4 * j + l] | ((qh << (8 - 4 * (l & 1))) & 0x700)];
+        const int dl = (qh >> (3 + 4 * (l & 1))) & 1 ? -1 : 1;
+        const int w0 = b[48] | (b[49] << 8), w1 = b[50] | (b[51] << 8), w2 = b[52] | (b[53] << 8), w3 = b[54] | (b[55] << 8);
+        const int sw = b[48 + 2 * (j >> 1)] | (b[49 + 2 * (j >> 1)] << 8), sh = 6 * (j & 1) + (i >= 4 ? 3 : 0);
+        *m = 2 * ((sw >> sh) & 7) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)((w0 >> 12) | ((w1 >> 8) & 0xF0) | ((w2 >> 4) & 0xF00) | (w3 & 0xF000))), 0.125f);
+        uint32_t out = 0;
+        for (int k = 0; k < 4; k++) {
+            const int v = 8 * (int)(int8_t)(uint8_t)(g >> (8 * (4 * (i & 1) + k))) + dl;
+            out |= (uint32_t)(uint8_t)(int8_t)v << (8 * k);
+        }
+        return (int)out;
+    }
     case T_IQ2_S: {
         const int l = i >> 1, qh = b[66 + j], sc = b[74 + j];
         const uint64_t g = nbq_iq2s_grid[b[2 + 4 * j + l] | (((qh >> (2 * l)) & 3) << 8)];
@@ -265,6 +311,12 @@ extern "C" __global__ void k_quant_ab(const float* x, long long nblk, int8_t* q,
 }
 static __device__ __forceinline__ float qx_silu_product(float gate, float up) {
     return __fmul_rn(__fdiv_rn(gate, __fadd_rn(1.f, qx_expf(-gate))), up);
+}
+static __device__ __forceinline__ float qx_situ_product(float gate, float up) {
+    const float sig = __fdiv_rn(1.f, __fadd_rn(1.f, qx_expf(-gate)));
+    const float act = __fmul_rn(__fmul_rn(4.f, tanhf(__fdiv_rn(gate, 4.f))), sig);
+    const float upv = __fmul_rn(25.f, tanhf(__fdiv_rn(up, 25.f)));
+    return __fmul_rn(act, upv);
 }
 
 /* One warp per block of ab values. Each lane reads i, i + 32, ... and uses the same scale and rounding as
@@ -516,6 +568,52 @@ extern "C" __global__ void k_down(int ty, int K, int F, int nsel, const uint8_t*
         else row_dot(ty, dr, F, np, q, d, v);
         if ((threadIdx.x & 7) == 0)
             for (int i = 0; i < np; i++) parts[((size_t)ptok[p0 + i] * nsel + pslot[p0 + i]) * K + r] = v[i];
+    }
+}
+
+/* Inkling-2-Mini GSQ prefill MoE: per-expert pointer table (VRAM or mapped pinned host) + SiTU activation,
+   consuming inkling2_gpu.cu's bucket arrays (uniq_e, u_off, tok_idx, tok_slot, uniq_n) with zero host sync. */
+extern "C" __global__ void k_gate_up_ik_situ(int ty, int K, int F, const uint8_t* const* ptrs, const int* uniq_e,
+                                             const int* u_off, const int* tok_idx, const int* uniq_n,
+                                             const int8_t* xq, const float* xd, float* h) {
+    const int u = blockIdx.y, r = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    if (u >= *uniq_n || r >= F) return;
+    const uint8_t* base = ptrs[uniq_e[u]];
+    if (!base) return;
+    const long long rb = (long long)(K / blk_vals(ty)) * blk_bytes(ty);
+    const uint8_t* gr = base + (size_t)r * rb;
+    const uint8_t* ur = base + (size_t)(F + r) * rb;
+    for (int p0 = u_off[u]; p0 < u_off[u + 1]; p0 += PB) {
+        const int np = min(PB, u_off[u + 1] - p0);
+        const int8_t* q[PB]; const float* d[PB];
+        for (int i = 0; i < np; i++) { const int t = tok_idx[p0 + i]; q[i] = xq + (size_t)t * K; d[i] = xd + (size_t)t * (K / 256); }
+        float g[PB], v[PB];
+        row_dot256(ty, gr, K, np, q, d, g);
+        row_dot256(ty, ur, K, np, q, d, v);
+        if ((threadIdx.x & 7) == 0)
+            for (int i = 0; i < np; i++)
+                h[(size_t)(p0 + i) * F + r] = qx_situ_product(g[i], v[i]);
+    }
+}
+
+extern "C" __global__ void k_down_ik(int ty, int K, int F, int nsel, const uint8_t* const* ptrs, const int* uniq_e,
+                                     const int* u_off, const int* tok_idx, const int* tok_slot, const int* uniq_n,
+                                     const int8_t* hq, const float* hd, float* parts, int dab) {
+    const int u = blockIdx.y, r = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    if (u >= *uniq_n || r >= K) return;
+    const uint8_t* base = ptrs[uniq_e[u]];
+    if (!base) return;
+    const long long rb = (long long)(F / blk_vals(ty)) * blk_bytes(ty);
+    const uint8_t* dr = base + (size_t)r * rb;
+    for (int p0 = u_off[u]; p0 < u_off[u + 1]; p0 += PB) {
+        const int np = min(PB, u_off[u + 1] - p0);
+        const int8_t* q[PB]; const float* d[PB];
+        for (int i = 0; i < np; i++) { q[i] = hq + (size_t)(p0 + i) * F; d[i] = hd + (size_t)(p0 + i) * (F / dab); }
+        float v[PB];
+        if (dab >= 64) row_dot256(ty, dr, F, np, q, d, v, dab);
+        else row_dot(ty, dr, F, np, q, d, v);
+        if ((threadIdx.x & 7) == 0)
+            for (int i = 0; i < np; i++) parts[((size_t)tok_idx[p0 + i] * nsel + tok_slot[p0 + i]) * K + r] = v[i];
     }
 }
 
@@ -6772,6 +6870,7 @@ XR24_KERNEL(k_xr24_wt32s, 32, 1)
 static __device__ __forceinline__ int mxf_fl(int ty) {
     switch (ty) {
     case T_Q6_K: case T_IQ4_XS: return 32;              /* 32 * 128 * 127 * 32;  127 * 32 * 127 * 32 */
+    case T_IQ2_XXS: case T_IQ2_XS:                      /* 43 * 31 */
     case T_IQ2_S: case T_IQ3_XXS: case T_Q5_K: return 64; /* 43 * 31, 62 * 31, 31 * 63 (* 127 * 64) */
     case T_Q4_K: return 128;                            /* 15 * 63 * 127 * 128 */
     default: return 256;                                /* Q3_K 4 * 32, IQ3_S 15 * 31, m = 1 formats */
@@ -7045,6 +7144,103 @@ template <> struct XG<T_IQ3_S> {
         }
         m[0] = m[1] = 2 * (int)((sc >> (4 * (j & 1))) & 15u) + 1;
         *dw = h2f((unsigned short)(r[0] & 0xFFFFu));
+    }
+};
+/* IQ2_XXS (66 bytes: d, 32 x u16 = 4 grid bytes + 4 x 7-bit signs and a 4-bit scale per 32 values) and IQ2_XS (74 bytes:
+   d, 32 x u16 = 9-bit grid + 7-bit signs, 8 scale bytes); the codes, m and dw of codes4(), eight words at once */
+template <> struct XG<T_IQ2_XXS> {
+    enum { PER = 256, BYTES = 66, MODE = 1, GW = 512, NR = 4 };
+    static __device__ __forceinline__ const uint32_t* grid() { return (const uint32_t*)nbq_iq2xxs_grid; }
+    static __device__ __forceinline__ void fetch(const uint8_t* b, int j, uint32_t* r) {
+        r[0] = xg_u16(b); r[1] = xg_u32(b + 2 + 8 * j); r[2] = xg_u32(b + 6 + 8 * j); r[3] = 0;
+    }
+    static __device__ __forceinline__ void decode(const uint32_t* r, int j, const uint32_t* gt, const uint32_t* lv,
+                                                  uint32_t* q, int* m, float* dw) {
+        const uint32_t aux = r[2];
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t idx = (r[1] >> (8 * l)) & 255u, s7 = (aux >> (7 * l)) & 127u;
+            const uint32_t sg = s7 | ((uint32_t)(__popc(s7) & 1) << 7);
+            const uint2 gg = *(const uint2*)&gt[2 * idx];
+            q[2 * l] = xg_sign(gg.x, sg);
+            q[2 * l + 1] = xg_sign(gg.y, sg >> 4);
+        }
+        m[0] = m[1] = 2 * (int)(aux >> 28) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)r[0]), 0.125f);
+    }
+};
+template <> struct XG<T_IQ2_XS> {
+    enum { PER = 256, BYTES = 74, MODE = 0, GW = 1024, NR = 4 };
+    static __device__ __forceinline__ const uint32_t* grid() { return (const uint32_t*)nbq_iq2xs_grid; }
+    static __device__ __forceinline__ void fetch(const uint8_t* b, int j, uint32_t* r) {
+        r[0] = xg_u16(b); r[1] = xg_u32(b + 2 + 8 * j); r[2] = xg_u32(b + 6 + 8 * j); r[3] = b[66 + j];
+    }
+    static __device__ __forceinline__ void decode(const uint32_t* r, int j, const uint32_t* gt, const uint32_t* lv,
+                                                  uint32_t* q, int* m, float* dw) {
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t w = (r[1 + (l >> 1)] >> (16 * (l & 1))) & 0xFFFFu, s7 = w >> 9;
+            const uint32_t sg = s7 | ((uint32_t)(__popc(s7) & 1) << 7);
+            const uint2 gg = *(const uint2*)&gt[2 * (w & 511u)];
+            q[2 * l] = xg_sign(gg.x, sg);
+            q[2 * l + 1] = xg_sign(gg.y, sg >> 4);
+        }
+        m[0] = 2 * (int)(r[3] & 15u) + 1; m[1] = 2 * (int)(r[3] >> 4) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)r[0]), 0.125f);
+    }
+};
+static __device__ __forceinline__ uint32_t xg_iq1_pack(uint32_t w, int dl) {
+    uint32_t out = 0;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int v = 8 * (int)(int8_t)(uint8_t)(w >> (8 * k)) + dl;
+        out |= (uint32_t)(uint8_t)(int8_t)v << (8 * k);
+    }
+    return out;
+}
+template <> struct XG<T_IQ1_S> {
+    enum { PER = 256, BYTES = 50, MODE = 0, GW = 4096, NR = 3 };
+    static __device__ __forceinline__ const uint32_t* grid() { return (const uint32_t*)nbq_iq1s_grid; }
+    static __device__ __forceinline__ void fetch(const uint8_t* b, int j, uint32_t* r) {
+        r[0] = xg_u16(b); r[1] = xg_u32(b + 2 + 4 * j); r[2] = xg_u16(b + 34 + 2 * j);
+    }
+    static __device__ __forceinline__ void decode(const uint32_t* r, int j, const uint32_t* gt, const uint32_t* lv,
+                                                  uint32_t* q, int* m, float* dw) {
+        const int dl = (r[2] & 0x8000u) ? -1 : 1;
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t idx = ((r[1] >> (8 * l)) & 255u) | (((r[2] >> (3 * l)) & 7u) << 8);
+            const uint2 gg = *(const uint2*)&gt[2 * idx];
+            q[2 * l] = xg_iq1_pack(gg.x, dl);
+            q[2 * l + 1] = xg_iq1_pack(gg.y, dl);
+        }
+        m[0] = m[1] = 2 * (int)((r[2] >> 12) & 7u) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)r[0]), 0.125f);
+    }
+};
+template <> struct XG<T_IQ1_M> {
+    enum { PER = 256, BYTES = 56, MODE = 0, GW = 4096, NR = 4 };
+    static __device__ __forceinline__ const uint32_t* grid() { return (const uint32_t*)nbq_iq1s_grid; }
+    static __device__ __forceinline__ void fetch(const uint8_t* b, int j, uint32_t* r) {
+        r[0] = xg_u32(b + 4 * j); r[1] = xg_u16(b + 32 + 2 * j);
+        r[2] = xg_u16(b + 48 + 2 * (j >> 1));
+        r[3] = (xg_u16(b + 48) >> 12) | ((xg_u16(b + 50) >> 8) & 0xF0u) | ((xg_u16(b + 52) >> 4) & 0xF00u) | (xg_u16(b + 54) & 0xF000u);
+    }
+    static __device__ __forceinline__ void decode(const uint32_t* r, int j, const uint32_t* gt, const uint32_t* lv,
+                                                  uint32_t* q, int* m, float* dw) {
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t qh = (r[1] >> (8 * (l >> 1))) & 0xFFu;
+            const uint32_t idx = ((r[0] >> (8 * l)) & 255u) | ((qh << (8 - 4 * (l & 1))) & 0x700u);
+            const uint2 gg = *(const uint2*)&gt[2 * idx];
+            const int dl = ((qh >> (3 + 4 * (l & 1))) & 1u) ? -1 : 1;
+            q[2 * l] = xg_iq1_pack(gg.x, dl);
+            q[2 * l + 1] = xg_iq1_pack(gg.y, dl);
+        }
+        const int sh = 6 * (j & 1);
+        m[0] = 2 * (int)((r[2] >> sh) & 7u) + 1;
+        m[1] = 2 * (int)((r[2] >> (sh + 3)) & 7u) + 1;
+        *dw = __fmul_rn(h2f((unsigned short)r[3]), 0.125f);
     }
 };
 template <> struct XG<T_IQ4_XS> {
@@ -8551,17 +8747,25 @@ static __device__ __forceinline__ int fs_isum(const uint32_t* q, const int* xw, 
     if (D::MODE == 2) return s0 + s1;
     return s0 * m[0] + s1 * m[1];
 }
-template <int TY>
+template <int TY, bool Situ = false, bool PtrTable = false>
 static __device__ __forceinline__ void fs_gate_up(int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
                                                   long long rowbytes, const int8_t* xq, const float* xd, float* h,
                                                   int tok_nsel, int min_slot, int end_slot, uint32_t* gts, int (*Ig)[40],
-                                                  int (*Iu)[40], float (*dg)[40], float (*du)[40]) {
+                                                  int (*Iu)[40], float (*dg)[40], float (*du)[40],
+                                                  const uint8_t* const* ptrs = nullptr) {
     typedef XG<TY> D;
     enum { SUBS = D::PER / 32 };
     enum { GL = XG_GL, NW = 256 / XG_GL };
     const int s = blockIdx.y, warp = threadIdx.x / GL, lane = threadIdx.x % GL, r = blockIdx.x * NW + warp;
-    const int sl = slotmap[idx[s]];
-    if (!qx_in_slot_range(sl, min_slot, end_slot)) return;                             /* the whole block: one slot */
+    const uint8_t* exp_base;
+    if (PtrTable) {
+        exp_base = ptrs[idx[s]];
+        if (!exp_base) return;
+    } else {
+        const int sl = slotmap[idx[s]];
+        if (!qx_in_slot_range(sl, min_slot, end_slot)) return;                             /* the whole block: one slot */
+        exp_base = hot + (size_t)sl * rowbytes;
+    }
     if (D::GW > 1)
         for (int i = threadIdx.x; i < D::GW; i += blockDim.x) gts[i] = D::grid()[i];
     uint32_t lv[4];
@@ -8572,8 +8776,8 @@ static __device__ __forceinline__ void fs_gate_up(int K, int F, const int* idx, 
     __syncthreads();
     if (r >= F) return;
     const long long rb = (long long)(K / D::PER) * D::BYTES;
-    const uint8_t* g_row = hot + (size_t)sl * rowbytes + (size_t)r * rb;
-    const uint8_t* u_row = hot + (size_t)sl * rowbytes + (size_t)F * rb + (size_t)r * rb;
+    const uint8_t* g_row = exp_base + (size_t)r * rb;
+    const uint8_t* u_row = exp_base + (size_t)F * rb + (size_t)r * rb;
     const int8_t* x = xq + (size_t)(s / tok_nsel) * K;
     const float* xs = xd + (size_t)(s / tok_nsel) * (K / 256);
     const int nsb = K / 32, nblk = K / D::PER;
@@ -8613,21 +8817,33 @@ static __device__ __forceinline__ void fs_gate_up(int K, int F, const int* idx, 
             A0 = __fadd_rn(A0, __fmul_rn((float)Ig[warp][bk], __fmul_rn(dg[warp][bk], dx)));
             A1 = __fadd_rn(A1, __fmul_rn((float)Iu[warp][bk], __fmul_rn(du[warp][bk], dx)));
         }
-        const float sl_ = __fdiv_rn(A0, __fadd_rn(1.f, qx_expf(-A0)));
-        h[(size_t)s * F + r] = __fmul_rn(sl_, A1);
+        if (Situ) {
+            h[(size_t)s * F + r] = qx_situ_product(A0, A1);
+        } else {
+            const float sl_ = __fdiv_rn(A0, __fadd_rn(1.f, qx_expf(-A0)));
+            h[(size_t)s * F + r] = __fmul_rn(sl_, A1);
+        }
     }
 }
-template <int TY>
+template <int TY, bool PtrTable = false>
 static __device__ __forceinline__ void fs_down(int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
                                                long long rowbytes, long long dn_off, const int8_t* hq, const float* hd,
-                                               float* parts, int min_slot, int end_slot) {
+                                               float* parts, int min_slot, int end_slot,
+                                               const uint8_t* const* ptrs = nullptr) {
     typedef XG<TY> D;
     enum { SUBS = D::PER / 32 };
-    __shared__ int Id[16][24];
-    __shared__ float dd[16][24];
+    __shared__ int Id[16][40];
+    __shared__ float dd[16][40];
     const int s = blockIdx.y, hw = threadIdx.x >> 4, ln = threadIdx.x & 15, r = blockIdx.x * 16 + hw;
-    const int sl = slotmap[idx[s]];
-    if (!qx_in_slot_range(sl, min_slot, end_slot)) return;
+    const uint8_t* exp_base;
+    if (PtrTable) {
+        exp_base = ptrs[idx[s]];
+        if (!exp_base) return;
+    } else {
+        const int sl = slotmap[idx[s]];
+        if (!qx_in_slot_range(sl, min_slot, end_slot)) return;
+        exp_base = hot + (size_t)sl * rowbytes + dn_off;
+    }
     uint32_t lv[4];
 #pragma unroll
     for (int k = 0; k < 4; k++)
@@ -8635,7 +8851,7 @@ static __device__ __forceinline__ void fs_down(int K, int F, const int* idx, con
                 ((uint32_t)(uint8_t)c_lv4[4 * k + 2] << 16) | ((uint32_t)(uint8_t)c_lv4[4 * k + 3] << 24);
     if (r >= K) return;
     const long long rb = (long long)(F / D::PER) * D::BYTES;
-    const uint8_t* row = hot + (size_t)sl * rowbytes + dn_off + (size_t)r * rb;
+    const uint8_t* row = exp_base + (size_t)r * rb;
     const int8_t* x = hq + (size_t)s * F;
     const float* xs = hd + (size_t)s * (F / 64);
     const int nsb = F / 32, nblk = F / D::PER;
@@ -8665,6 +8881,18 @@ static __device__ __forceinline__ void fs_down(int K, int F, const int* idx, con
         parts[(size_t)s * K + r] = A;
     }
 }
+extern "C" __global__ void k_fgu_iq1(int ty, int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
+                                     long long rowbytes, const int8_t* xq, const float* xd, float* h, int tok_nsel,
+                                     int min_slot, int end_slot) {
+    /* dedicated shared grid (4096 uint32_t = 16 KB) so k_fgu keeps 8 KB and zero smem tax on IQ2/IQ3/IQ4 */
+    __shared__ __align__(16) uint32_t gts[4096];
+    __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
+    __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
+#define FS_ARGS K, F, idx, slotmap, hot, rowbytes, xq, xd, h, tok_nsel, min_slot, end_slot, gts, Ig, Iu, dg, du
+    if (ty == T_IQ1_S) fs_gate_up<T_IQ1_S>(FS_ARGS);
+    else fs_gate_up<T_IQ1_M>(FS_ARGS);
+#undef FS_ARGS
+}
 extern "C" __global__ void k_fgu(int ty, int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
                                  long long rowbytes, const int8_t* xq, const float* xd, float* h, int tok_nsel,
                                  int min_slot, int end_slot) {
@@ -8675,6 +8903,8 @@ extern "C" __global__ void k_fgu(int ty, int K, int F, const int* idx, const int
 #define FS_ARGS K, F, idx, slotmap, hot, rowbytes, xq, xd, h, tok_nsel, min_slot, end_slot, gts, Ig, Iu, dg, du
     switch (ty) {
     case T_IQ2_S: fs_gate_up<T_IQ2_S>(FS_ARGS); return;
+    case T_IQ2_XXS: fs_gate_up<T_IQ2_XXS>(FS_ARGS); return;
+    case T_IQ2_XS: fs_gate_up<T_IQ2_XS>(FS_ARGS); return;
     case T_IQ3_XXS: fs_gate_up<T_IQ3_XXS>(FS_ARGS); return;
     case T_IQ3_S: fs_gate_up<T_IQ3_S>(FS_ARGS); return;
     default: fs_gate_up<T_IQ4_XS>(FS_ARGS); return;
@@ -8686,6 +8916,39 @@ extern "C" __global__ void k_fdn(int ty, int K, int F, const int* idx, const int
                                  int min_slot, int end_slot) {
     if (ty == T_Q2_0) fs_down<T_Q2_0>(K, F, idx, slotmap, hot, rowbytes, dn_off, hq, hd, parts, min_slot, end_slot);
     else fs_down<T_IQ4_NL>(K, F, idx, slotmap, hot, rowbytes, dn_off, hq, hd, parts, min_slot, end_slot);
+}
+
+/* Inkling-2-Mini GSQ fast decode/verify kernels: per-expert pointer table + SiTU activation */
+extern "C" __global__ void k_fgu_iq1_ptrs_situ(int ty, int K, int F, const int* idx, const uint8_t* const* ptrs,
+                                               const int8_t* xq, const float* xd, float* h, int tok_nsel) {
+    __shared__ __align__(16) uint32_t gts[4096];
+    __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
+    __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
+#define FSP_ARGS K, F, idx, nullptr, nullptr, 0LL, xq, xd, h, tok_nsel, 0, 0, gts, Ig, Iu, dg, du, ptrs
+    if (ty == T_IQ1_S) fs_gate_up<T_IQ1_S, true, true>(FSP_ARGS);
+    else fs_gate_up<T_IQ1_M, true, true>(FSP_ARGS);
+#undef FSP_ARGS
+}
+extern "C" __global__ void k_fgu_ptrs_situ(int ty, int K, int F, const int* idx, const uint8_t* const* ptrs,
+                                           const int8_t* xq, const float* xd, float* h, int tok_nsel) {
+    __shared__ __align__(16) uint32_t gts[2048];
+    __shared__ int Ig[256 / XG_GL][40], Iu[256 / XG_GL][40];
+    __shared__ float dg[256 / XG_GL][40], du[256 / XG_GL][40];
+#define FSP_ARGS K, F, idx, nullptr, nullptr, 0LL, xq, xd, h, tok_nsel, 0, 0, gts, Ig, Iu, dg, du, ptrs
+    switch (ty) {
+    case T_IQ2_S: fs_gate_up<T_IQ2_S, true, true>(FSP_ARGS); return;
+    case T_IQ2_XXS: fs_gate_up<T_IQ2_XXS, true, true>(FSP_ARGS); return;
+    case T_IQ2_XS: fs_gate_up<T_IQ2_XS, true, true>(FSP_ARGS); return;
+    case T_IQ3_XXS: fs_gate_up<T_IQ3_XXS, true, true>(FSP_ARGS); return;
+    case T_IQ3_S: fs_gate_up<T_IQ3_S, true, true>(FSP_ARGS); return;
+    default: fs_gate_up<T_IQ4_XS, true, true>(FSP_ARGS); return;
+    }
+#undef FSP_ARGS
+}
+extern "C" __global__ void k_fdn_ptrs(int ty, int K, int F, const int* idx, const uint8_t* const* ptrs,
+                                      const int8_t* hq, const float* hd, float* parts) {
+    if (ty == T_Q2_0) fs_down<T_Q2_0, true>(K, F, idx, nullptr, nullptr, 0LL, 0LL, hq, hd, parts, 0, 0, ptrs);
+    else fs_down<T_IQ4_NL, true>(K, F, idx, nullptr, nullptr, 0LL, 0LL, hq, hd, parts, 0, 0, ptrs);
 }
 
 #if !QX_HIP
@@ -8875,3 +9138,69 @@ XFS(k_xf_q4k_n32s, 32, 2, false)
 XFS(k_xf_q4k_n32s_hi, 32, 2, true)
 #undef XFS
 #endif
+
+/* k_fdn256: the one-token down rows on 256-value activation blocks (KINDI_QX_DN=256, the Qwen4-35B-A3B setting) for the
+   grid formats: fs_gate_up's scheme for one matrix. A half-warp a row, a whole sub-block a lane, the 8 lanes of a weight
+   block add their integers, then one lane takes row_dot2_256's float steps in block order: the same bits as k_down_slots.
+   F <= 1024. Grid (K / 16, slots), 256 threads. */
+template <int TY>
+static __device__ __forceinline__ void fs_down256(int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
+                                                  long long rowbytes, long long dn_off, const int8_t* hq,
+                                                  const float* hd, float* parts, int min_slot, int end_slot,
+                                                  uint32_t* gts, int (*Id)[4], float (*dd)[4]) {
+    typedef XG<TY> D;
+    enum { SUBS = D::PER / 32 };
+    const int s = blockIdx.y, hw = threadIdx.x >> 4, ln = threadIdx.x & 15, r = blockIdx.x * 16 + hw;
+    const int sl = slotmap[idx[s]];
+    if (!qx_in_slot_range(sl, min_slot, end_slot)) return;   /* the whole block: one slot */
+    for (int i = threadIdx.x; i < D::GW; i += blockDim.x) gts[i] = D::grid()[i];
+    __syncthreads();
+    if (r >= K) return;
+    const long long rb = (long long)(F / D::PER) * D::BYTES;
+    const uint8_t* row = hot + (size_t)sl * rowbytes + dn_off + (size_t)r * rb;
+    const int8_t* x = hq + (size_t)s * F;
+    const float* xs = hd + (size_t)s * (F / 256);
+    const uint32_t lv[4] = {0, 0, 0, 0};
+    const int nsb = F / 32, nblk = F / D::PER;
+    for (int q0 = 0; q0 < nsb; q0 += 16) {
+        const int qq = q0 + ln;
+        int iv = 0;
+        float dw = 0.f;
+        if (qq < nsb) {
+            const int b = qq / SUBS, j = qq % SUBS;
+            uint32_t rr[D::NR], c[8];
+            int m[2];
+            D::fetch(row + (size_t)b * D::BYTES, j, rr);
+            D::decode(rr, j, gts, lv, c, m, &dw);
+            const int4 xa = *(const int4*)(x + 32 * qq), xb = *(const int4*)(x + 32 * qq + 16);
+            const int xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            iv = fs_isum<TY>(c, xw, m);
+        }
+#pragma unroll
+        for (int o = 1; o < SUBS; o <<= 1) iv += __shfl_xor_sync(0xffffffffu, iv, o);
+        if (qq < nsb && qq % SUBS == 0) { Id[hw][qq / SUBS] = iv; dd[hw][qq / SUBS] = dw; }
+    }
+    __syncwarp();
+    if (ln == 0) {
+        float A = 0.f;
+        for (int bk = 0; bk < nblk; bk++)
+            A = __fadd_rn(A, __fmul_rn((float)Id[hw][bk], __fmul_rn(dd[hw][bk], xs[bk])));
+        parts[(size_t)s * K + r] = A;
+    }
+}
+extern "C" __global__ void k_fdn256(int ty, int K, int F, const int* idx, const int* slotmap, const uint8_t* hot,
+                                    long long rowbytes, long long dn_off, const int8_t* hq, const float* hd,
+                                    float* parts, int min_slot, int end_slot) {
+    __shared__ __align__(16) uint32_t gts[2048];
+    __shared__ int Id[16][4];
+    __shared__ float dd[16][4];
+#define FE_ARGS K, F, idx, slotmap, hot, rowbytes, dn_off, hq, hd, parts, min_slot, end_slot, gts, Id, dd
+    switch (ty) {
+    case T_IQ2_XXS: fs_down256<T_IQ2_XXS>(FE_ARGS); return;
+    case T_IQ2_XS: fs_down256<T_IQ2_XS>(FE_ARGS); return;
+    case T_IQ2_S: fs_down256<T_IQ2_S>(FE_ARGS); return;
+    case T_IQ3_XXS: fs_down256<T_IQ3_XXS>(FE_ARGS); return;
+    default: fs_down256<T_IQ3_S>(FE_ARGS); return;
+    }
+#undef FE_ARGS
+}

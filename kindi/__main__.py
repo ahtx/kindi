@@ -654,6 +654,8 @@ def main(argv=None):
     s.add_argument("prompt")
     s.add_argument("--max-tokens", type=int, default=128)
     s.add_argument("--raw", action="store_true", help="use a raw completion prompt")
+    s.add_argument("--exact", action="store_true", default=None,
+                   help="deterministic fp16-KV exact path (disables split/tiled/fast-exp approximations)")
     s = sub.add_parser("serve", help="run the OpenAI-compatible server")
     s.add_argument("--host")
     s.add_argument("--port", type=int)
