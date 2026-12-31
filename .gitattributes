@@ -3,3 +3,5 @@ kindi/COMMIT export-subst
 # checked out with LF on every OS, also with core.autocrlf=true.
 *.ps1 text eol=lf
 *.sh text eol=lf
+# The POSIX wrapper is run from Git Bash and WSL (also from the Windows drive in WSL), so keep it LF on Windows checkouts.
+bin/kindi text eol=lf

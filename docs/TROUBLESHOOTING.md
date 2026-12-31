@@ -118,6 +118,29 @@ change again. Do these checks:
    compaction, the next request reads the full prompt one time.
 4. Add new text only at the end of the prompt (append-only).
 
+## The server restarts during a long prompt (the connection closes)
+
+A large prompt (roughly 40,000 tokens or more) can take the server's host memory past its container memory limit.
+The kernel then kills the server process, Docker restarts the container and the client reports a closed connection
+("connection closed before message completed" or "Response was interrupted due to a server error"). This is the
+large-turn memory issue tracked as #40 on the server side; the card memory is not the limit here.
+
+To confirm it: `dmesg` in the Kindi WSL distro (or the Docker host) shows `Memory cgroup out of memory: Killed
+process ... (python3)`; `docker inspect kindi` shows a `RestartCount` above 0; and `kindi logs` or `docker logs kindi`
+show a request with a large prompt token count followed by a fresh start (`serving on http://0.0.0.0:8093/v1`), with
+no `saved the turn` line between them.
+
+What helps:
+
+- Start a fresh agent session instead of resuming a long one, and cap the prompt budget so the agent compacts its
+  history: for Copilot CLI, `kindi launch copilot --ctx 32768 --output 4096` makes the prompt budget `ctx - output`
+  (`COPILOT_PROVIDER_MAX_PROMPT_TOKENS`); for other agents set their context or compaction limit
+  ([AGENTS.md](AGENTS.md#what-to-set-in-any-client)).
+- Give the container more memory if the computer has it: re-run the installer with `install.sh --memory 32g`
+  ([INSTALL.md](INSTALL.md)), or on Windows give the WSL2 virtual machine more memory with
+  `install.ps1 -WslMemoryGB N` ([WINDOWS.md](WINDOWS.md)).
+- Report the prompt size and the `dmesg` line on issue #40.
+
 ## The server stops at start with "not enough GPU memory"
 
 Another process holds the card's memory. The message lists the processes (pid, name, MiB). Stop them and start
