@@ -1,4 +1,4 @@
-# Dense models: Qwen3, Qwen2.5, Llama 3.x, Mistral, Gemma 2 and 3, Phi-3, DeepSeek-R1-Distill-Qwen
+# Dense models: Qwen3, Qwen2.5, Llama 3.x, Mistral, Gemma 2 and 3, Phi-3, DeepSeek-R1-Distill-Qwen, OLMo 3
 
 Kindi 1.2 runs the common dense model families from their GGUF files. The weights stay in the GGUF file.
 
@@ -11,8 +11,39 @@ Kindi 1.2 runs the common dense model families from their GGUF files. The weight
 | Mistral | llama | Mistral 7B Instruct v0.3 |
 | Gemma 2 and Gemma 3 | gemma2, gemma3 | Gemma 2 9B, Gemma 3 4B |
 | Phi-3 | phi3 | Phi-3 mini 4K Instruct |
+| OLMo 3 and OLMo 3.1 (Instruct, Think) | olmo2 | Olmo-3-7B-Instruct, Olmo-3-7B-Think |
+| Molmo3 4B (text + image input) | qwen3 + clip mmproj (`molmo2`) | Molmo3-4B text Q4_K_M + `molmo3-4b-mmproj-f16.gguf` |
 
 Tensor types: Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 and F32.
+
+**OLMo 3 / OLMo 3.1** (Ai2, Apache-2.0): GGUF architecture `olmo2`, pre-tokenizer `dbrx`; the Unsloth Q4_K_M
+builds are in the catalog (`kindi models`: `olmo-3-7b-instruct`, `olmo-3-7b-think`, `olmo-3.1-32b-instruct`,
+`olmo-3.1-32b-think`). The layer has no learnable pre-norm (the attention and FFN read the residual stream),
+RMSNorm after each sublayer, full-width q/k RMSNorm, 3 sliding layers (window 4,096, ring K/V) + 1 full layer,
+YaRN on the full layers only; context 65,536. `kindi verify` compares against a llama.cpp reference
+(`tools/olmo3_reference.py` generates it with `llama-server --no-jinja`: the Unsloth chat template fails
+llama.cpp's parser generation). Tool calls `<function_calls>name(key=value)</function_calls>` and the Think
+variants' `reasoning_content` are parsed for the dense engine. On a 12 GB card the 7B Q4_K_M fits with a
+context of about 32K (65,536 needs ~15 GB); the 32B needs a 24 GB card or larger.
+
+OLMo 3 runtime support (validated with `kindi verify` / `nanbeige_cli.verify` on Olmo-3-7B-Instruct Q4_K_M against
+the llama.cpp reference; "implemented" = code path present, not run by the author):
+
+| Runtime | Engine | Status |
+|---|---|---|
+| NVIDIA sm_80+ (RTX 4080 Laptop, sm_89, CUDA 12): `kindi_dense` (PyTorch) | dense | validated: ALL PASS, 3 of 4 prompts token-exact, 1 near-tie |
+| NVIDIA sm_80+ (RTX 4080 Laptop): `kindi_kq` (CuPy, tensor-core prompt path + decode graph) | k-quant | validated: PASS, 130 of 131 tokens agree (1 near-tie) |
+| Non-tensor-core K-quant prompt path (Pascal / Volta code path, `KINDI_NB_TC=0`) | k-quant | validated on the RTX 4080 by forcing the path: PASS, 131 of 131 tokens agree; not run on Pascal/Volta cards |
+| NVIDIA Kepler (sm_30): `kindi_kq` | k-quant | implemented, not validated (needs an sm_30 card) |
+| AMD ROCm / HIP: `kindi_kq` | k-quant | implemented, not validated (needs a ROCm card) |
+| Two cards (layer split): `kindi_kq` | k-quant | implemented, not validated (needs two GPUs) |
+| OLMo 3.1 32B (7B 32B / Think variants) | dense, k-quant | not run for 32B (needs a 24 GB card or two cards); 7B Think not run |
+| Molmo3 4B text: RTX 4080 Laptop, `kindi_dense` (PyTorch) | dense | validated vs HF Transformers 5.27.1 greedy oracle: prompts identical (13 / 20 tokens); "Count 1 to 5" identical; "The capital of France is" near-tie (HF top-2 gap 0.11 nats, the same two tokens, order flipped) |
+| Molmo3 4B image input (mmproj f16 + `kindi_dense`): RTX 4080 Laptop | dense | validated vs HF Transformers 5.27.1: 427-token prompt identical to HF, "Blue" identical, top-1 "Red" on a red square (HF Red 3.22 / Blue -2.19); red reply differs only after "Red" |
+| Molmo3 8B | dense | not run: no GGUF published (shape support unit-tested with an 8B-width adapter) |
+| Molmo3 on CPU / AMD PyTorch image | dense | not run |
+| CPU (PyTorch fp32) | dense | not run for the 7B file (unit-tested on a synthetic model) |
+| Intel Arc (OpenCL), Vulkan | - | not covered |
 
 ## Run a model
 

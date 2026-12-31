@@ -15,13 +15,19 @@ import hashlib
 import json
 import re
 
+from . import olmo_chat
+
 PYTHON_TAG = "<|python_tag|>"
 MISTRAL_TAG = "[TOOL_CALLS]"
+OLMO_OPEN = "<function_calls>"       # OLMo 3: <function_calls>name(k=v, ...)\n...</function_calls> (olmo_chat.extract_calls)
+OLMO_CLOSE = "</function_calls>"
 
 
 def detect(template, vocab):
     """the call format of a model from its chat template source and its token list (None: no tool calls)"""
     t = template or ""
+    if "<function_calls>" in t:
+        return "olmo3"
     if "<tool_call>" in t:
         return "native"
     if "tools" in t and (PYTHON_TAG in t or '"parameters"' in t):
@@ -294,9 +300,9 @@ class NativeCalls(object):
         self.tag_of = {i: t for i, t in enumerate(vocab or ()) if t in (PYTHON_TAG, MISTRAL_TAG)}
 
     def begin(self, fmt, tools):
-        self.fmt = fmt if tools and fmt in ("llama3", "mistral", "generic") else None
+        self.fmt = fmt if tools and fmt in ("llama3", "mistral", "generic", "olmo3") else None
         self.names = {(t.get("function") or t).get("name") for t in tools or []}
-        self.state = "pass" if self.fmt == "mistral" else "start"
+        self.state = "pass" if self.fmt in ("mistral", "olmo3") else "start"
         self.buf = ""
         self.fence = False
 
@@ -318,6 +324,16 @@ class NativeCalls(object):
                     continue
                 if self.fmt == "mistral":
                     keep = max((k for k in range(1, len(MISTRAL_TAG)) if self.buf.endswith(MISTRAL_TAG[:k])), default=0)
+                    out += self.buf[:len(self.buf) - keep]
+                    self.buf = self.buf[len(self.buf) - keep:]
+                    return out
+                if self.fmt == "olmo3":
+                    if OLMO_OPEN in self.buf:
+                        i = self.buf.index(OLMO_OPEN)
+                        out += self.buf[:i]
+                        self.buf, self.state = self.buf[i:], "olmo"
+                        continue
+                    keep = max((k for k in range(1, len(OLMO_OPEN)) if self.buf.endswith(OLMO_OPEN[:k])), default=0)
                     out += self.buf[:len(self.buf) - keep]
                     self.buf = self.buf[len(self.buf) - keep:]
                     return out
@@ -365,6 +381,18 @@ class NativeCalls(object):
                     return out
                 self.buf = s[3:] if s.startswith("```") else s
                 self.state = "pass"
+                continue
+            if self.state == "olmo":                           # OLMo 3: the <function_calls> block, translated as it ends
+                j = self.buf.find(OLMO_CLOSE)
+                if j < 0:
+                    return out
+                block, rest = self.buf[:j + len(OLMO_CLOSE)], self.buf[j + len(OLMO_CLOSE):]
+                calls = [c for c in olmo_chat.extract_calls(block) if c["name"] in self.names]
+                if calls:
+                    out += "\n".join(_xml({"name": c["name"], "arguments": c["arguments"]}) for c in calls)
+                else:                                           # not a call of an offered tool: the text stays as written
+                    out += block
+                self.buf, self.state = rest, "pass"
                 continue
             if self.state == "array":
                 s = self.buf.lstrip()

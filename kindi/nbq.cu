@@ -498,6 +498,23 @@ extern "C" __global__ void __launch_bounds__(1024) nbq_add_rms(const float* x, c
     }
 }
 
+/* OLMo 3: rows of y at a stride (blockIdx.x = row): y = y * rsqrt(mean(y^2) + eps) * w, in place; off: the row's start
+   in the buffer (the q and k blocks of the prompt's QKV rows), n values a row */
+extern "C" __global__ void __launch_bounds__(1024) nbq_rms_s(float* y, const float* w, int n, int stride, int off, float eps) {
+    __shared__ float red[32];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    y += (size_t)blockIdx.x * stride + off;
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += 1024) ss = __fmaf_rn(y[i], y[i], ss);
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) { ss = warp_sum(red[lane]); if (lane == 0) red[0] = ss; }
+    __syncthreads();
+    const float sc = rsqrtf(red[0] / (float)n + eps);
+    for (int i = tid; i < n; i += 1024) y[i] *= sc * w[i];
+}
+
 /* attention output (fp32) -> int8 runs; SwiGLU of [gate | up] -> int8 runs */
 extern "C" __global__ void nbq_q8(const float* x, int n, signed char* xq, float* xs) {
     int g = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -547,6 +564,31 @@ extern "C" __global__ void nbq_rope_store(float* q, const float* k, const float*
     const int p = pos[0];
     const float theta = (float)p * powf(theta_scale, (float)i);
     const float c = cosf(theta), s = sinf(theta);
+    if (h < nh) {
+        float* x = q + h * 128;
+        float x0 = x[2 * i], x1 = x[2 * i + 1];
+        nbq_rot(x0, x1, c, s, x[2 * i], x[2 * i + 1]);
+    } else {
+        int hk = h - nh;
+        const float* x = k + hk * 128;
+        float x0 = x[2 * i], x1 = x[2 * i + 1];
+        size_t o = ((size_t)hk * ctx + p) * 128;
+        size_t ko = nbq_kofs(hk, ctx, p, i >> 2) + 2 * (i & 3);
+        float y0, y1;
+        nbq_rot(x0, x1, c, s, y0, y1);
+        kc[ko] = __float2half(y0);
+        kc[ko + 1] = __float2half(y1);
+        vc[o + 2 * i] = __float2half(v[hk * 128 + 2 * i]);
+        vc[o + 2 * i + 1] = __float2half(v[hk * 128 + 2 * i + 1]);
+    }
+}
+
+/* OLMo 3: RoPE from cos/sin tables [ctx][64] (YaRN scaled on the full-attention layers, plain on the sliding ones) */
+extern "C" __global__ void nbq_rope_store_tab(float* q, const float* k, const float* v, const int* pos, int nh, int nkv,
+        const float* cosv, const float* sinv, __half* kc, __half* vc, int ctx) {
+    int h = blockIdx.x, i = threadIdx.x;
+    const int p = pos[0];
+    const float c = cosv[(size_t)p * 64 + i], s = sinv[(size_t)p * 64 + i];
     if (h < nh) {
         float* x = q + h * 128;
         float x0 = x[2 * i], x1 = x[2 * i + 1];
@@ -682,6 +724,13 @@ NBQ_ATTN(7, nbq_attn_part)
 NBQ_ATTN(5, nbq_attn_part_g5)
 NBQ_ATTN(8, nbq_attn_part_g8)
 NBQ_ATTN(4, nbq_attn_part_g4)
+NBQ_ATTN(1, nbq_attn_part_g1)                                /* OLMo 3 7B: 32 query heads / 32 K/V heads */
+extern "C" __global__ void __launch_bounds__(256, NBQ_ATT_MINB) nbq_attn_part_g1w(const float* q, const __half* kc,
+    const __half* vc, const int* pos, int ctx, float scale, float* part_o, float* part_ms, int qstride, int win) {
+    nbq_attn_part_t<1, true>(q, kc, vc, pos, ctx, scale, part_o, part_ms, qstride, win); }
+extern "C" __global__ void __launch_bounds__(256, NBQ_ATT_MINB) nbq_attn_part_g5w(const float* q, const __half* kc,
+    const __half* vc, const int* pos, int ctx, float scale, float* part_o, float* part_ms, int qstride, int win) {
+    nbq_attn_part_t<5, true>(q, kc, vc, pos, ctx, scale, part_o, part_ms, qstride, win); }
 extern "C" __global__ void __launch_bounds__(256, NBQ_ATT_MINB) nbq_attn_part_g4w(const float* q, const __half* kc,
     const __half* vc, const int* pos, int ctx, float scale, float* part_o, float* part_ms, int qstride, int win) {
     nbq_attn_part_t<4, true>(q, kc, vc, pos, ctx, scale, part_o, part_ms, qstride, win); }

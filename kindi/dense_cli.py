@@ -6,8 +6,9 @@ import os
 from collections import Counter
 
 TYPES = {0, 1, 8, 12, 13, 14, 30}               # F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16
-ARCHS = ("llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3")
-BPE_PRE = ("llama-bpe", "qwen2", "deepseek-r1-qwen")     # deepseek-r1-qwen: R1-Distill-Qwen (Qwen2.5's split pattern)
+ARCHS = ("llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3", "olmo2")
+# olmo2: OLMo 3 / OLMo 3.1 (llama.cpp maps them to arch olmo2); dbrx: its pre-tokenizer (the llama-3/cl100k split)
+BPE_PRE = ("llama-bpe", "qwen2", "deepseek-r1-qwen", "dbrx")     # deepseek-r1-qwen: R1-Distill-Qwen (Qwen2.5's split pattern)
 
 
 TURN_ENDS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<|eom_id|>", "</s>", "<end_of_turn>", "<|end|>")
@@ -79,3 +80,84 @@ def classify_divergences(chosen, plain, gaps, tol=NEAR_TIE):
         if c != p:
             (near if g <= tol else hard).append((i, c, p, g))
     return near, hard
+
+
+def _dense_gap_after(eng, ids, got, pre):
+    """Kindi's own top-2 gap at the token after the prompt ids plus got[:pre], measured in the same path the greedy
+    run took (the dense card engine's prefill + step of its decode graph). A chunked re-prefill (verify.gap_after) can
+    differ in the last bits from the decode graph, which matters only where the top two logits are a near tie."""
+    from .verify import gap_after, top2_gap
+    if hasattr(eng, "prefill") and hasattr(eng, "step") and hasattr(eng, "z"):
+        try:
+            eng.prefill(list(ids), 0)
+            for _ in range(pre):
+                eng.step()
+            return top2_gap(eng.logits)
+        except Exception:                               # noqa: BLE001
+            pass
+    return gap_after(eng, list(ids) + got[:pre])
+
+
+def verify(cfg, man, log=print):
+    """kindi verify for a kindi_dense pack: greedy output against the llama.cpp reference for the same file (4 prompts,
+    the first 40 tokens; kindi/families.json by the source sha256). A first difference where llama.cpp's or Kindi's own
+    top-2 gap is within NEAR_TIE nats (0.35, Kindi's near-tie rule from docs/A3B.md: the dense engine runs on the int8
+    fast path, whose logits vary by about 0.2-0.3 between its kernels, e.g. OLMo 3 7B prompt 3 diverges at a 0.076-nat
+    llama.cpp margin while Kindi's own paths prefer either token), or where Kindi gives the token of another llama.cpp
+    run ("alt"), is a tie. The dense card engine (PyTorch on the GPU) runs when one is visible; else the CPU
+    reference (DenseRef, fp32)."""
+    import time
+
+    from .verify import find_reference, gap_after, gaps_text, near_tie
+    rp, why = find_reference(cfg["pack"])
+    if rp is None:
+        log(why)
+        return 2
+    ref = json.load(open(rp, encoding="utf-8"))
+    if ref.get("source_sha256") and ref["source_sha256"] != man.get("source_sha256"):
+        log("no llama.cpp reference for this source checkpoint")
+        return 2
+    path = man.get("model_path") or ""
+    if not path or not os.path.isfile(path):
+        path = os.path.join(cfg["pack"], man.get("source_file", ""))
+    try:
+        import torch
+        dev = os.environ.get("KINDI_DENSE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+    except ImportError:
+        dev = "cpu"
+    if dev.startswith("cuda"):
+        from .dense_gen import DenseEngine
+        need = max(len(r["ids"]) + len(r["expected"]) for r in ref["prompts"])
+        eng = DenseEngine(path, max(1024, need + 64), log)
+        what = "the dense card engine"
+    else:
+        from .dense_ref import DenseRef
+        eng = DenseRef(path, device="cpu")
+        what = "the dense CPU reference (fp32)"
+    log("reference %s: %s (%s)" % (os.path.basename(rp), ref.get("source", "llama.cpp"), what))
+    t0 = time.time()
+    fails = ties = tok = 0
+    for i, r in enumerate(ref["prompts"]):
+        want = r["expected"]
+        got = eng.generate(r["ids"], len(want))
+        tok += len(got)
+        pre = next((k for k in range(len(want)) if got[k] != want[k]), len(want))
+        gap = r["gap"][pre] if pre < len(want) and r.get("gap") else None
+        alt = r.get("alt") or []
+        kgap = _dense_gap_after(eng, r["ids"], got, pre) if pre < len(want) else None
+        if pre == len(want):
+            state = "PASS"
+        elif near_tie(gap, kgap, NEAR_TIE, inclusive=True) or (pre < len(alt) and alt[:pre + 1] == got[:pre + 1]):
+            state = "TIE"
+            ties += 1
+        else:
+            state = "FAIL"
+            fails += 1
+        log("prompt %d %-56s %s  %d/%d tokens match%s" % (
+            i + 1, repr(r["prompt"])[:56], state, pre, len(want),
+            "" if state == "PASS" else " (%s)" % gaps_text(gap, kgap)))
+    n = len(ref["prompts"])
+    dt = max(time.time() - t0, 1e-9)
+    log("%s: %d of %d prompts token-exact with llama.cpp (%d ties, %d differ), %d tokens in %.1fs (%.1f tokens/s)" % (
+        "ALL PASS" if fails == 0 else "FAIL", n - fails - ties, n, ties, fails, tok, dt, tok / dt))
+    return 0 if fails == 0 else 1

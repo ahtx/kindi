@@ -3,6 +3,7 @@ Lightning backend (GGUF chat template, thinking block, tool calls, sampling, pro
 over DenseEngine, which gives kindi.dense_ref.DenseRef the interface of the card engines. The engine runs on the card
 when PyTorch sees one (matrices in fp16) and on the CPU otherwise (fp32); KINDI_DENSE_DEVICE=cpu forces the CPU."""
 import os
+import threading
 
 import numpy as np
 import torch
@@ -56,6 +57,9 @@ class DenseEngine(object):
         self.dec = None
         self.dec_v = None
         self.tcd = None
+        self.emb_rows = None                     # (Molmo3) image embedding rows fp32 (R, H) on dev, and their positions
+        self.emb_rows_c = None
+        self.emb_map = None                      # absolute prompt position -> row index
         self._hist = [0] * (self.ctx + 16)
         self.graph = dev.startswith("cuda") and os.environ.get("KINDI_DENSE_GRAPH", "1") != "0"
         self._snap = None
@@ -120,6 +124,56 @@ class DenseEngine(object):
         self.st["pos"] = 0                        # (the K/V rows stay: the decoder's graph holds their addresses)
         self.pos = 0
 
+    def attach_embeds(self, embeds):
+        """Molmo3 image rows: embeds [(positions, rows [N, H] fp32)] as vision.molmo3.expand_prompt returns them (or
+        None): the rows replace the token embeddings at those absolute prompt positions. The caller keeps a different
+        image's cached K/V rows apart (the token ids of two images of one layout are the same)."""
+        if not embeds:
+            self.emb_map = None
+            return
+        from .dense_dec import _cu
+        dev, H = self.m.dev, self.m.H
+        pos, rows = [], []
+        for ps, r in embeds:
+            pos += [int(p) for p in ps]
+            rows.append(torch.as_tensor(r, dtype=torch.float32).reshape(len(ps), -1))
+        rows = torch.cat(rows, 0).to(dev)
+        R = rows.shape[0]
+        if self.emb_rows is None or self.emb_rows.shape[0] < R:
+            cap = max(R, 2048)
+            self.emb_rows = torch.zeros(cap, H, device=dev, dtype=torch.float32)
+            self.emb_rows_c = _cu(self.emb_rows)
+            for nm in ("tcd", "tcs", "tct", "dec", "dec_v"):     # (decoders made without the rows: rebuilt with them)
+                if hasattr(self, nm):
+                    setattr(self, nm, None)
+        self.emb_rows[:R].copy_(rows)
+        self.emb_map = {p: i for i, p in enumerate(pos)}
+
+    def _mkdec(self, d):
+        """a new decoder reads the image rows when the engine holds them"""
+        d.eb_rows_c = self.emb_rows_c if self.emb_map is not None else None
+        return d
+
+    def _emb_bind(self, d, start):
+        """the image row of each token of decoder d's chunk at positions start .. start + d.n - 1 (-1: the token
+        embedding); a decoder that reads rows is cleared when the engine holds none"""
+        if d is None:
+            return
+        if self.emb_map is None or d.eb_rows_c is None:
+            if d.eb_rows_c is not None:
+                d.set_rows(d.eb_rows_c, [-1] * d.n)
+            return
+        if d.eb_rows_c is not self.emb_rows_c:
+            d.eb_rows_c = self.emb_rows_c
+        d.set_rows(self.emb_rows_c, [self.emb_map.get(start + t, -1) for t in range(d.n)])
+
+    def _emb_where(self, start, n):
+        """(rows, {local index: row}) for the torch logits path over n tokens at positions start .. (or None)"""
+        if not self.emb_map:
+            return None
+        w = {t: self.emb_map[start + t] for t in range(n) if (start + t) in self.emb_map}
+        return (self.emb_rows, w) if w else None
+
     def _tc_decoder(self):
         """the 512-token prompt graph on int8 tensor cores, when every projection of the model is a Q4_K / Q5_K / Q6_K matrix"""
         if self.tcd is None:
@@ -129,7 +183,7 @@ class DenseEngine(object):
                                                                          self.m.arch == "phi3"):
                 from .dense_dec import Decoder
                 try:
-                    d = Decoder(self.m, self.st, n=TC_N, tc=True, head=False)
+                    d = self._mkdec(Decoder(self.m, self.st, n=TC_N, tc=True, head=False))
                     mats = [w for l in d.layers for k in ("qkv", "gu") for w in l[k]] + [l[k] for l in d.layers for k in ("o", "down")]
                     if all(hasattr(w, "ty") and dense_tc.usable(w.ty, w.cols) for w in mats):
                         self.tcd = d
@@ -245,6 +299,7 @@ class DenseEngine(object):
         d = self._tc_decoder() if len(ids) >= TC_MIN else None
         while d is not None and len(ids) - i >= TC_MIN and start + i + TC_N <= cap:
             chunk = ids[i:i + TC_N]
+            self._emb_bind(d, start + i)
             d.run(chunk + [0] * (TC_N - len(chunk)), start + i)
             i += len(chunk)
         if self.graph and self.m.dev.type == "cuda":
@@ -253,21 +308,24 @@ class DenseEngine(object):
             dt = self._tc_tiny() if 1 < len(ids) - i <= 2 * TC_T else None
             while dt is not None and i < len(ids) and start + i + TC_T <= cap:      # (one pass costs about one decode step)
                 chunk = ids[i:i + TC_T]
+                self._emb_bind(dt, start + i)
                 dt.run(chunk + [0] * (TC_T - len(chunk)), start + i)
                 i += len(chunk)
             ds = self._tc_small() if len(ids) - i > TAIL_STEPS else None
             while ds is not None and len(ids) - i > TAIL_STEPS and start + i + TC_S <= cap:
                 chunk = ids[i:i + TC_S]
+                self._emb_bind(ds, start + i)
                 ds.run(chunk + [0] * (TC_S - len(chunk)), start + i)
                 i += len(chunk)
             if i < len(ids) and len(ids) - i <= max(TAIL_STEPS, 16):
                 dec = self.decoder()
                 for j in range(i, len(ids)):
+                    self._emb_bind(dec, start + j)
                     dec.run([ids[j]], start + j)
                 i = len(ids)
         for j in range(i, len(ids), CHUNK):
             self.st["pos"] = start + j
-            self.m.logits(ids[j:j + CHUNK], self.st, head=False)
+            self.m.logits(ids[j:j + CHUNK], self.st, head=False, embeds=self._emb_where(start + j, len(ids[j:j + CHUNK])))
         self.pos = start + len(ids)
         self.st["pos"] = self.pos
         self._wrote(start, self.pos)
@@ -284,6 +342,7 @@ class DenseEngine(object):
         self._plan = []
         if self.graph and self.m.dev.type == "cuda":           # the last token: a decode step of the graph decoder
             dec = self.decoder()
+            self._emb_bind(dec, start + len(ids) - 1)
             self.last = dec.run([ids[-1]], start + len(ids) - 1)[0]
             self.z = dec.logits
             self.pos = start + len(ids)
@@ -292,7 +351,7 @@ class DenseEngine(object):
             self._ckpt_save("end")
             return self.last
         self.st["pos"] = start + len(ids) - 1
-        self.z = self.m.logits(ids[-1:], self.st)
+        self.z = self.m.logits(ids[-1:], self.st, embeds=self._emb_where(start + len(ids) - 1, 1))
         self.pos = start + len(ids)
         self.st["pos"] = self.pos
         self._wrote(start + len(ids) - 1, self.pos)
@@ -306,7 +365,7 @@ class DenseEngine(object):
             self.tcs = False
             if self._tc_decoder() is not None:
                 from .dense_dec import Decoder
-                self.tcs = Decoder(self.m, self.st, n=TC_S, tc=True, head=False)
+                self.tcs = self._mkdec(Decoder(self.m, self.st, n=TC_S, tc=True, head=False))
         return self.tcs or None
 
     def _tc_tiny(self):
@@ -316,7 +375,7 @@ class DenseEngine(object):
             self.tct = False
             if os.environ.get("KINDI_DENSE_TINY", "1") != "0" and self._tc_decoder() is not None and _check_pass():
                 from .dense_dec import Decoder
-                self.tct = Decoder(self.m, self.st, n=TC_T, tc=True, head=False)
+                self.tct = self._mkdec(Decoder(self.m, self.st, n=TC_T, tc=True, head=False))
         return self.tct or None
 
     def decoder(self):
@@ -324,7 +383,7 @@ class DenseEngine(object):
         if self.dec is None:
             from .dense_dec import Decoder
             tcok = os.environ.get("KINDI_DENSE_TCDEC") == "1" and self._tc_decoder() is not None and _check_pass()
-            self.dec = Decoder(self.m, self.st, n=1, tc=tcok)
+            self.dec = self._mkdec(Decoder(self.m, self.st, n=1, tc=tcok))
         return self.dec
 
     def attach_draft(self, draft, k=4):
@@ -353,7 +412,8 @@ class DenseEngine(object):
             draft.prefill_body(self._hist[self._dpos:p], self._dpos)          # the draft reads what plain steps added
         if self.dec_v is None or self.dec_v.n != k + 1:
             from .dense_dec import Decoder
-            self.dec_v = Decoder(self.m, self.st, n=k + 1, tc=True)
+            self.dec_v = self._mkdec(Decoder(self.m, self.st, n=k + 1, tc=True))
+            self._emb_bind(self.dec_v, self.pos)
         key = (id(draft), k)
         if getattr(self, "_rnd", (None,))[0] != key:
             self._rnd = (key, self.dec_v.round_graph(draft.decoder(), k))
@@ -386,7 +446,8 @@ class DenseEngine(object):
                 # int8 tensor cores where the file allows: a decode step and a check pass of k + 1 tokens then compute every
                 # (KINDI_DENSE_TCDEC=1: the one-token decoder on int8 tensor cores too; CUDA-core kernels are faster for one token)
                 tcok = os.environ.get("KINDI_DENSE_TCDEC") == "1" and self._tc_decoder() is not None and _check_pass()
-                self.dec = Decoder(self.m, self.st, n=1, tc=tcok)
+                self.dec = self._mkdec(Decoder(self.m, self.st, n=1, tc=tcok))
+            self._emb_bind(self.dec, self.pos)
             self.last = self.dec.step(int(tok), self.pos)
             self.z = self.dec.logits
         else:
@@ -434,7 +495,7 @@ class DenseEngine(object):
         kept only where this model's greedy choice at that position is the same)."""
         from .dense_dec import Decoder
         if self.dec_v is None or self.dec_v.n != k + 1:
-            self.dec_v = Decoder(self.m, self.st, n=k + 1, tc=self._tc_decoder() is not None)       # (int8 tensor cores where the file allows)
+            self.dec_v = self._mkdec(Decoder(self.m, self.st, n=k + 1, tc=self._tc_decoder() is not None))       # (int8 tensor cores where the file allows)
         self.prefill(ids, 0)
         draft.prefill(ids, 0)
         self._hist[:len(ids)] = list(ids)
@@ -479,6 +540,57 @@ class DenseEngine(object):
 from .dense_cli import NEAR_TIE, TURN_ENDS, TURN_STARTS, classify_divergences  # noqa: F401      # noqa: E402  (the lists live where a torch-free engine can read them)
 
 
+def _msg_text(content):
+    """the text of a message's content (a string, or a list of parts)"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p if isinstance(p, str) else str(p.get("text") or "") for p in content
+                         if not (isinstance(p, dict) and p.get("type") in ("image_url", "input_image", "image")))
+    return "" if content is None else str(content)
+
+
+def _fold_system(messages):
+    """the Molmo3 template has no system role: the system text is folded into the first user message"""
+    sys_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+    if not sys_msgs:
+        return messages
+    text = "\n\n".join(t for t in (_msg_text(m.get("content")).strip() for m in sys_msgs) if t)
+    out = [m for m in messages if not (isinstance(m, dict) and m.get("role") == "system")]
+    for i, m in enumerate(out):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                out[i] = dict(m, content=([{"type": "text", "text": text}] + list(c)) if text else list(c))
+            else:
+                out[i] = dict(m, content=(text + "\n\n" + (c or "")).strip() if text else (c or ""))
+            break
+    else:
+        out.insert(0, {"role": "user", "content": text})
+    return out
+
+
+def _image_parts(messages):
+    """the OpenAI / Anthropic image parts as the template's {"type": "image"} (the image itself travels through
+    vision.parts.collect; the template only counts them and writes <|image|>)"""
+    from .vision.parts import is_image_part
+    out = []
+    for m in messages:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if isinstance(p, str):
+                    parts.append({"type": "text", "text": p})
+                elif is_image_part(p):
+                    parts.append({"type": "image"})
+                elif isinstance(p, dict) and p.get("type") == "text":
+                    parts.append(p)
+            m = dict(m, content=parts)
+        out.append(m)
+    return out
+
+
 class DenseBackend(LightningBackend):
     name = "Kindi"
 
@@ -507,9 +619,88 @@ class DenseBackend(LightningBackend):
             % (os.path.basename(path), cfg.get("draft_k", 4)))
 
     def generate(self, K, req, cancel=None):
-        return LightningBackend.generate(self, K, self.tools.request(self, req), cancel)
+        if self.molmo3 is None:
+            return LightningBackend.generate(self, K, self.tools.request(self, req), cancel)
+        req = self._molmo3_req(req)
+        r = self.tools.request(self, req)
+        norm = self._msg_norm.get(threading.get_ident())
+        if norm is not None:
+            # (Tools.request flattens list content to text; the Molmo3 template needs its {"type": "image"} parts)
+            r = dict(r, messages=norm)
+        return LightningBackend.generate(self, K, r, cancel)
+
+    def _molmo3_req(self, req):
+        """Molmo3: system text folded into the first user message, image parts as the template's {"type": "image"},
+        and the request's images encoded (a prompt check: the layout length of each only)"""
+        from .vision import parts as _vp
+        msgs = _fold_system(req.get("messages") or [])
+        refs = [r for _, _, r in _vp.collect(msgs)]
+        if bool(req.get("_kindi_check")):
+            imgs = [self.molmo3.count(r) for r in refs]         # (the layout lengths only: the tower does not run)
+        else:
+            imgs = [self.molmo3.encode(r) for r in refs]
+            if imgs and str(self.molmo3.device).startswith("cuda") and self.eng.m.dev.type == "cuda":
+                torch.cuda.empty_cache()                       # (the encode's activations: back to the card for the prompt read)
+        self._images[threading.get_ident()] = imgs
+        self._msg_norm[threading.get_ident()] = _image_parts(msgs)
+        return dict(req, messages=msgs)
+
+    def _encode_prompt(self, prompt):
+        ids = LightningBackend._encode_prompt(self, prompt)
+        if self.molmo3 is None:
+            return ids
+        from .vision import molmo3
+        imgs = self._images.get(threading.get_ident()) or []
+        if imgs and all(isinstance(i, int) for i in imgs):          # (a prompt check: each placeholder -> its layout's length)
+            out, it = [], iter(imgs)
+            for t in ids:
+                if int(t) == molmo3.IMAGE_TOKEN:
+                    out += [molmo3.IMAGE_END] * next(it)
+                else:
+                    out.append(t)
+            return out
+        if not imgs:
+            self._img_new = ()
+            self.eng.attach_embeds(None)
+            return ids
+        ids, embeds = molmo3.expand_prompt(ids, imgs)
+        self._img_new = tuple(im.digest for im in imgs)
+        self.eng.attach_embeds(embeds)
+        if len(ids) >= self.eng.ctx:
+            raise OverflowError("the prompt has %d tokens with its images; context is %d" % (len(ids), self.eng.ctx))
+        return ids
+
+    def _attach_vision(self, man, cfg, kv):
+        """Molmo3 image input (vision/molmo3.py) when a molmo2 mmproj sits beside the model (KINDI_MMPROJ, the pack's
+        "mmproj", or the one mmproj of the model's hidden size): the tower encodes the images, their rows replace the
+        embeddings of the image tokens. Other towers (Qwen3.5) are not served by this backend."""
+        self.molmo3 = None
+        self.vision = None                     # (the server's "does this backend take images" check reads .vision)
+        self._images = {}                       # per thread: the request's images (encoded, or a check's counts)
+        self._msg_norm = {}                     # per thread: the messages with the template's {"type": "image"} parts
+        self._img_key = ()                      # the digests the engine's cached rows were computed with
+        self._img_new = ()                      # the digests of the prompt being encoded
+        try:
+            from .vision import serve as _vs
+            from .gguf import GGUF
+            mp = _vs.find_mmproj(self.path, man, self.eng.m.H)
+            if not mp or GGUF(mp).kv.get("clip.projector_type") != "molmo2":
+                return
+            from .vision.molmo3 import Molmo3Vision
+            dev = "cuda:0" if self.eng.m.dev.type == "cuda" else "cpu"
+            self.molmo3 = Molmo3Vision(mp, device=dev, log=self.log, source="beside the model")
+            self.vision = self.molmo3
+        except Exception as e:  # noqa: BLE001
+            self.log("vision: no Molmo3 tower (%s)" % e)
+            self.molmo3 = self.vision = None
 
     def _read(self, ids):
+        if self.molmo3 is not None and self._img_new != self._img_key:
+            # different images: the engine's rows were computed with the old ones (a match on ids cannot see that)
+            self.cached = []
+            self.snap = []
+            self.eng.reset()
+            self._img_key = self._img_new
         s = getattr(self, "_samp", {})
         self.eng.spec_on = bool(self.eng.spec) and float(s.get("temperature", 1.0)) == 0.0 and float(s.get("rp", 1.0)) <= 1.0
         return super()._read(ids)
@@ -535,6 +726,9 @@ class DenseBackend(LightningBackend):
         from .native_calls import Tools
         self.tools = Tools(self, kv)               # tool calls in the model's native format
         self.eng = DenseEngine(self.path, int(cfg["ctx"]), log)
+        if getattr(self.eng.m, "arch", "") == "olmo2":   # OLMo 3 model card: temperature 0.6, top_p 0.95
+            self.sampling_default = {"temperature": 0.6, "top_p": 0.95, "top_k": 0, "min_p": 0.0}
         self._attach_draft(cfg, kv, log)
+        self._attach_vision(man, cfg, kv)
         self.cached = []
         self.snap = []

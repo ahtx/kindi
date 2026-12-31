@@ -33,6 +33,15 @@ ROLE_PART = re.compile(r"(?:<|<\|[a-z_]{0,24}|<\|[a-z_]{2,24}\|)\Z")
 MODEL_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0}
 
 
+def default_sampling(cfg, k, sampling=None):
+    """the request's value when it omits k: the config's own setting, else the model's default sampling (its model
+    card), else MODEL_SAMPLING"""
+    from .config import DEFAULTS
+    if str(cfg.get(k)) != DEFAULTS.get(k):
+        return cfg[k]
+    return (sampling or MODEL_SAMPLING)[k]
+
+
 def json_key(call):
     """a parsed call as (name, arguments): two calls with the same key are the same call"""
     f = call.get("function") or {}
@@ -88,6 +97,13 @@ def close_call(tail):
     if t.rfind(CALL_OPEN) > t.rfind(CALL_CLOSE) or (FUNC_OPEN in t and CALL_CLOSE not in t):
         t += "\n" + CALL_CLOSE
     return t
+
+
+def prompt_thinks(prompt):
+    """True when the rendered generation prompt opens a thinking block itself (OLMo 3 Think ends with the open tag
+    <|im_start|>assistant\n thinking): the reply starts inside the block, so its text before the closing tag is
+    reasoning even when the request did not set enable_thinking"""
+    return prompt.rstrip().endswith(THINK_OPEN)
 
 
 class ThinkSorter(object):
@@ -183,6 +199,7 @@ class ThinkSorter(object):
 class LightningBackend(object):
     name = "Lightning"                  # (the log's prefix; the Flash-Next backend reuses this class)
     render_kw = {}                      # extra arguments of lightning_chat.render (kq_gen: the template's bos_token)
+    sampling_default = None                                  # the model card's sampling, where it differs from MODEL_SAMPLING
     translate = None                    # f(token, piece) -> piece before the sorter (kq_gen: MiniCPM5's call syntax)
 
     def __init__(self, man, cfg, log=print):
@@ -361,8 +378,10 @@ class LightningBackend(object):
         kw = req.get("chat_template_kwargs") or {}
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
         thinking = thinking and template_thinks(self.path)       # (a template without a thinking mode: the output is the answer)
-        ids = self._encode_prompt(render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
-                                         **self.render_kw))
+        prompt = render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking, **self.render_kw)
+        if not thinking and prompt_thinks(prompt):
+            thinking = True              # the prompt opens the thinking block: the reply starts inside it (OLMo 3 Think)
+        ids = self._encode_prompt(prompt)
         if req.get("_kindi_check"):                       # check_prompt(): the ids (/tokenize counts and returns them)
             return ids
         from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)
@@ -372,7 +391,7 @@ class LightningBackend(object):
                             self.tok, log=self.log)
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
         from .config import DEFAULTS
-        dflt = lambda k: cfg[k] if str(cfg.get(k)) != DEFAULTS.get(k) else MODEL_SAMPLING[k]  # noqa: E731
+        dflt = lambda k: default_sampling(cfg, k, getattr(self, "sampling_default", None))  # noqa: E731
         temperature = float(g("temperature", dflt("temperature")))
         top_p = float(g("top_p", dflt("top_p")))
         top_k = int(g("top_k", dflt("top_k")))

@@ -30,7 +30,8 @@ __device__ __forceinline__ uint4 nbq_deq8(uint2 b, float d) {
 /* Q8: the cache is q8_0 (nbq_q8kv.cu): kc, vc int8 [nkv][ctx][128], kd, vd their fp16 scales [nkv][ctx][4] */
 template <int G, bool Q8>
 __device__ __forceinline__ void nbq_fa_t(const float* qkv, int ld, int nt, int pos0,
-        const void* kc_, const __half* kd, const void* vc_, const __half* vd, int ctx, float scale, float* out) {
+        const void* kc_, const __half* kd, const void* vc_, const __half* vd, int ctx, float scale, float* out,
+        int win = 0) {
     const __half* kc = reinterpret_cast<const __half*>(kc_);
     const __half* vc = reinterpret_cast<const __half*>(vc_);
     extern __shared__ __align__(16) unsigned char fsm[];
@@ -43,6 +44,8 @@ __device__ __forceinline__ void nbq_fa_t(const float* qkv, int ld, int nt, int p
     const int ta = ca / G, tb = cb / G;
     const int la = pos0 + ta, lb = pos0 + tb;               /* the last position each row sees */
     const int lmax = pos0 + min(r0 + 63, R - 1) / G;
+    const int lma = win > 0 ? max(0, la - win + 1) : 0, lmb = win > 0 ? max(0, lb - win + 1) : 0;
+    const int pstart = win > 0 ? max(0, pos0 + (r0 / G) - win + 1) & ~63 : 0;   /* sliding-window layers: skip older tiles */
     u32 qa[8][4];                                            /* Q fragments: 8 steps of 16 dims */
     {
         const float* pa = qkv + (size_t)ta * ld + (hk * G + ca % G) * 128;
@@ -61,7 +64,7 @@ __device__ __forceinline__ void nbq_fa_t(const float* qkv, int ld, int nt, int p
     for (int n = 0; n < 16; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float ma = -1e30f, mb = -1e30f, sa = 0.0f, sb = 0.0f;
     const __half* vbase = vc + (size_t)hk * ctx * 128;
-    for (int p0 = 0; p0 <= lmax; p0 += 64) {
+    for (int p0 = pstart; p0 <= lmax; p0 += 64) {
         __syncthreads();
 #pragma unroll
         for (int h = 0; h < 8; h++) {                       /* K and V tiles: 64 positions x 16 pieces of 8 halves */
@@ -101,6 +104,10 @@ __device__ __forceinline__ void nbq_fa_t(const float* qkv, int ld, int nt, int p
             if (pc + 1 > la) s[n][1] = -1e30f;
             if (pc > lb) s[n][2] = -1e30f;
             if (pc + 1 > lb) s[n][3] = -1e30f;
+            if (pc < lma) s[n][0] = -1e30f;
+            if (pc + 1 < lma) s[n][1] = -1e30f;
+            if (pc < lmb) s[n][2] = -1e30f;
+            if (pc + 1 < lmb) s[n][3] = -1e30f;
             mxa = fmaxf(mxa, fmaxf(s[n][0], s[n][1]));
             mxb = fmaxf(mxb, fmaxf(s[n][2], s[n][3]));
         }
@@ -158,6 +165,12 @@ NBQ_FA(7, nbq_fa_prefill)
 NBQ_FA(5, nbq_fa_prefill_g5)
 NBQ_FA(8, nbq_fa_prefill_g8)
 NBQ_FA(4, nbq_fa_prefill_g4)
+NBQ_FA(1, nbq_fa_prefill_g1)
+#define NBQ_FAW(G, NAME) extern "C" __global__ void __launch_bounds__(128) NAME(const float* qkv, int ld, int nt, \
+    int pos0, const __half* kc, const __half* vc, int ctx, float scale, float* out, int win) { \
+    nbq_fa_t<G, false>(qkv, ld, nt, pos0, kc, nullptr, vc, nullptr, ctx, scale, out, win); }
+NBQ_FAW(1, nbq_fa_prefill_g1w)
+NBQ_FAW(5, nbq_fa_prefill_g5w)
 NBQ_FA_Q8(7, nbq_fa_prefill_q8)
 NBQ_FA_Q8(5, nbq_fa_prefill_q8_g5)
 NBQ_FA_Q8(8, nbq_fa_prefill_q8_g8)

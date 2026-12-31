@@ -153,6 +153,10 @@ def gap_after(eng, seq):
                 eng.reset()
             eng.prefill_batch(seq)
             return top2_gap(eng.logits())
+        if hasattr(eng, "reset") and hasattr(eng, "prefill") and not callable(getattr(eng, "logits", None)) \
+                and hasattr(eng, "m"):                                             # the dense card engine
+            eng.prefill(seq, 0)
+            return top2_gap(eng.logits)
         eng.generate(seq, 1)                           # the ternary engine leaves the logits in ylog
         if getattr(eng, "ylog", None) is not None:
             return top2_gap(eng.ylog[:eng.ylog_n])
@@ -184,6 +188,9 @@ def run(cfg, log=print):
         return verify(cfg, man, log=log)
     if man.get("backend") == "kindi_lightning":
         from .lightning_cli import verify
+        return verify(cfg, man, log=log)
+    if man.get("backend") == "kindi_dense":          # the dense families (Llama, Qwen, Gemma, Phi, OLMo 3): no Bonsai engine
+        from .dense_cli import verify
         return verify(cfg, man, log=log)
     if man.get("backend") == "kindi_inkling2":       # Inkling 2 Mini on CUDA (1.2; before: index.json not found)
         from .inkling2_cli import verify

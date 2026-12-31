@@ -123,8 +123,9 @@ def render(model_path, messages, tools=None, enable_thinking=True, add_generatio
     """special: bos_token / eos_token from the GGUF for the template (MiniCPM5, LFM3; not Lightning's files)"""
     values = {"messages": _args(messages), "add_generation_prompt": bool(add_generation_prompt),
               "enable_thinking": bool(enable_thinking)}
-    if tools:
-        values["tools"] = tools
+    # always defined, None without tools: HF and llama.cpp pass tools=None, and templates test `tools is none`
+    # (OLMo 3) as well as `if tools`; an undefined tools took the wrong branch and failed on `tools | tojson`
+    values["tools"] = tools if tools else None
     values["date_string"] = time.strftime("%d %b %Y")       # (Llama 3.1: today's date in the system header, as llama.cpp)
     try:
         tpl = _compiled_source(model_path, source) if source else _template(model_path)

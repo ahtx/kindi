@@ -43,6 +43,29 @@ def is_qwen2_kq(g):
     return e == 128 * h and h % hkv == 0 and h // hkv in (4, 5, 7, 8)
 
 
+OLMO2_PRE = ("dbrx",)
+
+
+def is_olmo2_kq(g):
+    """an olmo2 GGUF (OLMo 3 / OLMo 3.1) that the K-quant engine can run: K-quant tensors, its own output head, 128-wide
+    heads with 1, 4, 5, 7 or 8 query heads per K/V head (7B 32/32, 32B 40/8), byte-level BPE with the dbrx pre-tokenizer
+    and a chat template. convert.choose_backend sends such a file here where the dense engine cannot run it (Kepler,
+    AMD) or the file does not fit its one card (the 32B on two cards)."""
+    kv = g.kv
+    if kv.get("general.architecture") != "olmo2" or not {t for _, _, t, _ in g.tensors} <= SUPPORTED_TYPES:
+        return False
+    if kv.get("tokenizer.ggml.model") != "gpt2" or kv.get("tokenizer.ggml.pre") not in OLMO2_PRE \
+            or not kv.get("tokenizer.chat_template"):
+        return False
+    if not any(n == "output.weight" for n, _, _, _ in g.tensors):
+        return False
+    try:
+        e, h, hkv = (int(kv["olmo2." + k]) for k in ("embedding_length", "attention.head_count", "attention.head_count_kv"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return e == 128 * h and h % hkv == 0 and h // hkv in (1, 4, 5, 7, 8)
+
+
 def serves(g):
     """the server layer of these engines (kindi/kq_gen.py, kindi/nanbeige_gen.py) writes ChatML turns: a vocabulary
     without <|im_start|> (Llama 3, Mistral) can be loaded and run here but not served"""
@@ -65,7 +88,7 @@ def model_id(g):
         short = name.split(".")[0].rstrip("0123456789")
         if short and short[-1] not in "-_":      # a version glued to the name (Nanbeige4.3); Meta-Llama-3.1 keeps it
             name = short
-    return "%s-%s" % (name, size) if size else name
+    return "%s-%s" % (name, size) if size and size not in name else name     # ("Olmo-3-7B-Instruct" keeps its id)
 
 
 def tokenizer(kv):
